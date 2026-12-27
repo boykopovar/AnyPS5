@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -93,6 +94,7 @@ struct Context {
 
     Owned context;
     std::function<void()> launching;
+    std::function<void()> closing;
     std::vector<const void*> pages;
     std::string events;
 };
@@ -109,6 +111,7 @@ void APS5_VABI ConnectionClosed(const void* connection, const void* clientInfo) 
     std::string titles;
     for (const auto* page : target.pages) titles += " " + Utf8(Owned(WKPageCopyTitle(page)).Get());
     target.Add("closed" + titles);
+    if (const auto closing = std::exchange(target.closing, nullptr)) closing();
 }
 
 void APS5_VABI ConnectionCreated(const void* context, const void* connection, const void* clientInfo) {
@@ -298,6 +301,27 @@ void TestClosedPages() {
     RequireEvents(context, "");
 }
 
+void TestConnectionThatThrowsWhenItCloses() {
+    Context context;
+    context.ListenToConnections();
+    const Page page(context);
+    page.Load("<title>One</title>", "https://example.test/a");
+    RunUntilIdle();
+    context.closing = [] { throw std::runtime_error("closing"); };
+    page.ListenToEvents(context);
+    std::string error;
+    try {
+        WKPageTerminate(page.page);
+    } catch (const std::runtime_error& thrown) {
+        error = thrown.what();
+    }
+    Require(error == "closing" && !WKPageGetMainFrame(page.page));
+    RequireEvents(context, "connection 1\nclosed 'One'\n. title\n. url\n");
+    page.Load("<title>Two</title>", "https://example.test/b");
+    RunUntilIdle();
+    RequireEvents(context, ". swap\n. url\nconnection 1\np0 start\n. certificate\np0 commit\np0 finish\n. title\n");
+}
+
 void TestLaunchOutlivesTheContext() {
     static int created;
     created = 0;
@@ -452,6 +476,7 @@ int main() {
     WKRunLoopInitializeMain();
     TestLaunch();
     TestClosedPages();
+    TestConnectionThatThrowsWhenItCloses();
     TestLaunchOutlivesTheContext();
     TestPageClosedWhileTheUserDataIsAsked();
     TestHistory();

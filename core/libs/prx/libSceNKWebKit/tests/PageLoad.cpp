@@ -3703,6 +3703,126 @@ void TestCallbacksThatThrow() {
     }
 }
 
+void APS5_VABI PresentedAndThrew(const void*, void* context) {
+    static_cast<Scene*>(context)->Add("presented");
+    throw std::runtime_error("presented");
+}
+
+void APS5_VABI LogAndThrow(const void* page, const void* message, const void* description, const void* clientInfo) {
+    LogMessage(page, message, description, clientInfo);
+    throw std::runtime_error("log");
+}
+
+void ThrowAtEveryFinish(Scene& scene) {
+    scene.hooks[Finish] = &ThrowAtEveryFinish;
+    throw std::runtime_error("finish");
+}
+
+void TestPageControlsAfterACallbackThrew() {
+    const std::string endedPage = "active - prov - comm - pend - title '' prog 0.00 | no frame";
+    const auto open = [](Scene& scene) {
+        scene.Load("<title>x</title>");
+        scene.Turn();
+        scene.TakeEvents();
+    };
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        const bool answersAtTheEnd = version == 0x09000000u;
+        const std::string presented = answersAtTheEnd ? "presented" : "no error";
+        const auto load = [](Scene& scene, const std::string& name) { LoadAlternate(scene, "", "https://example.test/", ("https://example.test/" + name).c_str()); };
+        const auto askAndThrow = [](Scene& scene) { WKPageCallAfterNextPresentationUpdate(scene.page, &scene, &PresentedAndThrew); };
+        {
+            Scene first("a presentation answer throws");
+            Scene second("the presentation answer of another page");
+            open(first);
+            open(second);
+            const Presentation behind{second, "behind"};
+            askAndThrow(first);
+            behind.Ask();
+            Require(ErrorOf(&RunUntilIdle) == "presented" && ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(first, "\npresented");
+            RequireEvents(second, "\nbehind");
+        }
+        for (const bool logs : {false, true}) {
+            Scene kept("a page beside one that closes while a callback throws");
+            Scene closed("a callback throws while the page closes", false, kept.page);
+            open(kept);
+            open(closed);
+            const Owned inspector(WKRetain(WKPageGetInspector(closed.page)));
+            if (logs) {
+                ListenToLogs(closed, &LogAndThrow);
+                closed.hooks[Commit] = [](Scene& at) { WKPageClose(at.page); };
+                closed.Load("<title>y</title>", "https://example.test/2");
+                Require(ErrorOf(&RunUntilIdle) == "log");
+            } else {
+                askAndThrow(closed);
+                Require(ErrorOf([&] { WKPageClose(closed.page); }) == presented);
+            }
+            Require(WKPageIsClosed(closed.page) && !WKInspectorGetPage(inspector.Get()) && !WKPageGetMainFrame(closed.page));
+            Require(RelatedPages(kept.page) == 0 && WKPageGetProcessIdentifier(closed.page) == 0);
+            closed.TakeEvents();
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            RequireEvents(closed, "");
+            open(kept);
+            Require(Quoted(Owned(WKPageCopyTitle(kept.page))) == "'x'");
+        }
+        {
+            Scene first("a presentation answer throws while the process ends");
+            Scene second("another page while the presentation answer throws", false, first.page);
+            open(first);
+            open(second);
+            askAndThrow(second);
+            Require(ErrorOf([&] { WKPageTerminate(first.page); }) == presented);
+            Require(PageText(first.page) == endedPage && PageText(second.page) == endedPage);
+            for (auto* scene : {&first, &second}) {
+                scene->TakeEvents();
+                open(*scene);
+                Require(Quoted(Owned(WKPageCopyTitle(scene->page))) == "'x'");
+            }
+        }
+        {
+            Scene scene("the finish of an alternate page for a failed load throws");
+            ListenToAlternateNavigation(scene);
+            ListenToLogs(scene, &LogMessage);
+            scene.hooks[Fail] = [&](Scene& at) { load(at, "three"); };
+            scene.hooks[Finish] = &ThrowAtEveryFinish;
+            load(scene, "one");
+            load(scene, "two");
+            Require(ErrorOf(&RunUntilIdle) == "finish");
+            while (ErrorOf(&RunUntilIdle) != "no error") {}
+            Require(ListText(scene.page).ends_with("'H/three' '' 'H/three'"));
+            scene.hooks.clear();
+            scene.TakeEvents();
+            load(scene, "four");
+            scene.Turn();
+            Require(ListText(scene.page).ends_with("'H/four' '' 'H/four'"));
+            Require(scene.TakeEvents().find("'canceled") == std::string::npos);
+        }
+        {
+            Scene scene("the failure of a load throws");
+            ListenToAlternateNavigation(scene);
+            scene.hooks[Fail] = Throwing("fail");
+            load(scene, "one");
+            load(scene, "two");
+            Require(ErrorOf(&RunUntilIdle) == "fail" && ErrorOf(&RunUntilIdle) == "no error");
+            load(scene, "three");
+            load(scene, "four");
+            scene.Turn();
+            Require(ListText(scene.page).ends_with("'H/four' '' 'H/four'"));
+        }
+        {
+            ItemScene scene("a message that stops before others that wait for the list");
+            scene.Answer(&Ignore);
+            WKPageGoBack(scene.page);
+            scene.Load("", "https://example.test/#x");
+            LoadAlternate(scene, "", "https://example.test/", "https://example.test/z");
+            Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: a fragment of the address the page shows not implemented");
+            Require(ErrorOf(&RunUntilIdle) == "no error");
+            Require(ListText(scene.page).find("'H/z'") != std::string::npos);
+        }
+    }
+}
+
 void TestProgramOfWebKit610() {
     const ProgramOf program(0x05000000);
     struct Questions {
@@ -3927,5 +4047,6 @@ int main() {
     TestProgramOfWebKit610();
     TestAnswersAtACommit();
     TestCallbacksThatThrow();
+    TestPageControlsAfterACallbackThrew();
     TestCallsThatStop();
 }

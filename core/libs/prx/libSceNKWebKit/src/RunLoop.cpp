@@ -77,6 +77,7 @@
 
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include "prx/libc/include/General.hpp"
 #include <condition_variable>
@@ -169,7 +170,9 @@ void APS5_VABI WKRunLoopRunMain() {
     RunningLoop loop;
     std::deque<std::function<void()>> firedTimers;
     while (loop.StartIteration(firedTimers)) {
-        for (const auto& timer : firedTimers) timer();
+        NKWebKit::FirstError error;
+        for (const auto& timer : firedTimers) error.Keep(timer);
+        error.Throw();
         while (const auto task = TakeTask()) task();
     }
 }

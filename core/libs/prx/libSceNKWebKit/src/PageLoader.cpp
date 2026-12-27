@@ -434,11 +434,13 @@ void ThrowOnMainRunLoop(const FirstError& error) {
 
 void WebProcess::DidAnswerSynchronousMessage() {
     --synchronousMessages;
+    FirstError error;
     while (synchronousMessages == 0 && !waitingMessages.empty()) {
         const auto deliver = std::move(waitingMessages.front());
         waitingMessages.pop_front();
-        deliver();
+        error.Keep(deliver);
     }
+    error.Throw();
 }
 
 WebProcess::~WebProcess() {
@@ -653,18 +655,18 @@ void PageLoader::FocusMainFrame() {
 void PageLoader::Close() {
     if (page.isClosed) return;
     page.isClosed = true;
-    reportPageLoadResult(true);
+    FirstError error;
+    error.Keep([this] { reportPageLoadResult(true); });
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
-    FirstError error;
     error.Keep([this] { endQuestions(); });
     loaderClient.reset();
     navigationClient = {};
     policyClient.reset();
     diagnosticLoggingClient = {};
     page.focusedFrame = nullptr;
-    endPresentation();
+    error.Keep([this] { endPresentation(); });
     const std::size_t shutdownPreventingScope = ProgramWebKitVersion() == WebKitVersion::V610 ? 0 : 1;
     process->shutdownPreventingScopes += shutdownPreventingScope;
     DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
@@ -682,13 +684,13 @@ void PageLoader::Terminate() {
     if (!ended->running) return;
     const auto protectedPage = Retained<Page>::Share(&page);
     ended->running = false;
+    FirstError error;
     if (const auto connection = ended->connection; connection && connection->client.didClose)
-        connection->client.didClose(connection.Get(), connection->client.base.clientInfo);
+        error.Keep([&connection] { connection->client.didClose(connection.Get(), connection->client.base.clientInfo); });
 
     std::vector<Retained<Page>> pages;
     for (auto* attached : ended->pages) pages.push_back(Retained<Page>::Share(attached));
 
-    FirstError error;
     error.Keep([&ended] { ended->End(); });
     for (const auto& attached : pages) error.Keep([&attached] { attached->loader->disconnectFrame(); });
     if (ProgramWebKitVersion() == WebKitVersion::V610) {
@@ -887,7 +889,8 @@ void PageLoader::resetStateAfterProcessExited() {
     page.activeDOMObjectsAndAnimationsSuspended = false;
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
-    endPresentation();
+    FirstError error;
+    error.Keep([this] { endPresentation(); });
     page.inspector->page = nullptr;
     policyLoad = nullptr;
     provisionalLoad = nullptr;
@@ -895,7 +898,6 @@ void PageLoader::resetStateAfterProcessExited() {
     currentItem = nullptr;
     webPageReloads = false;
     webPageScaleFactor = 1.0f;
-    FirstError error;
     error.Keep([this] { endQuestions(); });
     pageLoadState.Reset();
     error.Throw();
@@ -1071,14 +1073,18 @@ void PageLoader::didFailProvisionalLoad(const Load& load) {
 
     pageLoadState.CommitChanges();
     isHandlingFailedLoad = true;
-    const auto error = Make<Error>(u"WebKitErrorDomain", kErrorCancelled, u"Load request cancelled", load->url);
-    if (loaderClient) {
-        if (loaderClient->didFailProvisionalLoadWithErrorForFrame)
-            loaderClient->didFailProvisionalLoadWithErrorForFrame(&page, frame.Get(), error.Get(), nullptr, loaderClient->base.clientInfo);
-    } else if (navigationClient.didFailProvisionalNavigation) {
-        navigationClient.didFailProvisionalNavigation(&page, load->navigation.Get(), error.Get(), nullptr, navigationClient.base.clientInfo);
-    }
+    const auto cancelled = Make<Error>(u"WebKitErrorDomain", kErrorCancelled, u"Load request cancelled", load->url);
+    FirstError error;
+    error.Keep([&] {
+        if (loaderClient) {
+            if (loaderClient->didFailProvisionalLoadWithErrorForFrame)
+                loaderClient->didFailProvisionalLoadWithErrorForFrame(&page, frame.Get(), cancelled.Get(), nullptr, loaderClient->base.clientInfo);
+        } else if (navigationClient.didFailProvisionalNavigation) {
+            navigationClient.didFailProvisionalNavigation(&page, load->navigation.Get(), cancelled.Get(), nullptr, navigationClient.base.clientInfo);
+        }
+    });
     isHandlingFailedLoad = false;
+    error.Throw();
 }
 
 void PageLoader::didCommitLoad(const Load& load) {
@@ -1119,10 +1125,14 @@ void PageLoader::didReachLayoutMilestone() {
 void PageLoader::didFinishLoad(const Load& load) {
     const auto frame = page.mainFrame;
     const auto tellClient = [&] {
-        if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didFinishLoadForFrame, frame);
-        else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
-        reportPageLoadResult(false);
+        FirstError error;
+        error.Keep([&] {
+            if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didFinishLoadForFrame, frame);
+            else callNavigationClient(&WKPageNavigationClientV0::didFinishNavigation, load);
+        });
+        error.Keep([this] { reportPageLoadResult(false); });
         isLoadingAlternateHTMLForFailedLoad = false;
+        error.Throw();
     };
     const bool tellsClientInTransaction = ProgramWebKitVersion() == WebKitVersion::V610;
     {
