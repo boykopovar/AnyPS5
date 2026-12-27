@@ -70,6 +70,31 @@ class SharedTargetTests(unittest.TestCase):
         self.assertEqual(fallback["by_input"]["include/new.h"],
                          {"direct": [], "directory_fallback": ["alpha", "beta"], "unmatched": []})
 
+    def test_explain_reports_only_unresolved_dependencies_of_selected_tests(self):
+        graph = {"closures": {"selected": [], "helper": [], "unrelated": []}, "tests": {
+            "selected": {"target": "selected", "arguments": ["src/selected.c"], "registered": [],
+                         "sets": [], "requires": [], "depends": ["helper", "obsolete"]},
+            "helper": {"target": "helper", "arguments": [], "registered": [],
+                       "sets": [], "requires": [], "depends": []},
+            "unrelated": {"target": "unrelated", "arguments": ["src/unrelated.c"], "registered": [],
+                          "sets": [], "requires": [], "depends": ["unlisted"]}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["src/selected.c"], details=details)
+        expected = [{"dependency": "obsolete", "required_by": "selected"}]
+        self.assertEqual(picked, {"selected", "helper"})
+        self.assertEqual(full, [])
+        self.assertEqual(details["unresolved_dependencies"], expected)
+        with tempfile.TemporaryDirectory() as directory:
+            graph_path = Path(directory) / "graph.json"
+            changed_path = Path(directory) / "changed.txt"
+            graph_path.write_text(json.dumps(graph), encoding="utf-8")
+            changed_path.write_text("src/selected.c\n", encoding="utf-8")
+            report = json.loads(subprocess.run(
+                [sys.executable, str(TOOL), "explain", str(graph_path), str(changed_path)],
+                check=True, capture_output=True, text=True, encoding="utf-8").stdout)
+        self.assertEqual(report["tests"], ["helper", "selected"])
+        self.assertEqual(report["unresolved_dependencies"], expected)
+
     def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
         graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}"],
