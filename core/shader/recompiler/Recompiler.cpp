@@ -1253,7 +1253,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState, bindlessTables);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState, bindlessTables);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);

@@ -8470,6 +8470,30 @@ void verifyPointerImageTable() {
             const auto& pendingColumn = pendingCapture->snapshot.tables.tables.at(0);
             require(pendingColumn.words.at(pendingColumn.codes.at(2)).dwords[0] == root[(Palette + 2u * 32u) / 4u], "pointer image table: the bounded bindless table with a pending descriptor write read stale words");
         }
+        {
+            auto wrappedCode = maskedCode;
+            wrappedCode.erase(wrappedCode.begin() + 10, wrappedCode.begin() + 13);
+            wrappedCode.insert(wrappedCode.begin() + 10, {0x8f128511u, 0x8712ff12u, 0x1fe0u, 0x8112ff12u, 0xffffffc0u});
+            const auto load = std::find(wrappedCode.begin(), wrappedCode.end(), 0xf40c0900u);
+            require(load != wrappedCode.end() && load + 1 != wrappedCode.end(), "pointer image table: wrapped addend: the descriptor load is missing");
+            load[1] = 0x24000000u | (Palette - 0xffffffc0u);
+            auto wrappedRequest = request(wrappedCode, 0x37000u);
+            wrappedRequest.target.bindlessImages = true;
+            const auto wrappedPlan = GetResourcePlan(wrappedRequest);
+            const auto& wrappedColumn = *wrappedPlan->descriptorSources.at(wrappedPlan->info.images.at(0).source).tableColumn;
+            require(wrappedColumn.address && wrappedColumn.stride == 32u && wrappedColumn.addend == 0xffffffc0u && wrappedColumn.offset == Palette - 0xffffffc0u && wrappedColumn.dwordCount == 8u && wrappedColumn.unkeyed && wrappedColumn.keyDomains.empty(), "pointer image table: wrapped addend: the column is wrong");
+            static std::uint64_t wrappedFirst = 0;
+            wrappedFirst = base + Palette;
+            const auto wrappedPending = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+                using Pending = AgcDriver::ShaderMemory::PendingWrite;
+                return address < wrappedFirst + Entries * 32u && wrappedFirst < address + bytes ? Pending::Sync : Pending::None;
+            };
+            AgcDriver::ShaderMemory memory({}, wrappedPending);
+            const auto pendingBefore = ResourceMaterializer::TableReuse();
+            const auto pendingCapture = memory.Capture(wrappedRequest);
+            const auto pendingAfter = ResourceMaterializer::TableReuse();
+            require(!pendingCapture->snapshot.tables.layoutOnly && pendingAfter.wordsRead > pendingBefore.wordsRead, "pointer image table: a wrapped bindless column with a pending descriptor write kept only its layout");
+        }
     }
 
     auto narrowCode = maskedCode;
@@ -8573,6 +8597,71 @@ void verifyPointerTableOffsetCarry() {
 #else
     munmap(block, Reserved);
 #endif
+}
+
+void verifyPointerTableInvalidFirstAddress() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    if (std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") != nullptr) return;
+    static TableTexture textures[2];
+    alignas(4096) static std::array<std::uint32_t, 8> keys{};
+    alignas(4096) static std::array<std::uint32_t, 4> output{};
+    struct alignas(4096) Root {
+        std::array<std::uint32_t, 4> keysV{};
+        std::array<std::uint32_t, 4> outputV{};
+        std::array<std::uint32_t, 4> samplerV{};
+        std::array<std::uint32_t, 4> pointer{};
+    };
+    static Root root{};
+    alignas(4096) static std::array<std::uint32_t, 8> low{};
+    alignas(4096) static std::array<std::uint32_t, 8> high{};
+    keys = {0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u};
+    root.keysV = TableV(keys.data(), 0u, static_cast<std::uint32_t>(sizeof(keys)));
+    root.outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    root.samplerV = {};
+    root.pointer = {0x10000u, 0u, 0u, 0u};
+    low = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    high = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    const auto rootAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&root));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(rootAddress), static_cast<std::uint32_t>(rootAddress >> 32u)};
+    const std::vector<std::uint32_t> code{
+        0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4040500u, 0xfa000030u,
+        0x7e200500u, 0x8f108210u, 0xf4200444u, 0x20000000u, 0x87118311u, 0x8f129011u, 0xf40c090au, 0x241e0000u,
+        0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u,
+    };
+    const std::array<MemoryRegion, 5> regions{{
+        {rootAddress, std::as_bytes(std::span(&root, 1u))},
+        {reinterpret_cast<std::uintptr_t>(keys.data()), std::as_bytes(std::span(keys))},
+        {reinterpret_cast<std::uintptr_t>(output.data()), std::as_bytes(std::span(output))},
+        {0x10000ull, std::as_bytes(std::span(low))},
+        {0x20000ull, std::as_bytes(std::span(high))},
+    }};
+    auto request = TableRequest(code, userData);
+    request.shader.codeAddress = 0x38000u;
+    request.target.bindlessImages = true;
+    request.context.memory = regions;
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table == 0u, "pointer table invalid first address: the T# was not planned as a table");
+    const auto& columnPlan = *plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+    require(columnPlan.address && columnPlan.addend == 0u && columnPlan.stride == 0x10000u && columnPlan.offset == 0xfffe0000u && columnPlan.maxKey == 3u && columnPlan.dwordCount == 8u, ("pointer table invalid first address: the column is wrong (addend " + std::to_string(columnPlan.addend) + ", stride " + std::to_string(columnPlan.stride) + ", offset " + std::to_string(columnPlan.offset) + ", maxKey " + std::to_string(columnPlan.maxKey) + ")").c_str());
+    RequestMemoryView view(regions);
+    auto runtime = view.MakeRuntime(userData, request.shader.codeAddress);
+    runtime.bindlessImages = true;
+    static std::uint64_t pendingFirst = 0;
+    static std::uint64_t pendingBytes = 0;
+    pendingFirst = 0x10000ull;
+    pendingBytes = sizeof(low);
+    runtime.pendingWrite = +[](void*, std::uint64_t address, std::uint64_t bytes) {
+        return address < pendingFirst + pendingBytes && pendingFirst < address + bytes;
+    };
+    const auto before = ResourceMaterializer::TableReuse();
+    const auto capture = CaptureResources(request, runtime);
+    const auto after = ResourceMaterializer::TableReuse();
+    const auto& tables = capture->snapshot.tables;
+    require(!tables.layoutOnly && tables.tables.size() == 1u, "pointer table invalid first address: a column whose first address underflows kept only its layout");
+    require(after.wordsRead > before.wordsRead, "pointer table invalid first address: the word path did not read the valid records");
+    const auto& column = tables.tables[0];
+    require(column.keys == 4u && column.codes.size() == 4u && (column.codes[2] & Abi::PoisonFlag) == 0u && column.words.at(column.codes[2]).dwords == low && (column.codes[3] & Abi::PoisonFlag) == 0u && column.words.at(column.codes[3]).dwords == high, "pointer table invalid first address: the later valid records were not captured");
 }
 
 void verifySelectedRecordFallbacks() {
@@ -9318,10 +9407,10 @@ void verifyBindlessHeapLowering() {
             return std::any_of(layout.descriptors.begin(), layout.descriptors.end(), [&](const IrDescriptorBinding& binding) { return binding.kind == kind; });
         };
         program.Metadata().bindingLayoutComplete = false;
-        const auto legacy = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, false);
+        const auto legacy = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, false, true, false);
         require(has(legacy.layout, DescriptorBindingKind::ImageTable) && has(legacy.layout, DescriptorBindingKind::ImageTableMap), "bindless heap lowering: the legacy binding layout lost its image table bindings");
         program.Metadata().bindingLayoutComplete = false;
-        const auto reduced = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, true);
+        const auto reduced = BindingAllocator{}.Allocate(program, BindingLayout{}, false, false, true, false, true, true);
         require(!has(reduced.layout, DescriptorBindingKind::ImageTable) && !has(reduced.layout, DescriptorBindingKind::ImageTableMap) && !has(reduced.layout, DescriptorBindingKind::SamplerTable) && !has(reduced.layout, DescriptorBindingKind::ImageStorageTable), "bindless heap lowering: the fully bindless binding layout kept legacy image table bindings");
     }
 
@@ -18446,6 +18535,7 @@ int main(int argc, char** argv) {
             verifyPointerImageTable();
             verifyPointerTableUnwrittenReuse();
             verifyPointerTableOffsetCarry();
+            verifyPointerTableInvalidFirstAddress();
             verifySelectedRecordFallbacks();
             verifySelectedRecordOffsetCarry();
             verifySelectedRecordDirectOperations();
@@ -18594,6 +18684,7 @@ int main(int argc, char** argv) {
         verifyPointerImageTable();
         verifyPointerTableUnwrittenReuse();
         verifyPointerTableOffsetCarry();
+        verifyPointerTableInvalidFirstAddress();
         verifyChainedTableOffset();
         verifyPointerChainImageTable();
         verifyPointerHopRuntimeHeap();

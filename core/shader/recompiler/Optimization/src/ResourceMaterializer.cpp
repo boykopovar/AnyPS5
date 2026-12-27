@@ -1398,10 +1398,11 @@ private:
 
     bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
         if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
+        if (static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys - 1u) * column.stride > 0xffffffffull) return true;
         const std::uint64_t span = static_cast<std::uint64_t>(records.keys - 1u) * column.stride + (column.dwordCount - 1u) * 4u + 4u;
         if (column.address) {
             const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
-            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return false;
+            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return true;
             return runtime.pendingWrite(runtime.userContext, *first, span);
         }
         const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
