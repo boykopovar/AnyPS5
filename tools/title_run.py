@@ -638,7 +638,7 @@ def render_compare(compared):
             ("Shader cache hits", title["shaders"]["cacheHits"]),
         ]
         if "redZoneUnframed" in title:
-            measures.append(("Red-zone unframed", title["redZoneUnframed"]))
+            measures.append(("Red-zone unframed (main)", title["redZoneUnframed"]))
         for label, key in (("Missing functions", "missingFunctions"), ("Unsupported instructions", "unsupportedInstructions")):
             diff = title[key]
             omitted = title[key + "Truncated"]
@@ -705,8 +705,11 @@ def render_markdown(summary, previous=None):
             old = previous["titles"].get(title_id)
             row.append(worst(old["runs"]) if old else "new")
         lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
-    rz_titles = [(title_id, title) for title_id, title in sorted(summary["titles"].items()) if isinstance(title.get("red_zone"), dict)]
-    if rz_titles:
+    all_rz_titles = [(title_id, title) for title_id, title in sorted(summary["titles"].items()) if isinstance(title.get("red_zone"), dict)]
+    if all_rz_titles:
+        is_relink_failed = lambda title: any(run.get("outcome") == "relink-failed" for run in title["runs"])
+        rz_titles = [(title_id, title) for title_id, title in all_rz_titles if not is_relink_failed(title)]
+        rz_incomplete = [(title_id, title) for title_id, title in all_rz_titles if is_relink_failed(title)]
         total_leaves = sum(title["red_zone"]["leaves"] for _, title in rz_titles)
         has_gap = lambda rz: rz["unframed"] > 0 or rz.get("images_without_bounds", 0) > 0
         gaps = []
@@ -715,7 +718,8 @@ def render_markdown(summary, previous=None):
             extra_gaps = {name: data for name, data in rz.get("extra_executables", {}).items() if has_gap(data)}
             if has_gap(rz) or extra_gaps:
                 gaps.append((title_id, title, extra_gaps))
-        lines += ["", f"Red-zone framing: {len(rz_titles) - len(gaps)}/{len(rz_titles)} titles without coverage gaps ({total_leaves} leaves)."]
+        incomplete_note = f", {len(rz_incomplete)} incomplete" if rz_incomplete else ""
+        lines += ["", f"Red-zone framing: {len(rz_titles) - len(gaps)}/{len(rz_titles)} titles without coverage gaps ({total_leaves} leaves{incomplete_note})."]
         for title_id, title, extra_gaps in gaps:
             rz = title["red_zone"]
             parts = [f"{rz['unframed']}/{rz['leaves']} unframed"]
@@ -732,6 +736,8 @@ def render_markdown(summary, previous=None):
                         reasons.append(item["reason"])
             suffix = f" ({', '.join(reasons)})" if reasons else ""
             lines.append(f"- {title['name']} ({title_id}): {', '.join(parts)}{suffix}")
+        for title_id, title in rz_incomplete:
+            lines.append(f"- {title['name']} ({title_id}): incomplete conversion")
     if previous and (compared := compare_runs(summary, previous)):
         lines += ["", *render_compare(compared)]
     return "\n".join(lines + [""])
@@ -1928,6 +1934,8 @@ def run_cli(argv, capture_resources):
                 entry_summary["red_zone"] = current["red_zone"]
             summary["titles"][title_id] = entry_summary
         summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
+        if not current["runs"] and current.get("red_zone") is not None:
+            summary["cancelled"]["red_zone"] = current["red_zone"]
         write_summary(output, summary)
         if args.profile != "performance":
             (output / "summary.md").write_text(render_markdown(summary, previous), encoding="utf-8")
@@ -1946,18 +1954,23 @@ def run_cli(argv, capture_resources):
             reset_work(work)
         except OSError as error:
             parser.error(f"cannot reset work directory {work}: {error}")
+        red_zone = None
         try:
             executable = prepare(title_id, found[title_id], entry, platform, args.build, work, frame_red_zone=frame_red_zone)
             missing = stage_files(entry.get("files", {}), work, args.content) if executable else []
         except (unwrap_self.Refused, OSError, RuntimeError, TypeError, ValueError) as error:
             work.mkdir(parents=True, exist_ok=True)
-            (work / "relink.log").write_text(f"{type(error).__name__}: {error}\n", encoding="utf-8")
+            log_path = work / "relink.log"
+            if log_path.is_file():
+                red_zone = parse_red_zone(log_path.read_text(encoding="utf-8", errors="replace"))
+            log_path.write_text(f"{type(error).__name__}: {error}\n", encoding="utf-8")
             executable = None
         if missing:
             print(f"{title_id}: --content lacks {', '.join(missing)}; running without", file=progress, flush=True)
         (output / title_id).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / "relink.log", output / title_id / "relink.log")
-        red_zone = parse_red_zone((work / "relink.log").read_text(encoding="utf-8", errors="replace"))
+        if red_zone is None:
+            red_zone = parse_red_zone((work / "relink.log").read_text(encoding="utf-8", errors="replace"))
         runs = []
         current.update(runs=runs, missing=missing, red_zone=red_zone)
         for number in range(1, args.runs + 1):

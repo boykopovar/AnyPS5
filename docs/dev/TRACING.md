@@ -249,7 +249,7 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
-On Windows, pass `--frame-red-zone` to opt into relinker red-zone framing (it is off by default for both smoke and performance runs). When `relink.log` reports red-zone framing counts, `summary.json` records `red_zone` (`leaves`, `unframed`, `images_without_bounds`, `skipped`, and `extra_executables` when additional executables are converted) per title. For smoke runs, `summary.md` summarizes how many titles are without coverage gaps and lists titles with gaps and their skip reasons, and `--compare` includes `Red-zone unframed` when recorded on either side. Performance runs write `summary.json` only.
+On Windows, pass `--frame-red-zone` to opt into relinker red-zone framing (it is off by default for both smoke and performance runs). When `relink.log` reports red-zone framing counts, `summary.json` records `red_zone` (`leaves`, `unframed`, `images_without_bounds`, `skipped`, and `extra_executables` when additional executables are converted) per title. For smoke runs, `summary.md` summarizes how many titles with completed conversions are without coverage gaps (excluding failed conversions as incomplete) and lists titles with gaps and their skip reasons, and `--compare` includes `Red-zone unframed (main)` (main executable only, to avoid double-counting shared modules across `extra_executables`) when recorded on either side. Performance runs write `summary.json` only.
 
 ## CSV exports
 

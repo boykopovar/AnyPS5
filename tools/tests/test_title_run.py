@@ -2,6 +2,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -1819,6 +1820,51 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
         self.assertIn("PPSA00001 preparation: cancelled\n", printed)
 
+    def test_cancelling_first_run_keeps_red_zone_on_cancellation_record(self):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 1 of 42 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        def run_title(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        result, _, summary, _ = self.cancelled_main(prepare, run_title)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 42, "unframed": 1, "images_without_bounds": 0, "skipped": []},
+        )
+
+    def test_preparation_failure_after_relink_preserves_red_zone_and_error(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("error: unrelated earlier line\nRed-zone framing: 0 of 120 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=RuntimeError("staging failed")), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, 0)
+        summary_path = next(out.glob("*/summary.json"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        title = summary["titles"]["PPSA00001"]
+        self.assertEqual(title["red_zone"], {"leaves": 120, "unframed": 0, "images_without_bounds": 0, "skipped": []})
+        self.assertEqual(title["runs"][0]["outcome"], "relink-failed")
+        self.assertIn("staging failed", title["runs"][0]["first_error"])
+
     def test_a_cancelled_run_kills_its_session(self):
         work = self.root / "work"
         work.mkdir()
@@ -3187,9 +3233,52 @@ class RedZoneReportingTests(unittest.TestCase):
         self.assertIn("- Gap (PPSA00002): 6/760 unframed, 1 images without bounds (store with no room for a guard)", md_before)
         md_compare = title_run.render_markdown(now, before)
         self.assertIn("Red-zone framing: 2/2 titles without coverage gaps (860 leaves).", md_compare)
-        self.assertIn("| Gap | PPSA00002 | Red-zone unframed | 6 | 0 |", md_compare)
+        self.assertIn("| Gap | PPSA00002 | Red-zone unframed (main) | 6 | 0 |", md_compare)
         compared = json.loads(title_run.compare_json(now, before))["titles"]
         self.assertEqual(compared["PPSA00002"]["redZoneUnframed"], {"before": 6, "now": 0})
+
+    def test_extra_executable_gap_and_incomplete_conversion_rollup(self):
+        summary = {
+            "build": {"commit": "abc1234", "dirty": False, "note": ""},
+            "machine": {"os": "Windows", "gpu": "RTX", "driver": "1.0", "cpu": "i7"},
+            "runs": 1,
+            "seconds": 30,
+            "titles": {
+                "PPSA00001": {
+                    "name": "ExtraGap",
+                    "version": "1.0",
+                    "red_zone": {
+                        "leaves": 100,
+                        "unframed": 0,
+                        "images_without_bounds": 0,
+                        "skipped": [],
+                        "extra_executables": {
+                            "picker/picker.bin": {
+                                "leaves": 10,
+                                "unframed": 3,
+                                "images_without_bounds": 0,
+                                "skipped": [{"count": 3, "reason": "store with no room for a guard", "image": "picker.bin"}],
+                            },
+                        },
+                    },
+                    "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                },
+                "PPSA00002": {
+                    "name": "BrokenExtra",
+                    "version": "1.0",
+                    "red_zone": {"leaves": 50, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                    "runs": [{"outcome": "relink-failed", "cache": "cold", "fps": 0.0, "first_error": "boom", "report": None}],
+                },
+            },
+        }
+        md = title_run.render_markdown(summary)
+        self.assertIn("Red-zone framing: 0/1 titles without coverage gaps (100 leaves, 1 incomplete).", md)
+        self.assertIn("- ExtraGap (PPSA00001): 0/100 unframed, picker/picker.bin: 3/10 unframed (store with no room for a guard)", md)
+        self.assertIn("- BrokenExtra (PPSA00002): incomplete conversion", md)
+        self.assertEqual(title_run.red_zone_unframed(summary["titles"]["PPSA00001"]), 0)
+        compared = json.loads(title_run.compare_json(summary, summary))["titles"]
+        self.assertEqual(compared["PPSA00001"]["redZoneUnframed"], {"before": 0, "now": 0})
+        self.assertIn("| ExtraGap | PPSA00001 | Red-zone unframed (main) | 0 | 0 |", title_run.render_markdown(summary, summary))
 
 
 if __name__ == "__main__":
