@@ -1629,8 +1629,9 @@ public:
         if (!source.AnyStale()) return;
         SizeUnits(source.planeBytes);
         const bool raised = staleCount != staleUnits.size();
+        const auto reused = source.ChangedBackingUnits();
         for (std::size_t unit = 0; unit < staleUnits.size(); ++unit) {
-            if (unit >= source.staleUnits.size() || !source.staleUnits[unit]) continue;
+            if (unit >= source.staleUnits.size() || !source.staleUnits[unit] || (unit < reused.size() && reused[unit])) continue;
             if (!staleUnits[unit]) ++staleCount;
             staleUnits[unit] = true;
             unitDrawn[unit] = std::max(unitDrawn[unit], source.unitDrawn[unit]);
@@ -5839,6 +5840,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     takePlanes(*surface, created, clearAspects);
     if (cleared || htileCleared != 0u) surface->expanded = false;
+    retiled = retiled && !surface->AnyStale();
     if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
     if (cleared && (!created || inherits)) {
         if (target.samples != 1u && (!created || !surface->samplingActive)) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");
