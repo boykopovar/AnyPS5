@@ -478,7 +478,7 @@ CompiledVariant sampleVariant() {
     ResourceMaterializer::PrepareImageModes(info.info);
     info.info.samplers = {{7, 0x10, 3, true, false, SamplerUseExplicitLod | SamplerUseGather, true, 1}};
     info.info.usesFaultBuffer = true;
-    info.info.sampledPairs = {{0, 0, 0x10}};
+    info.info.sampledPairs = {{0, 0, 0x10, false, true}};
     StageInput input{};
     input.kind = StageInputKind::GlobalInvocationId;
     input.location = 2;
@@ -2159,7 +2159,10 @@ void verifySpecializationConstantNames() {
     require(SpecializationConstantName(PackedStoreSwizzleModeBase + 3u) == "packed-store-swizzle-mode[3]", "a packed store swizzle mode constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase + 3u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase - 1u) == "gather-lod-bias[" + std::to_string(HalfBorderUnnormalizedBase - 1u - GatherLodBiasBase) + "]", "the last gather LOD bias constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase - 1u));
     require(SpecializationConstantName(HalfBorderUnnormalizedBase + 1u) == "half-border-unnormalized[1]", "a half-border unnormalized constant was traced as " + SpecializationConstantName(HalfBorderUnnormalizedBase + 1u));
-    require(SpecializationConstantName(PackedStoreSwizzleModeBase - 1u) == "half-border-unnormalized[" + std::to_string(PackedStoreSwizzleModeBase - 1u - HalfBorderUnnormalizedBase) + "]", "the last half-border unnormalized constant was traced as " + SpecializationConstantName(PackedStoreSwizzleModeBase - 1u));
+    require(SpecializationConstantName(PackedGatherClampBase - 1u) == "unnormalized-scaled[" + std::to_string(PackedGatherClampBase - 1u - UnnormalizedScaledBase) + "]", "the last scaled unnormalized constant was traced as " + SpecializationConstantName(PackedGatherClampBase - 1u));
+    require(SpecializationConstantName(PackedGatherClampBase + 1u) == "packed-gather-clamp[1]", "a packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + 1u));
+    require(SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u) == "packed-gather-clamp[" + std::to_string(ShaderInfo::MaxSamplers - 1u) + "]", "the last packed gather clamp constant was traced as " + SpecializationConstantName(PackedGatherClampBase + ShaderInfo::MaxSamplers - 1u));
+    require(SpecializationConstantName(RectListCullNan) == "rect-list-cull-nan", "the rectangle list NaN cull constant was traced as " + SpecializationConstantName(RectListCullNan));
     require(SpecializationConstantName(CompareReferenceFormatBase) == "compare-reference-format[0]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase));
     require(SpecializationConstantName(CompareReferenceFormatBase + 2u) == "compare-reference-format[2]", "a compare reference format constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase + 2u));
     require(SpecializationConstantName(CompareReferenceFormatBase - 1u) == "d16-toward-zero[" + std::to_string(CompareReferenceFormatBase - 1u - D16TowardZeroBase) + "]", "the last D16 toward-zero constant was traced as " + SpecializationConstantName(CompareReferenceFormatBase - 1u));

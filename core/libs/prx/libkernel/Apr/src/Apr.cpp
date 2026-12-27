@@ -1739,7 +1739,7 @@ void _reserve(std::uint64_t address, std::uint64_t size) {
 void _mapRun(std::uint64_t address, std::uint64_t physical, std::uint64_t size, std::int32_t protection) {
     void* target = reinterpret_cast<void*>(address);
     const GuestArena::MapperAccess access;
-    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0) != 0) throw std::runtime_error("AMM: map failed");
+    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0, KeepMemoryType, false) != 0) throw std::runtime_error("AMM: map failed");
 }
 
 void _mapPages(AmmState& state, std::uint64_t address, const std::vector<AmmPage>& pages) {
