@@ -625,6 +625,25 @@ int main() {
                 Require(published.serial != first.serial, "BDA shadow overlay table: a build after a shadow was published took the BDA table of the earlier overlays");
                 Require(deviceAddressOf(published, unit5Begin) == imported(unit5Begin) && deviceAddressOf(published, unit6Begin) == deviceAddressOf(first, unit6Begin), "BDA shadow overlay table: the BDA table does not follow the shadows that remain");
                 ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+
+                static_cast<void>(StorageTexture::PublishShadowsOnly(guest.Address(), guest.Bytes(), PublishScope::Whole, "memory access"));
+                SyncRecorder();
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    DestroyShadows(context.device);
+                }
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+                ShadowFillRange(context, *import, unit6Begin, Unit, ShadowUnit2);
+                const auto replaced = table(0);
+                const auto sameEndpoints = std::ranges::equal(first.ranges, replaced.ranges, [](const Range& a, const Range& b) { return a.begin == b.begin && a.end == b.end; });
+                std::vector<ShadowBdaOverlay> current;
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    current = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), true);
+                }
+                Require(current.size() == 1 && current.front().begin == unit5Begin && current.front().end == unit6Begin + Unit && current.front().deviceAddress != cachedFirst.front().deviceAddress, "BDA shadow overlay table: the units were not shadowed again in another slab");
+                Require(replaced.serial != first.serial, "BDA shadow overlay table: a build whose shadows moved to another slab took the BDA table of the earlier slab");
+                Require(sameEndpoints && deviceAddressOf(replaced, unit5Begin) == current.front().deviceAddress && deviceAddressOf(replaced, unit6Begin) == current.front().deviceAddress + Unit, "BDA shadow overlay table: the BDA table does not follow the shadows to their new slab");
             }
 
             static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit5Begin + 16u, 4u));
