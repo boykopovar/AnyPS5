@@ -11,10 +11,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -28,12 +32,13 @@ alignas(256) constexpr std::array<std::uint32_t, 7> Code{0xd7460000u, 0x04010c04
 constexpr std::uint32_t StoredFormat = 0x00014204u;
 constexpr std::uint32_t Untouched = 0xcafebabeu;
 constexpr std::uint32_t Stored = 0x12345678u;
+constexpr std::uint32_t StoredAgain = 0x87654321u;
+alignas(256) constexpr std::array<std::uint32_t, 7> PendingCode{0xd7460000u, 0x04010c04u, 0x7e0202ffu, StoredAgain, 0xe0702000u, 0x80000100u, 0xbf810000u};
 alignas(256) std::array<std::uint32_t, 64> Output{};
 
-void Dispatch() {
+void DispatchAt(std::uintptr_t program) {
     const auto address = reinterpret_cast<std::uintptr_t>(Output.data());
     const std::array<std::uint32_t, 4> data{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (4u << 16u), static_cast<std::uint32_t>(Output.size()), StoredFormat};
-    const auto program = reinterpret_cast<std::uintptr_t>(Code.data());
     std::vector<std::uint32_t> words{
         0xc0037600u, 0x207, 64, 1, 1,
         0xc0027600u, 0x20c, static_cast<std::uint32_t>(program >> 8u), static_cast<std::uint32_t>(program >> 40u),
@@ -47,11 +52,85 @@ void Dispatch() {
     AgcDriver::GuestMemory::FlushGpuWrites(address, sizeof(Output));
 }
 
-bool Done() {
+void Dispatch() {
+    DispatchAt(reinterpret_cast<std::uintptr_t>(Code.data()));
+}
+
+bool Done(std::uint32_t expected = Stored) {
     for (const auto word : Output) {
-        if (word != Stored) return false;
+        if (word != expected) return false;
     }
     return true;
+}
+
+unsigned PrebuildThreads() {
+    const char* text = std::getenv("APS5_PREBUILD_THREADS");
+    return text != nullptr ? std::max(1u, static_cast<unsigned>(std::strtoul(text, nullptr, 10))) : std::max(2u, std::thread::hardware_concurrency() / 2u);
+}
+
+struct PrebuildGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned blocked = 0;
+    bool open = false;
+};
+
+class HeldPrebuildPool {
+public:
+    HeldPrebuildPool() : gate(std::make_shared<PrebuildGate>()), expected(PrebuildThreads()) {
+        for (unsigned index = 0; index < expected; ++index) {
+            AgcDriver::DriverDetail::SubmitLibraryPrebuild([gate = gate] {
+                std::unique_lock lock(gate->mutex);
+                ++gate->blocked;
+                gate->changed.notify_all();
+                gate->changed.wait(lock, [&] { return gate->open; });
+            });
+        }
+    }
+
+    ~HeldPrebuildPool() {
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->open = true;
+        }
+        gate->changed.notify_all();
+        if (releaser.joinable()) releaser.join();
+        AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    }
+
+    HeldPrebuildPool(const HeldPrebuildPool&) = delete;
+    HeldPrebuildPool& operator=(const HeldPrebuildPool&) = delete;
+
+    void ReleaseAfter(std::chrono::milliseconds delay) {
+        releaser = std::thread([gate = gate, delay] {
+            std::unique_lock lock(gate->mutex);
+            gate->changed.wait_for(lock, delay, [&] { return gate->open; });
+            gate->open = true;
+            gate->changed.notify_all();
+        });
+    }
+
+    void WaitBlocked() {
+        std::unique_lock lock(gate->mutex);
+        Require(gate->changed.wait_for(lock, std::chrono::seconds(10), [&] { return gate->blocked == expected; }), "only " + std::to_string(gate->blocked) + " of " + std::to_string(expected) + " prebuild threads held the dispatch's background shader preparation");
+    }
+
+private:
+    std::shared_ptr<PrebuildGate> gate;
+    std::thread releaser;
+    unsigned expected;
+};
+
+void CheckPendingDispatchPreparationWaits() {
+    const bool pipelineSkips = AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0 && AgcDriver::DriverDetail::AsyncComputeWait().count() == 0;
+    if (!AgcDriver::DriverDetail::AsyncDrawCompile() || std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS") != nullptr || pipelineSkips) return;
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    HeldPrebuildPool held;
+    held.ReleaseAfter(std::chrono::milliseconds(3000));
+    held.WaitBlocked();
+    Output.fill(Untouched);
+    DispatchAt(reinterpret_cast<std::uintptr_t>(PendingCode.data()));
+    Require(Done(StoredAgain), "a compute dispatch whose shader was still being prepared in the background was dropped instead of waiting for it");
 }
 
 }
@@ -296,12 +375,14 @@ int main() {
         Require(Done(), "the dispatch never stored after its shader was prepared and specialized in the background");
         Require(async || attempts == 1, "a dispatch without APS5_ASYNC_DRAW_COMPILE needed more than one attempt");
         const bool ahead = async && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;
-        const bool waits = async && AgcDriver::DriverDetail::AsyncDispatchWait().count() > 0 && (!ahead || AgcDriver::DriverDetail::AsyncComputeWait().count() > 0);
-        Require(!waits || attempts == 1, "a dispatch whose shader was prepared and specialized in the background within APS5_ASYNC_DISPATCH_WAIT_MS, and whose compute pipeline was built ahead within APS5_ASYNC_COMPUTE_WAIT_MS, was skipped (" + std::to_string(attempts) + " attempts)");
+        const char* dispatchWait = std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS");
+        const bool waits = async && (dispatchWait == nullptr || std::strtoll(dispatchWait, nullptr, 10) > 0) && (!ahead || AgcDriver::DriverDetail::AsyncComputeWait().count() > 0);
+        Require(!waits || attempts == 1, "a dispatch whose shader was prepared and specialized before it recorded, and whose compute pipeline was built ahead within APS5_ASYNC_COMPUTE_WAIT_MS, was skipped (" + std::to_string(attempts) + " attempts)");
         const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
         Require(after.created > before.created, "the dispatch stored without creating a compute pipeline");
         if (ahead) Require(after.created - before.created == after.ahead - before.ahead, "a dispatch with APS5_ASYNC_DRAW_COMPILE and APS5_ASYNC_COMPUTE_WORDS=0 created its compute pipeline itself (" + std::to_string(after.created - before.created) + " created, " + std::to_string(after.ahead - before.ahead) + " on the library prebuild pool)");
         else Require(after.ahead == before.ahead, "a dispatch whose compute pipeline is below APS5_ASYNC_COMPUTE_WORDS, or without APS5_ASYNC_DRAW_COMPILE, built its pipeline on the library prebuild pool");
+        CheckPendingDispatchPreparationWaits();
         AgcDriverShutdown_nid_postfix();
         std::printf("async draw compile tests passed (%s, %zu dispatches)\n", async ? "enabled" : "disabled", attempts);
         return 0;

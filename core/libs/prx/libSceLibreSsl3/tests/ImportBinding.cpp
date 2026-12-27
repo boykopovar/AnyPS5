@@ -25,6 +25,17 @@ static const SharedExport SharedExports[] = {
     {"d2i_RSA_PUBKEY", "PFxpQ6lkQP0"},
     {"EVP_PKEY_get1_RSA", "5RBpaKVkWRQ"},
     {"PEM_read_RSAPrivateKey", "psMmvmdPKds"},
+    {"OBJ_create", "VvDiRHz3WQk"},
+    {"OBJ_cleanup", "ufDDnJvofro"},
+    {"CONF_modules_load_file", "88QdTuQS0oc"},
+    {"X509_print_ex", "CSQDgq2Ziug"},
+    {"ENGINE_ctrl_cmd", "6LCn0yJSOo0"},
+    {"ENGINE_finish", "dMbPuG5+zI4"},
+    {"ENGINE_free", "AzuirRhvygA"},
+    {"ENGINE_get_id", "s6NIjUCdhnM"},
+    {"ENGINE_init", "O1i2y1YXwew"},
+    {"ENGINE_load_private_key", "8WTNYVcLNFA"},
+    {"ENGINE_set_default", "nPlaotGlNnk"},
 };
 
 static bool EndsWith(const char* value, const char* suffix) {

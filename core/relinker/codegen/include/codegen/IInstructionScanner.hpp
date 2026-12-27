@@ -2,6 +2,7 @@
 #define CODEGEN_IINSTRUCTIONSCANNER_HPP
 
 #include <codegen/CodegenTypes.hpp>
+#include <domain/Types.hpp>
 #include <cstdint>
 #include <functional>
 #include <memory>

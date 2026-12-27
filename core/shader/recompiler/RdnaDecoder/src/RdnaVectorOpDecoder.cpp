@@ -890,6 +890,10 @@ bool isVop1IntegerSourceOpcode(RdnaOpcode opcode) {
     }
 }
 
+bool isVop1Integer16SourceOpcode(RdnaOpcode opcode) {
+    return opcode == RdnaOpcode::VCvtF16U16 || opcode == RdnaOpcode::VCvtF16I16;
+}
+
 bool isVop1FloatResultOpcode(RdnaOpcode opcode) {
     switch (opcode) {
         case RdnaOpcode::VCvtF32I32:
@@ -986,6 +990,16 @@ bool isVopcFloat64CompareOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::VCmpxClassF64: return true;
         default: return false;
     }
+}
+
+bool isVopcInteger64CompareOpcodeId(std::uint32_t opcode) {
+    constexpr std::uint32_t CompareGroupMask = ~0x7u;
+    constexpr std::uint32_t SignedCompares = 0xa0u;
+    constexpr std::uint32_t SignedExecCompares = 0xb0u;
+    constexpr std::uint32_t UnsignedCompares = 0xe0u;
+    constexpr std::uint32_t UnsignedExecCompares = 0xf0u;
+    const std::uint32_t group = opcode & CompareGroupMask;
+    return group == SignedCompares || group == SignedExecCompares || group == UnsignedCompares || group == UnsignedExecCompares;
 }
 
 bool isVopcFloatCompareOpcode(RdnaOpcode opcode) {
@@ -1101,11 +1115,8 @@ bool isVop2IntegerOpcode(RdnaOpcode opcode) {
 }
 
 bool hasUnsupportedVop2SourceModifiers(RdnaOpcode opcode, bool src0Modified, bool src1Modified) {
-    if (isVop2FloatOpcode(opcode) || isVop2IntegerOpcode(opcode)) {
+    if (isVop2FloatOpcode(opcode) || isVop2IntegerOpcode(opcode) || opcode == RdnaOpcode::VLdexpF16) {
         return false;
-    }
-    if (opcode == RdnaOpcode::VLdexpF16) {
-        return src1Modified;
     }
     return src0Modified || src1Modified;
 }
@@ -1126,7 +1137,18 @@ bool ignoresVop1SdwaOutputModifiers(RdnaOpcode opcode) {
         case RdnaOpcode::VBfrevB32:
         case RdnaOpcode::VFfbhU32:
         case RdnaOpcode::VFfblB32:
-        case RdnaOpcode::VFfbhI32: return true;
+        case RdnaOpcode::VFfbhI32:
+        case RdnaOpcode::VCvtU32F32:
+        case RdnaOpcode::VCvtI32F32:
+        case RdnaOpcode::VCvtFlrI32F32:
+        case RdnaOpcode::VCvtRpiI32F32:
+        case RdnaOpcode::VCvtU16F16:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VCvtNormI16F16:
+        case RdnaOpcode::VCvtNormU16F16:
+        case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VFrexpExpI32F32:
+        case RdnaOpcode::VSatPkU8I16: return true;
         default: return false;
     }
 }
@@ -1183,8 +1205,8 @@ constexpr Vop1SdwaRule vop1SdwaRules[] = {
     {RdnaOpcode::VBfrevB32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
     {RdnaOpcode::VCvtF32F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
     {RdnaOpcode::VCvtF16F32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VCvtF16U16, sdwaSelAll(), sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtU16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
+    {RdnaOpcode::VCvtF16U16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
+    {RdnaOpcode::VCvtU16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
     {RdnaOpcode::VCvtF16I16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
     {RdnaOpcode::VCvtI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
     {RdnaOpcode::VCvtNormI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
@@ -1203,7 +1225,7 @@ constexpr Vop1SdwaRule vop1SdwaRules[] = {
     {RdnaOpcode::VCosF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
     {RdnaOpcode::VFrexpMantF16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
     {RdnaOpcode::VFrexpExpI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VSatPkU8I16, sdwaSelFull(), sdwaSelWords(), sdwaSelFull(), false},
+    {RdnaOpcode::VSatPkU8I16, sdwaSelAll(), sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtU32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
     {RdnaOpcode::VCvtRpiI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
@@ -1235,7 +1257,7 @@ const Vop1SdwaRule* findVop1SdwaRule(RdnaOpcode opcode) {
 }
 
 bool isVop1SdwaSourceSupported(RdnaOpcode opcode, std::uint32_t sourceSelector, bool sourceNegate, bool sourceAbsolute) {
-    const bool modifiersAccepted = isVop1IntegerSourceOpcode(opcode) || (!sourceNegate && !sourceAbsolute);
+    const bool modifiersAccepted = isVop1IntegerSourceOpcode(opcode) || isVop1Integer16SourceOpcode(opcode) || (!sourceNegate && !sourceAbsolute);
     if (sourceSelector == 6u) {
         return isVop1FloatSourceOpcode(opcode) || modifiersAccepted;
     }
@@ -1361,7 +1383,7 @@ void decodeVop1Dpp(std::uint32_t programCounter, std::span<const std::uint32_t> 
     }
     instruction.sourceCount = 1;
 
-    if (!isVop1FloatSourceOpcode(instruction.op) && !isVop1IntegerSourceOpcode(instruction.op) && (instruction.source0.negate || instruction.source0.absolute)) {
+    if (!isVop1FloatSourceOpcode(instruction.op) && !isVop1IntegerSourceOpcode(instruction.op) && !isVop1Integer16SourceOpcode(instruction.op) && (instruction.source0.negate || instruction.source0.absolute)) {
         throw std::invalid_argument("VOP1 DPP integer source modifiers are not supported");
     }
     ReadRdnaLiteralOperands(code, wordIndex, instruction);
@@ -1533,6 +1555,37 @@ void decodeVop2Sdwa(std::uint32_t programCounter, std::span<const std::uint32_t>
     finalizeVop2Instruction(code, wordIndex, instruction);
 }
 
+bool selectsDppSource1(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VSubrevNcU32:
+        case RdnaOpcode::VSubrevCoCiU32:
+        case RdnaOpcode::VLshlrevB32:
+        case RdnaOpcode::VLshrrevB32:
+        case RdnaOpcode::VAshrrevI32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void moveDppSelection(RdnaOperand& from, RdnaOperand& to) {
+    to.dpp = from.dpp;
+    to.dpp8 = from.dpp8;
+    to.dppCtrl = from.dppCtrl;
+    to.dppRowMask = from.dppRowMask;
+    to.dppBankMask = from.dppBankMask;
+    to.dppFetchInactive = from.dppFetchInactive;
+    to.dppBoundCtrl = from.dppBoundCtrl;
+    const RdnaOperand plain{};
+    from.dpp = plain.dpp;
+    from.dpp8 = plain.dpp8;
+    from.dppCtrl = plain.dppCtrl;
+    from.dppRowMask = plain.dppRowMask;
+    from.dppBankMask = plain.dppBankMask;
+    from.dppFetchInactive = plain.dppFetchInactive;
+    from.dppBoundCtrl = plain.dppBoundCtrl;
+}
+
 void decodeVop2Dpp(std::uint32_t programCounter, std::span<const std::uint32_t> code, std::uint32_t wordIndex, std::uint32_t form, std::uint32_t vdst, std::uint32_t vsrc1, RdnaInstruction& instruction) {
     if (static_cast<std::size_t>(wordIndex) + 1u >= code.size()) {
         throw std::out_of_range("truncated VOP2 DPP instruction");
@@ -1553,6 +1606,7 @@ void decodeVop2Dpp(std::uint32_t programCounter, std::span<const std::uint32_t> 
     } else {
         throw std::invalid_argument(form == 250u ? "DPP modifier is not supported for opcode" : "DPP8 modifier is not supported for opcode");
     }
+    if (selectsDppSource1(instruction.op)) moveDppSelection(instruction.source0, instruction.source1);
     const bool packedFmac = instruction.op == RdnaOpcode::VPkFmacF16;
     if (packedFmac) {
         instruction.source0.negateHi = instruction.source0.negate;
@@ -1597,6 +1651,86 @@ VopcSdwaFields decodeVopcSdwaFields(std::uint32_t modifier) {
     fields.src1Abs = (modifier >> 29u) & 0x1u;
     fields.s1 = (modifier >> 31u) & 0x1u;
     return fields;
+}
+
+bool isVopcIntegerCompareOpcode(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VCmpLtI16:
+        case RdnaOpcode::VCmpEqI16:
+        case RdnaOpcode::VCmpLeI16:
+        case RdnaOpcode::VCmpGtI16:
+        case RdnaOpcode::VCmpNeI16:
+        case RdnaOpcode::VCmpGeI16:
+        case RdnaOpcode::VCmpLtU16:
+        case RdnaOpcode::VCmpEqU16:
+        case RdnaOpcode::VCmpLeU16:
+        case RdnaOpcode::VCmpGtU16:
+        case RdnaOpcode::VCmpNeU16:
+        case RdnaOpcode::VCmpGeU16:
+        case RdnaOpcode::VCmpLtI32:
+        case RdnaOpcode::VCmpEqI32:
+        case RdnaOpcode::VCmpLeI32:
+        case RdnaOpcode::VCmpGtI32:
+        case RdnaOpcode::VCmpNeI32:
+        case RdnaOpcode::VCmpGeI32:
+        case RdnaOpcode::VCmpLtU32:
+        case RdnaOpcode::VCmpEqU32:
+        case RdnaOpcode::VCmpLeU32:
+        case RdnaOpcode::VCmpGtU32:
+        case RdnaOpcode::VCmpNeU32:
+        case RdnaOpcode::VCmpGeU32:
+        case RdnaOpcode::VCmpLtI64:
+        case RdnaOpcode::VCmpEqI64:
+        case RdnaOpcode::VCmpLeI64:
+        case RdnaOpcode::VCmpGtI64:
+        case RdnaOpcode::VCmpNeI64:
+        case RdnaOpcode::VCmpGeI64:
+        case RdnaOpcode::VCmpLtU64:
+        case RdnaOpcode::VCmpEqU64:
+        case RdnaOpcode::VCmpLeU64:
+        case RdnaOpcode::VCmpGtU64:
+        case RdnaOpcode::VCmpNeU64:
+        case RdnaOpcode::VCmpGeU64:
+        case RdnaOpcode::VCmpxLtI16:
+        case RdnaOpcode::VCmpxEqI16:
+        case RdnaOpcode::VCmpxLeI16:
+        case RdnaOpcode::VCmpxGtI16:
+        case RdnaOpcode::VCmpxNeI16:
+        case RdnaOpcode::VCmpxGeI16:
+        case RdnaOpcode::VCmpxLtU16:
+        case RdnaOpcode::VCmpxEqU16:
+        case RdnaOpcode::VCmpxLeU16:
+        case RdnaOpcode::VCmpxGtU16:
+        case RdnaOpcode::VCmpxNeU16:
+        case RdnaOpcode::VCmpxGeU16:
+        case RdnaOpcode::VCmpxLtI32:
+        case RdnaOpcode::VCmpxEqI32:
+        case RdnaOpcode::VCmpxLeI32:
+        case RdnaOpcode::VCmpxGtI32:
+        case RdnaOpcode::VCmpxNeI32:
+        case RdnaOpcode::VCmpxGeI32:
+        case RdnaOpcode::VCmpxLtU32:
+        case RdnaOpcode::VCmpxEqU32:
+        case RdnaOpcode::VCmpxLeU32:
+        case RdnaOpcode::VCmpxGtU32:
+        case RdnaOpcode::VCmpxNeU32:
+        case RdnaOpcode::VCmpxGeU32:
+        case RdnaOpcode::VCmpxLtI64:
+        case RdnaOpcode::VCmpxEqI64:
+        case RdnaOpcode::VCmpxLeI64:
+        case RdnaOpcode::VCmpxGtI64:
+        case RdnaOpcode::VCmpxNeI64:
+        case RdnaOpcode::VCmpxGeI64:
+        case RdnaOpcode::VCmpxLtU64:
+        case RdnaOpcode::VCmpxEqU64:
+        case RdnaOpcode::VCmpxLeU64:
+        case RdnaOpcode::VCmpxGtU64:
+        case RdnaOpcode::VCmpxNeU64:
+        case RdnaOpcode::VCmpxGeU64:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool isVopcCompareExec(RdnaOpcode opcode) {
@@ -1742,6 +1876,10 @@ void decodeVopcDpp(std::uint32_t programCounter, std::span<const std::uint32_t> 
     const auto* info = findVectorOpcodeEntry(vopcOpcodes, opcode);
     if (info == nullptr || !info->supportsDpp) {
         throw std::invalid_argument("VOPC DPP modifier is not supported for opcode");
+    }
+    constexpr std::uint32_t SourceModifierBits = 0xfu << 20u;
+    if (isVopcIntegerCompareOpcode(instruction.op) && (modifier & SourceModifierBits) != 0u) {
+        throw std::invalid_argument("VOPC DPP source modifiers are not supported for opcode");
     }
     instruction.source1 = DecodeRdnaVectorGpr(vsrc1);
     instruction.source0 = DecodeRdnaScalarSource(src0 + 256u, programCounter);
@@ -1968,10 +2106,15 @@ void applyNativeVop3F16PackModifiers(RdnaInstruction& instruction, std::uint32_t
     instruction.source1.negate = (neg & 0x2u) != 0u;
     instruction.source0.absolute = (abs & 0x1u) != 0u;
     instruction.source1.absolute = (abs & 0x2u) != 0u;
+    if ((opSel & 0x8u) != 0u) {
+        instruction.destination.sdwaSel = 5u;
+        instruction.destination.sdwaDstUnused = 0u;
+    }
 }
 
 bool supportsNativeVop3SourceModifiers(RdnaOpcode opcode) {
-    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isNativeVop3F16TernaryOpcode(opcode)) {
+    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isVopcIntegerCompareOpcode(opcode) ||
+        isNativeVop3F16TernaryOpcode(opcode)) {
         return true;
     }
     switch (opcode) {
@@ -2085,7 +2228,7 @@ bool isF64ToIntegerConversion(RdnaOpcode opcode) {
 }
 
 bool supportsNativeVop3Clamp(RdnaOpcode opcode) {
-    if (isNativeVop3F16TernaryOpcode(opcode)) {
+    if (isNativeVop3F16TernaryOpcode(opcode) || opcode == RdnaOpcode::VPackB32F16) {
         return true;
     }
     return supportsNativeVop3ResultModifiers(opcode) || usesInexactClampControl(opcode) || isF64ToIntegerConversion(opcode) ||
@@ -2096,7 +2239,45 @@ bool readsVop2Accumulator(RdnaOpcode opcode) {
     return opcode == RdnaOpcode::VMacF32 || opcode == RdnaOpcode::VMacLegacyF32 || opcode == RdnaOpcode::VFmacF16;
 }
 
+bool ignoresVop3Clamp(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VCvtFlrI32F32:
+        case RdnaOpcode::VCvtRpiI32F32:
+        case RdnaOpcode::VCvtI32F64:
+        case RdnaOpcode::VCvtU32F64:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VFrexpExpI32F32:
+        case RdnaOpcode::VFrexpExpI32F64:
+        case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VCvtPknormI16F16:
+        case RdnaOpcode::VCvtPknormU16F16:
+        case RdnaOpcode::VCvtPknormI16F32:
+        case RdnaOpcode::VCvtPknormU16F32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ignoresVop3OutputMultiplier(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VCvtI32F32:
+        case RdnaOpcode::VCvtU32F32:
+        case RdnaOpcode::VCvtI32F64:
+        case RdnaOpcode::VCvtU32F64:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VCvtU16F16:
+        case RdnaOpcode::VFrexpExpI32F64:
+        case RdnaOpcode::VFrexpExpI16F16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut, bool scalarDst, std::uint32_t abs, std::uint32_t opSel, std::uint32_t clamp, std::uint32_t omod, std::uint32_t neg) {
+    if (ignoresVop3Clamp(opcode)) clamp = 0u;
+    if (ignoresVop3OutputMultiplier(opcode)) omod = 0u;
     if (permlane) {
         if (abs != 0u || (opSel & ~0x3u) != 0u || clamp != 0u || omod != 0u || neg != 0u) {
             throw std::invalid_argument("VOP3 perm-lane op_sel bits are not implemented");
@@ -2129,8 +2310,9 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
     }
     if (carryInOut || scalarDst) {
         const bool floatCompare = scalarDst && isVopcFloatCompareOpcode(opcode);
+        const bool integerCompare = scalarDst && isVopcIntegerCompareOpcode(opcode);
         const bool divScale = opcode == RdnaOpcode::VDivScaleF32 || opcode == RdnaOpcode::VDivScaleF64;
-        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !divScale)) {
+        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !integerCompare && !divScale)) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
@@ -2141,7 +2323,7 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
         }
         return;
     }
-    if (opcode == RdnaOpcode::VLdexpF32 || opcode == RdnaOpcode::VLdexpF64 || opcode == RdnaOpcode::VTrigPreopF64) {
+    if (opcode == RdnaOpcode::VLdexpF64 || opcode == RdnaOpcode::VTrigPreopF64) {
         if ((abs & ~1u) != 0u || opSel != 0u || (neg & ~1u) != 0u) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
@@ -2153,8 +2335,8 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
         }
         return;
     }
-    if (opcode == RdnaOpcode::VLdexpF16) {
-        if ((abs & ~1u) != 0u || opSel != 0u || (neg & ~1u) != 0u) {
+    if (opcode == RdnaOpcode::VLdexpF16 || opcode == RdnaOpcode::VLdexpF32) {
+        if ((abs & ~3u) != 0u || opSel != 0u || (neg & ~3u) != 0u) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
@@ -2166,7 +2348,7 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
         return;
     }
     if (isNativeVop3F16PackOpcode(opcode)) {
-        if ((abs & ~0x3u) != 0u || (opSel & ~0x3u) != 0u || clamp != 0u || omod != 0u || (neg & ~0x3u) != 0u) {
+        if ((abs & ~0x3u) != 0u || (opSel & ~0xbu) != 0u || (clamp != 0u && opcode != RdnaOpcode::VPackB32F16) || omod != 0u || (neg & ~0x3u) != 0u) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
@@ -2174,9 +2356,8 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
     const bool sourceModifiers = supportsNativeVop3SourceModifiers(opcode);
     const bool resultModifiers = supportsNativeVop3ResultModifiers(opcode);
     const bool clampModifier = supportsNativeVop3Clamp(opcode);
-    const bool ignoresOutputModifiers = opcode == RdnaOpcode::VCvtI16F16 || isF64ToIntegerConversion(opcode);
     if (sourceModifiers) {
-        if (opSel != 0u || (omod != 0u && !resultModifiers && !ignoresOutputModifiers) || (clamp != 0u && !clampModifier && !ignoresOutputModifiers)) {
+        if (opSel != 0u || (omod != 0u && !resultModifiers) || (clamp != 0u && !clampModifier)) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
@@ -2392,7 +2573,7 @@ RdnaInstruction DecodeRdnaVopc(std::uint32_t programCounter, std::span<const std
 
     if (src0 == 249u) {
         instruction.op = lookupVectorOpcode(vopcOpcodes, opcode, "VOPC", opcode, "VOPC SDWA opcode is not implemented");
-        if (isVopcFloat64CompareOpcode(instruction.op)) {
+        if (isVopcFloat64CompareOpcode(instruction.op) || isVopcInteger64CompareOpcodeId(opcode)) {
             throw std::invalid_argument("VOPC SDWA modifier is not supported for opcode");
         }
         instruction.destination.kind = isVopcCompareExec(instruction.op) ? RdnaOperandKind::ExecLo : RdnaOperandKind::VccLo;

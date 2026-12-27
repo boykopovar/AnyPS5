@@ -51,6 +51,12 @@ static unsigned WiredCount(const void* page) {
     Require(address <= reinterpret_cast<mach_vm_address_t>(page));
     return info.user_wired_count;
 }
+
+static bool WiredPages(const void* first, std::size_t pages, std::size_t page, unsigned count) {
+    for (std::size_t index = 0; index < pages; ++index)
+        if (WiredCount(static_cast<const unsigned char*>(first) + index * page) != count) return false;
+    return true;
+}
 #endif
 
 int main() {
@@ -74,6 +80,8 @@ int main() {
     Require(sceKernelMlock_nid_postfix(bytes + 1, length - page) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() - lockedBefore == length / 1024);
+#elif defined(__APPLE__)
+    Require(WiredPages(mapped, length / page, page, 1));
 #endif
     Require(sceKernelMlock_nid_postfix(mapped, length) == 0);
     Require(sceKernelMlock_nid_postfix(mapped, length) == 0);
@@ -93,6 +101,8 @@ int main() {
     Require(sceKernelMunlock_nid_postfix(bytes + 1, length - page) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() == lockedBefore);
+#elif defined(__APPLE__)
+    Require(WiredPages(mapped, length / page, page, 0));
 #elif defined(_WIN32)
     Require(!VirtualUnlock(mapped, length) && GetLastError() == ERROR_NOT_LOCKED);
 #endif
@@ -106,10 +116,14 @@ int main() {
     Require(sceKernelMlock_nid_postfix(mapped, page) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() - lockedBefore == page / 1024);
+#elif defined(__APPLE__)
+    Require(WiredCount(mapped) == 1 && WiredPages(bytes + page, length / page - 1, page, 0));
 #endif
     Require(sceKernelMunlock_nid_postfix(mapped, length) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() == lockedBefore);
+#elif defined(__APPLE__)
+    Require(WiredPages(mapped, length / page, page, 0));
 #elif defined(_WIN32)
     Require(!VirtualUnlock(mapped, page) && GetLastError() == ERROR_NOT_LOCKED);
 #endif
@@ -117,12 +131,16 @@ int main() {
     Require(sceKernelMunlock_nid_postfix(mapped, page) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() == lockedBefore);
+#elif defined(__APPLE__)
+    Require(WiredPages(mapped, length / page, page, 0));
 #elif defined(_WIN32)
     Require(!VirtualUnlock(mapped, page) && GetLastError() == ERROR_NOT_LOCKED);
 #endif
     Require(sceKernelMlock_nid_postfix(mapped, page) == 0);
 #ifdef HAS_LOCKED_KILOBYTES
     Require(LockedKilobytes() - lockedBefore == page / 1024);
+#elif defined(__APPLE__)
+    Require(WiredCount(mapped) == 1 && WiredPages(bytes + page, length / page - 1, page, 0));
 #endif
     Require(sceKernelMlock_nid_postfix(mapped, page) == 0);
     *__error_nid_postfix() = untouched;

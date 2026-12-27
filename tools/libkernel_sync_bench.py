@@ -1,4 +1,8 @@
 import argparse
+import errno
+import io
+import math
+import os
 import statistics
 import subprocess
 import sys
@@ -15,17 +19,57 @@ def run(executable, affinity, scale, select):
     if completed.returncode or "guest_kernel_sync_contention: ok" not in completed.stdout:
         raise RuntimeError(f"{command}: {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
     rows = {}
-    for line in completed.stdout.splitlines():
+    for line_number, line in enumerate(completed.stdout.splitlines(), 1):
         words = line.split()
         if len(words) < 2 or "=" not in words[1]:
             continue
-        rows[words[0]] = {key: float(value) for key, value in (word.split("=", 1) for word in words[1:])}
+        metrics = {}
+        for word in words[1:]:
+            key, separator, raw = word.partition("=")
+            if not separator or not key:
+                raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}")
+            try:
+                value = float(raw)
+            except ValueError:
+                raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}") from None
+            if not math.isfinite(value):
+                raise ValueError(f"{executable}: non-finite benchmark metric on line {line_number}: {line}")
+            metrics[key] = value
+        rows[words[0]] = metrics
+    if not rows:
+        raise ValueError(f"{executable}: no benchmark scenarios matched {select!r}")
     return rows
 
 
 def spread(values):
     middle = statistics.median(values)
     return (max(values) - min(values)) / middle * 100 if middle else 0.0
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main():
@@ -40,23 +84,37 @@ def main():
     if args.runs < 1:
         parser.error("use at least one run")
     samples = {"base": [], "change": []}
+    expected = None
     for pair in range(args.runs):
         arms = ("base", "change") if pair % 2 == 0 else ("change", "base")
         for arm in arms:
-            samples[arm].append(run(getattr(args, arm).resolve(), args.affinity, args.scale, args.filter))
+            executable = getattr(args, arm).resolve()
+            try:
+                rows = run(executable, args.affinity, args.scale, args.filter)
+                shape = {name: set(metrics) for name, metrics in rows.items()}
+                if expected is None:
+                    expected = shape
+                elif shape != expected:
+                    raise ValueError(f"{executable}: scenario or metric set differs from the first baseline run")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                parser.exit(2, f"run {pair + 1}/{args.runs} {arm}: {error}\n")
+            samples[arm].append(rows)
             print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
     names = list(samples["base"][0])
-    cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
-    print(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}")
+    cpu = next((key for key in samples["base"][0][names[0]] if key.startswith("cpu_")), None)
+    if cpu is None:
+        parser.exit(2, f"benchmark output does not report a cpu_* metric for scenario {names[0]!r}\n")
+    write_stdout(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}\n")
     for name in names:
-        for metric in ("wall_ns", cpu, "late_us_p50"):
+        for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
             if metric not in samples["base"][0][name]:
                 continue
             before = [run[name][metric] for run in samples["base"]]
             after = [run[name][metric] for run in samples["change"]]
-            ratios = [b and a / b for a, b in zip(after, before)]
-            print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {statistics.median(ratios):11.3f}")
+            ratios = [a / b for a, b in zip(after, before) if b]
+            ratio = f"{statistics.median(ratios):11.3f}" if ratios else f"{'-':>11}"
+            write_stdout(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
+                         f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}\n")
 
 
 if __name__ == "__main__":

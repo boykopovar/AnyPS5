@@ -49,6 +49,18 @@ void Reject(TAction action, const char* message) {
     Require(rejected, message);
 }
 
+template <typename TAction>
+void RequireGuestFault(TAction action, const char* function, const char* message) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* text = error.what();
+        faulted = std::strncmp(text, function, std::strlen(function)) == 0 && std::strstr(text, "faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
 void* APS5_VABI TestAllocate(std::size_t size) {
     ++liveAllocations;
     ++totalAllocations;
@@ -505,14 +517,14 @@ void CheckLStrxfrm() {
     Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + output.size(), source, source, nullptr) == 0, "_LStrxfrm<char> transforms an empty source to nothing");
     Require(libSceLibcInternalInventory_252_nid_no_patch(nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "_LStrxfrm<char> accepts null empty ranges");
     Require(output == std::array<char, 6>{'x', 'x', 'x', 'x', 'x', 'x'}, "_LStrxfrm<char> writes nothing for an empty source");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(nullptr, output.data(), source, source + 4, nullptr); }, "_LStrxfrm<char> rejects a null buffer start");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data() + 2, output.data(), source, source + 4, nullptr); }, "_LStrxfrm<char> rejects an inverted buffer");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, nullptr, source + 4, nullptr); }, "_LStrxfrm<char> rejects a null source start");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, source + 2, source, nullptr); }, "_LStrxfrm<char> rejects an inverted source");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(nullptr, output.data(), source, source + 4, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects a null buffer start");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data() + 2, output.data(), source, source + 4, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects an inverted buffer");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, nullptr, source + 4, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects a null source start");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, source + 2, source, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects an inverted source");
     auto* const unmapped = reinterpret_cast<char*>(std::uintptr_t{0x10});
     Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 3, unmapped, unmapped + 4, nullptr) == 4, "_LStrxfrm<char> does not read a source that does not fit");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, unmapped, unmapped + 4, nullptr); }, "_LStrxfrm<char> rejects an unreadable source");
-    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(unmapped, unmapped + 6, source, source + 4, nullptr); }, "_LStrxfrm<char> rejects an unwritable buffer");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, unmapped, unmapped + 4, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects an unreadable source");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(unmapped, unmapped + 6, source, source + 4, nullptr); }, "libSceLibcInternalInventory_252_nid_no_patch", "_LStrxfrm<char> rejects an unwritable buffer");
 
     const char16_t wideSource[] = {u'b', u'\0', u'a', u'\xffff'};
     std::array<char16_t, 6> wideOutput{u'x', u'x', u'x', u'x', u'x', u'x'};
@@ -528,12 +540,12 @@ void CheckLStrxfrm() {
     Require(wideOutput == std::array<char16_t, 6>{u'x', u'x', u'x', u'x', u'x', u'x'}, "_LStrxfrm<wchar_t> leaves a short buffer untouched");
     Require(libSceLibcInternalInventory_253_nid_no_patch(nullptr, nullptr, wideSource, wideSource + 4, nullptr) == 4, "_LStrxfrm<wchar_t> measures with an empty buffer");
     Require(libSceLibcInternalInventory_253_nid_no_patch(nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "_LStrxfrm<wchar_t> accepts null empty ranges");
-    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data() + 2, wideOutput.data(), wideSource, wideSource + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an inverted buffer");
-    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideSource + 2, wideSource, nullptr); }, "_LStrxfrm<wchar_t> rejects an inverted source");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data() + 2, wideOutput.data(), wideSource, wideSource + 4, nullptr); }, "libSceLibcInternalInventory_253_nid_no_patch", "_LStrxfrm<wchar_t> rejects an inverted buffer");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideSource + 2, wideSource, nullptr); }, "libSceLibcInternalInventory_253_nid_no_patch", "_LStrxfrm<wchar_t> rejects an inverted source");
     auto* const wideUnmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
     Require(libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 3, wideUnmapped, wideUnmapped + 4, nullptr) == 4, "_LStrxfrm<wchar_t> does not read a source that does not fit");
-    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideUnmapped, wideUnmapped + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an unreadable source");
-    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideUnmapped, wideUnmapped + 6, wideSource, wideSource + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an unwritable buffer");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideUnmapped, wideUnmapped + 4, nullptr); }, "libSceLibcInternalInventory_253_nid_no_patch", "_LStrxfrm<wchar_t> rejects an unreadable source");
+    RequireGuestFault([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideUnmapped, wideUnmapped + 6, wideSource, wideSource + 4, nullptr); }, "libSceLibcInternalInventory_253_nid_no_patch", "_LStrxfrm<wchar_t> rejects an unwritable buffer");
 }
 
 struct GuardedPages {

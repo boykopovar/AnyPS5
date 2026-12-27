@@ -9,22 +9,6 @@
 
 extern "C" {
 
-int APS5_VABI WKErrorCopyDomain() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKErrorGetErrorCode() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKErrorCopyFailingURL() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKErrorCopyLocalizedDescription() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI WKSecurityOriginCreateFromString() {
     NotImplemented_nid_no_patch(__func__);
@@ -8620,10 +8604,6 @@ int APS5_VABI WKPageGetBackingScaleFactor() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageGetContext() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 int APS5_VABI WKPageGetImageForFindMatch() {
     NotImplemented_nid_no_patch(__func__);
@@ -8666,31 +8646,7 @@ int APS5_VABI WKPageLoadAlternateHTMLString() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageLoadData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadDataWithUserData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageLoadFileWithUserData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadHTMLString() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadHTMLStringWithUserData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadPlainTextString() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageLoadPlainTextStringWithUserData() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8830,19 +8786,7 @@ int APS5_VABI WKPageSetPageInjectedBundleClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKPageSetPageLoaderClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageSetPageNavigationClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKPageSetPagePolicyClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageSetPageStateClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8851,10 +8795,6 @@ int APS5_VABI WKPageSetPageUIClient() {
 }
 
 int APS5_VABI WKPageSetScaleFactor() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKPageStopLoading() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8879,10 +8819,6 @@ int APS5_VABI WKViewAccessibilityHitTest() {
 }
 
 int APS5_VABI WKViewAccessibilityRootObject() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKViewCreate() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -8943,10 +8879,6 @@ int APS5_VABI WKWebsiteDataStoreEnableDefaultNetworkProxySettings() {
 }
 
 int APS5_VABI WKWebsiteDataStoreGetAllStorageAccessEntries() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreGetDefaultDataStore() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -11305,10 +11237,6 @@ int APS5_VABI _ZN3WTF10StringImpl5adoptEONS_12StringBufferIDsEE() {
 }
 
 int APS5_VABI _ZN3WTF10StringImpl5adoptEONS_12StringBufferIhEE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl7destroyEPS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21126,34 +21054,6 @@ int APS5_VABI _ZN7bmalloc15IsoHeapImplBase16finishScavengingERNS_6VectorINS_16De
 
 
 int APS5_VABI _ZN7bmalloc17getPerProcessDataEjPKcmm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache25allocateSlowCaseNullCacheENS_8HeapKindEm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache25allocateSlowCaseNullCacheENS_8HeapKindEmm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache27deallocateSlowCaseNullCacheENS_8HeapKindEPv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache27reallocateSlowCaseNullCacheENS_8HeapKindEPvm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache28tryAllocateSlowCaseNullCacheENS_8HeapKindEm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache28tryAllocateSlowCaseNullCacheENS_8HeapKindEmm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7bmalloc5Cache30tryReallocateSlowCaseNullCacheENS_8HeapKindEPvm() {
     NotImplemented_nid_no_patch(__func__);
 }
 

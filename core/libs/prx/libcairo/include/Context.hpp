@@ -62,6 +62,7 @@ void APS5_VABI cairo_stroke(CairoContext* context);
 void APS5_VABI cairo_stroke_preserve(CairoContext* context);
 void APS5_VABI cairo_stroke_extents(CairoContext* context, double* x1, double* y1, double* x2, double* y2);
 int APS5_VABI cairo_in_stroke(CairoContext* context, double x, double y);
+int APS5_VABI cairo_in_fill(CairoContext* context, double x, double y);
 void APS5_VABI cairo_clip(CairoContext* context);
 void APS5_VABI cairo_clip_extents(CairoContext* context, double* x1, double* y1, double* x2, double* y2);
 void APS5_VABI cairo_push_group(CairoContext* context);

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -142,18 +144,20 @@ void EmojiStringItems() {
 }
 
 template<class F>
-void RequiresRuntimeErrorKeepingErrno(F call, const char* message) {
+void RequiresGuestFaultKeepingErrno(F call, const char* function, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const std::string expected = std::string(function) + " called with an input the console module faults on";
+        faulted = std::string(error.what()).starts_with(expected);
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
-void BinaryPropertySetGuestPointers() {
+void ErrorGuestPointers() {
 #ifdef _WIN32
     const std::size_t pageSize = 4096;
     void* page = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -177,12 +181,28 @@ void BinaryPropertySetGuestPointers() {
     auto* unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
     constexpr std::int32_t alphabetic = 0;
 
-    RequiresRuntimeErrorKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(alphabetic, unmapped); },
-                                     "unreadable error throws and keeps errno");
-    RequiresRuntimeErrorKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(-1, readOnlyZero); },
-                                     "unwritable error throws and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(alphabetic, unmapped); },
+                                   "u_getBinaryPropertySet_nid_postfix", "unreadable error faults and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { u_getBinaryPropertySet_nid_postfix(-1, readOnlyZero); },
+                                   "u_getBinaryPropertySet_nid_postfix", "unwritable error faults and keeps errno");
     Require(u_getBinaryPropertySet_nid_postfix(-1, readOnlyFailing) == nullptr, "read-only incoming error returns immediately");
     Require(u_getBinaryPropertySet_nid_postfix(alphabetic, readOnlyZero) != nullptr, "success does not write the error");
+
+    USet* set = uset_openEmpty_nid_postfix();
+    uset_addRange_nid_postfix(set, 0x41, 0x5a);
+    std::int32_t start = 3, end = 4;
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, unmapped); },
+                                   "uset_getItem_nid_postfix", "item: unreadable error faults and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, -1, &start, &end, nullptr, 0, readOnlyZero); },
+                                   "uset_getItem_nid_postfix", "item: unwritable error for a negative index faults");
+    RequiresGuestFaultKeepingErrno([&] { uset_getItem_nid_postfix(set, 1, &start, &end, nullptr, 0, readOnlyZero); },
+                                   "uset_getItem_nid_postfix", "item: unwritable error past the items faults");
+    Require(start == 3 && end == 4, "faulted item calls leave the outputs alone");
+    Require(uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, readOnlyFailing) == 0 && start == 3,
+            "item: read-only incoming error returns immediately");
+    Require(uset_getItem_nid_postfix(set, 0, &start, &end, nullptr, 0, readOnlyZero) == 0 && start == 0x41 && end == 0x5a,
+            "item: success does not write the error");
+    uset_close_nid_postfix(set);
 
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
@@ -342,7 +362,7 @@ int main() {
     BinaryPropertySet();
     DataFilePropertySets();
     EmojiStringItems();
-    BinaryPropertySetGuestPointers();
+    ErrorGuestPointers();
     SingleCodePoints();
     CodePointRanges();
     Union();

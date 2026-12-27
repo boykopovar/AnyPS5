@@ -1,0 +1,5 @@
+# libSceIcu
+
+## change [ICU formatted value exports]
+
+- [ICU formatted value exports](../../../core/libs/prx/libSceIcu/FormattedValue.cpp) follow ICU 68.2 ([formattedvalue.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/formattedvalue.cpp): `ufmtval_getString` 196-213, `ufmtval_nextPosition` 216-227). A failing `UErrorCode` (above zero) returns early with the status untouched, a null value or position sets `U_ILLEGAL_ARGUMENT_ERROR` and one whose first word is not its magic sets `U_INVALID_FORMAT_ERROR`, the value first. Values from `ulistfmt_resultAsValue`, the only source so far, give their text and positions from ICU 78.1, which skips the span of an empty list item (ICU-21871); 68.2 returns it as an empty range at the start of the next item that is not empty. Other values with the magic, unreadable guest memory and unwritable outputs fault; a null `UErrorCode` throws `NotImplemented_nid_no_patch`. Unverified on a console. Closes when: compared with the console.

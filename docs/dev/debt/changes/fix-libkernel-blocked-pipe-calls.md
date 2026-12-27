@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [Blocking reads and writes on a pipe](../../../core/libs/prx/libkernel/File/src/PipeTransfer.cpp) (libkernel) - not measured on a console. As in FreeBSD 11.4 ([`kern_close`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/kern_descrip.c#L1228-L1247)), a `close` during the wait returns at once and the call finishes on the open file; a macOS host wakes the call instead. A write that has moved some bytes when the reader closes returns their count, and the next one fails with `EPIPE`, as [`pipe_write`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/sys_pipe.c#L1299-L1306) and Linux do; a macOS host fails the first one too. On Windows a guest stream (`fread` or `fwrite` after `fdopen`) and a pipe the guest did not create, such as a redirected stdin, still block in the host call, and `kevent`, `poll` or `ioctl(FIONREAD)` on that end waits for it. A wait notices what a stream or another process does after 1 ms at first, up to 100 ms later on.

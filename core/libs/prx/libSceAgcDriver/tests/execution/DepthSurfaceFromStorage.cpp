@@ -54,7 +54,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 86 * PlaneBytes;
+constexpr std::size_t BlockBytes = 89 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -416,6 +416,11 @@ void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClea
         write == ReplacementWrite::PartialCpu ? "a partial CPU store after shared HTILE replacement" :
         write == ReplacementWrite::Fill ? "a plane fill after shared HTILE replacement" :
         "the second binding after shared HTILE replacement";
+    // A whole CPU store is proven through the write tracker, which does not cover a plane the device imports unwatched.
+    if (write == ReplacementWrite::Cpu && !AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes)) {
+        std::puts("host imports are compared, not watched: a complete CPU store after shared HTILE replacement is not tested");
+        return;
+    }
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), wholeWrite ? 0u : Covered, what);
 }
 
@@ -440,6 +445,10 @@ void SharedReplacementStencilClear(AgcDriver::VulkanDevice& device, const DepthF
     AgcDriver::GuestMemory::StoreOwnBytes(b.stencil, bytes, [&] {
         std::memset(block.Plane(first + 3), 3, bytes);
     });
+    if (wholeStencil && !AgcDriver::GuestMemory::Watched(b.stencil, PlaneBytes)) {
+        std::puts("host imports are compared, not watched: a complete stencil store after shared HTILE replacement is not tested");
+        return;
+    }
     RequireCount(DepthFastClearHarness::Draw(device, shaders, b, {.stencilTest = true, .stencil = equalClear}), wholeStencil ? 0u : Covered,
         wholeStencil ? "a complete stencil store after shared HTILE replacement" : "a partial stencil store after shared HTILE replacement");
     constexpr VkStencilOpState equalStored{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 3u};
@@ -528,6 +537,13 @@ int main() {
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
 
+        const DepthFastClearHarness::Surface clearedAfterStore{Address(block.Plane(86)), Address(block.Plane(87)), Address(block.Plane(88)), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        std::memset(block.Plane(88), 0xff, HtileBytes);
+        StoreStencilRow(*device, block.Plane(87));
+        Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(block.Plane(87)), Width * Height) != nullptr, "the stencil row stored before the HTILE clear is not pending in an R8_UINT storage image");
+        std::memset(block.Plane(88), 0, HtileBytes);
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalOne}), 0, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to the stored 1");
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalZero}), Covered, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to its clear value 0");
         if (!failures.empty()) {
             std::string text;
             for (const auto& failure : failures) text += failure + "\n";

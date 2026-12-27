@@ -31,11 +31,16 @@ constexpr std::uint32_t Stale = 0x5a5a5a5au;
 constexpr std::uint32_t Clear = 0x11223344u;
 constexpr std::uint32_t Drawn = 0xffffffffu;
 
-alignas(4096) std::array<std::byte, 2 * 65536> SurfaceStorage{};
-const std::span<std::byte, 65536> Surface{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(SurfaceStorage.data()) + 65535u) & ~std::uintptr_t{65535u}), 65536};
+alignas(4096) std::array<std::byte, 3 * 65536> SurfaceStorage{};
+alignas(4096) std::array<std::byte, 2 * 65536> OtherStorage{};
+std::uintptr_t blockIn(std::span<const std::byte> storage) { return (reinterpret_cast<std::uintptr_t>(storage.data()) + 65535u) & ~std::uintptr_t{65535u}; }
+const std::span<std::byte, 65536> Surface{reinterpret_cast<std::byte*>(blockIn(SurfaceStorage)), 65536};
 alignas(4096) std::array<std::uint8_t, 4096> Cmask{};
+alignas(4096) std::array<std::uint8_t, 4096> Keys{};
+alignas(4096) std::array<std::uint8_t, 2 * 4096> LayerCmask{};
+alignas(4096) std::array<std::uint8_t, 2 * 4096> LayerKeys{};
 
-ColorTarget target(ColorTileMode mode) {
+ColorTarget target(ColorTileMode mode, std::uint32_t slice = 0) {
     const ColorTargetLayout layout(Width, Height, mode, 4);
     ColorTarget color{};
     color.address = reinterpret_cast<std::uintptr_t>(Surface.data());
@@ -50,6 +55,7 @@ ColorTarget target(ColorTileMode mode) {
     color.surfaceExtent = color.extent;
     color.cmaskAddress = reinterpret_cast<std::uintptr_t>(Cmask.data());
     color.cmaskBytes = CmaskLayout(Width, Height).Bytes();
+    color.cmaskSlice = slice;
     return color;
 }
 
@@ -64,7 +70,7 @@ void prepare(const ColorTarget& color, const std::function<bool(std::uint32_t, s
     for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
         for (std::uint32_t tileX = 0; tileX < layout.TilesX(); ++tileX) {
             if (!cleared(tileX, tileY)) continue;
-            const auto nibble = layout.Nibble(tileX, tileY);
+            const auto nibble = layout.Nibble(tileX, tileY, color.cmaskSlice);
             mask[nibble / 2u] &= std::byte{static_cast<std::uint8_t>((nibble % 2u) == 0 ? 0xf0u : 0x0fu)};
             mask[nibble / 2u] |= std::byte{static_cast<std::uint8_t>((nibble % 2u) == 0 ? code : code << 4u)};
         }
@@ -72,7 +78,7 @@ void prepare(const ColorTarget& color, const std::function<bool(std::uint32_t, s
     AgcDriver::GuestMemory::Write(color.cmaskAddress, mask);
 }
 
-void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D scissor) {
+void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D scissor, bool wait = true) {
     ShaderRecompiler::RecompileResult vertex;
     vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
     ShaderRecompiler::RecompileResult fragment;
@@ -98,7 +104,7 @@ void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D sc
     state.blendConstants = {};
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     device.Draw(state, {0, 3, 0, 1, 0, false}, shaders);
-    device.WaitIdle();
+    if (wait) device.WaitIdle();
 }
 
 void expect(AgcDriver::VulkanDevice& device, const ColorTarget& color, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& texel, const std::string& what) {
@@ -121,8 +127,9 @@ void eliminate(AgcDriver::VulkanDevice& device, const ColorTarget& color) {
     device.ColorMetadataPass({ColorMetadataPass::Mode::EliminateFastClear, {color}});
 }
 
-void run(AgcDriver::VulkanDevice& device, ColorTileMode mode, const std::string& name) {
-    const auto color = target(mode);
+void run(AgcDriver::VulkanDevice& device, ColorTileMode mode, const std::string& label, std::uint32_t slice = 0) {
+    const std::string name = slice == 0 ? label : label + " slice " + std::to_string(slice);
+    const auto color = target(mode, slice);
     prepare(color, [](std::uint32_t, std::uint32_t) { return true; });
     draw(device, color, {{0, 0}, {20, Height}});
     expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Clear; }, name + " fast-cleared target drawn over its left part");
@@ -145,6 +152,42 @@ void run(AgcDriver::VulkanDevice& device, ColorTileMode mode, const std::string&
     expect(device, color, [](std::uint32_t x, std::uint32_t y) { return y < 4 ? Drawn : y >= 8 && x >= 24 ? Clear : Stale; }, name + " fast-cleared bottom edge tiles under a draw of the top rows");
 }
 
+void queuedClear(AgcDriver::VulkanDevice& device) {
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{Stale, Stale, Stale, Stale};
+        if (!device.FillBuffer(blockIn(OtherStorage), sizeof(pattern), pattern)) {
+            std::printf("the case of a clear queued between draws is left out, the device does not import guest memory\n");
+            return;
+        }
+        device.WaitIdle();
+    }
+    const auto color = target(ColorTileMode::RenderTarget);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    draw(device, color, {{0, 0}, {Width, Height}});
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    auto other = color;
+    other.address = blockIn(OtherStorage);
+    other.surfaceAddress = other.address;
+    other.cmaskAddress = 0;
+    other.cmaskBytes = 0;
+    draw(device, other, {{0, 0}, {20, Height}}, false);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::vector<std::byte> cleared(color.cmaskBytes);
+        const auto stamp = AgcDriver::GuestMemory::MarkWritten(color.cmaskAddress, cleared.size());
+        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, stamp, 0, false);
+        Require(reason == 0, "the CMASK clear was not queued behind the draw, reason " + std::to_string(reason));
+    }
+    draw(device, color, {{40, 0}, {Width - 40, Height}}, false);
+    draw(device, color, {{0, 0}, {Width, 4}}, false);
+    expect(device, color, [](std::uint32_t x, std::uint32_t y) { return x >= 40 || y < 4 ? Drawn : Clear; }, "a target cleared by a queued store between draws");
+}
+
 void unknownCode(AgcDriver::VulkanDevice& device) {
     const auto color = target(ColorTileMode::RenderTarget);
     prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 2 && tileY == 0; }, 3);
@@ -163,6 +206,83 @@ void expectRefused(const std::function<void()>& action, const std::string& messa
         return;
     }
     throw std::runtime_error(what + ": was not refused");
+}
+
+void dccTarget(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    Keys.fill(0xffu);
+    prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 7 && tileY == 1; });
+    expectRefused([&] { eliminate(device, color); }, "CMASK fast clear of the DCC color target", "a DCC target with a fast-cleared CMASK tile");
+    expectRefused([&] { eliminate(device, color); }, "1 of 16 tiles cleared, DCC keys uncompressed", "a DCC target with a fast-cleared CMASK tile");
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Stale; }, "a DCC target with an expanded CMASK eliminated");
+    Keys.fill(0x00u);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return true; });
+    expectRefused([&] { eliminate(device, color); }, "16 of 16 tiles cleared, DCC keys 0000, clear words 0x11223344", "a DCC 0000 clear under a CMASK clear of another color");
+    color.clearWords = {0, 0};
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return 0u; }, "a DCC 0000 clear under a CMASK clear of the same color eliminated");
+    color.clearWords = {Clear, 0};
+    Keys.fill(0x20u);
+    prepare(color, [](std::uint32_t tileX, std::uint32_t) { return tileX < 3; });
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return Clear; }, "a DCC register clear under a partial CMASK clear eliminated");
+}
+
+void dccTargetDrawn(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    const auto all = [](std::uint32_t, std::uint32_t) { return true; };
+    const auto left = [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Clear; };
+    for (int round = 0; round < 2; ++round) {
+        Keys.fill(0x20u);
+        prepare(color, all);
+        draw(device, color, {{0, 0}, {20, Height}});
+        expect(device, color, left, "a DCC register clear under a CMASK clear drawn over its left part, round " + std::to_string(round));
+    }
+    Keys.fill(0xffu);
+    prepare(color, all);
+    const auto mask = Cmask;
+    expectRefused([&] { draw(device, color, {{0, 0}, {20, Height}}); }, "CMASK fast clear of the DCC color target", "a draw into a DCC target with a fast-cleared CMASK");
+    Require(Cmask == mask, "a refused CMASK fast clear of a drawn DCC target changed the CMASK");
+}
+
+void dccTargetPipeAligned(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    color.dccPipeAligned = true;
+    color.clearWords = {0, 0};
+    const auto all = [](std::uint32_t, std::uint32_t) { return true; };
+    Keys.fill(0xffu);
+    std::fill_n(Keys.begin(), color.bytes / 256u, std::uint8_t{0});
+    prepare(color, all);
+    const auto mask = Cmask;
+    expectRefused([&] { eliminate(device, color); }, "CMASK fast clear of the DCC color target", "a pipe-aligned DCC target whose keys past the first 256 are not cleared");
+    Require(Cmask == mask, "a refused CMASK fast clear of a pipe-aligned DCC target changed the CMASK");
+    Keys.fill(0x00u);
+    eliminate(device, color);
+    expect(device, color, [](std::uint32_t, std::uint32_t) { return 0u; }, "a pipe-aligned DCC 0000 clear under a CMASK clear of the same color eliminated");
+}
+
+void dccTargetLayers(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(LayerKeys.data());
+    color.dccPipeAligned = true;
+    color.clearWords = {0, 0};
+    color.cmaskAddress = reinterpret_cast<std::uintptr_t>(LayerCmask.data());
+    color.cmaskSliceBytes = LayerCmask.size() / 2;
+    color.arrayLastSlice = 1;
+    color.layers = 2;
+    const auto keys = [](std::uint8_t first, std::uint8_t second) {
+        std::fill_n(LayerKeys.begin(), LayerKeys.size() / 2, first);
+        std::fill_n(LayerKeys.begin() + LayerKeys.size() / 2, LayerKeys.size() / 2, second);
+        LayerCmask.fill(0u);
+    };
+    keys(0x00u, 0xffu);
+    expectRefused([&] { eliminate(device, color); }, "DCC keys uncompressed", "a layer with a fast-cleared CMASK and uncompressed DCC keys behind a cleared layer");
+    Require(std::all_of(LayerCmask.begin() + LayerCmask.size() / 2, LayerCmask.end(), [](std::uint8_t value) { return value == 0u; }), "the refused layer's CMASK was changed");
 }
 
 void oneFragment(AgcDriver::VulkanDevice& device) {
@@ -197,17 +317,31 @@ int main() {
             GuestAllocations::Mutation mutation;
             mutation.Add(SurfaceStorage.data(), SurfaceStorage.size(), true, true, true);
             mutation.Add(Cmask.data(), Cmask.size(), true, true, true);
+            mutation.Add(Keys.data(), Keys.size(), true, true, true);
+            mutation.Add(LayerCmask.data(), LayerCmask.size(), true, true, true);
+            mutation.Add(LayerKeys.data(), LayerKeys.size(), true, true, true);
+            mutation.Add(OtherStorage.data(), OtherStorage.size(), true, true, true);
         }
         run(*device, ColorTileMode::Linear, "linear");
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
+        for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
+        queuedClear(*device);
         unknownCode(*device);
         oneFragment(*device);
+        dccTarget(*device);
+        dccTargetDrawn(*device);
+        dccTargetPipeAligned(*device);
+        dccTargetLayers(*device);
         device->WaitIdle();
         device.reset();
         {
             GuestAllocations::Mutation mutation;
             mutation.Remove(SurfaceStorage.data());
             mutation.Remove(Cmask.data());
+            mutation.Remove(Keys.data());
+            mutation.Remove(LayerCmask.data());
+            mutation.Remove(LayerKeys.data());
+            mutation.Remove(OtherStorage.data());
         }
         std::cout << "CMASK fast clear draw and eliminate tests passed\n";
         return 0;

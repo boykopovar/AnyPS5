@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -12,7 +13,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 using namespace FreeType;
 
@@ -36,9 +36,9 @@ bool IsGuestWritable(void* address, std::size_t size) {
 
 struct NativeOutline {
     GuestOutline guest{};
-    std::vector<FT_Vector> points;
-    std::vector<unsigned char> tags;
-    std::vector<std::uint16_t> contours;
+    SmallBuffer<FT_Vector, 128> points;
+    SmallBuffer<unsigned char, 128> tags;
+    SmallBuffer<std::uint16_t, 32> contours;
     FT_Outline outline{};
 
     bool Read(const GuestOutline* source, const char* function) {
@@ -48,27 +48,28 @@ struct NativeOutline {
         const std::size_t contourBytes = std::size_t{guest.n_contours} * sizeof(std::uint16_t);
         if (!IsGuestWritable(guest.points, pointBytes) || !GuestReadable_nid_no_patch(guest.points, pointBytes) ||
             !GuestReadable_nid_no_patch(guest.tags, tagBytes) || !GuestReadable_nid_no_patch(guest.contours, contourBytes)) return false;
-        std::vector<GuestVector> original(guest.n_points);
-        tags.resize(tagBytes);
-        contours.resize(guest.n_contours);
-        if (!GuestCopyIn_nid_no_patch(original.data(), guest.points, pointBytes) ||
-            !GuestCopyIn_nid_no_patch(tags.data(), guest.tags, tagBytes) ||
-            !GuestCopyIn_nid_no_patch(contours.data(), guest.contours, contourBytes)) return false;
-        points.reserve(original.size());
-        for (const GuestVector& point : original) points.push_back({HostCoordinate(point.x, function), HostCoordinate(point.y, function)});
-        outline = {guest.n_contours, guest.n_points, points.data(), guest.tags ? tags.data() : nullptr, contours.data(), guest.flags};
+        SmallBuffer<GuestVector, 128> original;
+        original.ResizeUninitialized(guest.n_points);
+        tags.ResizeUninitialized(tagBytes);
+        contours.ResizeUninitialized(guest.n_contours);
+        if (!GuestCopyIn_nid_no_patch(original.Data(), guest.points, pointBytes) ||
+            !GuestCopyIn_nid_no_patch(tags.Data(), guest.tags, tagBytes) ||
+            !GuestCopyIn_nid_no_patch(contours.Data(), guest.contours, contourBytes)) return false;
+        points.ResizeUninitialized(original.Size());
+        for (std::size_t index = 0; index < original.Size(); ++index) {
+            points[index] = {HostCoordinate(original[index].x, function), HostCoordinate(original[index].y, function)};
+        }
+        outline = {guest.n_contours, guest.n_points, points.Data(), guest.tags ? tags.Data() : nullptr, contours.Data(), guest.flags};
         return true;
     }
 
-    std::vector<GuestVector> Points() const {
-        std::vector<GuestVector> result;
-        result.reserve(points.size());
-        for (const FT_Vector& point : points) result.push_back({point.x, point.y});
-        return result;
+    void Points(SmallBuffer<GuestVector, 128>& result) const {
+        result.ResizeUninitialized(points.Size());
+        for (std::size_t index = 0; index < points.Size(); ++index) result[index] = {points[index].x, points[index].y};
     }
 
-    bool Publish(const std::vector<GuestVector>& result) const {
-        return GuestCopyOut_nid_no_patch(guest.points, result.data(), result.size() * sizeof(GuestVector));
+    bool Publish(const SmallBuffer<GuestVector, 128>& result) const {
+        return GuestCopyOut_nid_no_patch(guest.points, result.Data(), result.Size() * sizeof(GuestVector));
     }
 };
 
@@ -82,7 +83,9 @@ int APS5_VABI FT_Outline_Embolden_nid_postfix(GuestOutline* outline, std::int64_
     NativeOutline native;
     if (!native.Read(outline, __func__)) return FT_Outline_Embolden(nullptr, 0);
     const FT_Error error = FT_Outline_Embolden(&native.outline, HostCoordinate(strength, __func__));
-    if (!native.Publish(native.Points())) return FT_Outline_Embolden(nullptr, 0);
+    SmallBuffer<GuestVector, 128> result;
+    native.Points(result);
+    if (!native.Publish(result)) return FT_Outline_Embolden(nullptr, 0);
     return error;
 }
 
@@ -92,7 +95,9 @@ int APS5_VABI FT_Outline_EmboldenXY_nid_postfix(GuestOutline* outline, std::int6
     NativeOutline native;
     if (!native.Read(outline, __func__)) return FT_Outline_EmboldenXY(nullptr, 0, 0);
     const FT_Error error = FT_Outline_EmboldenXY(&native.outline, HostCoordinate(xStrength, __func__), HostCoordinate(yStrength, __func__));
-    if (!native.Publish(native.Points())) return FT_Outline_EmboldenXY(nullptr, 0, 0);
+    SmallBuffer<GuestVector, 128> result;
+    native.Points(result);
+    if (!native.Publish(result)) return FT_Outline_EmboldenXY(nullptr, 0, 0);
     return error;
 }
 
@@ -103,17 +108,18 @@ void APS5_VABI FT_Outline_Transform_nid_postfix(const GuestOutline* outline, con
     if (!native.Read(outline, __func__) || !GuestCopyIn_nid_no_patch(&transform, matrix, sizeof(transform))) return;
     const FT_Matrix host{HostCoordinate(transform.xx, __func__), HostCoordinate(transform.xy, __func__), HostCoordinate(transform.yx, __func__),
                          HostCoordinate(transform.yy, __func__)};
-    std::vector<GuestVector> result;
+    SmallBuffer<GuestVector, 128> result;
     if constexpr (sizeof(FT_Pos) < sizeof(std::int64_t)) {
         const GuestMatrix hostTransform{host.xx, host.xy, host.yx, host.yy};
-        for (const FT_Vector& point : native.points) {
-            GuestVector value{point.x, point.y};
+        result.ResizeUninitialized(native.points.Size());
+        for (std::size_t index = 0; index < native.points.Size(); ++index) {
+            GuestVector value{native.points[index].x, native.points[index].y};
             FT_Vector_Transform_nid_postfix(&value, &hostTransform);
-            result.push_back(value);
+            result[index] = value;
         }
     } else {
         FT_Outline_Transform(&native.outline, &host);
-        result = native.Points();
+        native.Points(result);
     }
     native.Publish(result);
 }

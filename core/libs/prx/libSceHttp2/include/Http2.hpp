@@ -31,6 +31,14 @@ using Http2AuthInfoCallback = int (APS5_VABI*)(int request, int authType, const 
 using Http2CookieRecvCallback = int (APS5_VABI*)(int requestId, const char* url, const char* cookieHeader, std::size_t headerLen, void* userArg);
 using Http2CookieSendCallback = int (APS5_VABI*)(int requestId, const char* url, const char* cookieHeader, void* userArg);
 
+namespace GuestSceHttp2Test {
+using AsyncPublishHook = void (*)(void*);
+void SetAsyncPublishHookForTests_nid_no_patch(AsyncPublishHook hook, void* data) noexcept;
+enum class AsyncPhase { SubmissionResolved, WaitResolved, WaitPending, Deleting, Completed, HandleRemoved, WorkerStarting, Published, Aborting, Aborted, WorkerEntered, RetirementPending };
+using AsyncPhaseHook = void (*)(int, AsyncPhase, void*);
+void SetAsyncPhaseHookForTests_nid_no_patch(AsyncPhaseHook hook, void* data) noexcept;
+}
+
 extern "C" {
 
 int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* value, uint32_t mode);

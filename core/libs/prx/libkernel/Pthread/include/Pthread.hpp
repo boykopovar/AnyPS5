@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <pthread.h>
@@ -148,6 +149,10 @@ struct PthreadPrivate {
     std::atomic<bool> inWait{false};
     std::atomic<int> pendingException{0};
     std::atomic<bool> suspended{false};
+    std::atomic<std::uint32_t> parked{0};
+    std::atomic<std::uint32_t> parkEpoch{0};
+    std::atomic<bool> started{false};
+    std::atomic<bool> osParked{false};
     bool createdSuspended = false;
     std::atomic<int> schedPolicy{1};
     int inheritSched = 4;
@@ -185,10 +190,13 @@ struct PthreadPrivate {
         bool _joining = false;
     std::mutex _join_mtx;
     TimedWait::Condition _join_cv;
+#ifdef _WIN32
+    std::condition_variable _collected_cv;
+#endif
     std::atomic<bool> cancelPending{false};
     std::mutex cancelLock;
     TimedWait::Condition* cancelWait = nullptr;
-    bool cancelWaitExiting = false;
+    bool cancelWaitInactive = false;
     std::uint32_t hostMxcsr = 0x1f80;
 
     explicit PthreadPrivate(const PthreadAttrPrivate* attr = nullptr);
@@ -200,6 +208,7 @@ struct PthreadPrivate {
 };
 
 bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end);
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRanges(std::uintptr_t start, std::uintptr_t end);
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end);
 void NoteGuestStackProtection(std::uintptr_t start, std::size_t bytes, bool readWrite);
 #ifdef _WIN32
@@ -221,8 +230,15 @@ std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thr
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread);
 #ifdef _WIN32
 extern "C" void DeliverPendingException_nid_no_patch(PthreadPrivate* thread);
+std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread);
 #endif
 extern "C" void ResumeAllGuestThreads_nid_no_patch();
+extern "C" int SuspendGuestThread_nid_no_patch(PthreadPrivate* thread);
+extern "C" void SuspendAllGuestThreads_nid_no_patch();
+extern "C" void ParkCurrentGuestThread_nid_no_patch();
+bool HoldsSuspendAllSlot(const PthreadPrivate* thread);
+bool RequestGuestThreadPark(PthreadPrivate* thread);
+void ReleaseGuestThreadPark(PthreadPrivate* thread);
 bool LiveGuestThreadExists(std::int64_t tid);
 extern "C" bool LiveGuestThreadName_nid_no_patch(std::int64_t tid, char* name, std::size_t capacity);
 struct LiveGuestThreadName {
@@ -234,9 +250,11 @@ bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& ma
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority);
 bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority);
 int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask);
+void ApplyHostThreadPriority(PthreadPrivate* thread, int priority);
 extern "C" std::size_t GetDefaultStackSize_nid_no_patch();
 extern "C" bool SetDefaultStackSize_nid_no_patch(std::size_t size);
 #if defined(__linux__)
+void UnblockGuestThreadPark();
 extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* arguments, void (APS5_VABI* entry)(void*));
 #endif
 

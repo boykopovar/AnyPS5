@@ -268,8 +268,12 @@ enum class IrOpcode : std::uint16_t {
     FPFract32,
     FPAdd64,
     FPMul64,
+    FPAddRound64,
+    FPMulRound64,
     FPFma64,
+    FPFmaRound64,
     FPFmaScale64,
+    FPFmaScaleRound64,
     FPFmaScale32,
     FPMin64,
     FPMax64,
@@ -504,6 +508,8 @@ enum class IrOpcode : std::uint16_t {
     SelectU32,
     ImageBvhIntersectRay,
     NanPropagateF32,
+    ResolveWave32VccLane,
+    ResolveWave32VccZero,
     Count
 };
 
@@ -540,6 +546,10 @@ struct PermlaneFlags {
     bool boundControl = false;
 };
 
+struct WaitcntFlags {
+    bool stores = false;
+};
+
 struct FloatConvertFlags {
     bool nanPayloadUnused = false;
 };
@@ -553,6 +563,10 @@ struct ExportFlags {
     std::uint32_t index = 0;
     std::uint32_t pc = 0;
 };
+
+[[nodiscard]] constexpr bool IsUndefinedOpcode(IrOpcode opcode) {
+    return opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64;
+}
 
 [[nodiscard]] std::size_t IrOpcodeOperandCount(IrOpcode opcode);
 

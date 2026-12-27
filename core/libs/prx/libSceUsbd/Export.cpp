@@ -208,13 +208,6 @@ HandleEntry* FindHandle(std::vector<HandleEntry>& handles, libusb_device_handle*
     return nullptr;
 }
 
-const HandleEntry* FindHandle(const std::vector<HandleEntry>& handles, libusb_device_handle* handle) {
-    for (const auto& entry : handles) {
-        if (entry.handle == handle) return &entry;
-    }
-    return nullptr;
-}
-
 struct UsbdState {
     std::mutex mutex;
     libusb_context* context = nullptr;
@@ -402,7 +395,11 @@ int HandleAsHandler(UsbdEvents& events, const UsbdTimeval* timeout) {
     } else {
         while (result == 0 && events.completions.load() == before) {
             if (context == nullptr) {
+#ifdef _WIN32
+                PreciseSleepUs(100000);
+#else
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#endif
             } else {
                 timeval slice{};
                 slice.tv_sec = 1;
@@ -741,7 +738,7 @@ std::int32_t APS5_VABI sceUsbdInterruptTransfer(void* deviceHandle, std::uint8_t
 }
 
 std::int32_t APS5_VABI sceUsbdCancelTransfer(UsbdTransfer* transfer) {
-    if (transfer == nullptr) throw std::runtime_error(std::string(__func__) + ": null transfer");
+    if (transfer == nullptr) return SCE_USBD_ERROR_INVALID_ARG;
     auto& state = State();
     std::lock_guard lock(state.mutex);
     const auto* found = state.transfers.Find(transfer);

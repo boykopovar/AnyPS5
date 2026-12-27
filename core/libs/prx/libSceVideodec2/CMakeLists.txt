@@ -9,7 +9,7 @@ add_library(libSceVideodec2 SHARED EXCLUDE_FROM_ALL
 target_include_directories(libSceVideodec2 PRIVATE ${LIBS_INCLUDE_DIR})
 configure_windows_unwind(libSceVideodec2)
 
-target_link_libraries(libSceVideodec2 PRIVATE ffmpeg)
+target_link_libraries(libSceVideodec2 PRIVATE ffmpeg libkernel_sys)
 
 if(BUILD_TESTING)
     add_test_executable(guest_hevc_metadata_tests ${LIBS_INCLUDE_DIR}/tests/GuestHevcMetadata.cpp)
@@ -28,8 +28,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_videodec2_tests PRIVATE libSceVideodec2 libc)
     configure_windows_unwind(guest_videodec2_tests)
     add_test(NAME guest_videodec2 COMMAND guest_videodec2_tests)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_videodec2_ps4)
+    add_test(NAME guest_videodec2_ps4_process COMMAND guest_videodec2_tests --ps4-process
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_videodec2_ps4)
     if(WIN32)
-        set_tests_properties(guest_videodec2 PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_videodec2 guest_videodec2_ps4_process PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideodec2>")
     endif()
 
@@ -73,6 +76,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_videodec2_map_memory PROPERTIES TIMEOUT 10)
     if(WIN32)
         set_tests_properties(guest_videodec2_map_memory PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideodec2>")
+    endif()
+
+    add_test_executable(guest_videodec2_picture_info_pointers_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideodec2PictureInfoPointers.cpp)
+    target_include_directories(guest_videodec2_picture_info_pointers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_videodec2_picture_info_pointers_tests PRIVATE libSceVideodec2 libc)
+    configure_windows_unwind(guest_videodec2_picture_info_pointers_tests)
+    add_test(NAME guest_videodec2_picture_info_pointers COMMAND guest_videodec2_picture_info_pointers_tests)
+    set_tests_properties(guest_videodec2_picture_info_pointers PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_videodec2_picture_info_pointers PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideodec2>")
     endif()
 endif()

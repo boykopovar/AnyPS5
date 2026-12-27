@@ -109,8 +109,12 @@ struct WakingLock {
     PthreadMutex mutex;
     TNative& native;
     void lock() {
-        if (!MutexOperations::SpinAcquire(mutex, native))
-            native.lock();
+        if (MutexOperations::SpinAcquire(mutex, native)) return;
+#ifdef _WIN32
+        TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
+#else
+        native.lock();
+#endif
     }
     void unlock() {
         native.unlock();
@@ -142,6 +146,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
+        const auto waiter = AddWaiter(condition.get());
         WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
@@ -149,7 +154,6 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         m->_owner.store(std::thread::id{}, std::memory_order_release);
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.unlock();
-        const auto waiter = AddWaiter(condition.get());
         timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
         RemoveWaiter(waiter);
         for (int level = 1; level < previousCount; ++level)
@@ -159,10 +163,10 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         lock.release();
         return finishWait(condition, timedOut);
     }
+    const auto waiter = AddWaiter(condition.get());
     WakingLock<std::timed_mutex> waking{m, m->_mtx};
     std::unique_lock lock(waking, std::adopt_lock);
     m->_owner.store(std::thread::id{}, std::memory_order_release);
-    const auto waiter = AddWaiter(condition.get());
     timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
     RemoveWaiter(waiter);
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
@@ -247,8 +251,7 @@ int APS5_VABI scePthreadCondattrSetclock(PthreadCondattr* attr, KernelClockid cl
 }
 
 int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr, const char*) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCondattr attribute = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&attribute, attr, sizeof(attribute)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -264,8 +267,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
 }
 
 int APS5_VABI scePthreadCondDestroy(PthreadCond* cond) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;

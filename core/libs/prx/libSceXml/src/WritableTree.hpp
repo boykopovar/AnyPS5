@@ -56,6 +56,7 @@ public:
     bool CanAcceptChild(const DomNode* parent, const DomNode* child) const;
 
     void Detach(DomNode* node);
+    bool InsertBefore(DomNode* parent, DomNode* refChild, DomNode* child, int& status);
     bool InsertAfter(DomNode* parent, DomNode* refChild, DomNode* child, int& status);
     bool AppendChild(DomNode* parent, DomNode* child, int& status);
     bool RemoveChild(DomNode* child, DomNode* parent, int& status);

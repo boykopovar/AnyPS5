@@ -84,6 +84,15 @@ std::size_t Count(const std::string& text, const std::string& needle) {
     return count;
 }
 
+template <typename Landed>
+void AwaitLabel(Landed landed, const std::string& message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!landed(label)) {
+        Require(std::chrono::steady_clock::now() < deadline, message);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 void CheckGroupedWriters() {
     std::vector<std::uint32_t> words;
     for (std::uint32_t write = 0; write < Writes; ++write) {
@@ -106,6 +115,7 @@ void CheckGroupedWriters() {
     try {
         Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "wait timeout report: submission failed");
+        AwaitLabel([](std::uint64_t value) { return value > Writes && value != 0x100000001ull; }, "wait timeout report: the clock release did not write the label");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         Require(done == 0, "wait timeout report: the wait for an unwritten value completed");
         label = 2;
@@ -149,6 +159,7 @@ void CheckLaterReference() {
     try {
         Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "wait timeout report: the second submission failed");
+        AwaitLabel([](std::uint64_t value) { return value == 0x200000001ull; }, "wait timeout report: the second release did not write the label");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         Require(done == 1, "wait timeout report: the wait for a later reference completed");
         label = 3;

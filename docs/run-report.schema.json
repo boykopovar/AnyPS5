@@ -85,15 +85,20 @@
             "p99": { "type": "number", "minimum": 0, "maximum": 1000000000 }
           }
         },
+        "longestFrameMs": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000000 },
         "recovered": { "type": "boolean" },
         "incomplete": { "type": "boolean" }
       },
       "allOf": [
         { "if": { "properties": { "stage": { "const": "unknown" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "maxProperties": 0 } } } },
-        { "if": { "properties": { "stage": { "const": "loads" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["loaded"] } } } },
-        { "if": { "properties": { "stage": { "const": "starts" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["started"] } } } },
-        { "if": { "properties": { "stage": { "const": "first-draw" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["firstDraw"] } } } },
-        { "if": { "properties": { "stage": { "const": "presents" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["firstPresent"] } } } },
+        { "if": { "properties": { "stage": { "const": "loads" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["loaded"], "properties": { "started": false, "firstDraw": false, "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "starts" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["started"], "properties": { "firstDraw": false, "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "first-draw" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["firstDraw"], "properties": { "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "presents" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["firstPresent"] } } } },
         { "if": { "properties": { "framesPresented": { "maximum": 1 } }, "required": ["framesPresented"] }, "then": { "properties": { "averageFps": { "type": "null" }, "fpsWindowSeconds": { "type": "null" } } } },
         { "if": { "properties": { "recovered": { "const": true } }, "required": ["recovered"] }, "then": { "properties": { "incomplete": { "const": true }, "exit": { "const": "killed" }, "exitCode": { "type": "null" } } } },
         { "if": { "properties": { "exit": { "const": "killed" } }, "required": ["exit"] }, "then": { "properties": { "recovered": { "const": true } } } }
@@ -138,7 +143,15 @@
             "properties": {
               "library": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
               "name": { "type": "string", "pattern": "^[A-Za-z0-9_.$]{1,128}$" },
-              "calls": { "$ref": "#/$defs/positiveCount" }
+              "calls": { "$ref": "#/$defs/positiveCount" },
+              "callers": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,64}\\+0x[0-9a-f]{1,16}$"
+                }
+              }
             }
           }
         }

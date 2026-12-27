@@ -269,6 +269,34 @@ void WritableTree::Detach(DomNode* node) {
     node->parent = nullptr;
 }
 
+bool WritableTree::InsertBefore(DomNode* parent, DomNode* refChild, DomNode* child, int& status) {
+    if (parent == nullptr || child == nullptr) {
+        status = ErrorInvalidParameter;
+        return false;
+    }
+    if (!CanAcceptChild(parent, child)) {
+        status = ErrorInvalidParameter;
+        return false;
+    }
+    if (refChild == nullptr) {
+        return AppendChild(parent, child, status);
+    }
+    if (refChild->parent != parent || std::find(parent->children.begin(), parent->children.end(), refChild) == parent->children.end()) {
+        status = StatusNodeNotFound;
+        return false;
+    }
+    if (refChild == child) {
+        status = 0;
+        return true;
+    }
+    if (child->parent != nullptr) Detach(child);
+    const auto it = std::find(parent->children.begin(), parent->children.end(), refChild);
+    parent->children.insert(it, child);
+    child->parent = parent;
+    status = 0;
+    return true;
+}
+
 bool WritableTree::InsertAfter(DomNode* parent, DomNode* refChild, DomNode* child, int& status) {
     if (parent == nullptr || child == nullptr) {
         status = ErrorInvalidParameter;

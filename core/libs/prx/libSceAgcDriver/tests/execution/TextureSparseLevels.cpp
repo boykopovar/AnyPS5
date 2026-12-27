@@ -220,6 +220,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
 }
 
 void Dispatch(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::uint32_t minLodLevel) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor(texels, minLodLevel);
@@ -367,12 +368,16 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto context = device->graphicsContext();
-        if (!context.textureCompressionBC || !context.imageViewMinLod || !TargetHasCapability(device->Target(), spv::CapabilityMinLod)) {
-            std::puts("skipped, the device has no BC texture compression, VK_EXT_image_view_min_lod or shaderResourceMinLod");
+        if (!context.textureCompressionBC) {
+            std::puts("skipped, the device has no BC texture compression");
             return VulkanTestSkipped;
         }
         if (!TargetHasCapability(device->Target(), spv::CapabilityMinLod)) {
             std::puts("skipped, the device has no shaderResourceMinLod");
+            return VulkanTestSkipped;
+        }
+        if (!context.imageViewMinLod) {
+            std::puts("skipped, sparse level residency requires the image-view MinLod lane; the shader MinLod lane keeps every level committed");
             return VulkanTestSkipped;
         }
         if (!SparseBc1(context)) {
@@ -383,6 +388,7 @@ int main() {
         GuestBlock cleared(ClearedMips(), ResidentBytes(ClearedMips()));
         const auto clearedAboveMinLod = ClearedTextureBytes(context, cleared.Texels(), MinLodLevel);
         const auto clearedWhole = ClearedTextureBytes(context, cleared.Texels(), 0u);
+        device->WaitIdle();
         Require(clearedAboveMinLod != 0 && clearedAboveMinLod == clearedWhole, "sparse texture levels: a cleared texture with levels 0 and 1 unmapped holds " + std::to_string(clearedAboveMinLod) + " bytes at MIN_LOD 2 and " + std::to_string(clearedWhole) + " at MIN_LOD 0; the clear covers every level, so it must be made whole");
         const auto first = SampleTexture(*device, streamed.Texels(), MinLodLevel, "levels above the minimum LOD unmapped");
         const auto full = SampleTexture(*device, whole.Texels(), MinLodLevel, "every level mapped");

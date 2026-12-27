@@ -1,7 +1,8 @@
 #ifndef CODEGEN_X86_AMD64ONLYSUBSTITUTIONTYPES_HPP
 #define CODEGEN_X86_AMD64ONLYSUBSTITUTIONTYPES_HPP
 
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ struct StubRelocation {
     std::size_t InstructionEnd;
     std::int64_t SiteTarget;
     bool AddressSize32 = false;
+    bool SharedData = false;
 };
 
 struct Amd64OnlyMatch {
