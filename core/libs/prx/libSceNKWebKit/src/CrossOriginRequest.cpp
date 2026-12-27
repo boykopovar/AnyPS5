@@ -121,13 +121,13 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
-#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
-#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstddef>
 #include <cstdint>
