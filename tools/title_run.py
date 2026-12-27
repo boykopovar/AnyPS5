@@ -310,13 +310,25 @@ def warning_counts(text):
 
 
 def read_summary(path):
-    lines = []
+    intervals, captures = [], []
     for line in path.read_text(encoding="utf-8-sig", errors="replace").split("\n") if path.is_file() else []:
         try:
             decoded = load_json(line, path)
         except ValueError:
             continue
         if not isinstance(decoded, dict):
+            continue
+        if "interval_start_s" in decoded or "interval_end_s" in decoded:
+            start, end = decoded.get("interval_start_s"), decoded.get("interval_end_s")
+            window = decoded.get("window")
+            duration = window.get("ms") if isinstance(window, dict) else None
+            frames = decoded.get("presents")
+            numeric = lambda value: (type(value) in (int, float) and 0 <= value <= MAX_WINDOW_MS and
+                                     (type(value) is int or math.isfinite(value)))
+            if (not numeric(start) or not numeric(end) or end < start or type(frames) is not int or
+                    not 0 <= frames < 1 << 64 or not numeric(duration) or (frames and duration == 0)):
+                continue
+            intervals.append(decoded)
             continue
         frames = decoded.get("presents", 0)
         window = decoded.get("window", {})
@@ -325,10 +337,8 @@ def read_summary(path):
         duration = window.get("ms", 0)
         if type(duration) not in (int, float) or not 0 <= duration <= MAX_WINDOW_MS or (frames and duration == 0):
             continue
-        lines.append(decoded)
-    intervals = [line for line in lines if "interval_start_s" in line]
-    if intervals:
-        lines = intervals
+        captures.append(decoded)
+    lines = intervals or captures
     presents = sum(line.get("presents", 0) for line in lines)
     seconds = sum(line.get("window", {}).get("ms", 0) / 1000 for line in lines)
     fps = presents / seconds if seconds else 0.0
