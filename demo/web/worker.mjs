@@ -1,6 +1,7 @@
 import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
 import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
+import { releaseAsset } from "./release-manifest.mjs";
 
 let archive;
 let inputs = [];
@@ -37,12 +38,8 @@ export async function downloadLibraries(target, locale = "en") {
   const response = await fetch("./release.json", { cache: "no-cache" });
   if (!response.ok) throw new Error(translate(locale, "cannotLoadManifest", { status: response.status }));
   const release = await response.json();
-  const asset = release?.platforms?.[target];
-  if (!release || typeof release.tag !== "string" || !/^v[0-9A-Za-z][0-9A-Za-z._-]*$/u.test(release.tag) || release.tag.endsWith(".")
-      || !asset || typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(asset.sha256)
-      || asset.path !== `libraries/${target}-${asset.sha256}.zip`
-      || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 512 * 1024 * 1024
-      || !Number.isSafeInteger(asset.expandedBytes) || asset.expandedBytes < 0 || asset.expandedBytes > 512 * 1024 * 1024) throw new Error(translate(locale, "invalidReleaseManifest"));
+  const asset = releaseAsset(release, target);
+  if (!asset) throw new Error(translate(locale, "invalidReleaseManifest"));
   const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
@@ -104,7 +101,9 @@ async function convertInput(item, index, native, libraries, data, destination, d
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
     const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel) };
-    const options = inputs.length > 1 ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt } : { receipt };
+    const options = inputs.length > 1
+      ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
+      : { receipt, expandedLibraryBytes: libraries.expandedBytes };
     await packageArchive(current, converted, input.outputName, libraries.file, destination, itemReport, directory, options, locale);
     return input.outputName;
   } catch (error) {
@@ -173,6 +172,7 @@ self.onmessage = async ({ data }) => {
         if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target: data.target }));
       }
       const libraries = await downloadLibraries(data.target, locale);
+      self.postMessage({ type: "verified-release", release: { tag: libraries.release.tag, revision: libraries.revision } });
       if (data.mode === "memory") {
         data.memoryBytes = batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale);
         if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
