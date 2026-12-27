@@ -365,9 +365,12 @@ private:
     bool Receive() {
         std::array<char, 8192> bytes{};
         if (tls) {
-            const int count = Complete([&] { return tls->Read(bytes.data(), bytes.size()); });
+            int count;
+            do {
+                count = Complete([&] { return tls->Read(bytes.data(), bytes.size()); });
+                if (count == 0 && ended) throw HttpFailure("HTTPS stream ended without close_notify");
+            } while (count == 0);
             if (count == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return false;
-            if (count == 0) throw HttpFailure("HTTPS stream ended without close_notify");
             if (count < 0) throw HttpFailure("HTTPS read failed");
             pending.append(bytes.data(), static_cast<std::size_t>(count));
             return true;
@@ -398,8 +401,10 @@ private:
     }
 
     static int ReceiveEncrypted(void* argument, unsigned char* data, std::size_t size) {
-        const auto count = ::recv(static_cast<Connection*>(argument)->socket, reinterpret_cast<char*>(data),
+        auto& connection = *static_cast<Connection*>(argument);
+        const auto count = ::recv(connection.socket, reinterpret_cast<char*>(data),
             static_cast<int>(std::min<std::size_t>(size, std::numeric_limits<int>::max())), 0);
+        if (count == 0) connection.ended = true;
         if (count >= 0) return static_cast<int>(count);
         return Retry() ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
     }
@@ -467,6 +472,7 @@ private:
     int socket = invalid;
 #endif
     std::string pending;
+    bool ended = false;
     std::atomic_bool& stop;
     std::optional<HttpTls::Session> tls;
 };

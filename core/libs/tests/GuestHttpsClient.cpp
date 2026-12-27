@@ -124,6 +124,10 @@ public:
         }
     }
 
+    void WriteEmptyRecords() {
+        for (int index = 0; index < 3; ++index) Check(mbedtls_ssl_write(&ssl, nullptr, 0) == 0, "writing an empty record failed");
+    }
+
     void Notify() { mbedtls_ssl_close_notify(&ssl); }
 
     bool ReceiveHello() {
@@ -280,6 +284,7 @@ void CheckSource() {
         const auto request = peer.Request();
         Check(request.find("\r\nHost: localhost:") != std::string::npos, "request host differs");
         Check((request.find("\r\nIf-Range: \"v1\"\r\n") != std::string::npos) == (index != 0), "request validator differs");
+        if (index == 1) peer.WriteEmptyRecords();
         peer.Write(Answer(request));
         if (index == 0) notified = peer.PeerNotified();
     });
@@ -308,10 +313,11 @@ void CheckHosts() {
     open(Trusted, "LOCALHOST", "LOCALHOST");
     open(Trusted, "localhost.", "localhost");
     open(Address, "127.0.0.1", "");
+    open(Address, "127.0.0.1.", "");
     if (!open(Address, "[::1]", "", "::1")) std::puts("HTTPS IPv6 host: SKIPPED, no IPv6 loopback");
     const auto client = Create();
     Server unused([](Peer&, int) {});
-    Check(!Open(client, unused.Url("[127.0.0.1x:]")), "invalid IPv6 host was accepted");
+    Check(!Open(client, unused.Url("[name:part]")) && unused.Accepted() == 1, "invalid IPv6 host was accepted");
 }
 
 void CheckRefusals() {
@@ -325,6 +331,7 @@ void CheckRefusals() {
     };
     refuse(Trusted, "media.override.invalid", "a wrong host name");
     refuse(Trusted, "127.0.0.1", "an address missing from the certificate");
+    refuse(Address, "127.0.0.2", "an address other than those in the certificate");
     refuse(Address, "localhost", "a common name beside other alternative names");
     refuse(Expired, "localhost", "an expired certificate");
     refuse(Future, "localhost", "a future certificate");
@@ -484,10 +491,10 @@ void CheckCancellation() {
 int main() {
 #ifdef _WIN32
     WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0 || _putenv_s("ANYPS5_DNS_OVERRIDE", "localhost=127.0.0.1,localhost.=127.0.0.1,media.override.invalid=127.0.0.1") != 0) return 1;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0 || _putenv_s("ANYPS5_DNS_OVERRIDE", "localhost=127.0.0.1,localhost.=127.0.0.1,media.override.invalid=127.0.0.1,127.0.0.1.=127.0.0.1,127.0.0.2=127.0.0.1,name:part=127.0.0.1") != 0) return 1;
 #else
     std::signal(SIGPIPE, SIG_IGN);
-    if (setenv("ANYPS5_DNS_OVERRIDE", "localhost=127.0.0.1,localhost.=127.0.0.1,media.override.invalid=127.0.0.1", 1) != 0) return 1;
+    if (setenv("ANYPS5_DNS_OVERRIDE", "localhost=127.0.0.1,localhost.=127.0.0.1,media.override.invalid=127.0.0.1,127.0.0.1.=127.0.0.1,127.0.0.2=127.0.0.1,name:part=127.0.0.1", 1) != 0) return 1;
 #endif
     try {
         Trust(RootPem);

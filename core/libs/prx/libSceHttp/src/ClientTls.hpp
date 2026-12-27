@@ -42,12 +42,14 @@ public:
     void Close();
 
 private:
+    int Track(int result);
     static int CheckAddress(void* argument, mbedtls_x509_crt* certificate, int depth, std::uint32_t* flags);
 
     Owned<mbedtls_ssl_context, mbedtls_ssl_init, mbedtls_ssl_free> ssl;
     std::array<std::uint8_t, 16> address{};
     std::size_t addressSize = 0;
     bool addressMatched = false;
+    bool failed = false;
 };
 
 }
