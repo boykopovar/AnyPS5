@@ -277,7 +277,7 @@ def main(argv=None):
     known = load_known(args.known)
     skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
-    findings, ran_cases, offline, idle = {}, set(), [], []
+    findings, finding_families, ran_cases, offline, idle = {}, {}, set(), [], []
     for family in families:
         try:
             golden = fetch(family, cache)
@@ -291,7 +291,12 @@ def main(argv=None):
         print(f"{family}: {summary}")
         if re.search(r"\bcompared 0\b", summary):
             idle.append(family)
-        findings.update(found)
+        for case, finding in found.items():
+            if case in findings and findings[case] != finding:
+                previous = finding_families[case][0]
+                raise SystemExit(f"case {case} has incompatible findings in {previous} and {family}; known findings were not updated")
+            findings[case] = finding
+            finding_families.setdefault(case, []).append(family)
         ran_cases |= case_ids(golden) - skip
     if len(offline) == len(families):
         return SKIPPED
