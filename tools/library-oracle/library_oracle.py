@@ -32,6 +32,10 @@ SKIPPED = 77
 UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
+class CacheMiss(Exception):
+    pass
+
+
 def cache_directory(environment):
     if environment.get("LIBRARY_ORACLE_CACHE"):
         return Path(environment["LIBRARY_ORACLE_CACHE"])
@@ -70,9 +74,19 @@ def store(family, path, data):
         partial.unlink(missing_ok=True)
 
 
-def fetch(family, cache, opener=urllib.request.urlopen):
+def fetch(family, cache, opener=urllib.request.urlopen, *, cache_only=False):
     path = cache / f"{family}-{FAMILIES[family][:12]}.golden.tsv"
-    if cached(family, path):
+    if not cache_only and cached(family, path):
+        return path
+    if cache_only:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise CacheMiss(str(path)) from None
+        except OSError as error:
+            raise SystemExit(f"{family}: cached measurements at {path} are unreadable: {error}") from None
+        if hashlib.sha256(data).hexdigest() != FAMILIES[family]:
+            raise SystemExit(f"{family}: cached measurements at {path} do not match the pinned digest")
         return path
     try:
         with opener(SOURCE.format(family), timeout=20) as response:
@@ -264,6 +278,7 @@ def main(argv=None):
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
+    parser.add_argument("--cache-only", action="store_true", help="use validated cached measurements without downloading missing families")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - set(FAMILIES))
@@ -280,7 +295,11 @@ def main(argv=None):
     findings, ran_cases, offline, idle = {}, set(), [], []
     for family in families:
         try:
-            golden = fetch(family, cache)
+            golden = fetch(family, cache, cache_only=True) if args.cache_only else fetch(family, cache)
+        except CacheMiss as error:
+            print(f"{family}: unrun, cache-only input is missing: {error}")
+            offline.append(family)
+            continue
         except UNAVAILABLE as error:
             if not args.skip_offline:
                 raise
