@@ -10915,8 +10915,11 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
         const auto* found = owner(begin, end);
         return found != nullptr && found->direct != nullptr;
     };
+    const auto readThroughBinding = [&](const Region& region) {
+        return std::any_of(reads.begin(), reads.end(), [&](const auto& read) { return read.first < region.end && region.begin < read.second; });
+    };
     for (const auto& region : regions) {
-        if (writesMeet && std::any_of(writes.begin(), writes.end(), [&](const auto& write) { return write.first <= region.begin && region.end <= write.second && direct(write.first, write.second); })) continue;
+        if (writesMeet && !readThroughBinding(region) && std::any_of(writes.begin(), writes.end(), [&](const auto& write) { return write.first <= region.begin && region.end <= write.second && direct(write.first, write.second); })) continue;
         add(region.begin, region.end, 0);
     }
     for (const auto& [begin, end] : writes) add(begin, end, Recorder::RunAccessWritten | (direct(begin, end) ? 0u : Recorder::RunAccessOrdered));

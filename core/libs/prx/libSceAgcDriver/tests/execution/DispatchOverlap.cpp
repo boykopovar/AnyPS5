@@ -225,6 +225,25 @@ std::uint64_t WriteAfterAccess(bool afterRead, bool queue0 = false, bool writesM
     return joined;
 }
 
+std::uint64_t WriteAfterDispatchReadingItsOwnRange(bool queue0) {
+    Clear();
+    auto* const target = Targets[3];
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) target[lane] = lane + 5u;
+    auto words = Header();
+    AddUserSgprs(words, 8);
+    AddBuffer(words, 0x240u, target);
+    AddBuffer(words, 0x244u, target);
+    AddDispatch(words, CopyCode.data());
+    AddUserSgprs(words, 4);
+    AddBuffer(words, 0x240u, target);
+    AddDispatch(words, StoreCodes[1]);
+    const auto before = Overlapped();
+    Submit(words, queue0);
+    const auto joined = Overlapped() - before;
+    Expect(target, 2, "a dispatch overwriting a range the previous unordered one reads through a separate binding and writes");
+    return joined;
+}
+
 std::pair<std::uint64_t, std::uint64_t> OneBuildEachWithOwnData(bool queue0) {
     constexpr std::uint32_t Repeats = 4;
     constexpr std::uint32_t TableWords = 16;
@@ -465,6 +484,8 @@ int main(int argc, char** argv) {
                 const auto afterWrite = WriteAfterAccess(false, queue0, writes);
                 const std::uint64_t afterWriteExpected = writes ? 1 : 0;
                 check(afterWrite == afterWriteExpected, where + "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected " + std::to_string(afterWriteExpected));
+                const auto afterOwnRead = WriteAfterDispatchReadingItsOwnRange(queue0);
+                check(afterOwnRead == 0, where + "a dispatch overwriting a range the previous unordered one reads through a separate binding and writes, round " + std::to_string(round + 1) + ": " + std::to_string(afterOwnRead) + " joined a run, expected 0");
                 const auto [ownJoined, ownUsed] = OneBuildEachWithOwnData(queue0);
                 const std::uint64_t ownExpected = writes ? 3 : 0;
                 check(ownJoined == ownExpected && ownUsed == ownExpected, where + "one cached build dispatched four times, round " + std::to_string(round + 1) + ": " + std::to_string(ownJoined) + " joined a run and " + std::to_string(ownUsed) + " took data of their own, expected " + std::to_string(ownExpected));
