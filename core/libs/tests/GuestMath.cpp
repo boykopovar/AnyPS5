@@ -4208,6 +4208,24 @@ static bool Near(long double actual, long double expected) {
     return std::fabs(actual - expected) <= std::fabs(expected) * 1e-17L;
 }
 
+static void CheckAcosfSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    for (unsigned mode : {0x1f84u, 0x1fc4u, 0x9f84u, 0x9fc4u}) {
+        for (unsigned rounding : {0u, 0x2000u, 0x4000u, 0x6000u}) {
+            const auto expected = (rounding & 0x2000u) ? 0x3fc90fdau : 0x3fc90fdbu;
+            for (std::uint32_t bits : {1u, 0x807fffffu, 0x00800000u}) {
+                asm volatile("fnclex");
+                _mm_setcsr(mode | rounding);
+                errno = 37;
+                const float result = acosf_nid_postfix(std::bit_cast<float>(bits));
+                Require(std::bit_cast<std::uint32_t>(result) == expected && errno == 37);
+                Require(_mm_getcsr() == (mode | rounding | 0x20u));
+                Require((X87StatusWord() & 0x3fu) == 0);
+            }
+        }
+    }
+}
+
 static void CheckAcosfMsun() {
     Require(std::bit_cast<std::uint32_t>(acosf_nid_postfix(std::bit_cast<float>(0x3d58d031u))) == 0x3fc2488au);
     Require(std::bit_cast<std::uint32_t>(acosf_nid_postfix(std::bit_cast<float>(0x3f00b99au))) == 0x3f859f4fu);
@@ -6298,6 +6316,7 @@ int main() {
     CheckPowfUnderflowFlag();
     Require(abs_nid_postfix(0) == 0);
     CheckAcosfErrno();
+    CheckAcosfSubnormalFlags();
     CheckAcosfMsun();
     Require(abs_nid_postfix(42) == 42);
     Require(abs_nid_postfix(-42) == 42);
