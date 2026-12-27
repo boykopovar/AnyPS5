@@ -2475,6 +2475,36 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(shaders["compiled"], {"before": None, "now": 12})
         self.assertEqual(shaders["cacheHits"], {"before": None, "now": None})
 
+    def test_shader_cache_hits_per_compile_compares_ratios_and_keeps_raw_counts(self):
+        before = {"shaders": {"compiled": 10, "cacheHits": 40}}
+        now = {"shaders": {"compiled": 20, "cacheHits": 80}}
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": now}])
+        title = feature("compare_runs")(summary, previous)["PPSA00001"]
+        self.assertEqual(title["shaders"]["compiled"], {"before": 10, "now": 20})
+        self.assertEqual(title["shaders"]["cacheHits"], {"before": 40, "now": 80})
+        self.assertEqual(title["shaderCacheReuse"]["before"]["hitsPerCompile"], 4.0)
+        self.assertEqual(title["shaderCacheReuse"]["now"]["hitsPerCompile"], 4.0)
+        lines = feature("render_compare")({"PPSA00001": title})
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Shader cache hits per compile | 4.000 | 4.000 |", lines)
+
+    def test_shader_cache_reuse_is_unavailable_without_coverage_or_with_zero_compiles(self):
+        before = {"shaders": {"compiled": 0, "cacheHits": 0}}
+        now = {"shaders": {"compiled": 10}}
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 25.0, "report": now}])
+        title = feature("compare_runs")(summary, previous)["PPSA00001"]
+        self.assertEqual(title["shaderCacheReuse"]["before"],
+                         {"cacheHits": 0, "compiled": 0, "hitsPerCompile": None, "unavailable": "zero-compiles"})
+        self.assertEqual(title["shaderCacheReuse"]["now"],
+                         {"cacheHits": None, "compiled": 10, "hitsPerCompile": None,
+                          "unavailable": "missing-or-invalid-count"})
+        self.assertEqual(title["shaders"]["compiled"], {"before": 0, "now": 10})
+        self.assertEqual(title["shaders"]["cacheHits"], {"before": 0, "now": None})
+        lines = "\n".join(feature("render_compare")({"PPSA00001": title}))
+        self.assertIn("unavailable (zero compiles)", lines)
+        self.assertIn("unavailable (missing or invalid input)", lines)
+
     def test_missing_functions_are_diffed_by_library_and_name(self):
         before = {"missing": [{"library": "libSceNet", "name": "a", "calls": 3}, {"library": None, "name": "b", "calls": 1},
                               {"library": "libSceNet", "name": "c", "calls": 2}]}
