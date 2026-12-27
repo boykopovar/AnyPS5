@@ -9855,8 +9855,8 @@ std::shared_ptr<Buffer> existingResidentShadowBuffer(const Context& context, std
 }
 
 bool ResidentBufferShadowsEnabled() {
-    static const bool disabled = std::getenv("APS5_NO_RESIDENT_BUFFER_SHADOWS") != nullptr;
-    return !disabled;
+    static const bool enabled = std::getenv("APS5_RESIDENT_BUFFER_SHADOWS") != nullptr;
+    return enabled;
 }
 
 void SetResidentBufferShadowBudgetForTests(std::uint64_t bytes) {
