@@ -428,14 +428,14 @@ def triage(paths):
     }
     red_zone_gaps = []
     for identity in sorted(groups, key=lambda key: tuple(map(str, key))):
-        gap_records = [record[5] for record in groups[identity] if record[5] is not None and (record[5][1] > 0 or record[5][2] > 0)]
-        if gap_records:
-            leaves, unframed, missing_bounds = max(gap_records, key=lambda item: (item[1], item[2], item[0]))
+        counts = Counter(record[5] for record in groups[identity]
+                         if record[5] is not None and (record[5][1] > 0 or record[5][2] > 0))
+        for (leaves, unframed, missing_bounds), runs in sorted(counts.items()):
             red_zone_gaps.append({
                 "title_id": identity[0], "content_version": identity[1],
                 "build_commit": identity[2], "build_release": identity[3], "build_modified": identity[4],
                 "leaves": leaves, "unframed": unframed, "images_without_bounds": missing_bounds,
-                "runs": len(gap_records),
+                "runs": runs,
             })
     if red_zone_gaps:
         result["red_zone_gaps"] = red_zone_gaps

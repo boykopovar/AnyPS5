@@ -601,24 +601,38 @@ class RunReportTriageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             clean = self.write_report(directory, "clean.json", run={"id": "4" * 32, "redZone": {"leaves": 612, "unframed": 0, "imagesWithoutBounds": 0}})
             gap = self.write_report(directory, "gap.json", run={"id": "5" * 32, "redZone": {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 1}})
+            gap_b = self.write_report(directory, "gap-b.json", run={"id": "6" * 32, "redZone": {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 1}})
             clean_only = self.triage(clean)
             self.assertEqual(clean_only.returncode, 0, clean_only.stderr)
             self.assertNotIn("red_zone_gaps", json.loads(clean_only.stdout))
-            with_gap = self.triage(clean, gap)
+            with_gap = self.triage(clean, gap, gap_b)
             self.assertEqual(with_gap.returncode, 0, with_gap.stderr)
             self.assertEqual(
                 json.loads(with_gap.stdout)["red_zone_gaps"],
-                [{
-                    "title_id": "PPSA12345",
-                    "content_version": "01.002.000",
-                    "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
-                    "build_release": "v0.1.3",
-                    "build_modified": False,
-                    "leaves": 760,
-                    "unframed": 2,
-                    "images_without_bounds": 1,
-                    "runs": 1,
-                }],
+                [
+                    {
+                        "title_id": "PPSA12345",
+                        "content_version": "01.002.000",
+                        "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
+                        "build_release": "v0.1.3",
+                        "build_modified": False,
+                        "leaves": 760,
+                        "unframed": 0,
+                        "images_without_bounds": 1,
+                        "runs": 1,
+                    },
+                    {
+                        "title_id": "PPSA12345",
+                        "content_version": "01.002.000",
+                        "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
+                        "build_release": "v0.1.3",
+                        "build_modified": False,
+                        "leaves": 760,
+                        "unframed": 2,
+                        "images_without_bounds": 1,
+                        "runs": 1,
+                    },
+                ],
             )
 
     def test_triage_marks_missing_function_evidence_by_coverage(self):
