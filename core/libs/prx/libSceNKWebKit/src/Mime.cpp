@@ -83,6 +83,8 @@
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -329,15 +331,18 @@ bool IsSupportedNonImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     return false;
 }
 
+bool ProgramHasWebP() {
+    constexpr std::uint32_t firstSdkVersionWithWebP = 0x05000000;
+    return !NKWebKit::ProgramBuiltBefore(firstSdkVersionWithWebP);
+}
+
 static const char* const kImageTypes[] = {
     "image/apng",
     "image/bmp",
     "image/gif",
     "image/jpeg",
-    "image/jpg",
     "image/png",
     "image/vnd.microsoft.icon",
-    "image/webp",
     "image/x-icon",
     "image/x-xbitmap"
 };
@@ -363,7 +368,7 @@ const char* NormalizeImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
 
 bool IsSupportedImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl || impl->length == 0) return false;
-    const char* norm = NormalizeImageMIMEType(impl);
+    const char* norm = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V613 ? "" : NormalizeImageMIMEType(impl);
     if (norm[0] != '\0') {
         for (const char* t : kImageTypes) {
             if (std::strcmp(norm, t) == 0) return true;
@@ -372,7 +377,7 @@ bool IsSupportedImageMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (const char* t : kImageTypes) {
         if (EqualIgnoringASCIICase(impl, t)) return true;
     }
-    return false;
+    return ProgramHasWebP() && EqualIgnoringASCIICase(impl, "image/webp");
 }
 
 static const char* const kUnsupportedTextTypes[] = {
@@ -475,7 +480,6 @@ static const TypeExtensionPair kPlatformMediaTypes[] = {
     { "video/mp4", "mp4" },
     { "application/pdf", "pdf" },
     { "image/png", "png" },
-    { "image/webp", "webp" },
     { "application/rss+xml", "rss" },
     { "image/svg+xml", "svg" },
     { "application/x-shockwave-flash", "swf" },
@@ -496,6 +500,7 @@ const char* PreferredExtensionForMIMEType(const NKWebKit::WtfAbi::StringImpl* im
             return entry.extension;
         }
     }
+    if (ProgramHasWebP() && EqualIgnoringASCIICase(impl, "image/webp")) return "webp";
     return "";
 }
 
@@ -503,6 +508,7 @@ const char* MimeTypeForExtension(std::string_view ext) {
     for (const auto& entry : kPlatformMediaTypes) {
         if (EqualIgnoringASCIICase(ext, entry.extension)) return entry.type;
     }
+    if (ProgramHasWebP() && EqualIgnoringASCIICase(ext, "webp")) return "image/webp";
     return "";
 }
 
@@ -935,6 +941,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(co
     if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
     if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
     if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
+    if (NormalizeImageMIMEType(mimeType.impl)[0] != '\0' || EqualIgnoringASCIICase(mimeType.impl, "image/webp")) return false;
     NotImplemented_nid_no_patch(__func__);
 }
 

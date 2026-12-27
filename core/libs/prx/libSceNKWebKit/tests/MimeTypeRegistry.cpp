@@ -165,10 +165,10 @@ void TestTypePredicates() {
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/webp")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-icon")));
     Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/vnd.microsoft.icon")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
-    Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("application/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/ico")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/jpg")));
+    Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("image/x-ms-bmp")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("text/html")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("video/mp4")));
     Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(MakeString("")));
@@ -520,7 +520,7 @@ void TestCanShowMIMEType() {
     auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
     Require(canShow(MakeString("image/png")));
     Require(canShow(MakeString("IMAGE/PNG")));
-    Require(canShow(MakeString("image/jpg")));
+    Require(!canShow(MakeString("image/jpg")));
     Require(canShow(MakeString("image/svg+xml")));
     Require(canShow(MakeString("text/html")));
     Require(canShow(MakeString("TEXT/PLAIN")));

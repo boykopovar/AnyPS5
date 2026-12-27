@@ -1,0 +1,89 @@
+#include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <string_view>
+
+namespace {
+
+using NKWebKit::WtfAbi::String;
+
+struct Program {
+    std::uint32_t sdkVersion;
+    bool hasWebP;
+    bool acceptsAliases;
+};
+
+constexpr Program programs[] = {
+    {0x03000000, false, true},
+    {0x04510000, false, true},
+    {0x04ffffff, false, true},
+    {0x05000000, true, true},
+    {0x05500000, true, true},
+    {0x06000000, true, false},
+    {0x08600000, true, false},
+    {0, true, false},
+    {0x09000000, true, true},
+    {0x12000000, true, true},
+};
+
+constexpr const char* aliases[] = {
+    "application/ico", "image/ico", "image/icon", "image/jpg", "IMAGE/JPG", "image/pjpeg", "image/vnd.rim.png", "image/x-bitmap",
+    "image/x-bmp", "image/x-ms-bitmap", "image/x-ms-bmp", "image/x-png", "image/x-windows-bmp", "text/ico",
+};
+constexpr const char* webPTypes[] = {"image/webp", "IMAGE/WebP"};
+constexpr const char* commonTypes[] = {
+    "image/apng", "image/bmp", "image/gif", "image/jpeg", "Image/JPEG", "image/png", "image/vnd.microsoft.icon", "image/x-icon", "image/x-xbitmap",
+};
+constexpr const char* otherTypes[] = {"image/tiff", "image/jp2", "image/avif", "image/", "image", "a"};
+
+int failures = 0;
+
+String MakeString(const char* text) {
+    return _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>(text));
+}
+
+void Expect(bool condition, const Program& program, const char* function, const char* input) {
+    if (condition) return;
+    std::fprintf(stderr, "SDK version %08x: %s of \"%s\"\n", program.sdkVersion, function, input);
+    ++failures;
+}
+
+void ExpectImage(const Program& program, const char* type, bool isImage) {
+    const String name = MakeString(type);
+    Expect(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(name) == isImage, program, "isSupportedImageMIMEType", type);
+    Expect(_ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE(name) == isImage, program, "isSupportedImageVideoOrSVGMIMEType", type);
+}
+
+void ExpectType(const Program& program, const char* type, bool isImage) {
+    ExpectImage(program, type, isImage);
+    const bool isText = std::string_view(type).starts_with("text/");
+    Expect(_ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(MakeString(type)) == (isImage || isText), program, "canShowMIMEType", type);
+}
+
+void ExpectText(const Program& program, const String& text, std::string_view expected, const char* function, const char* input) {
+    Expect(text.impl && std::string_view(static_cast<const char*>(text.impl->data), text.impl->length) == expected, program, function, input);
+}
+
+void TestWebPExtension(const Program& program) {
+    for (const char* type : webPTypes)
+        ExpectText(program, _ZN7WebCore16MIMETypeRegistry29preferredExtensionForMIMETypeERKN3WTF6StringE(MakeString(type)), program.hasWebP ? "webp" : "", "preferredExtensionForMIMEType", type);
+    for (const char* extension : {"webp", "WebP"})
+        ExpectText(program, _ZN7WebCore16MIMETypeRegistry20mimeTypeForExtensionERKN3WTF6StringE(MakeString(extension)), program.hasWebP ? "image/webp" : "", "mimeTypeForExtension", extension);
+    ExpectText(program, _ZN7WebCore16MIMETypeRegistry15mimeTypeForPathERKN3WTF6StringE(MakeString("a/b.webp")), program.hasWebP ? "image/webp" : "application/octet-stream", "mimeTypeForPath", "a/b.webp");
+}
+
+}  // namespace
+
+int main() {
+    for (const Program& program : programs) {
+        ProgramSdkVersion::Set(program.sdkVersion);
+        for (const char* type : aliases) ExpectType(program, type, program.acceptsAliases);
+        for (const char* type : webPTypes) ExpectType(program, type, program.hasWebP);
+        for (const char* type : commonTypes) ExpectType(program, type, true);
+        for (const char* type : otherTypes) ExpectImage(program, type, false);
+        TestWebPExtension(program);
+    }
+    return failures != 0;
+}
