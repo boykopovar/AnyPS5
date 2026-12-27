@@ -255,4 +255,6 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   `python3 tools/sce_error.py EINVAL --library libkernel`.
   An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
   names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
+  `--facilities` and `--conflicts` are separate report modes and cannot be combined with each other or positional
+  queries. `--library` and `--facility` continue to filter either report.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.
