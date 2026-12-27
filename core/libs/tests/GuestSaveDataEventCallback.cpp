@@ -15,6 +15,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -62,6 +63,24 @@ void APS5_VABI Second(const SaveDataEvent* event, void* userdata) { Record(2, ev
 void APS5_VABI Terminating(const SaveDataEvent* event, void* userdata) { Record(3, event, userdata, sceSaveDataTerminate()); }
 void APS5_VABI Stale(const SaveDataEvent* event, void* userdata) { Record(4, event, userdata); }
 void APS5_VABI Fence(const SaveDataEvent* event, void* userdata) { Record(5, event, userdata); }
+
+std::mutex stallMutex;
+std::condition_variable stallChanged;
+bool stalled = false;
+
+void SetStalled(bool value) {
+    std::lock_guard lock(stallMutex);
+    stalled = value;
+    stallChanged.notify_all();
+}
+
+void APS5_VABI Stalled(const SaveDataEvent* event, void* userdata) {
+    {
+        std::unique_lock lock(stallMutex);
+        stallChanged.wait(lock, [] { return !stalled; });
+    }
+    Record(6, event, userdata);
+}
 
 std::mutex holdMutex;
 std::condition_variable holdChanged;
@@ -317,6 +336,15 @@ void CheckMemorySyncDelivery(int* firstTag) {
     sync.option = 1;
     Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the blocking sync succeeds");
     Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, "a blocking sync posts no event");
+    sync.option = 2;
+    bool threw = false;
+    try {
+        static_cast<void>(sceSaveDataSyncSaveDataMemory(&sync));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Check(threw, "a sync with an unknown option throws");
+    Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, "a sync with an unknown option posts no event");
     sync.option = 0;
     sync.slot_id = 0;
     Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the sync after the blocking one succeeds");
@@ -324,21 +352,30 @@ void CheckMemorySyncDelivery(int* firstTag) {
     if (CallCount() > before + 2) CheckDelivered(before + 2, 1, firstTag, 3, "sce_sdmemory", "the first event after a blocking sync of the other slot");
 }
 
-void CheckUnpolledEvents() {
+void CheckUnpolledEvents(int* firstTag) {
     constexpr std::size_t Kept = 1024;
     constexpr std::size_t Older = 10;
     const auto before = CallCount();
+    int stalledTag = 0;
+    SetStalled(true);
+    Check(sceSaveDataRegisterEventCallback(Stalled, &stalledTag) == 0, "the stalled callback registers");
+    Check(BackUp("delivering") == 0 && BackUp("unpolled") == 0, "two backups before the unpolled syncs succeed");
     SaveDataMemorySync sync{User, 0, 0, {}};
     for (std::size_t index = 0; index < Older; ++index) Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "an older sync succeeds");
     sync.slot_id = 1;
     for (std::size_t index = 0; index < Kept; ++index) Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "a newer sync succeeds");
-    Check(WaitForCalls(before + Older + Kept), "every unpolled sync reaches the callback within 5 s");
+    SetStalled(false);
+    Check(WaitForCalls(before + 2 + Kept), "two backups and the newest syncs reach a callback that stalled, got " + std::to_string(CallCount() - before) + " calls");
+    const auto named = [](const SaveDataEvent& event, const char* name) { return std::strncmp(event.dir_name.data, name, sizeof(event.dir_name.data)) == 0; };
+    std::size_t called = 0;
+    for (std::size_t index = before; index < CallCount(); ++index) called += named(CallAt(index).event, index == before ? "delivering" : index == before + 1 ? "unpolled" : "sce_sdmemory1") ? 1u : 0u;
+    Check(CallCount() - before == 2 + Kept && called == 2 + Kept, "a stalled callback gets the backups and the newest " + std::to_string(Kept) + " syncs, got " + std::to_string(CallCount() - before) + " calls of which " + std::to_string(called) + " are these");
+    Check(named(Poll("the first backup before the unpolled syncs"), "delivering") && named(Poll("the second backup before the unpolled syncs"), "unpolled"), "the backups before the unpolled syncs wait for a poll");
     std::size_t polled = 0;
     std::size_t newer = 0;
-    for (SaveDataEvent event{}; sceSaveDataGetEventResult(nullptr, &event) == 0; ++polled) {
-        newer += std::strncmp(event.dir_name.data, "sce_sdmemory1", sizeof(event.dir_name.data)) == 0 ? 1u : 0u;
-    }
-    Check(polled == Kept && newer == Kept, "the newest " + std::to_string(Kept) + " events wait for a poll, got " + std::to_string(polled) + " of which " + std::to_string(newer) + " are the newer ones");
+    for (SaveDataEvent event{}; sceSaveDataGetEventResult(nullptr, &event) == 0; ++polled) newer += named(event, "sce_sdmemory1") ? 1u : 0u;
+    Check(polled == Kept && newer == Kept, "the newest " + std::to_string(Kept) + " syncs wait for a poll, got " + std::to_string(polled) + " events of which " + std::to_string(newer) + " are these");
+    Check(sceSaveDataRegisterEventCallback(First, firstTag) == 0, "the first callback registers after the stalled one");
 }
 
 void CheckUnregister(int* firstTag, int* secondTag) {
@@ -525,7 +562,7 @@ int main() {
     CheckUmountWithBackupDelivery(&firstTag);
     CheckUmount2WithBackupDelivery(&firstTag);
     CheckMemorySyncDelivery(&firstTag);
-    CheckUnpolledEvents();
+    CheckUnpolledEvents(&firstTag);
     CheckUnregister(&firstTag, &secondTag);
     CheckTerminateFromCallback();
     CheckIdleTerminateAndRestart(&firstTag);

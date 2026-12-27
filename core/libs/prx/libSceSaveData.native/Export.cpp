@@ -19,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -75,7 +76,7 @@ constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP = 1;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_BACKUP = 2;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_MEMORY_SYNC = 3;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_CONVERT = 5;
-constexpr std::size_t KEPT_EVENTS_MAX = 1024;
+constexpr std::size_t KEPT_SYNC_EVENTS_MAX = 1024;
 
 namespace {
 
@@ -165,11 +166,19 @@ bool InEventCallback() {
     return callbacks.delivering != nullptr && scePthreadEqual(scePthreadSelf(), callbacks.delivering) != 0;
 }
 
+template<typename Queue, typename Projection>
+void MakeRoomForSync(Queue& queue, const SaveDataEvent& added, Projection eventOf) {
+    if (added.type != SAVE_DATA_EVENT_TYPE_MEMORY_SYNC) return;
+    const auto isSync = [](const SaveDataEvent& event) { return event.type == SAVE_DATA_EVENT_TYPE_MEMORY_SYNC; };
+    if (static_cast<std::size_t>(std::ranges::count_if(queue, isSync, eventOf)) >= KEPT_SYNC_EVENTS_MAX) queue.erase(std::ranges::find_if(queue, isSync, eventOf));
+}
+
 void DeliverEvent(const SaveDataEvent& event) {
     auto& callbacks = Callbacks();
     {
         std::lock_guard lock(callbacks.mutex);
         if (callbacks.callback == nullptr || callbacks.worker == nullptr) return;
+        MakeRoomForSync(callbacks.pending, event, &EventDelivery::event);
         callbacks.pending.push_back({event, callbacks.callback, callbacks.userdata});
     }
     callbacks.wake.notify_all();
@@ -177,7 +186,7 @@ void DeliverEvent(const SaveDataEvent& event) {
 
 void KeepEvent(const SaveDataEvent& event) {
     std::lock_guard lock(g_state_mutex);
-    if (g_events.size() == KEPT_EVENTS_MAX) g_events.pop_front();
+    MakeRoomForSync(g_events, event, std::identity{});
     g_events.push_back(event);
 }
 
@@ -2228,6 +2237,7 @@ int APS5_VABI sceSaveDataSyncSaveDataMemory(const void* sync_param) {
     if (g_initializations == 0) {
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
+    if (sync.option > SAVE_DATA_MEMORY_SYNC_BLOCKING) throw std::runtime_error("sceSaveDataSyncSaveDataMemory: unknown option " + std::to_string(sync.option));
     {
         std::lock_guard<std::mutex> lk(g_mem_mutex);
         replay_memory_journal(sync.user_id, sync.slot_id);
