@@ -57,6 +57,7 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    bool carried = false;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -183,6 +184,8 @@ void SetImportRetireCredit(bool enabled);
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
 std::uint64_t HostImportBudget(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t physicalBytes);
 void SetHostImportMaxBytes(std::uint64_t bytes);
+void SetHostImportPieceBytes(std::uint64_t bytes);
+std::uint64_t CarriedHostImports();
 std::uint64_t HostImportLiveBytes();
 // A flip ends a frame: an import used in the current or the previous frame is never evicted for another one.
 void NoteHostImportFrame();
