@@ -175,8 +175,21 @@ int main(int argc, char** argv) {
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
+    std::promise<void> lateNoted;
+    std::promise<void> lateRelease;
+    std::vector<int> lateWorker;
+    std::thread lateThread([&] {
+        AgcDriver::DriverDetail::PinWorkerThread("late queue worker");
+        lateNoted.set_value();
+        lateRelease.get_future().wait();
+        lateWorker = ReservedThreadSelection();
+    });
+    lateNoted.get_future().wait();
     workerRelease.set_value();
     workerThread.join();
+    lateRelease.set_value();
+    lateThread.join();
+    Require(lateWorker == worker, "a queue worker registered after the committer reservation has a different placement");
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {

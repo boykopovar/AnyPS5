@@ -96,9 +96,16 @@ struct Reservation {
 constexpr std::size_t CommitterSlot = 0;
 constexpr std::size_t FinisherSlot = 1;
 
+struct WorkerThread {
+    unsigned long thread = 0;
+#ifdef _WIN32
+    HANDLE handle = nullptr;
+#endif
+};
+
 std::mutex reservationMutex;
 std::array<std::optional<Reservation>, 2> reservations;
-std::vector<unsigned long> workerThreads;
+std::vector<WorkerThread> workerThreads;
 std::vector<std::uint32_t> pipelineCpus;
 
 const CoreSwitches& Switches() {
@@ -168,7 +175,7 @@ unsigned long CurrentThread() {
 
 void NoteWorkerThread() {
     std::lock_guard lock(reservationMutex);
-    workerThreads.push_back(CurrentThread());
+    workerThreads.push_back({CurrentThread(), OpenOwnThread(CurrentThread())});
     if (!pipelineCpus.empty()) static_cast<void>(SelectCpuSetIds(GetCurrentThread(), pipelineCpus));
 }
 #else
@@ -197,7 +204,7 @@ bool OwnThread(unsigned long tid) {
 
 void NoteWorkerThread() {
     std::lock_guard lock(reservationMutex);
-    workerThreads.push_back(CurrentThread());
+    workerThreads.push_back({CurrentThread()});
     if (!pipelineCpus.empty()) static_cast<void>(PinTo(0, pipelineCpus));
 }
 #endif
@@ -347,17 +354,18 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     if (!pipelineCpus.empty()) {
         std::size_t kept = 0;
 #ifdef _WIN32
-        for (const auto worker : workerThreads) {
-            if (HoldsReservation(worker)) continue;
-            if (const HANDLE handle = OpenOwnThread(worker); handle != nullptr) {
+        for (const auto& worker : workerThreads) {
+            if (HoldsReservation(worker.thread)) continue;
+            const HANDLE handle = worker.handle != nullptr ? worker.handle : OpenOwnThread(worker.thread);
+            if (handle != nullptr) {
                 kept += SelectCpuSetIds(handle, pipelineCpus) ? 1u : 0u;
-                CloseHandle(handle);
+                if (handle != worker.handle) CloseHandle(handle);
             }
         }
 #else
-        for (const auto worker : workerThreads) {
-            if (!OwnThread(worker) || HoldsReservation(worker)) continue;
-            kept += PinTo(static_cast<pid_t>(worker), pipelineCpus) ? 1u : 0u;
+        for (const auto& worker : workerThreads) {
+            if (!OwnThread(worker.thread) || HoldsReservation(worker.thread)) continue;
+            kept += PinTo(static_cast<pid_t>(worker.thread), pipelineCpus) ? 1u : 0u;
         }
 #endif
         std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu %s\n", kept, pipelineCpus.size(), workerPlace);
