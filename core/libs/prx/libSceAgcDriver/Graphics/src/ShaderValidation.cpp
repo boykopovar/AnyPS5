@@ -1,7 +1,7 @@
 #include "BdaAbi.hpp"
 #include "BindlessImageAbi.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
-#include "SpirvBackend/SpirvVertexLayer.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
@@ -512,7 +512,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
         const bool quads = state.rectList || state.stages.tessellation->domain == 2u;
         const bool counterClockwise = !state.rectList && state.stages.tessellation->outputTopology == 3u;
         mode(quads ? spv::ExecutionModeQuads : spv::ExecutionModeTriangles, {});
-        mode(state.rectList || state.stages.tessellation->partitioning == 0u ? spv::ExecutionModeSpacingEqual : state.stages.tessellation->partitioning == 3u ? spv::ExecutionModeSpacingFractionalEven : spv::ExecutionModeSpacingFractionalOdd, {});
+        mode(state.rectList || state.stages.tessellation->partitioning <= 1u ? spv::ExecutionModeSpacingEqual : state.stages.tessellation->partitioning == 3u ? spv::ExecutionModeSpacingFractionalEven : spv::ExecutionModeSpacingFractionalOdd, {});
         mode(counterClockwise ? spv::ExecutionModeVertexOrderCcw : spv::ExecutionModeVertexOrderCw, {});
         Require(module.modes.size() == 3, "unsupported tessellation-evaluation execution mode");
     } else if (geometry) {
@@ -739,7 +739,7 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         Require(shaders[i].program != nullptr, "missing compiled shader");
         Require(shaders[i].stage == expected, "graphics stage order disagrees");
         for (const auto& binding : shaders[i].program->bindings) Require(binding.descriptorSet == ShaderRecompiler::RuntimeAbi::DescriptorSet || (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && binding.descriptorSet == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet), "graphics resource uses a descriptor set other than its stage's");
-        const auto relocated = i == 0 && ForwardsVertexLayer(state, shaders) ? ShaderRecompiler::RelocateVertexLayerOutput(shaders[0].program->spirv.Words()) : std::vector<std::uint32_t>{};
+        const auto relocated = i == 0 && GeneratedAfterVertex(state, shaders) ? ShaderRecompiler::RelocateVertexOutputs(shaders[0].program->spirv.Words()) : std::vector<std::uint32_t>{};
         const auto current = Inspect(shaders[i], state, subgroup, fragmentShaderBarycentric, descriptorIndexing, imageInt64Atomics, geometryShader, sampleRateShading, bufferInt64Atomics, shaderClipDistance, shaderCullDistance, viewportIndexLayer, runtimeDescriptorArray, demoteToHelperInvocation, shaderTerminateInvocation, shaderResourceMinLod, fmaFloat16, primitiveLocations, relocated);
         if (i != 0) {
             for (const auto& [location, signature] : current.inputs) {

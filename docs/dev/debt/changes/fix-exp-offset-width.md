@@ -2,7 +2,7 @@
 
 ## change [_LExp]
 
-- [_LExp](../../../core/libs/prx/libc/src/MathExact.cpp) (libc) - matches firmware 13.42's system `libSceLibcInternal.sprx` as measured off-console: x-only cutoffs at ±29490 ignore `offset`, above +29490 stores `y*inf` and raises overflow, below -29490 stores `0*y` with no range state; a NaN multiplier is stored; overflow always returns signed infinity; underflow returns +0 with `ERANGE`; subnormal results return `Finite` and preserve inexact. `offset` is read as 64 bits, as that module and PPSA10122 01.101.000's `libc.prx` (0x45be0) do; 300,000 calls each with an offset outside and inside 16 bits match that title's code run natively on Windows at 64-, 53- and 24-bit precision and in each rounding direction. An offset beyond ±200,000 is treated as ±200,000. Console results and signaling NaNs remain unverified.
+- [_LExp](../../../core/libs/prx/libc/src/MathExact.cpp) (libc) - Console results and unmasked exceptions remain unverified. Off-console, firmware 13.42 `libSceLibcInternal.sprx` ignores `offset` when `x` is outside ±29490. For `x > 29490` it stores `y*inf` and raises overflow. For `x < -29490` it stores `0*y` without a range error. It stores a NaN multiplier. Overflow gives signed infinity, underflow +0 with `ERANGE`, and subnormals `Finite` with inexact preserved. Its 64-bit offset matches PPSA10122 01.101.000 `libc.prx` (0x45be0), tested on Windows at 64-, 53- and 24-bit precision in all rounding modes on 300,000 calls each inside and outside 16 bits. Add the reduced exponent modulo 2^64 before bounding the signed scale to ±200,000. Linux comparisons with PPSA26344 and PPSA28050 cover the signed limits, signaling NaNs, subnormal multipliers, result kinds, MXCSR and x87 status.
 
 ## change [_Exp and _FExp]
 

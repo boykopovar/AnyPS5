@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -1235,9 +1236,11 @@ extern "C" std::uint64_t PathAliasGeneration_nid_no_patch() {
 }
 
 extern "C" void RecordWrittenPath_nid_no_patch(const std::filesystem::path& path) {
+    auto recorded = path.lexically_normal();
+    if (!recorded.has_filename() && recorded.has_relative_path()) recorded = recorded.parent_path();
     auto& registry = Written();
     std::lock_guard lock(registry.mutex);
-    registry.dirty[path.lexically_normal()] = true;
+    registry.dirty[recorded] = true;
 }
 
 extern "C" std::vector<std::filesystem::path> WrittenPaths_nid_no_patch() {
@@ -1249,38 +1252,67 @@ extern "C" std::vector<std::filesystem::path> WrittenPaths_nid_no_patch() {
 }
 
 extern "C" void SyncWrittenPaths_nid_no_patch() {
+    struct PendingPath {
+        std::map<std::filesystem::path, bool>::iterator entry;
+        bool dirty;
+        bool missing = false;
+        bool failed = false;
+    };
     auto& registry = Written();
     std::lock_guard serial(registry.syncMutex);
     const auto start = Now();
-    WriteMark mark;
-    std::vector<std::pair<std::filesystem::path, bool>> entries;
+    const auto mark = registry.mark;
+    std::vector<PendingPath> pending;
     {
         std::lock_guard lock(registry.mutex);
-        mark = registry.mark;
-        registry.mark = start;
-        for (auto& [path, dirty] : registry.dirty) {
-            entries.emplace_back(path, dirty);
-            dirty = false;
+        pending.reserve(registry.dirty.size());
+        for (auto entry = registry.dirty.begin(); entry != registry.dirty.end(); ++entry) {
+            pending.push_back({entry, entry->second});
+            entry->second = false;
         }
     }
+    std::exception_ptr failure;
+    const auto attempt = [&failure](PendingPath& item, const auto& action) {
+        try {
+            action();
+        } catch (const std::exception&) {
+            item.failed = true;
+            if (!failure) failure = std::current_exception();
+        }
+    };
     std::set<std::filesystem::path> flushed;
-    std::vector<std::filesystem::path> missing;
-    for (const auto& [path, dirty] : entries) {
-        const auto time = WriteTime(path);
-        if (!time) missing.push_back(path);
-        if (!dirty && !(time && NotBefore(*time, mark))) continue;
-        if (time && flushed.insert(path).second) FlushPath(path);
-        for (auto ancestor = path.parent_path(); ancestor.has_relative_path() && !flushed.contains(ancestor) && ChangedSince(ancestor, mark);
-             ancestor = ancestor.parent_path()) {
-            flushed.insert(ancestor);
-            FlushPath(ancestor);
+    for (auto& item : pending) {
+        const auto& path = item.entry->first;
+        bool changed = true;
+        attempt(item, [&] {
+            const auto time = WriteTime(path);
+            item.missing = !time;
+            changed = item.dirty || (time && NotBefore(*time, mark));
+            if (changed && time && flushed.insert(path).second) FlushPath(path);
+        });
+        if (!changed) continue;
+        bool parentRequired = item.dirty;
+        attempt(item, [&] {
+            for (auto ancestor = path.parent_path(); changed && ancestor.has_relative_path() && !flushed.contains(ancestor);
+                 ancestor = ancestor.parent_path()) {
+                attempt(item, [&] {
+                    changed = std::exchange(parentRequired, false) || ChangedSince(ancestor, mark);
+                    if (!changed) return;
+                    flushed.insert(ancestor);
+                    FlushPath(ancestor);
+                });
+            }
+        });
+    }
+    {
+        std::lock_guard lock(registry.mutex);
+        for (const auto& item : pending) {
+            if (item.failed) item.entry->second = true;
+            else if (item.missing && !item.entry->second) registry.dirty.erase(item.entry);
         }
+        if (!failure) registry.mark = start;
     }
-    std::lock_guard lock(registry.mutex);
-    for (const auto& path : missing) {
-        const auto entry = registry.dirty.find(path);
-        if (entry != registry.dirty.end() && !entry->second) registry.dirty.erase(entry);
-    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
