@@ -2462,14 +2462,6 @@ struct PassRecord {
     std::vector<PassEntry> entries;
 };
 
-void setVariable(const char* name, const std::string& value) {
-#ifdef _WIN32
-    _putenv_s(name, value.c_str());
-#else
-    setenv(name, value.c_str(), 1);
-#endif
-}
-
 PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem::path& capture, const std::string& name) {
     const auto directory = capture / name;
     std::filesystem::remove_all(directory);
