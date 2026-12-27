@@ -310,8 +310,8 @@ void CheckUserQueriesAndGroups(GuardedPage& guard) {
     Require(sceUserServiceGetUserNumber(USER_SERVICE_USER_ID_INVALID, &i32) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserNumber invalid user");
     Require(RequireErrno(0x1501, [&] { return sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "GetUserNumber unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserNumber unmapped");
 
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor null");
-    Require(sceUserServiceGetUserColor(USER_SERVICE_USER_ID_INVALID, &numOrColor) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor invalid user");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr); }), "GetUserColor null");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_USER_ID_INVALID, &numOrColor); }), "GetUserColor invalid user");
     Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<int>()); }), "GetUserColor unmapped");
 
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetForegroundUser null");
