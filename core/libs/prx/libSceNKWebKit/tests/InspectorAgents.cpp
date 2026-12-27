@@ -376,6 +376,44 @@ void TestTargetChurn() {
     _ZN9Inspector20InspectorTargetAgentD0Ev(session.agent);
 }
 
+void TestTargetOrder() {
+    const std::pair<std::uint32_t, std::vector<std::string>> orders[] = {
+        {0x00000000U, {"page-13", "page-18", "page-2", "page-8"}},
+        {0x03000000U, {"page-13", "page-18", "page-2", "page-8"}},
+        {0x05500000U, {"page-13", "page-18", "page-2", "page-8"}},
+        {0x06000000U, {"page-13", "page-18", "page-2", "page-8"}},
+        {0x08600000U, {"page-13", "page-18", "page-2", "page-8"}},
+        {0x09000000U, {"page-2", "page-13", "page-8", "page-18"}}};
+    for (const auto& [version, order] : orders) {
+        context = "Target order, " + std::to_string(version);
+        ProgramSdkVersion::Set(version);
+        TargetSession session;
+        Target targets[] = {session.MakeTarget("page-2"), session.MakeTarget("page-13"), session.MakeTarget("page-18"), session.MakeTarget("page-8")};
+        for (Target& target : targets) session.Create(target);
+        Require(session.log.empty() && session.channel.messages.empty());
+        std::string connected, disconnected, created;
+        for (const std::string& identifier : order) {
+            connected += identifier + " connect local\n";
+            disconnected += identifier + " disconnect\n";
+            created += CreatedEvent(identifier, "page");
+        }
+        _ZN9Inspector20InspectorTargetAgent27didCreateFrontendAndBackendEPNS_14FrontendRouterEPNS_17BackendDispatcherE(session.agent, session.router, session.backend);
+        RequireText(session.TakeLog(), connected);
+        RequireText(TakeAll(session), created);
+        _ZN9Inspector20InspectorTargetAgent21disconnectFromTargetsEv(session.agent);
+        RequireText(session.TakeLog(), disconnected);
+        for (Target& target : targets) {
+            session.Destroy(target);
+            Require(target.identifier.impl->refCount == 2);
+        }
+        _ZN9Inspector20InspectorTargetAgent16connectToTargetsEv(session.agent);
+        Require(session.log.empty());
+        TakeAll(session);
+        _ZN9Inspector20InspectorTargetAgentD0Ev(session.agent);
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 void TestTargetConnectionType() {
     context = "Target connection type";
     TargetSession session(false);
@@ -414,6 +452,7 @@ int main() {
         &TestTargetConnectionType,
         &TestTargetAgentWebKit610,
         &TestTargetChurn,
+        &TestTargetOrder,
         &TestLaterVersions,
     });
 }
