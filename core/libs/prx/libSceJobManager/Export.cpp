@@ -186,7 +186,7 @@ public:
     bool Open(Manager* owner, const Counters& limit, std::uint32_t runQueue, const char* name);
     void Abandon();
     int WaitAndClose(std::uint32_t index);
-    void Advance();
+    void Advance(bool publisherCanRun = false);
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
@@ -399,8 +399,7 @@ void Sequence::RemoveWait(Item* item) {
     }
 }
 
-void Sequence::Advance() {
-    bool publisherCanRun = true;
+void Sequence::Advance(bool publisherCanRun) {
     while (cursor != nullptr) {
         Item& item = *cursor;
         if (item.type == ItemType::Dispatch) {
@@ -488,7 +487,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     completed.invocations += invocations;
     ++completed.dispatches;
     --outstanding;
-    if (outstanding == 0) Advance();
+    if (outstanding == 0) Advance(true);
 }
 
 void Sequence::CancelWaits() {
