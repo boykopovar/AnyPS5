@@ -666,17 +666,29 @@ struct LimitedSamplers {
     static inline std::atomic<std::size_t> live{0};
     static inline std::atomic<std::size_t> failures{0};
     static inline std::size_t limit = 0;
+    static inline std::map<float, std::pair<VkSampler, std::uint32_t>> handles;
 
     static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* allocator, VkSampler* sampler) {
+        if (const auto equal = handles.find(info->maxLod); equal != handles.end()) {
+            ++equal->second.second;
+            *sampler = equal->second.first;
+            return VK_SUCCESS;
+        }
         if (live >= limit) {
             ++failures;
             return VK_ERROR_TOO_MANY_OBJECTS;
         }
         const auto result = create(device, info, allocator, sampler);
-        if (result == VK_SUCCESS) ++live;
+        if (result == VK_SUCCESS) {
+            ++live;
+            handles[info->maxLod] = {*sampler, 1u};
+        }
         return result;
     }
     static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice device, VkSampler sampler, const VkAllocationCallbacks* allocator) {
+        const auto shared = std::ranges::find_if(handles, [&](const auto& item) { return item.second.first == sampler; });
+        if (shared == handles.end() || --shared->second.second != 0u) return;
+        handles.erase(shared);
         destroy(device, sampler, allocator);
         --live;
     }
@@ -739,7 +751,7 @@ public:
                 throw std::logic_error("injected sampler half failure");
             }
             if (samplerCache != nullptr) {
-                const std::array<std::uint32_t, 4> words{0u, half.second, 0u, 0u};
+                const std::array<std::uint32_t, 4> words{0u, half.second, cachedMipFilter << 26u, 0u};
                 auto sampler = samplerCache->Get(*limitedContext, words, false);
                 BindlessResolution resolution;
                 resolution.sampler = sampler->Handle();
@@ -826,6 +838,7 @@ public:
 
     AgcDriver::Graphics::SamplerCache* samplerCache = nullptr;
     std::optional<Context> limitedContext;
+    std::uint32_t cachedMipFilter = 1u;
     bool holdSamplers = false;
     std::size_t samplerLimit = 0;
     std::uint64_t samplerFailures = 0;
@@ -3307,13 +3320,17 @@ void samplerScanTests(const Device& device) {
     std::cout << "sampler scans: one for a served table over the share; the worker tried " << tried << " creations in 200 ms of an unchanged batch\n";
 }
 
-void samplerCacheLimitTests(const Device& device) {
+void samplerCacheLimitTests(const Device& device, bool equalSamplers) {
     constexpr std::uint32_t Limit = 48u;
     constexpr std::uint32_t TableSamplers = 40u;
     AgcDriver::Graphics::SamplerCache cache;
     Fixture fixture(device);
     fixture.resolver->limitedContext = LimitedSamplers::Limit(fixture.context, Limit);
     fixture.resolver->samplerCache = &cache;
+    if (equalSamplers) {
+        fixture.resolver->cachedMipFilter = 0u;
+        fixture.resolver->sharedSampler = true;
+    }
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService::Options options;
@@ -3326,12 +3343,43 @@ void samplerCacheLimitTests(const Device& device) {
         const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, first, TableSamplers))};
         service.Serve(served, recorder);
         Require(missingHalves(fixture, service, 0u, 8u, first, TableSamplers) == 0u && service.Totals().queued == 0u, "samplers only the sampler cache holds kept a new sampler from being created");
+        std::set<std::uint32_t> slots;
+        for (auto sampler = first; sampler < first + TableSamplers; ++sampler) slots.insert(service.Find(Fixture::SamplerHalf(0u, sampler))->samplerSlot);
+        Require(slots.size() == (!equalSamplers ? TableSamplers : first == 0u ? 2u : 1u), "a driver with one handle for equal samplers gave " + std::to_string(TableSamplers) + " S#s " + std::to_string(slots.size()) + " sampler slots");
         for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, first + record * 5u);
         reader.Read("sampler cache at the device limit", 0x1981u + round);
     }
-    Require(LimitedSamplers::failures != 0u && LimitedSamplers::live <= Limit && fixture.table->Totals().misses == 0u, "the device sampler limit was not reached or a sampler missed");
+    Require((LimitedSamplers::failures == 0u) == equalSamplers && LimitedSamplers::live <= Limit && fixture.table->Totals().misses == 0u, "the device sampler limit was not reached exactly when the samplers differ, or a sampler missed");
     recorder.FlushDeferredReleases();
-    std::cout << "sampler limit with the sampler cache: " << LimitedSamplers::failures << " failed vkCreateSampler calls, every served sampler was created\n";
+    std::cout << "sampler limit with the sampler cache, " << (equalSamplers ? "equal" : "different") << " samplers: " << LimitedSamplers::failures << " failed vkCreateSampler calls, every served sampler was created\n";
+}
+
+void failedSamplerServeTests(const Device& device) {
+    constexpr std::uint32_t ImageSlots = 16u;
+    constexpr std::uint32_t TableImages = 12u;
+    Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, BindlessTable::DefaultRingCapacity, ImageSlots);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> tooMany{service.Register(fixture.PairRegistration(0u, TableImages, 0u, 80u))};
+    bool full = false;
+    try {
+        service.Serve(tooMany, recorder);
+    } catch (const AgcDriver::Graphics::DescriptorHeapExhausted&) {
+        full = true;
+    }
+    Require(full && missingHalves(fixture, service, 0u, TableImages, 0u, 0u) == 0u, "a table with more samplers than the sampler array did not fail its serve after its images were installed");
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> next{service.Register(fixture.PairRegistration(100u, TableImages, 0u, 4u))};
+    service.Serve(next, recorder);
+    Require(missingHalves(fixture, service, 100u, TableImages, 0u, 4u) == 0u, "the images of a failed serve kept their slots from the next batch's table");
+    dispatchPairs(fixture, recorder, 100u, TableImages, 3u, 0x1b01u);
+    Require(wrongPairs(fixture, service, 100u, TableImages, 3u) == 0u, "the table served after a failed serve read a wrong image or sampler");
+    recorder.FlushDeferredReleases();
+    std::cout << "failed serve: the images it installed gave their slots to the next batch's table\n";
 }
 
 void samplerWorkerPrimeTests(const Device& device) {
@@ -5971,7 +6019,9 @@ int main(int argc, char** argv) {
         samplerShareTests(*device);
         samplerShareServedTests(*device);
         samplerScanTests(*device);
-        samplerCacheLimitTests(*device);
+        samplerCacheLimitTests(*device, false);
+        samplerCacheLimitTests(*device, true);
+        failedSamplerServeTests(*device);
         samplerWorkerPrimeTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
