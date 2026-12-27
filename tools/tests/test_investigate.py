@@ -61,6 +61,17 @@ class InvestigationTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             tool.read_capture(p)
 
+    def test_observation_accepts_reports_with_and_without_red_zone(self):
+        without = self.inputs(1)
+        public = tool.observation(without[:2])[1]
+        self.assertEqual(public["title"], self.report["game"]["titleId"])
+        self.report["run"]["id"] = "a" * 32
+        self.recipe["run"]["id"] = "a" * 32
+        self.report["run"]["redZone"] = {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 1}
+        with_rz = self.inputs(2)
+        public_rz = tool.observation(with_rz[:2])[1]
+        self.assertEqual(public_rz["title"], self.report["game"]["titleId"])
+
     def test_no_implicit_input(self):
         paths = self.inputs(1)
         self.assertEqual(tool.observation(paths[:2])[1]["recording"], "missing")

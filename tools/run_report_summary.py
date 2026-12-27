@@ -433,7 +433,7 @@ def triage(paths):
             leaves, unframed, missing_bounds = max(gap_records, key=lambda item: (item[1], item[2], item[0]))
             red_zone_gaps.append({
                 "title_id": identity[0], "content_version": identity[1],
-                "build_commit": identity[2],
+                "build_commit": identity[2], "build_release": identity[3], "build_modified": identity[4],
                 "leaves": leaves, "unframed": unframed, "images_without_bounds": missing_bounds,
                 "runs": len(gap_records),
             })

@@ -612,6 +612,8 @@ class RunReportTriageTests(unittest.TestCase):
                     "title_id": "PPSA12345",
                     "content_version": "01.002.000",
                     "build_commit": "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01",
+                    "build_release": "v0.1.3",
+                    "build_modified": False,
                     "leaves": 760,
                     "unframed": 2,
                     "images_without_bounds": 1,

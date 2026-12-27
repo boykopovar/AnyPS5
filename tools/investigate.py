@@ -63,7 +63,7 @@ def observation(paths):
     report = document(raw)
     run, identity, record = triage_record(report)
     title, version, commit, _, modified = identity
-    outcome, coverage, recovered, incomplete, functions = record
+    outcome, coverage, recovered, incomplete, functions, *_ = record
     exit_kind, stage, stop_kind, stop_reason = outcome
     exit_code = report["run"].get("exitCode")
     if exit_code is not None and (type(exit_code) is not int or not -2147483648 <= exit_code <= 4294967295):
