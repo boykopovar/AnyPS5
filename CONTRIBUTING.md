@@ -85,7 +85,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 | Library | Families |
 |---|---|
 | libc | `libc libcmisc libcnum` |
-| libkernel | `kernel kernelx posix` |
+| libkernel | `kernel kernelx mutexattr posix` |
 | libSceRtc | `rtc` |
 | libSceAgc packet builders | `agc agcargs agcbuild` |
 | libSceNet, libSceHttp, libSceSystemService | `nethttp` |

@@ -38,6 +38,8 @@ agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack argu
 agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed	a0=2:001200c002000000
 agcbuild_DcbWaitRegMem_b	skip	the ninth argument, pollCycles, comes from the caller's stack, which neither the replay nor the measurement sets
 kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md	a1=0000100000000000
+mutexattr_proto_4_2	diff	the priority protection of a mutex is not modelled, see docs/dev/debt/libkernel.md	ret=0x0
+mutexattr_proto_4_3	diff	the priority protection of a mutex is not modelled, see docs/dev/debt/libkernel.md	ret=0x0
 nh_ntop_v6	diff	the console leaves stale bytes after the string, which are not modelled	a2=3a3a3100abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
 nh_player_dialog_param_init	diff	returns void, so the console's return register is not a result	ret=*
 sceHttpUriUnescape	skip	reads the process parameters that only the title loader sets up

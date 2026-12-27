@@ -15,7 +15,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     set_tests_properties(library_oracle PROPERTIES TIMEOUT 60)
 
     if(NOT APPLE)
-        set(libraryOracleFamilies agc agcargs agcbuild kernel kernelx libc libcmisc libcnum nethttp posix rtc userservice)
+        set(libraryOracleFamilies agc agcargs agcbuild kernel kernelx libc libcmisc libcnum mutexattr nethttp posix rtc userservice)
         set_target_properties(library_oracle_replay PROPERTIES EXCLUDE_FROM_ALL OFF)
         add_dependencies(library_oracle_replay libc libkernel libkernel_sys libSceAgc libSceHttp libSceLibcInternal libSceNet libSceRtc
             libSceSystemService libSceUserService)
