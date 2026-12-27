@@ -45,6 +45,7 @@ MAX_REPORT_CHARS = 60000
 EXPORT_PATHS = ("core/libs/prx/*.cpp", ":(exclude,icase)**/test/**", ":(exclude,icase)**/tests/**")
 _REPO_ROOTS = {}
 GIT_CONFIG = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def _repository_root():
@@ -70,7 +71,7 @@ def _repository_root():
     return root
 
 
-def git(*args):
+def git(*args, input=None):
     cwd = Path.cwd()
     root = _repository_root()
     args = list(args)
@@ -99,6 +100,7 @@ def git(*args):
         ["git", "-c", "core.quotePath=false", *GIT_CONFIG, *args],
         cwd=root,
         capture_output=True,
+        input=None if input is None else input.encode("utf-8"),
     )
     result.stdout = result.stdout.decode("utf-8", errors="replace")
     result.stderr = result.stderr.decode("utf-8", errors="replace")
@@ -599,8 +601,39 @@ def production_source(path):
     return path.suffix == ".cpp" and not any(part.lower() in {"test", "tests"} for part in path.parts[2:-1])
 
 
-def export_diffs(old, new):
-    diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
+def diff_many(pairs, *options):
+    if not pairs:
+        return []
+    names = sorted({name for pair in pairs for name in pair if not OBJECT_ID.fullmatch(name)})
+    ids = dict(zip(names, git("rev-parse", *(f"{name}^{{commit}}" for name in names)).split())) if names else {}
+    lines = "".join(f"{ids.get(new, new)} {ids.get(old, old)}\n" for old, new in pairs)
+    output = git("diff-tree", "--stdin", "--always", "-r", *options, input=lines)
+    records = []
+    if "-z" in options:
+        tokens = output.split("\0")
+        index = 0
+        while index < len(tokens) and tokens[index]:
+            fields = []
+            index += 1
+            while index < len(tokens) and tokens[index] and not OBJECT_ID.fullmatch(tokens[index]):
+                fields += tokens[index:index + 2]
+                index += 2
+            records.append("".join(field + "\0" for field in fields))
+    else:
+        for line in output.split("\n")[:-1]:
+            if OBJECT_ID.fullmatch(line):
+                records.append([])
+            else:
+                records[-1].append(line + "\n")
+        records = ["".join(lines) for lines in records]
+    if len(records) != len(pairs):
+        raise RuntimeError(f"git diff-tree returned {len(records)} diffs for {len(pairs)} pull requests")
+    return records
+
+
+def export_diffs(old, new, diff=None):
+    if diff is None:
+        diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
     source, in_hunk, relocated = None, False, set()
     for line in diff.split("\n"):
         line = line.removesuffix("\r")
@@ -863,15 +896,21 @@ def scan(pr):
     pr["removed_exports"] = source_changed_exports(identity_diff, "-")
 
 
-def probe(pr, bases=None):
+def probe(pr, bases=None, prefetched=None):
     ref = pr["ref"]
-    base = bases[ref] if bases is not None and ref in bases else merge_base(ref, bases)
+    if prefetched is None:
+        base = bases[ref] if bases is not None and ref in bases else merge_base(ref, bases)
+        changes = patch = None
+    else:
+        base, changes, patch = prefetched
     if base is None:
         files, _, existing, diff = pull_file_data(pr)
         if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
             return files, (set(), {}), existing
         return files, (exports(diff), source_changed_exports(diff, "+")), existing
-    changes = git("diff", "--name-status", "--no-renames", "-z", base, pr["ref"]).split("\0")
+    if changes is None:
+        changes = git("diff", "--name-status", "--no-renames", "-z", base, pr["ref"])
+    changes = changes.split("\0")
     files, existing = set(), set()
     for status, path in zip(changes[::2], changes[1::2]):
         files.add(path)
@@ -879,7 +918,7 @@ def probe(pr, bases=None):
             existing.add(path)
     if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
         return files, (set(), {}), existing
-    diff, identity_diff = export_diffs(base, pr["ref"])
+    diff, identity_diff = export_diffs(base, pr["ref"], patch)
     return files, (exports(diff), source_changed_exports(identity_diff, "+")), existing
 
 
@@ -903,16 +942,24 @@ def related(branches, executor, use_cache):
     cached = load_export_cache(cache_path, version) if cache_path else {}
     resolved, chosen = {}, {}
 
-    def inspect(item):
-        number, pr = item
-        item = dict(pr, _number=number)
+    def base_of(pr):
         if not cache_path:
-            return probe(item), {}
+            return merge_base(pr["ref"]), {}
         ref = pr["ref"]
         bases = {ref: cached[ref]} if ref in cached else {}
-        return probe(item, bases), bases
+        return bases[ref] if ref in bases else merge_base(ref, bases), bases
 
-    probes = executor.map(inspect, others.items())
+    found = list(executor.map(base_of, others.values()))
+    pairs = [(base, pr["ref"]) for pr, (base, _) in zip(others.values(), found) if base is not None]
+    changes = iter(diff_many(pairs, "--name-status", "--no-renames", "-z"))
+    patches = iter(diff_many(pairs, "-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
+    prefetched = [(base, next(changes), next(patches)) if base is not None else (None, None, None) for base, _ in found]
+
+    def inspect(item):
+        (number, pr), diffs, (_, bases) = item
+        return probe(dict(pr, _number=number), prefetched=diffs), bases
+
+    probes = executor.map(inspect, zip(others.items(), prefetched, found))
     for index, ((n, pr), (result, bases)) in enumerate(zip(others.items(), probes), 1):
         files, (names, added), existing = result
         resolved.update(bases)
