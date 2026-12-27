@@ -534,7 +534,11 @@ void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
     if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
     const auto question = process->Ask(std::move(answer));
     if (isWebPageClosed) return;
-    DispatchOnMainRunLoop([asked = process, question] { DispatchOnMainRunLoop([asked, question] { asked->AnswerQuestion(question); }); });
+    DispatchOnMainRunLoop([asked = std::weak_ptr(process), question] {
+        DispatchOnMainRunLoop([asked, question] {
+            if (const auto answering = asked.lock()) answering->AnswerQuestion(question);
+        });
+    });
 }
 
 void PageLoader::AskWebPageForText(std::function<void()> answerEmpty, const char* function) {
@@ -588,8 +592,9 @@ bool PageLoader::hasRunningProcess() const {
 }
 
 void PageLoader::post(std::function<void(PageLoader&)> message) {
-    DispatchOnMainRunLoop([link = link, sender = process, message = std::move(message)] {
-        if (!link->page || link->page->isClosed || !sender->running) return;
+    DispatchOnMainRunLoop([link = link, sender = std::weak_ptr(process), message = std::move(message)] {
+        const auto sending = sender.lock();
+        if (!link->page || link->page->isClosed || !sending || !sending->running) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
         message(*protectedPage->loader);
     });
@@ -651,15 +656,15 @@ void PageLoader::launchProcess(const char* function) {
     }
     if (process != launched) leaveProcess();
     auto previous = std::exchange(process, std::move(launched));
-    if (page.isClosed) return;
+    FirstError error;
+    if (previous.use_count() == 1) error.Keep([&previous] { previous->AnswerOpenQuestions(); });
+    previous = nullptr;
+    if (page.isClosed) return error.Throw();
     const bool hasJoined = std::ranges::find(process->pages, &page) != process->pages.end();
     if (!hasJoined) process->pages.push_back(&page);
     isAttachedToProcess = true;
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
-    FirstError error;
-    if (previous.use_count() == 1) error.Keep([&previous] { previous->AnswerOpenQuestions(); });
-    previous = nullptr;
     error.Keep([this] { pageLoadState.DidSwapWebProcesses(); });
     error.Throw();
 }
