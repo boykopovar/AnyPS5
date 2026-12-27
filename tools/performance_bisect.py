@@ -21,7 +21,7 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 RECIPE_FIELDS = {"title_id", "build_commands", "build_dir", "games", "seconds", "repetitions",
                  "regression_pct", "max_spread_pct", "titles", "content"}
 CHECKPOINT_FORMAT = "anyps5-performance-bisect-checkpoint"
-SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version"}
+SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version", "pad_timeline"}
 
 
 def unique_recipe_fields(pairs):
@@ -131,6 +131,15 @@ def sample_summary(path, title_id, commit):
     content_version = identity["content_version"]
     if not isinstance(content_version, str) or not content_version.strip():
         raise ValueError(f"{path}: measurement is missing a valid content version")
+    queued = run.get("pad_queued_s")
+    if "pad_queued_s" not in run:
+        identity["pad_timeline"] = "none"
+    elif queued is None:
+        identity["pad_timeline"] = "missed"
+    elif type(queued) in (int, float) and 0 <= queued <= sys.float_info.max:
+        identity["pad_timeline"] = "queued"
+    else:
+        raise ValueError(f"{path}: invalid pad_queued_s in title run")
     return {"commit": commit, "fps": float(fps), "identity": identity, "outcome": run["outcome"]}
 
 
@@ -338,6 +347,7 @@ def valid_checkpoint_sample(sample, commit, title_id):
     return (type(fps) in (int, float) and 0 < fps <= sys.float_info.max
             and isinstance(identity, dict) and set(identity) == SAMPLE_IDENTITY_FIELDS
             and all(isinstance(value, str) and value.strip() for value in identity.values())
+            and identity["pad_timeline"] in ("none", "missed", "queued")
             and identity["title_id"] == title_id)
 
 
