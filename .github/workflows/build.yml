@@ -629,8 +629,9 @@ jobs:
           test -w "$CCACHE_DIR" && test -w "$MESA_SHADER_CACHE_DIR"
           ccache --zero-stats
           ccache --show-config
-          dpkg-query -W mesa-vulkan-drivers
           grep -m1 '^model name' /proc/cpuinfo
+      - name: Verify lavapipe
+        run: bash tools/ci_lavapipe.sh
       - name: Check CMake and CTest on the Linux runner
         shell: bash
         env:
