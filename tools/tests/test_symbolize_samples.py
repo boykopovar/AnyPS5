@@ -1261,8 +1261,10 @@ class SymbolizeSamplesTests(unittest.TestCase):
                 self.assertIn(f"{row['count']:8d}", plain.stdout)
                 self.assertIn(row["symbol"], plain.stdout)
         self.assertEqual(report["modules"], [
-            {"name": "libSceAgcDriver.prx", "candidate_accepted": True, "identity_recorded": True, "identity_matches": True},
-            {"name": "unknown.dll", "candidate_accepted": False, "identity_recorded": False, "identity_matches": False}])
+            {"name": "libSceAgcDriver.prx", "candidate_accepted": True, "identity_recorded": True,
+             "identity_matches": True, "reason": "accepted", "unresolved_self": 0},
+            {"name": "unknown.dll", "candidate_accepted": False, "identity_recorded": False,
+             "identity_matches": False, "reason": "missing_file", "unresolved_self": 3}])
         self.assertIn("unknown.dll+0x10 3", output.read_text(encoding="utf-8"))
 
     def test_json_address_counts_respect_thread_filter_and_unverified_option(self):
@@ -1280,6 +1282,8 @@ class SymbolizeSamplesTests(unittest.TestCase):
             self.assertEqual(report["modules"][0]["candidate_accepted"], unverified)
             self.assertFalse(report["modules"][0]["identity_recorded"])
             self.assertFalse(report["modules"][0]["identity_matches"])
+            self.assertEqual(report["modules"][0]["reason"], "accepted" if unverified else "missing_identity")
+            self.assertEqual(report["modules"][0]["unresolved_self"], 0 if unverified else 3)
 
 
     def test_json_accepts_a_matching_pe_without_inventing_symbol_names(self):
@@ -1291,7 +1295,37 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["self"], [{"symbol": "empty.prx+0x1011", "count": 2}])
-        self.assertEqual(report["modules"], [{"name": "empty.prx", "candidate_accepted": True, "identity_recorded": True, "identity_matches": True}])
+        self.assertEqual(report["modules"], [{"name": "empty.prx", "candidate_accepted": True,
+                                              "identity_recorded": True, "identity_matches": True,
+                                              "reason": "accepted", "unresolved_self": 0}])
+
+    def test_json_reports_module_resolution_reasons_and_unresolved_self_counts(self):
+        import json
+        build_pe(self.libs / "accepted.prx")
+        build_pe(self.libs / "mismatch.prx", timestamp=TIMESTAMP + 1)
+        samples = self.root / "module-reasons.txt"
+        samples.write_text(
+            f"# 17 samples\n# module accepted.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+            f"# module missing.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+            f"# module mismatch.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+            f"# module duplicate.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+            f"# module duplicate.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+            "accepted.prx 0x1011 7 7\nmissing.prx 0x1011 3 3\n"
+            "mismatch.prx 0x1011 5 5\nduplicate.prx 0x1011 2 2\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(samples),
+                                 "--libs", str(self.libs), "--json"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        modules = {module["name"]: module for module in report["modules"]}
+        self.assertEqual((modules["missing.prx"]["reason"], modules["missing.prx"]["unresolved_self"]),
+                         ("missing_file", 3))
+        self.assertEqual((modules["mismatch.prx"]["reason"], modules["mismatch.prx"]["unresolved_self"]),
+                         ("identity_mismatch", 5))
+        self.assertEqual((modules["accepted.prx"]["reason"], modules["accepted.prx"]["unresolved_self"]),
+                         ("accepted", 0))
+        self.assertEqual((modules["duplicate.prx"]["reason"], modules["duplicate.prx"]["unresolved_self"]),
+                         ("duplicate_sampled_name", 2))
 
     def test_strict_window_checks_identity_and_all_cumulative_counter_categories(self):
         import collections
@@ -1408,9 +1442,12 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertEqual(report["self"], [{"symbol": "libSceAgcDriver.prx+0x1011", "count": 5}])
         self.assertEqual(len(report["inclusive"]), 1)
         self.assertEqual(report["modules"], [
-            {"name": "a.dll", "candidate_accepted": False, "identity_recorded": False, "identity_matches": False},
-            {"name": "libSceAgcDriver.prx", "candidate_accepted": False, "identity_recorded": True, "identity_matches": False},
-            {"name": "z.dll", "candidate_accepted": False, "identity_recorded": False, "identity_matches": False}])
+            {"name": "a.dll", "candidate_accepted": False, "identity_recorded": False, "identity_matches": False,
+             "reason": "missing_file", "unresolved_self": 3},
+            {"name": "libSceAgcDriver.prx", "candidate_accepted": False, "identity_recorded": True,
+             "identity_matches": False, "reason": "identity_mismatch", "unresolved_self": 5},
+            {"name": "z.dll", "candidate_accepted": False, "identity_recorded": False,
+             "identity_matches": False, "reason": "missing_file", "unresolved_self": 0}])
 
     def test_json_module_identity_uses_case_insensitive_records(self):
         import json
@@ -1422,7 +1459,9 @@ class SymbolizeSamplesTests(unittest.TestCase):
                 lines, _ = self.run_main(samples, "--libs", self.libs, "--json")
                 self.assertEqual(json.loads("\n".join(lines))["modules"], [
                     {"name": "libSceAgcDriver.prx", "candidate_accepted": timestamp == TIMESTAMP,
-                     "identity_recorded": True, "identity_matches": timestamp == TIMESTAMP}])
+                     "identity_recorded": True, "identity_matches": timestamp == TIMESTAMP,
+                     "reason": "accepted" if timestamp == TIMESTAMP else "identity_mismatch",
+                     "unresolved_self": 0 if timestamp == TIMESTAMP else 4}])
 
     def test_tied_inclusive_rankings_are_stable_across_hash_seeds(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1550,7 +1589,8 @@ class CandidateModuleTests(unittest.TestCase):
         for category in ("self", "inclusive"):
             self.assertEqual(report[category], [{"symbol": "example.prx!short", "count": 4}])
         self.assertEqual(report["modules"], [{"name": "example.prx", "candidate_accepted": True,
-                                              "identity_recorded": True, "identity_matches": True}])
+                                              "identity_recorded": True, "identity_matches": True,
+                                              "reason": "accepted", "unresolved_self": 0}])
         self.assertEqual(output.read_text(encoding="utf-8"), "example.prx!short 4\n")
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
