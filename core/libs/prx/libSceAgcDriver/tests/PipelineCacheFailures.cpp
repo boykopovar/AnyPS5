@@ -1223,7 +1223,7 @@ int main(int argc, char** argv) {
     if (mode == "shared-file") {
         Grow(cache->Handle(), 96);
         cache->SaveNow();
-        PipelineCache loaded(context, properties);
+        PipelineCache loaded(context, properties, true, false, true);
         Grow(cache->Handle(), 128);
         Mark(cache->Handle(), 100, std::byte{0xb1});
         cache->SaveNow();
@@ -1248,6 +1248,19 @@ int main(int argc, char** argv) {
         before = creations.load();
         cache->SaveUnlessBusy();
         Check(creations == before && Read(file) == newest, "an idle cache rewrote the file after the loaded cache saved it");
+        PipelineCache unsynchronized(context, properties);
+        Grow(cache->Handle(), 224);
+        Mark(cache->Handle(), 200, std::byte{0xc1});
+        cache->SaveNow();
+        Grow(unsynchronized.Handle(), 256);
+        Mark(unsynchronized.Handle(), 200, std::byte{0});
+        unsynchronized.SaveUnlessBusy();
+        saved = Read(file);
+        Check(saved.size() == 24 + 256 && saved[24 + 200] == static_cast<char>(0xc1), "a cache without synchronized merges lost another cache's entry");
+        {
+            std::lock_guard lock(mutex);
+            Check(caches.at(unsynchronized.Handle())[200] == std::byte{0}, "a live cache without synchronized merges was used as a merge destination");
+        }
         std::puts("shared-file: two caches of one file did not rewrite each other's saves, and the loaded one merged the file only once");
         return 0;
     }
