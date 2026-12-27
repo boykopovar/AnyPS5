@@ -2028,6 +2028,33 @@ test("inspection warnings follow the selected language without losing their app 
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
 });
 
+test("same-named batch archives use matching localized row numbers in warnings", async t => {
+  const { get, workers } = await setup(t, "duplicate-archive-warning-labels");
+  get("file").files = [{ name: "game.zip" }, { name: "game.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  const summary = index => ({ files: index + 1, totalBytes: (index + 1) * 1024, modules: 0,
+    selectedBytes: 1024, windowsSelectedBytes: 1024,
+    warnings: index === 1 ? [{ key: "warnModulesMissing" }] : [] });
+  await worker.onmessage({ data: { type: "inspected", index: 0, summary: summary(0) } });
+  await worker.onmessage({ data: { type: "inspected", index: 1, summary: summary(1) } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+
+  const rowLabel = locale => translate(locale, "appRowLabel", { name: "game.zip", index: 2 });
+  const warning = locale => translate(locale, "warningPrefixed", {
+    name: rowLabel(locale), message: translate(locale, "warnModulesMissing")
+  });
+  assert.deepEqual(get("app-list").children.map(row => row.children[0].textContent), [
+    translate("en", "appRowLabel", { name: "game.zip", index: 1 }), rowLabel("en")
+  ]);
+  assert.equal(get("warning-list").children[0].textContent, warning("en"));
+  selectLanguage(get, "de");
+  assert.deepEqual(get("app-list").children.map(row => row.children[0].textContent), [
+    translate("de", "appRowLabel", { name: "game.zip", index: 1 }), rowLabel("de")
+  ]);
+  assert.equal(get("warning-list").children[0].textContent, warning("de"));
+});
+
 test("batch warning guidance follows language, save mode and acknowledgement", async t => {
   const { get, workers } = await setup(t, "batch-warning-guidance", { showDirectoryPicker: async () => ({}) });
   get("save").value = "disk";
