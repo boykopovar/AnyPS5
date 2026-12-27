@@ -128,7 +128,12 @@ std::string Print(TFunction print) {
     if (!text.impl || !text.impl->length) return {};
     if (text.impl->hashAndFlags & 4) return Text(text);
     const auto* const characters = static_cast<const char16_t*>(text.impl->data);
-    return std::string(characters, characters + text.impl->length);
+    std::string result;
+    for (unsigned index = 0; index < text.impl->length; ++index) {
+        Require(characters[index] < 0x80);
+        result.push_back(static_cast<char>(characters[index]));
+    }
+    return result;
 }
 
 std::string Dump(const Color& color) {
