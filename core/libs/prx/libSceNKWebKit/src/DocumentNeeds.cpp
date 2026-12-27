@@ -1,14 +1,18 @@
 #include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
 
+#include "prx/libSceNKWebKit/src/CssKeywords.hpp"
+#include "prx/libSceNKWebKit/src/CssTokenizer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
+#include "prx/libSceIcu/Properties.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
 #include <unordered_set>
+#include <vector>
 
 namespace NKWebKit {
 
@@ -27,14 +31,19 @@ constexpr ElementName kShadowHosts[] = {ElementName::HTML_article, ElementName::
     ElementName::HTML_h1, ElementName::HTML_h2, ElementName::HTML_h3, ElementName::HTML_h4, ElementName::HTML_h5, ElementName::HTML_h6, ElementName::HTML_header, ElementName::HTML_main,
     ElementName::HTML_nav, ElementName::HTML_p, ElementName::HTML_section, ElementName::HTML_span};
 constexpr std::u16string_view kAnimationValues[] = {u"by", u"from", u"to", u"values"};
+constexpr std::int32_t kWhiteSpaceNeutral = 9;
 
 bool IsSpace(char16_t character) {
     return character == u' ' || (character >= u'\t' && character <= u'\r' && character != u'\v');
 }
 
-std::u16string_view Trimmed(std::u16string_view text) {
-    while (!text.empty() && IsSpace(text.front())) text.remove_prefix(1);
-    while (!text.empty() && IsSpace(text.back())) text.remove_suffix(1);
+bool IsSpaceOrNewline(char16_t character) {
+    return character > 0xff ? u_charDirection_nid_postfix(character) == kWhiteSpaceNeutral : IsSpace(character) || character == u'\v';
+}
+
+std::u16string_view Trimmed(std::u16string_view text, bool (*isRemoved)(char16_t) = IsSpace) {
+    while (!text.empty() && isRemoved(text.front())) text.remove_prefix(1);
+    while (!text.empty() && isRemoved(text.back())) text.remove_suffix(1);
     return text;
 }
 
@@ -45,15 +54,26 @@ std::u16string Lowered(std::u16string_view text) {
     return lowered;
 }
 
-bool LoadsAddress(std::u16string_view style) {
-    constexpr auto word = u"url("sv;
-    for (auto index = style.find(word); index != kNotFound; index = style.find(word, index)) {
-        index += word.size();
-        while (index < style.size() && IsSpace(style[index])) ++index;
-        if (index < style.size() && (style[index] == u'"' || style[index] == u'\'')) ++index;
-        if (index == style.size() || style[index] != u'#') return true;
+bool IsNamed(const Css::Token& token, std::string_view name) { return Css::EqualsIgnoringAsciiCase(token.Value(), name); }
+
+bool IsImageSet(const Css::Token& token) {
+    const auto number = Css::ProgramKeywordNumber(token.Value());
+    return number == Css::ProgramKeywordNumber(Css::TextView("image-set"sv)) || number == Css::ProgramKeywordNumber(Css::TextView("-webkit-image-set"sv));
+}
+
+std::u16string_view WordThatLoads(const Css::Token& token, const Css::Token& next, bool isFragmentLoaded) {
+    const auto isLoaded = [isFragmentLoaded](const Css::TextView& address) { return isFragmentLoaded || address.IsEmpty() || address[0] != u'#'; };
+    switch (token.Type()) {
+    case Css::TokenType::AtKeyword:
+        return IsNamed(token, "import") ? u"@import"sv : u""sv;
+    case Css::TokenType::Url:
+        return isLoaded(token.Value()) ? u"url("sv : u""sv;
+    case Css::TokenType::Function:
+        if (IsImageSet(token)) return u"image-set(";
+        return IsNamed(token, "url") && next.Type() == Css::TokenType::String && isLoaded(next.Value()) ? u"url("sv : u""sv;
+    default:
+        return {};
     }
-    return false;
 }
 
 bool IsAnimationValue(std::u16string_view svgAttribute) {
@@ -73,11 +93,13 @@ bool LoadsFragmentAsImage() {
 }
 
 void CheckStyleText(std::u16string_view style, const std::string& caller, bool isFragmentLoaded) {
-    const auto lowered = Lowered(style);
-    const auto stop = [&](std::u16string_view word) { NotImplemented_nid_no_patch((caller + " with the style text " + EncodeUtf8(word)).c_str()); };
-    for (const auto word : {u"\\"sv, u"@import"sv, u"image-set("sv})
-        if (lowered.find(word) != kNotFound) stop(word);
-    if (isFragmentLoaded ? lowered.find(u"url(") != kNotFound : LoadsAddress(lowered)) stop(u"url(");
+    const Css::Tokenizer tokenizer(WtfAbi::MakeString(style));
+    for (auto range = tokenizer.Range(); !range.AtEnd();) {
+        const auto& token = range.ConsumeIncludingWhitespace();
+        isFragmentLoaded = isFragmentLoaded || (token.Type() == Css::TokenType::AtKeyword && IsNamed(token, "font-face"));
+        const auto word = WordThatLoads(token, range.Peek(), isFragmentLoaded);
+        if (!word.empty()) NotImplemented_nid_no_patch((caller + " with the style text " + EncodeUtf8(word)).c_str());
+    }
 }
 
 bool NamesAnotherDocument(std::u16string_view address) {
@@ -88,6 +110,16 @@ bool NamesAnotherDocument(std::u16string_view address) {
 bool NamesOwnElement(std::u16string_view address) {
     const auto trimmed = Trimmed(address);
     return trimmed.size() > 1 && trimmed.front() == u'#';
+}
+
+std::vector<std::u16string_view> ListedValues(std::u16string_view values) {
+    std::vector<std::u16string_view> parts;
+    for (std::size_t start = 0; start < values.size();) {
+        const auto end = std::min(values.find(u';', start), values.size());
+        parts.push_back(Trimmed(values.substr(start, end - start), IsSpaceOrNewline));
+        start = end + 1;
+    }
+    return parts;
 }
 
 bool HasFragment(std::u16string_view address) {
@@ -134,9 +166,14 @@ private:
             const auto value = Dom::UnitsOf(attribute.value);
             if (settings.isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
             if (name == u"style") CheckStyle(value, caller + ": a document");
-            else if (isSvg && TakesStyleAddress(name)) CheckStyleText(value, caller + ": a document", MayNameCursor(name) && LoadsFragmentAsImage());
+            else if (isSvg && TakesStyleAddress(name)) checkSvgStyle(name, value);
             else if (isSvg && name == u"attributeName" && namesAddress(element, value) && setsAddressToLoad(element)) stopAt(element);
         }
+    }
+
+    void checkSvgStyle(std::u16string_view name, std::u16string_view value) const {
+        const bool isFragmentLoaded = MayNameCursor(name) && LoadsFragmentAsImage();
+        for (const auto part : name == u"values" ? ListedValues(value) : std::vector{value}) CheckStyleText(part, caller + ": a document", isFragmentLoaded);
     }
 
     void checkElement(const Element& element) {
@@ -285,13 +322,7 @@ private:
     }
 
     static bool listsAddressToLoad(std::u16string_view values) {
-        for (std::size_t start = 0; start < values.size();) {
-            const auto end = std::min(values.find(u';', start), values.size());
-            const auto address = values.substr(start, end - start);
-            if (!Trimmed(address).empty() && !NamesOwnElement(address)) return true;
-            start = end + 1;
-        }
-        return false;
+        return std::ranges::any_of(ListedValues(values), [](std::u16string_view address) { return !Trimmed(address).empty() && !NamesOwnElement(address); });
     }
 
     static bool isPreloadOfScript(const Element& link) {
@@ -343,7 +374,7 @@ private:
 }  // namespace
 
 void CheckStyle(std::u16string_view style, const std::string& caller) {
-    CheckStyleText(style, caller, LoadsFragmentAsImage() || Lowered(style).find(u"@font-face") != kNotFound);
+    CheckStyleText(style, caller, LoadsFragmentAsImage());
 }
 
 void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller) {

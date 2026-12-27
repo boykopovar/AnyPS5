@@ -16,6 +16,7 @@ constexpr bool IsAsciiAlpha(char32_t unit) { return (unit | 0x20) >= 'a' && (uni
 constexpr bool IsAsciiHexDigit(char32_t unit) { return IsAsciiDigit(unit) || ((unit | 0x20) >= 'a' && (unit | 0x20) <= 'f'); }
 constexpr char16_t ToAsciiLower(char16_t unit) { return unit >= 'A' && unit <= 'Z' ? unit | 0x20 : unit; }
 constexpr bool IsNewLine(char16_t unit) { return unit == '\r' || unit == '\n' || unit == '\f'; }
+constexpr bool IsSpace(char16_t unit) { return unit == ' ' || unit == '\t' || IsNewLine(unit); }
 constexpr bool IsNameStart(char32_t unit) { return IsAsciiAlpha(unit) || unit == '_' || !IsAscii(unit); }
 constexpr bool IsNameUnit(char32_t unit) { return IsNameStart(unit) || IsAsciiDigit(unit) || unit == '-'; }
 
