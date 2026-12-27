@@ -459,7 +459,7 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     if (!GuestCopyIn_nid_no_patch(&lock, pointer, size)) return Fail(GuestEfault);
     if (File::IsVirtualDirectoryDescriptor(fd)) return Fail(GuestEinval);
     const auto kind = Classify(fd, "fcntl");
-    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
+    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return Fail(GuestEbadf);
     const bool device = *kind == Kind::RandomDevice || File::IsNullDevice(fd);
     if (*kind != Kind::File && *kind != Kind::Directory && !device) Unsupported("fcntl", "a record lock", *kind, fd);
     if (*kind == Kind::RandomDevice && lock.whence == FromCurrent && (current != GetLock || lock.type == ReadLock || lock.type == WriteLock || lock.type == Unlock))
@@ -502,7 +502,7 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
 
 int ReadAheadControl(int fd, int command, std::intptr_t argument) {
     const auto kind = Classify(fd, "fcntl");
-    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
+    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return Fail(GuestEbadf);
     if (*kind != Kind::File && *kind != Kind::ArchivedFile) return Fail(GuestEnotty);
     std::lock_guard lock(g_mutex);
     auto& status = *Materialize(fd).status;
@@ -597,7 +597,7 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
         case SetStatusFlags: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
-            if (IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd)) return RecordStatusThenFail(fd, static_cast<int>(argument), GuestEnotty);
+            if (IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || IsSharedMemoryDescriptor_nid_no_patch(fd)) return RecordStatusThenFail(fd, static_cast<int>(argument), GuestEnotty);
             return ChangeStatus(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl");
         }
         case GetOwner:
