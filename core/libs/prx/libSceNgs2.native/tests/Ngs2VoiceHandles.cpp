@@ -19,13 +19,13 @@ static void Status(int actual, int expected, const std::string& message) {
     if (actual != expected) throw std::runtime_error(message);
 }
 
-static void Invalid(std::string_view api, uintptr_t handle, bool handleReadable) {
+static void Invalid(std::string_view api, uintptr_t handle, bool expectQueryError) {
     alignas(16) std::array<unsigned char, 128> output;
     output.fill(0xa5);
     if (api == "query") {
-        if (handleReadable) {
+        if (expectQueryError) {
             Status(sceNgs2VoiceQueryInfo(handle, SCE_NGS2_VOICE_INFO_CHANNELS, output.data(), sizeof(Ngs2VoiceChannelsInfo)), InvalidVoice,
-                "query returned the wrong invalid-voice error for a readable non-voice handle");
+                "query returned the wrong invalid-voice error for a high-address non-voice handle");
             Require(std::all_of(output.begin(), output.end(), [](auto byte) { return byte == 0xa5; }));
             return;
         }
@@ -37,7 +37,7 @@ static void Invalid(std::string_view api, uintptr_t handle, bool handleReadable)
             faulted = message.find("sceNgs2VoiceQueryInfo") != std::string::npos &&
                 message.find("faults on") != std::string::npos;
         }
-        if (!faulted) throw std::runtime_error("query did not guest-fault for an unreadable handle");
+        if (!faulted) throw std::runtime_error("query did not guest-fault for a low-address handle");
         Require(std::all_of(output.begin(), output.end(), [](auto byte) { return byte == 0xa5; }));
         return;
     }
