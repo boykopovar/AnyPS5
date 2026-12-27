@@ -1,4 +1,5 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include "ProcessParametersFixture.hpp"
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -20,6 +22,17 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#endif
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
 #endif
 
 namespace {
@@ -30,6 +43,7 @@ constexpr int INVALID_CHANNELS = static_cast<int>(0x815D0002);
 constexpr int INVALID_MODE = static_cast<int>(0x815D0003);
 constexpr int INVALID_INPUT_RATE = static_cast<int>(0x815D0004);
 constexpr int INVALID_OUTPUT_RATE = static_cast<int>(0x815D0005);
+constexpr int AJM = static_cast<int>(0x815D0009);
 constexpr int HANDLE_SIZE = 0x9678;
 constexpr std::uint64_t MAGIC = 0xDEADBEEFBAADF00Dull;
 
@@ -288,6 +302,105 @@ void CheckResampleAndFlush() {
     Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == initialized, "terminate ex ends the shared context");
 }
 
+void CheckOversizedCounts() {
+    std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+    const std::uint32_t channels = 8;
+    std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+    std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+    std::array<float, 8> buffer{};
+    std::uint32_t produced = 0;
+    Require(sceSrcUtilityResample(handle.data(), 0x7FFFFFFF, buffer.data(), 0, nullptr, &produced) == INVALID_POINTER,
+            "resample refuses an oversized input span");
+    Require(sceSrcUtilityResample(handle.data(), 0, nullptr, 0x7FFFFFFF, buffer.data(), &produced) == INVALID_POINTER,
+            "resample refuses an oversized output span");
+    Require(sceSrcUtilityFlush(handle.data(), 0x7FFFFFFF, buffer.data(), &produced) == INVALID_POINTER,
+            "flush refuses an oversized output span");
+    Require(produced == 0 && buffer[0] == 0.0f && handle[0x30] == 0, "oversized counts write nothing");
+}
+
+std::uintptr_t g_preparedInput = 0;
+int g_prepareCalls = 0;
+
+void CountInputPrepare(std::uintptr_t address, std::size_t) {
+    if (address == g_preparedInput) ++g_prepareCalls;
+}
+
+void TrapInputPage(std::uintptr_t address, std::size_t) {
+    if (address != g_preparedInput) return;
+    ++g_prepareCalls;
+#ifdef _WIN32
+    DWORD previous = 0;
+    VirtualProtect(reinterpret_cast<void*>(address), 4096, PAGE_READONLY, &previous);
+#else
+    mprotect(reinterpret_cast<void*>(address), 4096, PROT_READ);
+#endif
+}
+
+void CheckReadTrapInput() {
+#ifdef _WIN32
+    auto* input = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* input = mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
+#endif
+    Require(input != nullptr, "a trapped input page must be available");
+    std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+    const std::uint32_t channels = 1;
+    std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+    std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+    float output = 0.0f;
+    std::uint32_t produced = 0;
+    g_preparedInput = reinterpret_cast<std::uintptr_t>(input);
+    g_prepareCalls = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TrapInputPage);
+    const int status = sceSrcUtilityResample(handle.data(), 1, input, 1, &output, &produced);
+    const int prepares = g_prepareCalls;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    g_preparedInput = 0;
+#ifdef _WIN32
+    VirtualFree(input, 0, MEM_RELEASE);
+#else
+    munmap(input, 4096);
+#endif
+    Require(status == AJM, "a trapped input page must be prepared before the readable probe");
+    Require(prepares >= 1, "the host read hook must restore the trapped input page");
+}
+
+void CheckOutputRejectedBeforeInput() {
+#ifdef _WIN32
+    auto* input = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* output = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
+#else
+    void* inputMapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* outputMapped = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* input = inputMapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(inputMapped);
+    auto* output = outputMapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(outputMapped);
+#endif
+    Require(input != nullptr && output != nullptr, "a readable input and an unwritable output must be available");
+    std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+    const std::uint32_t channels = 1;
+    std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+    std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+    std::uint32_t produced = 7;
+    g_preparedInput = reinterpret_cast<std::uintptr_t>(input);
+    g_prepareCalls = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountInputPrepare);
+    const int status = sceSrcUtilityResample(handle.data(), 1, input, 1, output, &produced);
+    const int prepares = g_prepareCalls;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    g_preparedInput = 0;
+#ifdef _WIN32
+    VirtualFree(input, 0, MEM_RELEASE);
+    VirtualFree(output, 0, MEM_RELEASE);
+#else
+    munmap(input, 4096);
+    munmap(output, 4096);
+#endif
+    Require(status == INVALID_POINTER, "an unwritable output must be refused");
+    Require(prepares == 0, "an unwritable output must be refused before the input span is prepared");
+    Require(produced == 7, "a refused output must not write the output sample count");
+}
+
 template <typename TFunction>
 bool Throws(TFunction function, const char* message) {
     try {
@@ -306,6 +419,148 @@ void CheckTerminateEx() {
     Require(Throws([] { sceSrcUtilityTerminateEx(reinterpret_cast<const std::uint32_t*>(1)); }, "called with an input the console module faults on"),
             "terminate ex faults on an unreadable context");
 }
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+unsigned long VmSizeBytes() {
+    std::FILE* file = std::fopen("/proc/self/status", "r");
+    if (file == nullptr) return 0;
+    char line[256];
+    unsigned long kb = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        if (std::strncmp(line, "VmSize:", 7) == 0) {
+            kb = std::strtoul(line + 7, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(file);
+    return kb * 1024UL;
+}
+
+void CheckAllocationFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        constexpr std::size_t Span = static_cast<std::size_t>(1) << 30;
+        void* region = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) _exit(10);
+        if (!GuestReadable_nid_no_patch(region, Span)) _exit(14);
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        const std::uint32_t channels = 1;
+        std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+        std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+        struct rlimit limit {};
+        limit.rlim_cur = static_cast<rlim_t>(VmSizeBytes() + (32UL << 20));
+        limit.rlim_max = limit.rlim_cur;
+        if (setrlimit(RLIMIT_AS, &limit) != 0) _exit(11);
+        const std::int32_t samples = static_cast<std::int32_t>(Span / (sizeof(float) * channels));
+        std::uint32_t produced = 0;
+        if (sceSrcUtilityResample(handle.data(), samples, region, 0, nullptr, &produced) != INVALID_POINTER) _exit(12);
+        if (sceSrcUtilityResample(handle.data(), 0, nullptr, samples, region, &produced) != INVALID_POINTER) _exit(13);
+        if (sceSrcUtilityFlush(handle.data(), samples, region, &produced) != INVALID_POINTER) _exit(15);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the allocation failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error");
+}
+
+void CheckProbeFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        float input = 0.5f;
+        bool threw = false;
+        try {
+            GuestReadable_nid_no_patch(&input, sizeof(input));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) _exit(24);
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        const std::uint32_t channels = 1;
+        std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+        std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+        float output = 0.0f;
+        std::uint32_t produced = 0;
+        if (sceSrcUtilityFlush(handle.data(), 1, &output, &produced) != INVALID_POINTER) _exit(30);
+        if (sceSrcUtilityResample(handle.data(), 1, &input, 0, nullptr, &produced) != INVALID_POINTER) _exit(31);
+        if (sceSrcUtilityResample(handle.data(), 0, nullptr, 1, &output, &produced) != INVALID_POINTER) _exit(32);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "a probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "the exports must return the invalid pointer error when a probe throws");
+}
+
+std::uint8_t* volatile g_residentProbe = nullptr;
+
+void CheckOutputRejectedBeforeAllocation() {
+    std::fflush(nullptr);
+    constexpr std::size_t Span = static_cast<std::size_t>(256) << 20;
+    const pid_t probe = fork();
+    Require(probe >= 0, "fork must succeed");
+    if (probe == 0) {
+        struct rusage probeBefore {};
+        if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
+        std::vector<std::uint8_t> resident;
+        try {
+            resident.resize(Span);
+        } catch (const std::bad_alloc&) {
+            _exit(51);
+        }
+        g_residentProbe = resident.data();
+        struct rusage probeAfter {};
+        if (getrusage(RUSAGE_SELF, &probeAfter) != 0) _exit(52);
+        if (probeAfter.ru_maxrss - probeBefore.ru_maxrss < (64L << 10)) _exit(53);
+        _exit(0);
+    }
+    int probeStatus = 0;
+    Require(waitpid(probe, &probeStatus, 0) == probe, "the allocation probe must finish");
+    Require(WIFEXITED(probeStatus), "the allocation probe must stay inside the test");
+    Require(WEXITSTATUS(probeStatus) == 0, "a 256 MiB value-initialising allocation must be granted and raise the peak resident set");
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        void* region = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) _exit(40);
+        void* blocked = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (blocked == MAP_FAILED) _exit(41);
+        struct rusage before {};
+        if (getrusage(RUSAGE_SELF, &before) != 0) _exit(42);
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        const std::uint32_t channels = 1;
+        std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
+        std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
+        const std::int32_t samples = static_cast<std::int32_t>(Span / (sizeof(float) * channels));
+        std::uint32_t produced = 0;
+        if (sceSrcUtilityResample(handle.data(), samples, region, 1, blocked, &produced) != INVALID_POINTER) _exit(43);
+        struct rusage after {};
+        if (getrusage(RUSAGE_SELF, &after) != 0) _exit(44);
+        if (after.ru_maxrss - before.ru_maxrss >= (64L << 10)) _exit(45);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the output refusal must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "an unwritable output must be refused before the input frame vector is allocated");
+}
+#endif
 
 }
 
@@ -367,4 +622,12 @@ int main() {
     CheckEarlyAnswers();
     CheckResampleAndFlush();
     CheckTerminateEx();
+    CheckOversizedCounts();
+    CheckReadTrapInput();
+    CheckOutputRejectedBeforeInput();
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckAllocationFailure();
+    CheckProbeFailure();
+    CheckOutputRejectedBeforeAllocation();
+#endif
 }

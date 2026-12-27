@@ -17,6 +17,7 @@
 namespace {
 
 constexpr std::size_t WideChunk = 256;
+constexpr std::size_t NarrowChunk = 512;
 constexpr std::size_t NumericCategory = 4;
 
 struct ErrnoGuard {
@@ -91,7 +92,7 @@ void APS5_VABI DestroyWideNumPutFacet(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteWideNumPutFacet(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("num_put<wchar_t>::~num_put: null object");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainWideNumPutFacet(GuestLocale::Facet* self) {
@@ -197,6 +198,32 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     return out;
 }
 
+GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_RepES3_cm_nid_postfix(
+    const GuestLocale::Facet*, GuestLocale::OutputIterator out, char element, std::size_t count) {
+    return LibcRepeatCharacter_nid_no_patch(out, element, count);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix(
+    const GuestLocale::Facet*, GuestLocale::OutputIterator out, const char* elements, std::size_t count) {
+    std::array<char, NarrowChunk> chunk{};
+    std::uintptr_t address = reinterpret_cast<std::uintptr_t>(elements);
+    while (count != 0) {
+        const std::size_t size = std::min(count, NarrowChunk);
+        if (elements == nullptr || !CopyInBytes(chunk.data(), reinterpret_cast<const void*>(address), size)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        out = LibcPutCharacters_nid_no_patch(out, chunk.data(), size);
+        count -= size;
+        if (count != 0) {
+            if (size > std::numeric_limits<std::uintptr_t>::max() - address) {
+                GuestFault_nid_no_patch(__func__);
+            }
+            address += size;
+        }
+    }
+    return out;
+}
+
 GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_IputES3_RSt8ios_basecPcm_nid_postfix(
     const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, char* digits, std::size_t count) {
     GuestLocale::IosBase streamCopy{};
@@ -252,12 +279,12 @@ std::size_t APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwE
                 ~FacetGuard() noexcept {
                     if (ptr != nullptr) {
                         try {
-                            _ZdlPv_nid_postfix(ptr);
+                            _ZdlPv_nid_no_patch(ptr);
                         } catch (...) {
                         }
                     }
                 }
-            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
             auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
             GuestLocale::LocinfoStorage info{};
             _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(object, &info, 0);

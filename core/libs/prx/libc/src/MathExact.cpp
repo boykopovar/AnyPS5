@@ -300,6 +300,17 @@ short TestFloat(TFloat value) {
     return Finite;
 }
 
+template<typename TFloat>
+TFloat NearbyInt(TFloat x) {
+    const short category = TestFloat(x);
+    if (category == NotANumber) return x + x;
+    if (category == Denormal) {
+        if ((_mm_getcsr() & 0x40) != 0) return std::copysign(TFloat{0}, x);
+        x = std::copysign(std::numeric_limits<TFloat>::min(), x);
+    }
+    return std::rint(x);
+}
+
 template <typename T>
 T Remainder(T x, T y) {
     const bool domain = !std::isnan(x) && !std::isnan(y) && (std::isinf(x) || y == T(0));
@@ -1003,8 +1014,8 @@ long double APS5_VABI fmal_nid_postfix(long double x, long double y, long double
 
 double APS5_VABI rint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
 float APS5_VABI rintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rint(x); }
-float APS5_VABI nearbyintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rintf(x); }
-double APS5_VABI nearbyint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
+float APS5_VABI nearbyintf_nid_postfix(float x) { return NearbyInt(x); }
+double APS5_VABI nearbyint_nid_postfix(double x) { return NearbyInt(x); }
 
 std::int64_t APS5_VABI lrint_nid_postfix(double x) { return _mm_cvtsd_si64(_mm_set_sd(x)); }
 
