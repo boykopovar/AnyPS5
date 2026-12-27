@@ -55,7 +55,6 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
-    static std::uint64_t QueuedWork();
     static bool DueCheckQueuedBehindCommit();
     class ActiveFlag {
     public:
@@ -215,7 +214,6 @@ public:
     static bool Enabled();
     static bool OnFinisherThread();
     static bool Busy() { return outstanding.load(std::memory_order_acquire) != 0; }
-    std::size_t QueuedJobs();
     void Enqueue(Job job);
     void Enqueue(Job job, Pending held);
     void Drain();

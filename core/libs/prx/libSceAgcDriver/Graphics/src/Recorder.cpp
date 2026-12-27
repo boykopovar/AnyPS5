@@ -603,6 +603,7 @@ void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     }
 }
 std::atomic<std::uint64_t> workSinceSubmit{0};
+std::atomic<std::uint64_t> openGuestWork{0};
 std::atomic<std::uint64_t> workAtIdleProbe{0};
 
 // APS5_COUNT_ALL_COMPLETION_LABELS=1: a completion label also stored on the GPU counts as pending
@@ -1658,6 +1659,7 @@ Recorder::~Recorder() {
         writeBackCompletions.store(0, std::memory_order_release);
         validationCompletions.store(0, std::memory_order_release);
         workSinceSubmit.store(0, std::memory_order_release);
+        openGuestWork.store(0, std::memory_order_release);
         workAtIdleProbe.store(0, std::memory_order_release);
     }
     {
@@ -1775,6 +1777,7 @@ bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteGuestWork");
     if (open == nullptr || open->commands != commands) return false;
     open->guestWork = true;
+    if (activeRecorder == this) openGuestWork.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1782,17 +1785,25 @@ bool Recorder::OpenGuestWorkForTest() const {
     return open != nullptr && open->guestWork;
 }
 
-void Recorder::CountRecordedWork(std::uint64_t count) {
-    workSinceSubmit.fetch_add(count, std::memory_order_relaxed);
+void Recorder::CountRecordedWork() {
+    workSinceSubmit.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool Recorder::IdleProbeDue(std::uint64_t work, std::uint64_t step) {
-    return step != 0 && work >= workAtIdleProbe.load(std::memory_order_relaxed) + step;
+std::uint64_t Recorder::OpenGuestWork() {
+    return openGuestWork.load(std::memory_order_relaxed);
 }
 
-void Recorder::NoteIdleProbe(std::uint64_t work) {
+bool Recorder::HasOpenWork() {
+    return RecordedWorkSinceSubmit() != 0 || OpenGuestWork() != 0;
+}
+
+bool Recorder::IdleProbeDue(std::uint64_t step) {
+    return step != 0 && OpenGuestWork() >= workAtIdleProbe.load(std::memory_order_relaxed) + step;
+}
+
+void Recorder::NoteIdleProbe() {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteIdleProbe");
-    workAtIdleProbe.store(work, std::memory_order_relaxed);
+    workAtIdleProbe.store(OpenGuestWork(), std::memory_order_relaxed);
 }
 
 namespace {
@@ -5993,6 +6004,7 @@ void Recorder::Submit() {
     // every packet or submission end until a real batch is next submitted.
     if (activeRecorder == this) {
         workSinceSubmit.store(0, std::memory_order_relaxed);
+        openGuestWork.store(0, std::memory_order_relaxed);
         workAtIdleProbe.store(0, std::memory_order_relaxed);
     }
     dropStaleHoldKept();

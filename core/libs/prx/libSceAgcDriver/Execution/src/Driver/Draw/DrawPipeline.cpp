@@ -442,11 +442,6 @@ void DrawFinisher::Drain() {
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
 }
 
-std::size_t DrawFinisher::QueuedJobs() {
-    std::lock_guard lock(mutex);
-    return jobs.size();
-}
-
 void DrawFinisher::ReleaseRan() {
     std::vector<Job> done;
     std::lock_guard lock(mutex);
@@ -486,15 +481,6 @@ std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);
     return pipeline.items.size();
-}
-
-std::uint64_t DrawPipeline::QueuedWork() {
-    auto& pipeline = Queue0();
-    const auto finishing = DrawFinisher::Get().QueuedJobs();
-    std::lock_guard lock(pipeline.mutex);
-    const auto first = pipeline.items.begin() + (committerPipeline == &pipeline && !pipeline.items.empty() ? 1 : 0);
-    constexpr std::array uncounted{CommitKind::DmaFill, CommitKind::DmaWrite, CommitKind::DmaCopy, CommitKind::Store, CommitKind::EndOfPipe, CommitKind::Seal, CommitKind::SubmitEnd, CommitKind::Completion};
-    return finishing + static_cast<std::uint64_t>(std::count_if(first, pipeline.items.end(), [&](const Item& item) { return std::ranges::find(uncounted, item.kind) == uncounted.end(); }));
 }
 
 bool DrawPipeline::ReadsBehindQueue() {

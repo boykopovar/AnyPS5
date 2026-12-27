@@ -3402,10 +3402,9 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
 
 
 void NoteGuestWorkIn(const Context& context, VkCommandBuffer commands) {
-    static const bool reporting = LibcRunReportEnabled_nid_no_patch();
-    if (!reporting) return;
     if (context.recorder != nullptr && context.recorder->NoteGuestWork(commands)) return;
-    NoteGuestWorkOnCommandBuffer(commands);
+    static const bool reporting = LibcRunReportEnabled_nid_no_patch();
+    if (reporting) NoteGuestWorkOnCommandBuffer(commands);
 }
 
 struct DrawNotes {

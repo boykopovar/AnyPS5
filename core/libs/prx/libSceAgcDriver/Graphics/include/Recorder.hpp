@@ -718,9 +718,11 @@ public:
     // dispatches and draws recorded since the last submit (the driver counts them: CountRecordedWork),
     // so a batch is submitted after a bounded amount of work (APS5_BATCH_CAP).
     static std::uint64_t RecordedWorkSinceSubmit();
-    static void CountRecordedWork(std::uint64_t count = 1);
-    static bool IdleProbeDue(std::uint64_t work, std::uint64_t step);
-    static void NoteIdleProbe(std::uint64_t work);
+    static void CountRecordedWork();
+    static std::uint64_t OpenGuestWork();
+    static bool HasOpenWork();
+    static bool IdleProbeDue(std::uint64_t step);
+    static void NoteIdleProbe();
     bool NoteGuestWork(VkCommandBuffer commands);
     bool OpenGuestWorkForTest() const;
 

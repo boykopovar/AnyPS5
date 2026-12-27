@@ -137,19 +137,13 @@ std::uint64_t Driver::batchCap() {
     return value;
 }
 
-bool Driver::submitsToIdleGpu(VulkanDevice& localDevice) {
-    const auto counted = Graphics::Recorder::RecordedWorkSinceSubmit();
-    if (!Graphics::Recorder::IdleProbeDue(counted, batchIdleCap())) return false;
-    const auto recorded = counted - std::min(counted, DrawPipeline::QueuedWork());
-    if (!Graphics::Recorder::IdleProbeDue(recorded, batchIdleCap())) return false;
-    Graphics::Recorder::NoteIdleProbe(recorded);
-    return !localDevice.SubmittedWorkRunning();
-}
-
-void Driver::submitToIdleGpu(VulkanDevice& localDevice, bool draws) {
+bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
+    if (!Graphics::Recorder::IdleProbeDue(batchIdleCap())) return false;
+    Graphics::Recorder::NoteIdleProbe();
+    if (localDevice.SubmittedWorkRunning()) return false;
     const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
     localDevice.SubmitRecorded(draws);
-    Graphics::Recorder::CountRecordedWork(DrawPipeline::QueuedWork());
+    return true;
 }
 
 std::uint64_t Driver::batchIdleCap() {
