@@ -4095,6 +4095,22 @@ void publishRegisteredHtileFills() {
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
+void forgetClearedHtiles(std::uint64_t address, std::size_t bytes) {
+    auto& cleared = clearedHtiles();
+    const auto end = address + bytes;
+    std::vector<std::pair<std::uint64_t, std::size_t>> kept;
+    const auto overlapped = std::erase_if(cleared, [&](const auto& entry) {
+        const auto entryEnd = entry.first + entry.second;
+        if (entry.first >= end || address >= entryEnd) return false;
+        if (entry.first < address) kept.emplace_back(entry.first, static_cast<std::size_t>(address - entry.first));
+        if (entryEnd > end) kept.emplace_back(end, static_cast<std::size_t>(entryEnd - end));
+        return true;
+    });
+    if (overlapped == 0u) return;
+    for (const auto& [begin, size] : kept) cleared[begin] = std::max(cleared[begin], size);
+    publishRegisteredHtileFills();
+}
+
 std::map<std::uint64_t, std::size_t>::iterator findClearedHtile(const DepthTarget& target) {
     auto& cleared = clearedHtiles();
     if (target.htileAddress == 0) return cleared.end();
@@ -5585,8 +5601,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
     forgetReplacedCopies(address, end);
-    std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
-    publishRegisteredHtileFills();
+    forgetClearedHtiles(address, bytes);
     for (const auto& surface : surfaces()) {
         const bool singleSample = surface->target.samples == 1u;
         const auto& htile = surface->htileTarget;
@@ -7512,7 +7527,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
     settleImportsUnderFill(address, bytes);
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
-    if (HtileFillClears(pattern, false) == 0u && std::erase_if(clearedHtiles(), [&](const auto& cleared) { return PlaneFillCovers(cleared.first, cleared.second, address, bytes); }) != 0u) publishRegisteredHtileFills();
+    if (HtileFillClears(pattern, false) == 0u) forgetClearedHtiles(address, bytes);
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         const auto& target = surface->target;
