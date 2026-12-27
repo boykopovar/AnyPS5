@@ -565,12 +565,28 @@ def report_incomplete(run):
     return value if type(value) is bool else None
 
 
+def missing_function_call_changes(diff, truncated):
+    if diff is None:
+        return None
+    partial = any(type(value) is int and value > 0 for value in truncated.values())
+    changes = []
+    for entry in diff["both"]:
+        delta = entry["now"] - entry["before"]
+        if delta:
+            changes.append({**{key: entry.get(key) for key in ("library", "name")},
+                            "before": entry["before"], "now": entry["now"], "delta": delta})
+    changes.sort(key=lambda entry: (-abs(entry["delta"]), str(entry["library"] or ""), str(entry["name"] or "")))
+    return {"partial": partial, "changes": changes}
+
+
 def compare_runs(summary, previous):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
         before, now = last_run(previous["titles"][title_id]), last_run(summary["titles"][title_id])
         before_frames = section(before.get("report") or {}, "frameMs")
         now_frames = section(now.get("report") or {}, "frameMs")
+        missing_diff = diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls")
+        missing_truncated = pair(truncated_functions(before), truncated_functions(now))
         compared[title_id] = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
                               "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
                               "reportIncomplete": pair(report_incomplete(before), report_incomplete(now)),
@@ -578,9 +594,10 @@ def compare_runs(summary, previous):
                                                      report_field(now, "longestFrameMs")),
                               "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                               "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
-                              "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
+                              "missingFunctions": missing_diff,
+                              "missingFunctionCallChanges": missing_function_call_changes(missing_diff, missing_truncated),
                               "missingFunctionsCount": pair(distinct(missing_functions(before), ("library", "name")), distinct(missing_functions(now), ("library", "name"))),
-                              "missingFunctionsTruncated": pair(truncated_functions(before), truncated_functions(now)),
+                              "missingFunctionsTruncated": missing_truncated,
                               "unsupportedInstructions": diff_entries(unsupported_instructions(before), unsupported_instructions(now), UNSUPPORTED_KEYS, "count"),
                               "unsupportedInstructionsCount": pair(distinct(unsupported_instructions(before), UNSUPPORTED_KEYS),
                                                                    distinct(unsupported_instructions(now), UNSUPPORTED_KEYS)),
@@ -657,6 +674,13 @@ def render_compare(compared):
                         rows = ", ".join(f"{names([entry])} ({unit}={json.dumps(entry.get('calls' if key == 'missingFunctions' else 'count'), ensure_ascii=False, sort_keys=True)})"
                                           for entry in invalid_rows)
                         details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: invalid count on {side} for {rows}; excluded from numeric diff.")
+        changes = title["missingFunctionCallChanges"]
+        if changes and changes["changes"]:
+            partial = " (partial; retained entries only)" if changes["partial"] else ""
+            ranked = ", ".join(f"{names([entry])} {entry['delta']:+d}" for entry in changes["changes"])
+            details.append(f"{title['name']} ({title_id}), largest persistent missing-function call changes{partial}: {ranked}")
+        elif changes and changes["partial"]:
+            details.append(f"{title['name']} ({title_id}), largest persistent missing-function call changes are partial; no retained changes to rank.")
         for label, values in measures:
             format_value = display_incomplete if label == "Native report incomplete" else display
             row = [title["name"], title_id, label, format_value(values["before"]), format_value(values["now"])]
