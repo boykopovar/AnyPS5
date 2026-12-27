@@ -73,6 +73,7 @@ std::string NormalizedReason(std::string_view reason) {
     constexpr std::array<std::string_view, 14> keptNumbers{"format ", "type ", "class ", "dim ", "dimension ", "shape ", "mode ", "conversion ", "packed ", "cube ", "depthBits ", "unorm16 ", "srgb ", "result -"};
     constexpr std::size_t DescriptorWordDigits = 8u;
     const auto wordEdge = [&](std::size_t index) { return index >= reason.size() || std::isalnum(static_cast<unsigned char>(reason[index])) == 0; };
+    const auto labelled = [&](std::size_t begin) { return std::ranges::any_of(keptNumbers, [&](std::string_view label) { return reason.substr(0u, begin).ends_with(label); }); };
     std::string normalized;
     for (std::size_t index = 0; index < reason.size();) {
         const auto word = reason.substr(index, DescriptorWordDigits);
@@ -82,16 +83,17 @@ std::string NormalizedReason(std::string_view reason) {
             continue;
         }
         if (reason.substr(index, 2) == "0x") {
+            const auto begin = index;
             index += 2u;
             while (index < reason.size() && std::isxdigit(static_cast<unsigned char>(reason[index])) != 0) ++index;
-            normalized += '#';
+            if (labelled(begin)) normalized += reason.substr(begin, index - begin);
+            else normalized += '#';
             continue;
         }
         if (std::isdigit(static_cast<unsigned char>(reason[index])) != 0) {
             const auto begin = index;
             while (index < reason.size() && std::isdigit(static_cast<unsigned char>(reason[index])) != 0) ++index;
-            const bool kept = std::ranges::any_of(keptNumbers, [&](std::string_view label) { return reason.substr(0u, begin).ends_with(label); });
-            if (kept) normalized += reason.substr(begin, index - begin);
+            if (labelled(begin)) normalized += reason.substr(begin, index - begin);
             else normalized += '#';
             continue;
         }

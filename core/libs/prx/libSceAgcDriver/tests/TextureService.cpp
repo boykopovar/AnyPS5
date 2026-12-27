@@ -2910,6 +2910,40 @@ void refusalReasonTests(const Device& device) {
     std::cout << "refusal reasons: " << after.refused << " refused keys, " << lines().size() << " printed reasons, " << after.rejections << " details\n";
 }
 
+void hexRefusalReasonTests(const Device& device) {
+    constexpr auto Details = static_cast<std::uint32_t>(TextureService::MaxRejectionDetails);
+    constexpr std::uint32_t Count = Details + 4u;
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    for (std::uint32_t record = 0; record < Count; ++record) {
+        fixture.records[record].mode = PermanentMode;
+        fixture.write(record, false);
+    }
+    fixture.resolver->refusalText = [&](const DeviceImageKeys::Key& key) -> std::string {
+        const auto record = key[4];
+        if (record < Details) return "AGC graphics: a storage image read or written through the bindless heap is not implemented";
+        if (record < Details + 2u) return "AGC graphics: a bindless key names the unknown sampler class 0x" + std::to_string(record - Details + 3u);
+        return "AGC graphics: the bindless entry's surface at 0x" + std::to_string(record) + "000 (0x" + std::to_string(record) + "00 bytes) is not mapped at its base address";
+    };
+    StderrCapture capture;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Count))};
+    Require(service.WaitPrimed(served.front(), 60000u), "the table of hexadecimal reasons was not primed");
+    const auto fault = [&](std::uint32_t record) {
+        const auto value = service.Find(fixture.Key(record));
+        Require(value.has_value() && value->fault != 0u, "record " + std::to_string(record) + " is not a refused entry");
+        return value->fault;
+    };
+    const auto names = [&](std::uint32_t record, std::string_view text) { return service.Rejection(fault(record)).value_or("").find(text) != std::string::npos; };
+    Require(fault(Details) != fault(Details + 1u) && names(Details, "sampler class 0x3") && names(Details + 1u, "sampler class 0x4"), "two hexadecimal sampler classes past the detail limit share a detail");
+    Require(fault(Details + 2u) == fault(Details + 3u), "two addresses past the detail limit did not share one detail");
+    Require(PrintedReasons(capture, 4u), "two hexadecimal classes did not print their own lines, or two addresses printed two");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    service.Serve(served, recorder);
+    recorder.Sync();
+}
+
 void stateConsistencyTests(const Device& device) {
 #ifdef APS5_AGC_ALLOCATION_COUNT
     {
@@ -3508,6 +3542,7 @@ int main(int argc, char** argv) {
             rejectionCapTests(software);
             refusalReasonTests(software);
             refusedAgainTests(software);
+            hexRefusalReasonTests(software);
             return 0;
         }
         std::unique_ptr<Device> device;
