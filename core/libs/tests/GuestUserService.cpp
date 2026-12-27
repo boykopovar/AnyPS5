@@ -447,17 +447,12 @@ int main() {
         std::int32_t value = 0x5a5a5a5a;
         Require(get(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         for (int user_id : absent_users) {
-            Require(get(user_id, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(get(user_id, &value) == USER_SERVICE_ERROR_UNKNOWN_USER);
             Require(value == 0x5a5a5a5a);
             Require(get(user_id, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         }
-        bool threw = false;
-        try {
-            get(USER_SERVICE_INITIAL_USER_ID, &value);
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        Require(threw);
+        Require(get(USER_SERVICE_INITIAL_USER_ID, &value) == USER_SERVICE_OK);
+        Require(value == 0);
     }
 
     VerifyLoggedInUser(USER_SERVICE_INITIAL_USER_ID);

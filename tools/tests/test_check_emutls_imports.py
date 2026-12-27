@@ -125,6 +125,45 @@ class PeModulesTests(unittest.TestCase):
             self.assertEqual(resolved, str(tool.resolve()))
 
 
+class ModuleImportsTests(unittest.TestCase):
+    def test_successful_objdump_status_with_import_error_fails_without_stdout(self):
+        diagnostic = "objdump: module.prx: error: .idata section could not be read"
+        result = subprocess.CompletedProcess(
+            ["objdump", "-p", "module.prx"], 0,
+            stdout=b"The Import Tables (interpreted .idata section contents):\n",
+            stderr=diagnostic.encode(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / "module.prx"
+            module.write_bytes(b"MZ")
+            output = io.StringIO()
+            errors = io.StringIO()
+            with patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                    patch.object(subprocess, "run", return_value=result) as run, \
+                    patch.object(check_emutls_imports.sys, "stdout", output), \
+                    patch.object(check_emutls_imports.sys, "stderr", errors):
+                for options in ([], ["--print-allowed"]):
+                    with self.subTest(options=options):
+                        output.seek(0)
+                        output.truncate()
+                        errors.seek(0)
+                        errors.truncate()
+                        self.assertEqual(check_emutls_imports.main([directory, *options]), 1)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn(str(module), errors.getvalue())
+                        self.assertIn(diagnostic, errors.getvalue())
+                self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_successful_objdump_warning_does_not_hide_imports(self):
+        result = subprocess.CompletedProcess(
+            ["objdump", "-p", "module.prx"], 0,
+            stdout=IMPORTS.encode(), stderr=b"objdump: harmless warning\n",
+        )
+        with patch.object(subprocess, "run", return_value=result):
+            self.assertEqual(check_emutls_imports.module_imports(Path("module.prx"), "objdump"),
+                             "libgcc_s_seh-1.dll")
+
+
 class StaleNoteTests(unittest.TestCase):
     def test_names_only_modules_that_were_built(self):
         with tempfile.TemporaryDirectory() as directory:

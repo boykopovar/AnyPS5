@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <locale>
 #include <map>
+#include <set>
 #include <iostream>
 #include <iterator>
 #include <random>
@@ -226,10 +227,46 @@ bool SameOutputFile(const std::filesystem::path& first, const std::filesystem::p
     return Io::SameFile(first, second);
 }
 
-bool SameOutputDestination(const std::filesystem::path& first, const std::filesystem::path& second,
-                           const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
+std::filesystem::path ResolveOutputPath(std::filesystem::path path, std::set<std::filesystem::path>& links,
+                                        std::size_t& remainingExpansions) {
+    std::vector<std::filesystem::path> suffix;
+    while (path.has_relative_path() && !Io::OutputPathExists(path)) {
+        suffix.push_back(path.filename());
+        path = path.parent_path();
+    }
+    auto destination = Io::WeaklyCanonicalPath(path);
+    for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+        if (it->empty() || *it == ".") continue;
+        if (*it == "..") {
+            destination = destination.parent_path();
+            continue;
+        }
+        const auto component = destination / *it;
+        const auto target = Io::ReadSymlinkTarget(component);
+        if (!target) {
+            destination = component;
+            continue;
+        }
+        if (!links.insert(component).second)
+            throw Domain::RelinkerException("Output symlink loop: " + Io::Utf8Path(component));
+        if (remainingExpansions == 0)
+            throw Domain::RelinkerException("Too many output symlink expansions: " + Io::Utf8Path(component));
+        --remainingExpansions;
+        destination = ResolveOutputPath(target->has_root_path() ? *target : destination / *target, links, remainingExpansions);
+        links.erase(component);
+    }
+    return destination;
+}
+
+std::filesystem::path OutputDestinationPath(const std::filesystem::path& path) {
+    std::set<std::filesystem::path> links;
+    std::size_t remainingExpansions = 64;
+    return ResolveOutputPath(path, links, remainingExpansions);
+}
+
+bool SameOutputDestination(const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
     if (firstPath == secondPath) return true;
-    if (std::filesystem::exists(first) && std::filesystem::exists(second)) return SameOutputFile(first, second);
+    if (std::filesystem::exists(firstPath) && std::filesystem::exists(secondPath)) return SameOutputFile(firstPath, secondPath);
     if (!probeAliases) return false;
 #ifdef _WIN32
     const auto firstName = firstPath.filename().native();
@@ -263,9 +300,8 @@ bool SameOutputDestination(const std::filesystem::path& first, const std::filesy
     return false;
 }
 
-bool OutputPathsCollide(const std::filesystem::path& first, const std::filesystem::path& second,
-                        const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
-    if (SameOutputDestination(first, second, firstPath, secondPath, probeAliases))
+bool OutputPathsCollide(const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {
+    if (SameOutputDestination(firstPath, secondPath, probeAliases))
         return true;
 
     const auto firstDepth = std::distance(firstPath.begin(), firstPath.end());
@@ -276,7 +312,7 @@ bool OutputPathsCollide(const std::filesystem::path& first, const std::filesyste
     auto ancestor = firstDepth < secondDepth ? secondPath : firstPath;
     for (auto depth = std::max(firstDepth, secondDepth); depth > std::min(firstDepth, secondDepth); --depth)
         ancestor = ancestor.parent_path();
-    return SameOutputDestination(possibleDirectory, ancestor, possibleDirectory, ancestor, probeAliases);
+    return SameOutputDestination(possibleDirectory, ancestor, probeAliases);
 }
 
 std::string ReadText(const std::string& path) {
@@ -394,18 +430,12 @@ int Run(const int argc, char* argv[]) {
         if (!args.toWindows && !args.toMacos && extension == ".exe") std::cerr << "WARNING: Output filename ends with .exe, but --windows was not specified. The output will be a Linux ELF executable.\n";
         Io::FileWriter fileWriter;
 
-        if (std::filesystem::exists(Io::NativePath(args.inputPath)) && std::filesystem::exists(Io::NativePath(args.outputPath)) && SameOutputFile(Io::NativePath(args.inputPath), Io::NativePath(args.outputPath)))
-            throw Domain::RelinkerException("Executable output would overwrite the input executable");
-        if (Io::NativePath(args.outputPath).filename().empty() || std::filesystem::is_directory(Io::NativePath(args.outputPath)))
-            throw Domain::RelinkerException("Executable output is a directory: " + args.outputPath);
         const auto requestedOutput = Io::NativePath(args.outputPath);
-#ifdef _WIN32
-        const auto& nativeOutput = requestedOutput.native();
-        const bool extendedOutput = nativeOutput.starts_with(L"\\\\?\\") || nativeOutput.starts_with(L"\\\\.\\");
-#else
-        const bool extendedOutput = false;
-#endif
-        const std::string absPath = Io::Utf8Path(extendedOutput ? requestedOutput : Io::AbsolutePath(requestedOutput));
+        if (std::filesystem::exists(Io::NativePath(args.inputPath)) && Io::OutputPathExists(requestedOutput) && SameOutputFile(Io::NativePath(args.inputPath), requestedOutput))
+            throw Domain::RelinkerException("Executable output would overwrite the input executable");
+        if (requestedOutput.filename().empty() || std::filesystem::is_directory(requestedOutput))
+            throw Domain::RelinkerException("Executable output is a directory: " + args.outputPath);
+        const std::string absPath = Io::Utf8Path(Io::AbsolutePath(requestedOutput));
 
         struct ExtraExecutable {
             std::string Argument;
@@ -483,7 +513,7 @@ int Run(const int argc, char* argv[]) {
         if (desktopEntry) metadataInputs.insert(metadataInputs.end(), {metadataRoot / "param.json", metadataRoot / "param.sfo"});
 
         const auto checkOutputInputs = [&](const std::filesystem::path& path, const char* kind) {
-            if (!std::filesystem::exists(path)) return;
+            if (!Io::OutputPathExists(path)) return;
             if (std::filesystem::is_directory(path))
                 throw Domain::RelinkerException(std::string(kind) + " output is a directory: " + Io::Utf8Path(path));
             for (const auto& input : metadataInputs)
@@ -554,13 +584,16 @@ int Run(const int argc, char* argv[]) {
         if (args.windowsDiagnostics) outputPaths.push_back(windowsDiagnosticsPath);
         std::vector<std::filesystem::path> canonicalOutputPaths(outputPaths.size());
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
-            if (!args.dryRun && std::filesystem::is_fifo(outputPaths[index]))
+            auto& destination = canonicalOutputPaths[index];
+            destination = outputPaths.size() > 1 ? OutputDestinationPath(outputPaths[index]) : outputPaths[index];
+            if (destination != outputPaths[index] && !Io::OutputPathExists(outputPaths[index]))
+                checkOutputInputs(destination, "Resolved");
+            if (!args.dryRun && std::filesystem::is_fifo(destination))
                 throw Domain::RelinkerException("Output is a FIFO: " + Io::Utf8Path(outputPaths[index]));
-            if (outputPaths.size() > 1) canonicalOutputPaths[index] = Io::WeaklyCanonicalPath(outputPaths[index]);
             for (std::size_t previous = 0; previous < index; ++previous) {
                 const auto& first = outputPaths[index];
                 const auto& second = outputPaths[previous];
-                if (OutputPathsCollide(first, second, canonicalOutputPaths[index], canonicalOutputPaths[previous], !args.dryRun))
+                if (OutputPathsCollide(destination, canonicalOutputPaths[previous], !args.dryRun))
                     throw Domain::RelinkerException("Output paths collide: " + Io::Utf8Path(first) + " and " + Io::Utf8Path(second));
             }
         }
@@ -631,7 +664,7 @@ int Run(const int argc, char* argv[]) {
         }
         std::vector<std::string> modulePaths;
         for (const auto& artifact : guestArtifacts) {
-            std::string relative = Io::Utf8Path(artifact.Path.lexically_relative(Io::NormalizePath(Io::NativePath(absPath).parent_path()) / "app0"));
+            std::string relative = Io::Utf8Path(Io::LexicallyRelative(artifact.Path, Io::NormalizePath(Io::NativePath(absPath).parent_path()) / "app0"));
             std::replace(relative.begin(), relative.end(), '\\', '/');
             modulePaths.push_back(std::move(relative));
         }

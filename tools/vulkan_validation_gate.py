@@ -292,19 +292,28 @@ def artifact_hashes(build, tests, runtime):
                 path = working / path
             if path.is_file():
                 paths.add(path.resolve())
+    visited = set()
     for relative in runtime:
         path = (build / relative).resolve()
         if not path.is_relative_to(build) or not path.exists():
             raise GateError(f"runtime path must exist inside the build: {relative}")
-        if path.is_dir():
-            for entry in path.rglob("*"):
+        if not path.is_dir():
+            paths.add(path)
+            continue
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            if directory in visited:
+                continue
+            visited.add(directory)
+            for entry in directory.iterdir():
                 resolved = entry.resolve()
                 if not resolved.is_relative_to(build):
                     raise GateError(f"runtime path resolves outside the build: {entry}")
-                if resolved.is_file():
+                if resolved.is_dir():
+                    pending.append(resolved)
+                elif resolved.is_file():
                     paths.add(resolved)
-        else:
-            paths.add(path)
     hashes = {}
     for path in sorted(paths):
         digest = hashlib.sha256()
