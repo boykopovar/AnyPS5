@@ -1735,7 +1735,8 @@ std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
                 }
                 candidate = Binary(state, spv::OpBitwiseAnd, TypeU32(state), candidate, ConstantU32(state, 0xffffu));
             }
-            raw = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), RuntimeImageSwizzle(state, mem.resource, source), ConstantU32(state, component + 4u)), candidate, raw);
+            const auto selector = mem.imageByElements != 0u && !mem.imagePacked ? ConstantU32(state, source + 4u) : RuntimeImageSwizzle(state, mem.resource, source);
+            raw = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, component + 4u)), candidate, raw);
         }
         values[component] = integer ? raw : mem.dataBits == 16u ? EmitF16BitsToF32(state, raw) : Unary(state, spv::OpBitcast, TypeF32(state), raw);
         if (float16 && component < storageFormat.componentCount && mem.dataBits != 16u) {
@@ -1870,6 +1871,10 @@ void EmitByReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     const auto components = packed ? 1u : access.mem.dataDwords / elements;
     if (access.image.dimension != RdnaImageDimension::Dim2D || components == 0u || (packed ? access.mem.dataDwords != 1u : components * elements != access.mem.dataDwords) || access.mem.dataBits != 32u) {
         ctx.Fail(access.inst, "is a MIMG BY2/BY4 load outside the measured 2D, 32-bit data subset");
+    }
+    if (!packed && access.image.table == NoTable && access.image.byTexelBytes == 0u) {
+        ctx.Define(access.inst, ConstantU32CompositeZero(state, 4));
+        return;
     }
     state.module.EmitCapability(spv::CapabilityImageQuery);
     const auto condition = ctx.Arg(access.inst, 2);
@@ -2278,6 +2283,8 @@ void EmitByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.image.dimension != RdnaImageDimension::Dim2D || components == 0u || components * elements != access.mem.dataDwords || access.mem.dataDwords > 4u || access.mem.dataBits != 32u) {
         ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured 2D, 32-bit data subset");
     }
+    const auto texelBytes = access.image.byTexelBytes;
+    if (texelBytes == 0u) return;
     state.module.EmitCapability(spv::CapabilityImageQuery);
     const auto condition = ctx.Arg(access.inst, 3);
     EmitIfCondition(state, condition, [&]() {
@@ -2305,8 +2312,7 @@ void EmitByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         }
         const auto u32 = TypeU32(state);
         const auto boolean = TypeBool(state);
-        const auto texelBytes = access.image.byTexelBytes;
-        if (texelBytes == 0u || texelBytes * elements > 4u) ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured byte-sized formats");
+        if (texelBytes * elements > 4u) ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured byte-sized formats");
         const auto groupTexels = ConstantU32(state, 4u / texelBytes);
         const auto lane = Binary(state, spv::OpBitwiseAnd, u32, x, ConstantU32(state, 4u / texelBytes - 1u));
         const auto data = ctx.Arg(access.inst, 2);
@@ -5080,7 +5086,7 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
         return a.cube == b.cube && pointA == pointB && ImageConversionFormat(a).type == ImageConversionFormat(b).type;
     }
     if (opcode == IrOpcode::ImageRead) {
-        if (a.depthUnorm16 != b.depthUnorm16 || a.srgbDecode != b.srgbDecode) {
+        if (a.depthUnorm16 != b.depthUnorm16 || a.srgbDecode != b.srgbDecode || (memory.imageByElements != 0u && (a.byTexelBytes == 0u) != (b.byTexelBytes == 0u))) {
             return false;
         }
         if (memory.imagePacked) {

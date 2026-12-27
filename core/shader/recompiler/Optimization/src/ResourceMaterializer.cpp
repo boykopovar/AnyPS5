@@ -394,12 +394,13 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedWide = !storage && ((base.byElements == 4u && packedSixteen) || format == IrBufferFormat::Format32UInt || format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16UInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8UInt || format == IrBufferFormat::Format8_8_8_8SInt);
         const bool measured = base.packed ? packedEight || packedWide || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || (storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+        const bool unfitting = !measured && !base.packed && !table && (eightBit || sixteenBit || eightBitPair || format == IrBufferFormat::Format32UInt || format == IrBufferFormat::Format8_8_8_8UInt);
+        if ((!measured && !unfitting) || (storage && table) || (storage && base.packed && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a measured 2D UNORM, UINT or SINT format, and for stores elements that fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
-                                                                     : storage ? "MIMG BY2/BY4 stores require an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4"
-                                                                     : "MIMG BY2/BY4 loads require a 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
+                                                                     : storage ? "MIMG BY2/BY4 stores require a 2D image, not selected from a table, in a measured format: R8, R16, RG8, R32_UINT or RGBA8_UINT"
+                                                                     : "MIMG BY2/BY4 loads require a 2D image in a measured format: R8, R16, RG8, R32_UINT or RGBA8_UINT, and from a table elements that fill one dword");
         }
-        if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
+        if (!base.packed) decoded.byTexelBytes = unfitting ? 0u : eightBit ? 1u : 2u;
     }
     const bool nativeRepacked = (format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !storage && !base.packed;
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
@@ -3703,8 +3704,8 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
     if ((image.byElements == 2u || image.byElements == 4u) && !image.packed) {
         std::vector<ImageResource> split;
         for (const auto& mode : modes) {
-            for (const auto bytes : {1u, 2u}) {
-                if (bytes * image.byElements > 4u) continue;
+            for (const auto bytes : {0u, 1u, 2u}) {
+                if (bytes * image.byElements > 4u || (table && bytes == 0u)) continue;
                 auto variant = mode;
                 variant.byTexelBytes = bytes;
                 split.push_back(variant);
