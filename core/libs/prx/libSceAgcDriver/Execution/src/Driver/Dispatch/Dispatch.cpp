@@ -226,12 +226,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        for (const auto part : which) {
+        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[part].result, address, false);
+                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address, false);
             } catch (const std::exception&) {
             }
-        }
+        });
     };
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
@@ -350,6 +350,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         const auto rounds = text != nullptr ? std::strtoul(text, nullptr, 0) : 0ul;
         return rounds != 0ul ? static_cast<std::uint32_t>(rounds) : 1u << 12u;
     }();
+    std::lock_guard splitLock(splitTableCallMutex);
     for (std::uint64_t slice = 0; slice < slices; ++slice) {
         auto targets = run(0, slice, true);
         std::uint32_t gpuBatch = 4u;

@@ -40,15 +40,6 @@ static void RequireSize(int handle, std::uint32_t width, std::uint32_t height, s
     Require(output.resolution == resolution);
 }
 
-static bool Rejects(int handle, VideoOutResolutionStatus* status) {
-    try {
-        sceVideoOutGetResolutionStatus(handle, status);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 int main() {
     VideoOutTestEnvironment environment;
     SetOutputResolution("1920x1080");
@@ -142,8 +133,9 @@ int main() {
     Require(sceVideoOutGetOutputStatusWithVrr(0x7fffffff, nullptr) == static_cast<int>(0x80290002u));
     for (const auto byte : vrr) Require(byte == std::byte{0xff});
 
-    Require(Rejects(handle, nullptr));
-    Require(Rejects(-1, nullptr));
+    Require(sceVideoOutGetResolutionStatus(handle, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetResolutionStatus(-1, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetResolutionStatus(0x7ffffff0, nullptr) == static_cast<int>(0x80290002u));
     Require(sceVideoOutGetResolutionStatus(0, &status) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetResolutionStatus(-1, &status) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetResolutionStatus(NEVER_OPENED_HANDLE, &status) == static_cast<int>(0x8029000Bu));
@@ -156,6 +148,7 @@ int main() {
 
     Require(sceVideoOutClose(handle) == 0);
     Require(sceVideoOutGetResolutionStatus(handle, &status) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetResolutionStatus(handle, nullptr) == static_cast<int>(0x80290002u));
     Require(sceVideoOutGetOutputStatus(handle, &output) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, vrr.data()) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, nullptr) == static_cast<int>(0x80290002u));

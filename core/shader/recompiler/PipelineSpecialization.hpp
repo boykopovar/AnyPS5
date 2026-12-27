@@ -51,6 +51,8 @@ inline constexpr std::uint32_t WorkgroupOffsetBase = 8241u;
 inline constexpr std::uint32_t WorkgroupOffsetWords = 3u;
 inline constexpr std::uint32_t AtomicLockTableBase = 8244u;
 inline constexpr std::uint32_t AtomicLockTableWords = 2u;
+inline constexpr std::uint32_t SampleCounterBase = 8246u;
+inline constexpr std::uint32_t SampleCounterWords = 2u;
 inline constexpr std::uint32_t HeapCountBase = 8256u;
 inline constexpr std::uint32_t MipCountBase = 8320u;
 inline constexpr std::uint32_t CubeFaceLimitBase = 8448u;
@@ -72,6 +74,7 @@ inline constexpr std::uint32_t FmaskFormatBase = 58048u;
 inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
+inline constexpr std::uint32_t VolumeFilterBase = 59008u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
 inline constexpr std::uint32_t PointRoundCoordBase = 58752u;
@@ -135,6 +138,14 @@ inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
     static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
     return compute && enabled && (readOnly || written);
+}
+
+inline constexpr bool IsSampleCounter(std::uint32_t id) {
+    return id >= SampleCounterBase && id < SampleCounterBase + SampleCounterWords;
+}
+
+inline constexpr bool IsPipelineAddress(std::uint32_t id) {
+    return IsAtomicLockTable(id) || IsSampleCounter(id);
 }
 
 }
