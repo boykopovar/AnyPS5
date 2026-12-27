@@ -82,12 +82,28 @@ struct Fixture {
         Require(AgcDriver::Graphics::FlushDepthPlanes(address, Block).empty(), "a clean stencil plane was published twice");
     }
 
-    void CheckDepth(unsigned index) {
+    void WriteDepth(unsigned depth, unsigned stencil, float value) {
+        auto options = Options(0u, true);
+        options.minDepth = options.maxDepth = value;
+        options.stencil.writeMask = 0u;
+        Require(Draw(Surface(depth, stencil), options) == Texels, "source depth draw did not cover the plane");
+    }
+
+    std::uint32_t DepthTexelsEqual(unsigned depth, unsigned stencil, float value) {
+        auto options = Options(0u, true);
+        options.depthWrite = false;
+        options.depthCompare = VK_COMPARE_OP_EQUAL;
+        options.minDepth = options.maxDepth = value;
+        options.stencil.writeMask = 0u;
+        return Draw(Surface(depth, stencil), options);
+    }
+
+    void CheckDepth(unsigned index, float expected = 0.5f) {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Depth(index), DepthBytes));
         device.WaitIdle();
         std::array<std::uint32_t, Texels> values{};
         AgcDriver::GuestMemory::ReadCommitted(Depth(index), std::as_writable_bytes(std::span(values)));
-        Require(std::ranges::all_of(values, [](std::uint32_t value) { return value == std::bit_cast<std::uint32_t>(0.5f); }), "stencil handoff discarded an independently owned depth plane");
+        Require(std::ranges::all_of(values, [&](std::uint32_t value) { return value == std::bit_cast<std::uint32_t>(expected); }), "guest depth bytes do not hold the newest value of the plane");
     }
 };
 
@@ -265,6 +281,18 @@ void PendingClear(Fixture& fixture) {
     fixture.CheckStencil(90u);
 }
 
+void MixedPlanes(Fixture& fixture) {
+    fixture.WriteDepth(0u, 0u, 0.25f);
+    fixture.WriteDepth(1u, 1u, 0.125f);
+    fixture.WriteDepth(0u, 1u, 0.5f);
+    Require(fixture.DepthTexelsEqual(0u, 0u, 0.5f) == Texels, "the depth plane's own surface lost the depth another surface drew");
+    fixture.WriteDepth(0u, 0u, 0.75f);
+    Require(fixture.DepthTexelsEqual(1u, 1u, 0.125f) == Texels, "the second depth plane lost its value");
+    Require(fixture.DepthTexelsEqual(0u, 0u, 0.75f) == Texels, "a surface that lost its stencil plane stored its older depth over newer depth");
+    fixture.CheckDepth(0u, 0.75f);
+    fixture.CheckDepth(1u, 0.125f);
+}
+
 void Independent(Fixture& fixture) {
     constexpr std::array<std::uint8_t, 3> values{37u, 203u, 91u};
     for (unsigned index = 0; index != values.size(); ++index) fixture.Write(index, values[index], index);
@@ -294,8 +322,10 @@ int main(int argc, char** argv) {
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);
         } else if (mode == "clear") PendingClear(fixture);
-        else if (mode == "independent") Independent(fixture);
-        else if (mode == "copy_failure") CopyFailure(fixture);
+        else if (mode == "independent") {
+            Independent(fixture);
+            MixedPlanes(fixture);
+        } else if (mode == "copy_failure") CopyFailure(fixture);
         else throw std::runtime_error("unknown stencil ownership test arguments");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
