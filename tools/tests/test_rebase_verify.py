@@ -716,28 +716,33 @@ class ModeDifferencesTests(unittest.TestCase):
 
 
 class BinaryRebase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Path(directory.name)
+        git = lambda *args: run_git(cls.template, *args)
+        asset = cls.template / "asset.bin"
+        git("init", "-q")
+        git("config", "core.autocrlf", "false")
+        asset.write_bytes(b"\0base")
+        git("add", "asset.bin")
+        git("commit", "-qm", "base")
+        cls.base = git("rev-parse", "HEAD")
+        git("checkout", "-qb", "old")
+        asset.write_bytes(b"\0expected")
+        git("add", "asset.bin")
+        git("commit", "--allow-empty", "-qm", "fix(tools): update asset")
+        cls.old = git("rev-parse", "HEAD")
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.git("init", "-q")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "commit.gpgsign", "false")
-        self.git("config", "core.autocrlf", "false")
-        self.write(b"\0base")
-        self.git("add", "asset.bin")
-        self.git("commit", "-qm", "base")
-        self.base = self.git("rev-parse", "HEAD")
-        self.git("checkout", "-qb", "old")
-        self.write(b"\0expected")
-        self.git("add", "asset.bin")
-        self.git("commit", "--allow-empty", "-qm", "fix(tools): update asset")
-        self.old = self.git("rev-parse", "HEAD")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "repo"
+        shutil.copytree(self.template, self.root, symlinks=True)
 
     def git(self, *args):
-        result = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True, check=True)
-        return result.stdout.strip()
+        return run_git(self.root, *args)
 
     def write(self, data):
         (self.root / "asset.bin").write_bytes(data)
