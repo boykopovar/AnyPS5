@@ -2413,12 +2413,19 @@ constexpr std::uint32_t AtomicData = 0x11110000u;
 ModuleFacts FactsOf(std::span<const std::uint32_t> spirv) {
     ModuleFacts facts;
     std::set<std::uint32_t> data;
+    std::set<std::uint32_t> never;
+    std::set<std::uint32_t> skipped;
+    bool reachable = true;
     for (std::size_t cursor = 5; cursor < spirv.size();) {
         const auto count = spirv[cursor] >> 16u;
         require(count != 0u && count <= spirv.size() - cursor, "invalid instruction in an image atomic module");
         const auto op = spirv[cursor] & 0xffffu;
         if (op == spv::OpDecorate && count >= 4u && spirv[cursor + 2u] == spv::DecorationSpecId) facts.specIds.insert(spirv[cursor + 3u]);
-        if (op == spv::OpAtomicIAdd) ++facts.atomics;
+        if (op == spv::OpConstantFalse) never.insert(spirv[cursor + 2u]);
+        if (op == spv::OpLogicalAnd && (never.contains(spirv[cursor + 3u]) || never.contains(spirv[cursor + 4u]))) never.insert(spirv[cursor + 2u]);
+        if (op == spv::OpBranchConditional && never.contains(spirv[cursor + 1u]) && spirv[cursor + 2u] != spirv[cursor + 3u]) skipped.insert(spirv[cursor + 2u]);
+        if (op == spv::OpLabel) reachable = !skipped.contains(spirv[cursor + 1u]);
+        if (op == spv::OpAtomicIAdd && reachable) ++facts.atomics;
         if (op == spv::OpConstant && spirv[cursor + 3u] == AtomicData) data.insert(spirv[cursor + 2u]);
         if (op == spv::OpPhi && data.contains(spirv[cursor + 3u])) data.insert(spirv[cursor + 2u]);
         if (op == spv::OpSelect && data.contains(spirv[cursor + 4u])) ++facts.dataSelects;
