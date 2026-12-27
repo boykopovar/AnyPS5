@@ -4404,7 +4404,6 @@ struct HtileRead {
     std::uint64_t generation = 0;
     bool stencil = false;
     bool depthOnlyExpanded = false;
-    std::uint64_t serial = 0;
 };
 
 std::map<std::uint64_t, HtileRead>& htileReads() {
@@ -4436,9 +4435,13 @@ std::map<std::uint64_t, SampledHtileRead>& sampledHtileReads() {
     return *reads;
 }
 
+std::map<std::uint64_t, std::uint64_t>& htileBindReads() {
+    static auto* binds = new std::map<std::uint64_t, std::uint64_t>();
+    return *binds;
+}
+
 void noteHtileRead(std::uint64_t address, HtileRead read) {
-    static std::uint64_t reads = 0;
-    read.serial = ++reads;
+    ++htileBindReads()[address];
     htileReads()[address] = read;
     sampledHtileReads().erase(address);
 }
@@ -5026,10 +5029,10 @@ void forgetSampledHtileRead(std::uint64_t address) {
     sampledHtileReads().erase(address);
 }
 
-std::uint64_t newestHtileBindRead(std::uint64_t address) {
+std::uint64_t htileBindReadCount(std::uint64_t address) {
     std::lock_guard lock(htileReadsMutex());
-    const auto read = htileReads().find(address);
-    return read != htileReads().end() ? read->second.serial : 0u;
+    const auto binds = htileBindReads().find(address);
+    return binds != htileBindReads().end() ? binds->second : 0u;
 }
 
 SampledHtileClears readSampledHtileClears(const Context& context, const DepthTarget& target) {
@@ -7212,13 +7215,13 @@ std::vector<SampledHtileTarget> sampledHtileTargets(const Context& context, cons
 
 void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
     for (const auto& [target, taken] : sampledHtileTargets(context, resource)) {
-        const auto bound = newestHtileBindRead(target.htileAddress);
+        const auto binds = htileBindReadCount(target.htileAddress);
         const auto clears = readSampledHtileClears(context, target);
         const bool takesStencil = target.htileStencil && target.stencilAddress != 0u;
         if ((clears.depth == 0u || clears.depth == taken.depth) && (!takesStencil || clears.stencil == 0u || clears.stencil == taken.stencil)) continue;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
-        if (newestHtileBindRead(target.htileAddress) != bound) {
+        if (htileBindReadCount(target.htileAddress) != binds) {
             forgetSampledHtileRead(target.htileAddress);
             continue;
         }
