@@ -358,6 +358,47 @@ class GpuOccupancyTests(unittest.TestCase):
         self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 3, "ms": 6.0, "ms_per_timed_present": 6.0}])
         self.assertIn("- draw x3 6.00", trace_digest.markdown(result).splitlines())
 
+    def test_gpu_classes_exclude_program_timing_ranges(self):
+        for program in ("program 0x1234", "program draw 0x1234", "program drawset 0x1234"):
+            with self.subTest(program=program):
+                events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                          {"name": "present", "ph": "i", "ts": 0, "args": {"first_batch": 1}},
+                          {"name": "present", "ph": "i", "ts": 10000, "args": {"first_batch": 2}},
+                          {"name": "present window end", "ph": "i", "ts": 20000},
+                          dict(complete(1, "batch", 0, 4000), args={"batch": 1}),
+                          dict(complete(1, program, 500, 2000), args={"batch": 1}),
+                          dict(complete(1, "batch", 10000, 2000), args={"batch": 2}),
+                          dict(complete(1, program, 10000, 1000), args={"batch": 2})]
+                self.assertNotIn("gpu_classes", trace_digest.digest(trace_digest.Trace(events)))
+                events.append(dict(complete(1, "draw", 0, 3000), args={"batch": 1}))
+                result = trace_digest.digest(trace_digest.Trace(events))
+                classes = result["gpu_classes"]
+                self.assertEqual((classes["timed_batches"], classes["untimed_batches"]), (1, 1))
+                self.assertEqual((classes["timed_batch_ms"], classes["untimed_batch_ms"]), (4.0, 2.0))
+                self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 1, "ms": 3.0, "ms_per_timed_present": 3.0}])
+                self.assertIn({"name": program, "ms": 2.0}, result["largest_gpu_batches"][0]["gpu_ranges"])
+                self.assertIn({"name": program, "ms": 1.5}, result["top_slices_ms_per_frame"])
+                self.assertIn("- draw x1 3.00", trace_digest.markdown(result).splitlines())
+
+    def test_gpu_classes_estimate_when_frame_marks_are_incomplete(self):
+        for missing in range(3):
+            with self.subTest(missing=missing):
+                events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                          {"name": "present window end", "ph": "i", "ts": 30000}]
+                for index in range(3):
+                    args = {"present": index + 1}
+                    if index != missing:
+                        args["first_batch"] = index + 1
+                    events.append({"name": "present", "ph": "i", "ts": index * 10000, "args": args})
+                    for name in ("batch", "draw"):
+                        events.append(dict(complete(1, name, index * 10000, 2000), args={"batch": index + 1}))
+                result = trace_digest.digest(trace_digest.Trace(events))
+                classes = result["gpu_classes"]
+                self.assertTrue(classes["timed_presents_estimated"])
+                self.assertEqual(classes["timed_presents"], 3.0)
+                self.assertEqual(classes["classes"][0]["ms_per_timed_present"], 2.0)
+                self.assertIn("about 3.0 presents", trace_digest.markdown(result))
+
     def test_first_batch_must_be_a_positive_integer(self):
         for value in (0, -1, True, "4", 1.5):
             with self.subTest(value=value):
