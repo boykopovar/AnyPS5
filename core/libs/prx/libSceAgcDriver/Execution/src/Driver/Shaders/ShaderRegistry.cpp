@@ -41,6 +41,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <limits>
 #include <atomic>
 #include <pthread.h>
@@ -1720,9 +1721,14 @@ unsigned __stdcall RunParallelWindowsWorker(void* argument) {
 
 void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work) {
     ParallelRun run{work, count};
-    const auto helpers = std::min<std::size_t>(count, std::max(1u, std::thread::hardware_concurrency() / 2u)) - (count != 0 ? 1u : 0u);
+    auto helpers = std::min<std::size_t>(count, std::max(1u, std::thread::hardware_concurrency() / 2u)) - (count != 0 ? 1u : 0u);
 #ifdef _WIN32
     std::vector<HANDLE> threads;
+    try {
+        threads.reserve(helpers);
+    } catch (const std::bad_alloc&) {
+        helpers = 0;
+    }
     for (std::size_t index = 0; index < helpers; ++index) {
         const auto thread = _beginthreadex(nullptr, static_cast<unsigned>(ParallelStackBytes), &RunParallelWindowsWorker, &run, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
         if (thread != 0) threads.push_back(reinterpret_cast<HANDLE>(thread));
@@ -1734,6 +1740,11 @@ void RunParallel(std::size_t count, const std::function<void(std::size_t)>& work
     }
 #else
     std::vector<pthread_t> threads;
+    try {
+        threads.reserve(helpers);
+    } catch (const std::bad_alloc&) {
+        helpers = 0;
+    }
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, ParallelStackBytes);
@@ -1819,6 +1830,30 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         if (retry[part] != 0 || sampled[part] != 0) compiled[part] = CompileSplitTableCallPart(*memories[part], parts, which[part], request, pausePreparation);
     }
     return compiled;
+}
+
+void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
+    static const bool parallel = [] {
+        const char* value = std::getenv("APS5_PARALLEL_SPLIT_PART_BUILDS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (parallel) {
+        const HostStall::Scope stall;
+        std::mutex failureMutex;
+        std::exception_ptr failure;
+        RunParallel(count, [&](std::size_t index) {
+            const CompileMemory::Batch batch;
+            try {
+                work(index);
+            } catch (...) {
+                std::lock_guard lock(failureMutex);
+                if (!failure) failure = std::current_exception();
+            }
+        });
+        if (failure) std::rethrow_exception(failure);
+        return;
+    }
+    for (std::size_t index = 0; index < count; ++index) work(index);
 }
 
 namespace {

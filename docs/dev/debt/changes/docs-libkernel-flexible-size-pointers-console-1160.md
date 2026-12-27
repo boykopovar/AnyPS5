@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelGetPrtAperture]
+
+- [sceKernelAvailableFlexibleMemorySize, sceKernelConfiguredFlexibleMemorySize, sceKernelGetPrtAperture](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) validate destination pointers with `GuestCopyOut`: a null pointer returns `SCE_KERNEL_ERROR_EINVAL`, while an unmapped or unwritable pointer returns `SCE_KERNEL_ERROR_EFAULT` (in `sceKernelGetPrtAperture`, sequential copyout leaves the address written if length faults). Known difference: a PS5 payload process (firmware 11.60, one run) raised `SIGSEGV` for a null and for an unmapped (0x1) output of `sceKernelConfiguredFlexibleMemorySize` and of `sceKernelGetPrtAperture`, which had stored the address when only the length pointer was bad. An index out of range also set `errno` to `EINVAL` there, not here. `sceKernelAvailableFlexibleMemorySize` with such a pointer and a title process were not measured.
