@@ -386,8 +386,10 @@ async function onMessage({ data }, currentWorker) {
   try {
     if (data.type === "progress") {
       if (data.message) {
-        const entry = `${data.appName ? `${data.appName}: ` : ""}${data.message.trim()}`;
-        const lines = entry.split(/\r\n|[\r\n]/u);
+        const lines = data.message.trim().split(/\r\n|[\r\n]/u);
+        if (data.appName) {
+          for (let index = 0; index < lines.length; index++) lines[index] = `${data.appName}: ${lines[index]}`;
+        }
         omittedLogLines += Math.max(0, logs.length + lines.length - FAILURE_LOG_TAIL);
         logs = logs.concat(lines).slice(-FAILURE_LOG_TAIL);
         $("log").textContent = logs.join("\n");
