@@ -1892,6 +1892,27 @@ test("cancelling the ZIP picker does not report a failure", async t => {
   assert.equal(get("convert").disabled, false);
 });
 
+test("cancelling the ZIP picker clears preparation details and keeps the inspected app", async t => {
+  let pickerCalls = 0;
+  const { get, workers } = await setup(t, "cancelled-picker-clears-progress", {
+    showSaveFilePicker: async () => {
+      pickerCalls++;
+      throw new DOMException("dismissed", "AbortError");
+    }
+  });
+  const worker = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+
+  assert.equal(pickerCalls, 1);
+  assert.equal(get("status").hidden, true);
+  assert.equal(get("phase").textContent, "");
+  assert.equal(get("current-file").textContent, "");
+  assert.equal(get("percent").textContent, "");
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(worker.terminated, false);
+});
+
 test("folder creation AbortError is reported and the inspected input can retry", async t => {
   let pickerCalls = 0;
   let createCalls = 0;
