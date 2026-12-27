@@ -7,6 +7,7 @@ configure({ useWebWorkers: false, useCompressionStream: false, chunkSize: 65536 
 export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT };
 export const ICON_LIMIT = 16 * 1024 * 1024;
 const MAX_ENTRIES = 100000;
+const MAX_MODULES = 4096;
 const moduleDirs = ["sce_module", "sce_modules", "prx"];
 const unityDirs = ["Media/Modules", "Media/Plugins"];
 
@@ -304,6 +305,7 @@ export class Archive {
     if (this.executable.name.includes("/")) throw new Error(translate(locale, "executableNested"));
     this.icon = this.files.find(item => item.name === "sce_sys/icon0.png" && !item.entry.directory);
     const confirmed = this.modules.filter(item => !item.self);
+    if (confirmed.length > MAX_MODULES) throw new Error(translate(locale, "tooManyModules", { count: confirmed.length, limit: MAX_MODULES }));
     this.selectedBytes = confirmed.reduce((total, item) => total + item.entry.uncompressedSize, this.executable.entry.uncompressedSize);
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
@@ -372,7 +374,11 @@ export class Archive {
     const input = { name, outputName, target, toIntel, executable: await read(this.executable), modules: [], icon: null };
     for (const item of this.modules) {
       const bytes = await read(item);
-      if (bytes) input.modules.push({ name: item.name, bytes });
+      if (bytes) {
+        const count = input.modules.length + 1;
+        if (count > MAX_MODULES) throw new Error(translate(locale, "tooManyModules", { count, limit: MAX_MODULES }));
+        input.modules.push({ name: item.name, bytes });
+      }
     }
     if (this.icon && target === "windows") input.icon = await read(this.icon);
     input.selectedBytes = Math.max(raw, expanded);
