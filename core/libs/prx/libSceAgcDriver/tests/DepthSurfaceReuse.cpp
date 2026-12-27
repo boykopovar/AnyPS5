@@ -701,6 +701,30 @@ void TestEndedCopyNotesStayApart(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestPartialFillKeepsReadCopyNote(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataWords = bytes / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> words(3u * metadataWords, 0u);
+    std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(metadataWords), metadataWords, 0xfffffff3u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile + bytes;
+    auto sampled = DecodeTextureResource(tsharp({0xc1000000, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccPipeAligned = true;
+    sampled.dccAddress = htile;
+    const auto keys = [&] { return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u); };
+    NoteCopyDestination(htile, 3u * bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    NoteDepthMetadataFill(htile, bytes, 0u);
+    Require(keys() == DccKeys::Uncompressed, "a fill over a third of a copy ended the copy's note there after a bind had read the third beside it");
+    NoteDepthMetadataFill(htile, 3u * bytes, 0u);
+    Require(keys() != DccKeys::Uncompressed, "a fill over a whole copy kept the note of a copy that a bind had read in part");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestCopiedStencilClearWords(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -2047,6 +2071,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestSplitCopyNoteEvictsNoOther(context);
     TestSamplerKeepsCopyNoteAfterBind(context);
     TestEndedCopyNotesStayApart(context);
+    TestPartialFillKeepsReadCopyNote(context);
     TestCopiedStencilClearWords(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
