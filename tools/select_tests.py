@@ -694,18 +694,18 @@ def ctest_arguments(arguments):
     selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
     selectors.add_argument("--rerun-failed", action="store_true")
     value_options = (
-        ("-L", "--label-regex"),
-        ("-LE", "--label-exclude"),
-        ("-R", "--tests-regex"),
-        ("-E", "--exclude-regex"),
-        ("-I", "--tests-information"),
-        ("--tests-from-file",),
-        ("--exclude-from-file",),
+        (("-L", "--label-regex"), "label_regex"),
+        (("-LE", "--label-exclude"), "label_exclude"),
+        (("-R", "--tests-regex"), "tests_regex"),
+        (("-E", "--exclude-regex"), "exclude_regex"),
+        (("-I", "--tests-information"), "tests_information"),
+        (("--tests-from-file",), "tests_from_file"),
+        (("--exclude-from-file",), "exclude_from_file"),
     )
-    for names in value_options:
-        selectors.add_argument(*names)
-    selectors.add_argument("-U", "--union", nargs="?")
-    value_flags = {name for names in value_options for name in names}
+    for names, destination in value_options:
+        selectors.add_argument(*names, dest=destination, action="append")
+    selectors.add_argument("-U", "--union", nargs="?", const=True)
+    value_flags = {name for names, _ in value_options for name in names}
     tokens = iter(arguments)
     normalized = []
     for argument in tokens:
@@ -719,10 +719,32 @@ def ctest_arguments(arguments):
     settings, remaining = selectors.parse_known_args(normalized)
     preset_args = [f"--preset={name}" for name in settings.preset]
     config_args = [arg for config in settings.build_config for arg in ("-C", config)]
+    context_args = [*preset_args, *config_args]
+    filter_args = [argument for names, destination in value_options
+                   for value in (getattr(settings, destination) or []) for argument in (names[0], value)]
+    if settings.union is not None:
+        filter_args.append("-U")
+        if settings.union is not True:
+            filter_args.append(settings.union)
     index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
-    registry_args = [*preset_args, *config_args, *index_only_selection]
-    execution_args = [*remaining, *registry_args] if settings.rerun_failed else arguments
-    return execution_args, registry_args, settings.rerun_failed
+    registry_args = [*context_args, *index_only_selection]
+    execution_args = [*remaining, *context_args]
+    return execution_args, registry_args, context_args, filter_args, settings.rerun_failed
+
+
+def ctest_filtered_indices(registry, filtered):
+    positions = collections.defaultdict(list)
+    for index, test in enumerate(registry, 1):
+        identity = json.dumps(test, sort_keys=True, separators=(",", ":"))
+        positions[identity].append(index)
+    counts = collections.Counter(json.dumps(test, sort_keys=True, separators=(",", ":")) for test in filtered)
+    indices = set()
+    for identity, count in counts.items():
+        matches = positions.get(identity, [])
+        if count != len(matches):
+            raise ValueError("CTest filters cannot be mapped unambiguously to original test indices")
+        indices.update(matches)
+    return indices
 
 
 def test_references(root, symbol, graph):
@@ -831,8 +853,9 @@ def main(argv=None):
             parser.error(f"ctest not found: {command[0]}")
         if selection is None:
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
-        arguments, registry_args, rerun_failed = ctest_arguments(args.arguments)
-        indices = CTEST_INDEX_PREFIX + ",".join(selection)
+        execution_args, registry_args, context_args, filter_args, rerun_failed = ctest_arguments(args.arguments)
+        selected_indices = sorted(selection, key=int)
+        indices = CTEST_INDEX_PREFIX + ",".join(selected_indices)
         with ctest_index_file(indices) as index_file:
             if selection:
                 try:
@@ -846,18 +869,26 @@ def main(argv=None):
                         expected = [selection[index] for index in sorted(selection, key=int)]
                         if [test["name"] for test in registry["tests"]] != expected:
                             parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
+                    registry = validate_ctest_listing(ctest_listing(command, *registry_args))
+                    filtered_args = registry_args if rerun_failed else [*context_args, *filter_args]
+                    filtered = validate_ctest_listing(ctest_listing(command, *filtered_args))
+                    filtered_indices = ctest_filtered_indices(registry["tests"], filtered["tests"])
+                    selected_indices = [int(index) for index in sorted(selection, key=int)
+                                        if int(index) in filtered_indices]
                     if rerun_failed:
                         failed_indices = ctest_failed_indices(command)
-                        selection = {index: name for index, name in selection.items() if index in failed_indices}
+                        selected_indices = [index for index in selected_indices if str(index) in failed_indices]
                 except subprocess.CalledProcessError as error:
                     parser.error(error.stderr.strip() or str(error))
                 except (ValueError, RecursionError) as error:
                     parser.error(f"could not read the CTest test listing: {error}")
-            if rerun_failed:
-                Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
-            if selection:
-                command.append("--no-tests=error")
-            return subprocess.run([*command, *arguments, "-I", index_file]).returncode
+            Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(map(str, selected_indices)) + "\n",
+                                        encoding="utf-8")
+            if selected_indices:
+                execution_args.append("--no-tests=error")
+            if any(argument.startswith("--preset=") for argument in context_args):
+                execution_args.extend(("-U", "-R", ".*", "-E", ".*"))
+            return subprocess.run([*command, *execution_args, "-I", index_file]).returncode
     if args.command == "explain":
         try:
             graph = load_graph(args.graph)
