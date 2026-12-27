@@ -1613,7 +1613,13 @@ void SetSharedMapping(const void* addr, size_t len, bool shared) {
 void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, [[maybe_unused]] bool watch = true) {
     void* mapped = MapPlaced(addr, len, prot, flags, alignment);
 #if defined(__linux__) || defined(__APPLE__)
-    if (watch) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, len);
+    if (!watch) return mapped;
+    try {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, len);
+    } catch (...) {
+        Unmap(mapped, len);
+        throw;
+    }
 #endif
     return mapped;
 }
