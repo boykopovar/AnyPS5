@@ -18,7 +18,7 @@ CONVENTIONS_TEST_SHARDS = 12
 
 def git_test_env(root):
     env = {key: value for key, value in os.environ.items()
-           if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
+           if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "GIT_CONFIG_PARAMETERS")}
     env.update(
         GIT_AUTHOR_NAME="Conventions Test",
         GIT_AUTHOR_EMAIL="test@example.com",

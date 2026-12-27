@@ -87,9 +87,12 @@ class PullRequestTemplateTests(unittest.TestCase):
         self.assert_passes(filled_template())
 
     def run_partial(self, *arguments):
-        title = arguments[arguments.index("--title") + 1] if "--title" in arguments else None
-        body_path = arguments[arguments.index("--body") + 1] if "--body" in arguments else None
-        return self.run_in_process(title=title, body_path=body_path)
+        return subprocess.run(
+            [sys.executable, "-I", str(CHECKER), "--base", "HEAD", "--head", "HEAD", *arguments],
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8",
+            env={key: value for key, value in os.environ.items()
+                 if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")},
+        )
 
     def test_a_title_alone_checks_only_the_title(self):
         result = self.run_partial("--title", "fix: x")
