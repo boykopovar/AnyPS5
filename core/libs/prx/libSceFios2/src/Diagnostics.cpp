@@ -226,12 +226,12 @@ const char* APS5_VABI sceFiosDebugDumpDH(SceFiosDH handle, char* buffer, std::si
 }
 
 const char* APS5_VABI sceFiosDebugDumpOp(SceFiosOp op, char* buffer, std::size_t size) {
-    const auto path = Fios::OpPath(op);
     std::int32_t error = SCE_FIOS_ERROR_BAD_OP;
-    const bool exists = Fios::OpError(op, error);
+    std::string path;
+    const bool exists = Fios::OpErrorAndPath(op, error, path);
     std::array<char, 256> text{};
     if (!exists) std::snprintf(text.data(), text.size(), "Invalid op %d", op);
-    else std::snprintf(text.data(), text.size(), "Op %d error=0x%08x path=%s", op, static_cast<std::uint32_t>(error), path == nullptr ? "" : path);
+    else std::snprintf(text.data(), text.size(), "Op %d error=0x%08x path=%s", op, static_cast<std::uint32_t>(error), path.c_str());
     return CopyDump(text.data(), buffer, size);
 }
 

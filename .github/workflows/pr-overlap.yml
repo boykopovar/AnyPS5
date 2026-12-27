@@ -42,6 +42,9 @@ jobs:
           shopt -s nullglob
           marker='<!-- pr-overlap -->'
           unpinned() { sed -E 's#(\[L[0-9]+(-[0-9]+)?\]\(https://github\.com/[[:alnum:]_.-]+/[[:alnum:]_.-]+/blob/)[0-9a-f]{40}/#\1main/#g'; }
+          recheck_period=24
+          hour=$(date -u +%H)
+          hour=$((10#$hour))
           retry() {
             local attempts=3 delay=1 n=1
             while :; do
@@ -58,7 +61,9 @@ jobs:
             pr=$(basename "$file" .md)
             hash=$(unpinned < "$file" | sha256sum | cut -d' ' -f1)
             prev=
-            [ "$(jq -r --arg pr "$pr" '.[$pr] // empty' "$state")" = "$hash" ] && continue
+            if [ "$(jq -r --arg pr "$pr" '.[$pr] // empty' "$state")" = "$hash" ]; then
+              [ "$((pr % recheck_period))" -eq "$hour" ] || continue
+            fi
             prev=$pr
             comment=$(retry gh api "repos/$GH_REPO/issues/$pr/comments" --paginate \
               --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | [.id, .body] | @json" | awk 'NR==1')
