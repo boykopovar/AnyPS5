@@ -298,6 +298,7 @@ struct GpuUseObservation {
     std::uint64_t epoch = 0;
     std::uint64_t unwatched = 0;
     std::uint64_t mapping = 0;
+    std::uint64_t walked = 0;
 };
 void CollectWritesForGpuUse(const UnchangedQuery& range, GpuUseObservation& observation);
 struct Observation {

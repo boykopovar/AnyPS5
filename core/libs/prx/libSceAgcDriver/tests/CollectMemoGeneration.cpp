@@ -786,11 +786,7 @@ void CheckGpuUseSharesWalks() {
     const auto range = Base + 95 * Block;
     const auto probe = range + 5 * Page;
     const auto page = probe & ~(Page - 1);
-    const auto walkElsewhereThenStore = [&] {
-        OnThread([&] {
-            BumpCollectEpoch();
-            Require(CollectWrites(range, Block) != 0, "another thread's collect of the range failed");
-        });
+    const auto store = [&] {
         const auto generation = TrackerGeneration();
         Store(probe);
         return generation;
@@ -799,25 +795,58 @@ void CheckGpuUseSharesWalks() {
         MarkProofThread();
         UnchangedQuery query{range, Block, TrackerGeneration()};
         GpuUseObservation observation;
-        const auto first = SteadyNanoseconds();
-        auto before = walkElsewhereThenStore();
-        BumpCollectEpochSince(first);
-        CollectWritesForGpuUse(query, observation);
-        Require(!UnchangedSince(page, Page, before), "the first use of a target took a walk another thread made before it");
+        const auto use = [&] { CollectWritesForGpuUse(query, observation); };
+        const auto found = [&](std::uint64_t before) { return !UnchangedSince(page, Page, before); };
+        const auto walkElsewhere = [&] {
+            OnThread([&] {
+                BumpCollectEpoch();
+                Require(CollectWrites(range, Block) != 0, "another thread's collect of the range failed");
+            });
+        };
+        BumpCollectEpoch();
+        use();
+
+        BumpCollectEpoch();
+        Require(CollectWrites(range, Block) != 0, "the collect before the store failed");
+        auto before = store();
+        use();
+        Require(found(before), "a use missed a store made after its thread's walk in the same epoch");
+
+        BumpCollectEpoch();
+        before = store();
+        use();
+        Require(found(before), "a use missed a store made at the start of its epoch");
+
         const auto submitted = SteadyNanoseconds();
-        before = walkElsewhereThenStore();
+        walkElsewhere();
+        before = store();
         BumpCollectEpochSince(submitted);
-        CollectWritesForGpuUse(query, observation);
-        Require(UnchangedSince(page, Page, before), "a later use walked again although another thread walked the range after the submission");
+        use();
+        Require(found(before), "a use missed a store made after another thread's walk");
+
+        before = store();
+        BumpCollectEpochSince(submitted);
+        use();
+        Require(!found(before), "a use submitted before the previous use's walk walked again");
         BumpCollectEpochSince(0);
-        CollectWritesForGpuUse(query, observation);
-        Require(!UnchangedSince(page, Page, before), "a use ordered after the store took a walk made before it");
+        use();
+        Require(found(before), "a use ordered after the store took the previous use's walk");
+
         const auto rebased = SteadyNanoseconds();
-        before = walkElsewhereThenStore();
+        BumpCollectEpochSince(rebased);
+        use();
+        before = store();
         BumpCollectEpochSince(rebased);
         ++query.generation;
-        CollectWritesForGpuUse(query, observation);
-        Require(!UnchangedSince(page, Page, before), "a use with a new baseline took another thread's walk");
+        use();
+        Require(found(before), "a use with a new baseline took a walk made for the old one");
+
+        before = store();
+        ShareCollectWalks(false);
+        BumpCollectEpochSince(rebased);
+        use();
+        ShareCollectWalks(true);
+        Require(found(before), "a use shared a walk with sharing off");
     });
 }
 
