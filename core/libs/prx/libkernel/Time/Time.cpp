@@ -1459,6 +1459,8 @@ static bool SystemZoneTransition(std::int64_t utcTime, std::optional<std::int64_
     constexpr int previousInclusive = 3;
     const char* const variable = std::getenv("TZ");
     if (!icu || (variable != nullptr && variable[0] != 0)) return false;
+    static const std::string& icuZone = *new std::string(HostZoneIdentity());
+    if (HostZoneIdentity() != icuZone) return false;
     int status = 0;
     void* const calendar = icu->open(nullptr, -1, "en_US", gregorian, &status);
     if (status > 0 || calendar == nullptr) return false;
@@ -1475,14 +1477,20 @@ static bool SystemZoneTransition(std::int64_t utcTime, std::optional<std::int64_
 static constexpr std::int64_t EarliestZoneSearch = -2208988800LL;
 
 static std::optional<std::int64_t> SearchZoneTransition(std::int64_t utcTime, const HostZone& zone, std::int64_t earliest) {
-    constexpr std::int64_t step = 14 * 86400;
     constexpr std::int64_t everyRule = 400 * 86400;
+#ifdef _WIN32
+    constexpr std::int64_t recentStep = 14 * 86400;
+    constexpr std::int64_t earlierStep = recentStep;
+#else
+    constexpr std::int64_t recentStep = 43200;
+    constexpr std::int64_t earlierStep = 6 * 86400;
+#endif
     const auto same = [&zone](std::int64_t time) {
         const HostZone other = HostZoneAt(time);
         return other.standardEast == zone.standardEast && other.daylight == zone.daylight;
     };
     for (std::int64_t after = utcTime; after > earliest;) {
-        std::int64_t before = std::max(after - step, earliest);
+        std::int64_t before = std::max(after - (utcTime - after < everyRule ? recentStep : earlierStep), earliest);
         if (utcTime - before > everyRule) {
 #ifdef _WIN32
             return std::nullopt;
@@ -1504,7 +1512,7 @@ static std::optional<std::int64_t> SearchZoneTransition(std::int64_t utcTime, co
 
 static std::optional<std::int64_t> LastZoneTransition(std::int64_t utcTime, const HostZone& zone) {
     struct Era {
-        std::string variable;
+        std::string identity;
         HostZone zone;
         std::int64_t begin;
         std::int64_t end;
@@ -1514,13 +1522,12 @@ static std::optional<std::int64_t> LastZoneTransition(std::int64_t utcTime, cons
     static std::optional<Era>& era = *new std::optional<Era>();
     constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * 86400LL;
     const std::int64_t time = std::clamp(utcTime, -limit, limit);
-    const char* const variable = std::getenv("TZ");
-    const std::string key = variable == nullptr ? "-" : variable;
+    const std::string identity = HostZoneIdentity();
     std::int64_t begin = EarliestZoneSearch;
     std::int64_t searched = EarliestZoneSearch;
     std::optional<std::int64_t> known;
     if (const std::unique_lock lock(eraMutex, std::try_to_lock); lock && era && era->begin <= time
-        && era->zone.standardEast == zone.standardEast && era->zone.daylight == zone.daylight && era->variable == key) {
+        && era->zone.standardEast == zone.standardEast && era->zone.daylight == zone.daylight && era->identity == identity) {
         if (time <= era->end) return era->transition;
         begin = era->begin;
         searched = era->end;
@@ -1536,14 +1543,14 @@ static std::optional<std::int64_t> LastZoneTransition(std::int64_t utcTime, cons
         if (!transition) transition = known;
     }
     if (transition) begin = *transition;
-    if (begin <= time) {
-        if (const std::unique_lock lock(eraMutex, std::try_to_lock); lock) era = Era{key, zone, begin, time, transition};
+    if (begin <= time && HostZoneIdentity() == identity) {
+        if (const std::unique_lock lock(eraMutex, std::try_to_lock); lock) era = Era{identity, zone, begin, time, transition};
     }
     return transition;
 }
 
-static KernelTimesec ZoneState(std::int64_t time, std::int64_t utcTime, const HostZone& zone) {
-    return {LastZoneTransition(utcTime, zone).value_or(time), static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
+static KernelTimesec ZoneState(std::int64_t time, std::optional<std::int64_t> transition, const HostZone& zone) {
+    return {transition.value_or(time), static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
 }
 
 int APS5_VABI sceKernelClockGetres(KernelClockid clock_id, KernelTimespec* tp) {
@@ -1567,7 +1574,8 @@ int APS5_VABI sceKernelConvertLocaltimeToUtc(int64_t local_time, int64_t reserve
         if (!GuestCopyOut_nid_no_patch(utc_time, &converted, sizeof(converted))) return SceKernelErrorEfault;
     }
     if (timezone != nullptr) {
-        const KernelTimesec state = ZoneState(local_time, local_time - zone.standardEast - zone.daylight, zone);
+        const std::int64_t converted = local_time - zone.standardEast - zone.daylight;
+        const KernelTimesec state = ZoneState(local_time, LastZoneTransition(converted, HostZoneAt(converted)), zone);
         if (!GuestCopyOut_nid_no_patch(timezone, &state, sizeof(state))) return SceKernelErrorEfault;
     }
     if (dst_seconds != nullptr) {
@@ -1584,7 +1592,7 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
         if (!GuestCopyOut_nid_no_patch(local_time, &converted, sizeof(converted))) GuestFault_nid_no_patch(__func__);
     }
     if (st != nullptr) {
-        const KernelTimesec state = ZoneState(utc_time, utc_time, zone);
+        const KernelTimesec state = ZoneState(utc_time, LastZoneTransition(utc_time, zone), zone);
         if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {

@@ -133,7 +133,7 @@ static void TestRoundTripAndTimestamps() {
         int32_t localDst = -1;
         Require(sceKernelConvertLocaltimeToUtc(local, 0, &utcOut, &localState, &localDst) == 0);
         Require(utcOut == utcIn);
-        Require(localState.t == (utcState.t == utcIn ? local : utcState.t));
+        Require(localState.t == utcState.t || (utcState.t == utcIn && localState.t == local));
         Require(localState.west_sec == utcState.west_sec);
         Require(localState.dst_sec == utcState.dst_sec);
     }

@@ -484,7 +484,8 @@ static void RequireZone(const char* zone, std::int64_t utc, std::int64_t standar
     std::int32_t dst = -1;
     Require(sceKernelConvertLocaltimeToUtc(local, 0, &converted, &state, &dst) == SCE_OK);
     Require(converted == utc && dst == zoneDaylight);
-    Require(state.t == (universal.t == utc ? local : universal.t) && state.west_sec == universal.west_sec && state.dst_sec == universal.dst_sec);
+    Require(state.t == universal.t || (universal.t == utc && state.t == local));
+    Require(state.west_sec == universal.west_sec && state.dst_sec == universal.dst_sec);
 }
 
 static void RequireTimezone(const char* zone, std::int32_t minutesEast, std::int32_t daylightMinutes) {
@@ -655,10 +656,21 @@ static void ZoneBlockHoldsTheLastTransition() {
     RequireZoneTransition(nextWinter, nextAutumnChange);
     RequireZoneTransition(nextWinter + 1, nextAutumnChange);
     RequireZoneTransition(winter, autumnChange);
-    SetTimeZone("EST5");
     std::int64_t local = -1;
     std::int64_t utc = -1;
     KernelTimesec block{-1, 0, 0};
+    constexpr std::int64_t skippedLocalTime = 1772937000;
+    constexpr std::int64_t beforeSpringChange = 1772951400;
+    Require(sceKernelConvertLocaltimeToUtc(skippedLocalTime, 0, &utc, &block, nullptr) == SCE_OK);
+    Require(utc == beforeSpringChange && block.t == autumnChange);
+#ifndef _WIN32
+    SetTimeZone("AAA0BBB,J100/0,J101/0");
+    for (const std::int64_t later : std::array<std::int64_t, 3>{1775862000, 1775950200, 1775952000}) RequireZoneTransition(later, 1775862000);
+    RequireZoneTransition(1775800000, 1775779200);
+    SetTimeZone("AAA0BBB,J1/0,J200/0");
+    RequireZoneTransition(0, 0);
+#endif
+    SetTimeZone("EST5");
     Require(sceKernelConvertUtcToLocaltime(winter, &local, &block, nullptr) == SCE_OK && block.t == winter);
     Require(sceKernelConvertLocaltimeToUtc(local, 0, &utc, &block, nullptr) == SCE_OK && utc == winter && block.t == local);
     for (const std::int64_t extreme : std::array<std::int64_t, 2>{INT64_MIN, INT64_MAX})
@@ -672,6 +684,7 @@ static void RequireZoneHistory(const char* zone, void (*select)(const char*)) {
         {"America/Sao_Paulo", 0, -57967200},
         {"America/Sao_Paulo", 1767225600, 1550368800},
         {"America/Sao_Paulo", 2147483647, 1550368800},
+        {"America/Boa_Vista", 1767225600, 971578800},
         {"Europe/Berlin", 1000000000, 985482000},
         {"Europe/Berlin", 1767225600, 1761440400},
         {"Europe/Berlin", 1782864000, 1774746000},
@@ -693,7 +706,7 @@ static void ZoneBlockFollowsTheZoneHistory() {
     static const auto setDefault = reinterpret_cast<SetDefault>(reinterpret_cast<void*>(GetProcAddress(icu, "ucal_setDefaultTimeZone")));
     Require(setDefault != nullptr);
     SetTimeZone("");
-    for (const char* zone : {"America/Sao_Paulo", "Europe/Berlin"}) {
+    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "Europe/Berlin"}) {
         RequireZoneHistory(zone, [](const char* name) {
             int status = 0;
             setDefault(std::u16string(name, name + std::strlen(name)).c_str(), &status);
@@ -705,7 +718,7 @@ static void ZoneBlockFollowsTheZoneHistory() {
         });
     }
 #else
-    for (const char* zone : {"America/Sao_Paulo", "Europe/Berlin"}) RequireZoneHistory(zone, SetTimeZone);
+    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "Europe/Berlin"}) RequireZoneHistory(zone, SetTimeZone);
 #endif
     SetTimeZone("UTC0");
 }
