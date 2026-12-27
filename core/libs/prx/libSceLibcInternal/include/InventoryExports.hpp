@@ -14,8 +14,6 @@ struct ErrorCode;
 
 extern "C" {
 
-int APS5_VABI libSceLibcInternalInventory_000_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_002_nid_no_patch();
 void APS5_VABI libSceLibcInternalInventory_019_nid_no_patch(LibcException::SystemErrorObject* self, LibcException::ErrorCode code, const char* message);
 void APS5_VABI libSceLibcInternalInventory_021_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_022_nid_no_patch(void* self);
@@ -39,7 +37,6 @@ int APS5_VABI libSceLibcInternalInventory_040_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_041_nid_no_patch();
 std::streamsize APS5_VABI libSceLibcInternalInventory_047_nid_no_patch(std::basic_streambuf<char>*);
 std::streamsize APS5_VABI libSceLibcInternalInventory_050_nid_no_patch(std::basic_streambuf<wchar_t>*);
-int APS5_VABI libSceLibcInternalInventory_058_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_066_nid_no_patch();
 void APS5_VABI libSceLibcInternalInventory_071_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_072_nid_no_patch(void* self);
@@ -57,12 +54,6 @@ void APS5_VABI libSceLibcInternalInventory_097_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_098_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_102_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_103_nid_no_patch(void* self);
-int APS5_VABI libSceLibcInternalInventory_104_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_105_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_106_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_107_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_108_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_109_nid_no_patch();
 void APS5_VABI libSceLibcInternalInventory_110_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_111_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_112_nid_no_patch(void* self);
@@ -90,10 +81,6 @@ void APS5_VABI libSceLibcInternalInventory_133_nid_no_patch(void* self, const vo
 void APS5_VABI libSceLibcInternalInventory_136_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_137_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_138_nid_no_patch(void* self);
-int APS5_VABI libSceLibcInternalInventory_139_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_140_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_142_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_143_nid_no_patch();
 void APS5_VABI libSceLibcInternalInventory_144_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_145_nid_no_patch(void* self);
 void APS5_VABI _ZNSt8ios_base4InitD2Ev_nid_postfix(void* self);
