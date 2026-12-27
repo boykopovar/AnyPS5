@@ -274,11 +274,13 @@ def host_is_intel():
         return False
 
 
-def relink_args(entry, platform, intel_host=False):
+def relink_args(entry, platform, intel_host=False, frame_red_zone=False):
     args = ["--windows"] if platform == "windows" else []
     args += entry.get("relink", [])
     if platform == "macos" and "--macos" not in args:
         args.insert(0, "--macos")
+    if platform == "windows" and frame_red_zone and "--frame-red-zone" not in args:
+        args.append("--frame-red-zone")
     if not any(flag in args for flag in ("--to-intel", "--to-rosetta", "--to-avx")):
         if intel_host:
             args.append("--to-intel")
@@ -291,6 +293,24 @@ def relink_args(entry, platform, intel_host=False):
     for executable in entry.get("executables", []):
         args += ["--executable", executable]
     return args
+
+
+RED_ZONE_SUMMARY = re.compile(r"^Red-zone framing: (\d+) of (\d+) red-zone leaves left unframed\s*$", re.MULTILINE)
+RED_ZONE_SKIPPED = re.compile(r"^Red-zone framing: skipped (\d+): (.+?) in (.+?)\s*$", re.MULTILINE)
+RED_ZONE_NO_BOUNDS = re.compile(r"^Red-zone framing: .+ has no function bounds in \.eh_frame and is not framed\s*$", re.MULTILINE)
+
+
+def parse_red_zone(text):
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    final = re.split(r"^Relinking with .*$", normalized, flags=re.MULTILINE)[-1]
+    matches = RED_ZONE_SUMMARY.findall(final)
+    if not matches:
+        return None
+    unframed, leaves = (int(value) for value in matches[-1])
+    skipped = [{"count": int(count), "reason": reason, "image": image}
+               for count, reason, image in RED_ZONE_SKIPPED.findall(final)]
+    images_without_bounds = len(RED_ZONE_NO_BOUNDS.findall(final))
+    return {"leaves": leaves, "unframed": unframed, "images_without_bounds": images_without_bounds, "skipped": skipped}
 
 
 ERROR = re.compile(r"what\(\):|libc\+\+abi(?:\.dylib)?: terminating(?![\w-])|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
@@ -531,23 +551,33 @@ def truncated_unsupported(run):
     return (report_field(run, "truncated") or {}).get("unsupported")
 
 
+def red_zone_unframed(title):
+    rz = title.get("red_zone")
+    return rz.get("unframed") if isinstance(rz, dict) and type(rz.get("unframed")) is int else None
+
+
 def compare_runs(summary, previous):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
         before, now = last_run(previous["titles"][title_id]), last_run(summary["titles"][title_id])
         before_frames = section(before.get("report") or {}, "frameMs")
         now_frames = section(now.get("report") or {}, "frameMs")
-        compared[title_id] = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
-                              "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
-                              "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
-                              "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
-                              "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
-                              "missingFunctionsCount": pair(distinct(missing_functions(before), ("library", "name")), distinct(missing_functions(now), ("library", "name"))),
-                              "missingFunctionsTruncated": pair(truncated_functions(before), truncated_functions(now)),
-                              "unsupportedInstructions": diff_entries(unsupported_instructions(before), unsupported_instructions(now), UNSUPPORTED_KEYS, "count"),
-                              "unsupportedInstructionsCount": pair(distinct(unsupported_instructions(before), UNSUPPORTED_KEYS),
-                                                                   distinct(unsupported_instructions(now), UNSUPPORTED_KEYS)),
-                              "unsupportedInstructionsTruncated": pair(truncated_unsupported(before), truncated_unsupported(now))}
+        entry = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
+                 "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
+                 "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
+                 "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
+                 "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
+                 "missingFunctionsCount": pair(distinct(missing_functions(before), ("library", "name")), distinct(missing_functions(now), ("library", "name"))),
+                 "missingFunctionsTruncated": pair(truncated_functions(before), truncated_functions(now)),
+                 "unsupportedInstructions": diff_entries(unsupported_instructions(before), unsupported_instructions(now), UNSUPPORTED_KEYS, "count"),
+                 "unsupportedInstructionsCount": pair(distinct(unsupported_instructions(before), UNSUPPORTED_KEYS),
+                                                      distinct(unsupported_instructions(now), UNSUPPORTED_KEYS)),
+                 "unsupportedInstructionsTruncated": pair(truncated_unsupported(before), truncated_unsupported(now))}
+        before_rz = red_zone_unframed(previous["titles"][title_id])
+        now_rz = red_zone_unframed(summary["titles"][title_id])
+        if before_rz is not None or now_rz is not None:
+            entry["redZoneUnframed"] = pair(before_rz, now_rz)
+        compared[title_id] = entry
     return compared
 
 
@@ -588,6 +618,8 @@ def render_compare(compared):
             ("Shaders failed", title["shaders"]["failed"]),
             ("Shader cache hits", title["shaders"]["cacheHits"]),
         ]
+        if "redZoneUnframed" in title:
+            measures.append(("Red-zone unframed", title["redZoneUnframed"]))
         for label, key in (("Missing functions", "missingFunctions"), ("Unsupported instructions", "unsupportedInstructions")):
             diff = title[key]
             omitted = title[key + "Truncated"]
@@ -654,6 +686,20 @@ def render_markdown(summary, previous=None):
             old = previous["titles"].get(title_id)
             row.append(worst(old["runs"]) if old else "new")
         lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    rz_titles = [(title_id, title) for title_id, title in sorted(summary["titles"].items()) if isinstance(title.get("red_zone"), dict)]
+    if rz_titles:
+        total_leaves = sum(title["red_zone"]["leaves"] for _, title in rz_titles)
+        gaps = [(title_id, title) for title_id, title in rz_titles
+                if title["red_zone"]["unframed"] > 0 or title["red_zone"].get("images_without_bounds", 0) > 0]
+        lines += ["", f"Red-zone framing: {len(rz_titles) - len(gaps)}/{len(rz_titles)} titles at 0 unframed ({total_leaves} leaves)."]
+        for title_id, title in gaps:
+            rz = title["red_zone"]
+            parts = [f"{rz['unframed']}/{rz['leaves']} unframed"]
+            if rz.get("images_without_bounds", 0) > 0:
+                parts.append(f"{rz['images_without_bounds']} images without bounds")
+            reasons = ", ".join(dict.fromkeys(item["reason"] for item in rz.get("skipped", [])))
+            suffix = f" ({reasons})" if reasons else ""
+            lines.append(f"- {title['name']} ({title_id}): {', '.join(parts)}{suffix}")
     if previous and (compared := compare_runs(summary, previous)):
         lines += ["", *render_compare(compared)]
     return "\n".join(lines + [""])
@@ -1122,7 +1168,7 @@ def reset_work(work):
     work.mkdir(parents=True)
 
 
-def prepare(title_id, found, entry, platform, build, work):
+def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
     package = found["package"]
     source = work / "input"
     stage_inputs(package, entry, source)
@@ -1148,7 +1194,7 @@ def prepare(title_id, found, entry, platform, build, work):
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
     with log_path.open("w", encoding="utf-8") as log:
-        command = [str(relinker), *relink_args(relink_entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)]
+        command = [str(relinker), *relink_args(relink_entry, platform, host_is_intel(), frame_red_zone=frame_red_zone), str(source / "eboot.elf"), str(executable)]
         relinked = retry_while_locked(lambda: subprocess.run(command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
     if relinked.returncode != 0:
         return None
@@ -1175,7 +1221,7 @@ def prepare(title_id, found, entry, platform, build, work):
             log_offset = os.fstat(log.fileno()).st_size
             second_command = [
                 str(relinker),
-                *relink_args({**relink_entry, "relink": [*flags, *relink_entry.get("relink", [])]}, platform, host_is_intel()),
+                *relink_args({**relink_entry, "relink": [*flags, *relink_entry.get("relink", [])]}, platform, host_is_intel(), frame_red_zone=frame_red_zone),
                 str(source / "eboot.elf"),
                 str(executable),
             ]
@@ -1772,6 +1818,9 @@ def run_cli(argv, capture_resources):
     windows.add_argument("--trace-seconds", metavar="START:LENGTH")
     parser.add_argument("--scene", help="operator description of the scene used for warm-up and capture")
     parser.add_argument("--warmup-seconds", type=positive, help="warm-up duration before each capture (default: 60)")
+    red_zone_flags = parser.add_mutually_exclusive_group()
+    red_zone_flags.add_argument("--frame-red-zone", action="store_true", help="Windows: pass --frame-red-zone when relinking (default for smoke runs)")
+    red_zone_flags.add_argument("--no-frame-red-zone", action="store_true", help="Windows: do not pass --frame-red-zone when relinking")
     args = parser.parse_args(argv)
     validate_performance_args(parser, args)
     args.ids = list(dict.fromkeys(args.ids))
@@ -1790,6 +1839,9 @@ def run_cli(argv, capture_resources):
     except (OSError, ValueError) as error:
         parser.error(f"--compare: {error}")
     platform = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+    if args.frame_red_zone and platform != "windows":
+        parser.error("--frame-red-zone is only supported on Windows")
+    frame_red_zone = platform == "windows" and (True if args.frame_red_zone else False if args.no_frame_red_zone else args.profile == "smoke")
     try:
         titles = load_titles(args.titles)
     except (OSError, ValueError) as error:
@@ -1840,8 +1892,11 @@ def run_cli(argv, capture_resources):
             return False
         title_id, number = current["title"], current["run"]
         if current["runs"]:
-            summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": current["seconds"],
-                                           "missing_content": current["missing"], "runs": current["runs"]}
+            entry_summary = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": current["seconds"],
+                             "missing_content": current["missing"], "runs": current["runs"]}
+            if current.get("red_zone") is not None:
+                entry_summary["red_zone"] = current["red_zone"]
+            summary["titles"][title_id] = entry_summary
         summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
         write_summary(output, summary)
         if args.profile != "performance":
@@ -1862,7 +1917,7 @@ def run_cli(argv, capture_resources):
         except OSError as error:
             parser.error(f"cannot reset work directory {work}: {error}")
         try:
-            executable = prepare(title_id, found[title_id], entry, platform, args.build, work)
+            executable = prepare(title_id, found[title_id], entry, platform, args.build, work, frame_red_zone=frame_red_zone)
             missing = stage_files(entry.get("files", {}), work, args.content) if executable else []
         except (unwrap_self.Refused, OSError, RuntimeError, TypeError, ValueError) as error:
             work.mkdir(parents=True, exist_ok=True)
@@ -1872,8 +1927,9 @@ def run_cli(argv, capture_resources):
             print(f"{title_id}: --content lacks {', '.join(missing)}; running without", file=progress, flush=True)
         (output / title_id).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / "relink.log", output / title_id / "relink.log")
+        red_zone = parse_red_zone((work / "relink.log").read_text(encoding="utf-8", errors="replace")) if executable is not None else None
         runs = []
-        current.update(runs=runs, missing=missing)
+        current.update(runs=runs, missing=missing, red_zone=red_zone)
         for number in range(1, args.runs + 1):
             current["run"] = number
             if args.profile == "performance" and executable is None:
@@ -1915,7 +1971,10 @@ def run_cli(argv, capture_resources):
                     summary["machine"][key] = summary["machine"][key] or value
             runs.append({"run": number, "cache": "cold" if number == 1 else "warm", **result})
             print(f"{title_id} run{number}: {result['outcome']}", file=progress, flush=True)
-        summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": seconds, "missing_content": missing, "runs": runs}
+        entry_summary = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": seconds, "missing_content": missing, "runs": runs}
+        if red_zone is not None:
+            entry_summary["red_zone"] = red_zone
+        summary["titles"][title_id] = entry_summary
         write_summary(output, summary)
         current.clear()
     write_summary(output, summary)

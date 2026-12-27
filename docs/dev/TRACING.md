@@ -249,6 +249,8 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
+On Windows, smoke runs pass `--frame-red-zone` to the relinker by default (pass `--no-frame-red-zone` to turn it off; `--profile performance` leaves it off unless `--frame-red-zone` is passed). When `relink.log` reports red-zone framing counts, `summary.json` records `red_zone` (`leaves`, `unframed`, `images_without_bounds`, and `skipped`) per title, `summary.md` summarizes how many titles are at `0` unframed and lists titles with gaps and their skip reasons, and `--compare` includes `Red-zone unframed` when recorded on either side.
+
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
