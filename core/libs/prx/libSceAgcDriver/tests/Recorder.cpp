@@ -6215,7 +6215,7 @@ bool bdaStagingTests(const Device& device, Recorder& recorder) {
 void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64_t element, std::uint64_t alias, std::size_t bytes);
 #endif
 
-bool carriedShadowTests(const Device& device, Recorder& recorder) {
+bool carriedShadowTests(const Device& device, Recorder& recorder, bool deferred = false) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
         std::cout << "skipped, host imports unavailable: carried shadows not tested\n";
@@ -6272,11 +6272,13 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, view.buffer, readback->Handle(), 1u, &copy);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
         }
-        memory.RecordCopyBacks(target);
+        if (deferred) memory.MarkStagedWrites();
+        else memory.RecordCopyBacks(target);
         target.NotePendingWrites(memory.Writes());
         if (!reach.empty()) target.NotePendingWrites(reach);
-        memory.MarkDirectWrites(target);
-        memory.NoteCarriedShadows(target, reach);
+        memory.MarkDirectWrites(target, deferred);
+        memory.NoteCarriedShadows(target, reach, deferred);
+        if (deferred) memory.RecordCopyBacks(target);
     };
     const auto use = [&](Recorder& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) { useAt(target, element, reach); };
     [[maybe_unused]] const auto writeWhite = [&](const std::shared_ptr<StorageTexture>& image) {
@@ -6302,6 +6304,30 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
         kept.clear();
         return carried;
     };
+    const auto storeAfterCarry = [&](std::byte* written) {
+        ClearResidentRanges(context.device);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        use(recorder);
+        use(recorder);
+        auto& carried = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+        carried.AllowDeviceStaging();
+        carried.AddWritable(element, elementBytes, false, true);
+        const auto before = GuestBufferMemory::CarriedShadowCopies();
+        carried.Upload(false);
+        Require(GuestBufferMemory::CarriedShadowCopies() == before + 1, "the race fixture did not take a carried shadow");
+        std::memset(written + 8192, 0x11, 4096);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uint64_t>(written) + 8192, 4096);
+        carried.RecordCopyBacks(recorder);
+        recorder.NotePendingWrites(carried.Writes());
+        carried.MarkDirectWrites(recorder);
+        carried.NoteCarriedShadows(recorder, {});
+        const auto beforeRetry = GuestBufferMemory::CarriedShadowCopies();
+        use(recorder);
+        Require(GuestBufferMemory::CarriedShadowCopies() == beforeRetry, "publication hid a guest write made after carry acceptance");
+        recorder.Sync();
+        kept.clear();
+    };
     AgcDriver::GuestMemory::BumpCollectEpoch();
     static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
     use(recorder);
@@ -6318,6 +6344,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == beforeWrite, "a staged region the CPU wrote since its last use was copied in from that use's device shadow");
     recorder.Sync();
     kept.clear();
+    storeAfterCarry(reinterpret_cast<std::byte*>(element));
     if (void* view = AllocateWatched(elementBytes, 65536); view != nullptr) {
         if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(element), view, elementBytes)) {
             AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -6431,29 +6458,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 }
 
             }
-            {
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                use(recorder);
-                use(recorder);
-                auto& carried = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
-                carried.AllowDeviceStaging();
-                carried.AddWritable(element, elementBytes, false, true);
-                const auto before = GuestBufferMemory::CarriedShadowCopies();
-                carried.Upload(false);
-                Require(GuestBufferMemory::CarriedShadowCopies() == before + 1, "the race fixture did not take a carried shadow");
-                std::memset(static_cast<std::byte*>(view) + 8192, 0x73, 4096);
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                AgcDriver::GuestMemory::CollectWritesUncached(viewAddress + 8192, 4096);
-                carried.RecordCopyBacks(recorder);
-                recorder.NotePendingWrites(carried.Writes());
-                carried.MarkDirectWrites(recorder);
-                carried.NoteCarriedShadows(recorder, {});
-                const auto beforeRetry = GuestBufferMemory::CarriedShadowCopies();
-                use(recorder);
-                Require(GuestBufferMemory::CarriedShadowCopies() == beforeRetry, "publication hid a guest write made after carry acceptance");
-                recorder.Sync();
-                kept.clear();
-            }
+            storeAfterCarry(static_cast<std::byte*>(view));
             if (void* third = AllocateWatched(elementBytes, 65536); third != nullptr) {
                 Require(GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(view, third, elementBytes), "cannot link the third guest view to the second");
                 Require(carriedAfter([] {}), "a staged region with a chain of guest views was not carried with nothing written");
@@ -19206,6 +19211,73 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     Require(std::all_of(keys, keys + keyCount, [](std::uint8_t key) { return key == 0xff; }), "the keys after a clear behind a pending key store are not uncompressed");
 }
 
+void metadataPassRefusalTests(const Device& device) {
+    auto context = device.GetContext();
+    context.detiler = nullptr;
+    constexpr std::size_t surfaceBytes = 262144;
+    constexpr std::size_t bytes = 4 * surfaceBytes;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the refused metadata pass block");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        void* block;
+        ~Unregister() {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+        }
+    } unregister{block};
+    auto* texels = static_cast<std::uint8_t*>(block);
+    auto* keys = texels + 2 * surfaceBytes;
+    const auto target = [&](std::size_t index, std::uint32_t elementBytes) {
+        ColorTarget color{};
+        color.address = reinterpret_cast<std::uint64_t>(texels + index * surfaceBytes);
+        color.extent = elementBytes == 16u ? VkExtent2D{128, 128} : VkExtent2D{256, 256};
+        color.format = elementBytes == 16u ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        color.bytes = surfaceBytes;
+        color.componentMapping = 0xe4u;
+        color.tileMode = ColorTileMode::RenderTarget;
+        color.elementBytes = elementBytes;
+        color.dccAddress = reinterpret_cast<std::uint64_t>(keys + index * surfaceBytes);
+        color.dccPipeAligned = true;
+        color.clearWords = {0x80402010u, 0};
+        return color;
+    };
+    const auto first = target(0, 4u);
+    const auto prepare = [&](std::uint8_t secondKey) {
+        std::memset(texels, 0x55, 2 * surfaceBytes);
+        std::memset(keys, 0x20, surfaceBytes);
+        std::memset(keys + surfaceBytes, secondKey, surfaceBytes);
+    };
+    const auto refused = [&](const ColorTarget& second, const char* expected, const std::string& what) {
+        std::string error;
+        try {
+            RunColorMetadataPass(context, {ColorMetadataPass::Mode::EliminateFastClear, {first, second}});
+        } catch (const std::exception& exception) {
+            error = exception.what();
+        }
+        Require(error.find(expected) != std::string::npos, "a metadata pass over " + what + " was not refused: " + error);
+        Require(std::all_of(texels, texels + 2 * surfaceBytes, [](std::uint8_t byte) { return byte == 0x55; }), "a metadata pass refused for " + what + " had already written its first target");
+        Require(std::all_of(keys, keys + surfaceBytes, [](std::uint8_t key) { return key == 0x20; }), "a metadata pass refused for " + what + " had already rewritten the keys of its first target");
+    };
+    prepare(0x10);
+    refused(target(1, 4u), "comp-to-single", "comp-to-single keys");
+    prepare(0x20);
+    keys[surfaceBytes] = 0xff;
+    refused(target(1, 4u), "per-block metadata", "per-block keys");
+    prepare(0x20);
+    refused(target(1, 16u), "over 64 bits", "a register clear of a 128-bit texel");
+    prepare(0x20);
+    RunColorMetadataPass(context, {ColorMetadataPass::Mode::EliminateFastClear, {first, target(1, 4u)}});
+    for (std::size_t i = 0; i < 2 * surfaceBytes; i += 4) Require(texels[i] == 0x10 && texels[i + 1] == 0x20 && texels[i + 2] == 0x40 && texels[i + 3] == 0x80, "a metadata pass over two register clears did not store CB_COLOR_CLEAR_WORD in both targets");
+}
+
 // The data word positions of a dispatch-cache variant (Driver.cpp's data-only hits): leaves
 // located among the runs' words, aliased, unaligned, out-of-run and mismatched ones skipped.
 void dataWordPositionsTests() {
@@ -22955,6 +23027,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         std::cout << "host imports unavailable: " << what << " not tested\n";
         return false;
     }
+    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     constexpr std::size_t surfaceA = 256 * 256 * 4;
     constexpr std::size_t surfaceB = 128 * 128 * 8;
     constexpr std::size_t keyCount = surfaceB / 256;
@@ -24820,7 +24893,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--clear-hand-over-only") {
             clearHandOverTests(device, recorder, false);
             if (!clearHandOverTests(device, recorder, true)) {
-                std::cout << "skipped, the device imports no watched host memory for the clear-key hand-over\n";
+                std::cout << "skipped, the clear-key hand-over was not tested in watched memory\n";
                 return 77;
             }
             return 0;
@@ -24903,6 +24976,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--imported-epoch-reuse-only") {
             if (!importedEpochReuseTests(device, recorder)) return 77;
             std::cout << "imported epoch reuse tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--carried-shadow-deferred-only") {
+            if (!carriedShadowTests(device, recorder, true)) return 77;
+            std::cout << "carried shadow tests with deferred copy-backs passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-writer-only") {
@@ -25099,6 +25177,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--flush-wait-mip-chain-only") return flushWaitMipChainTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--metadata-pass-only") {
             metadataPassTests(device, recorder);
+            metadataPassRefusalTests(device);
             std::cout << "Color metadata pass tests passed\n";
             return 0;
         }
@@ -25469,6 +25548,7 @@ int main(int argc, char** argv) {
         rotatedRepackTests(device, recorder);
         atomicViewTests(device, recorder);
         metadataPassTests(device, recorder);
+        metadataPassRefusalTests(device);
         cmaskPassTests(device, recorder);
         pendingKeyStoreTests(device, recorder);
         shadowedKeyStoreTests(device, recorder);
