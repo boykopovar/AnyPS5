@@ -3399,6 +3399,7 @@ private:
         resource.read = resource.read || !write || atomic;
         resource.written = resource.written || write;
         resource.atomic = resource.atomic || atomic;
+        resource.returnsData = resource.returnsData || !write || (atomic && inst.HasUses());
         resource.formatted = resource.formatted || memory.formatted;
         resource.descriptorFormatted = resource.descriptorFormatted || (memory.formatted && !memory.typed);
         if (memory.formatted && memory.typed) {
@@ -3495,7 +3496,7 @@ private:
         const bool flatVolumeLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
         const bool flatVolumeQuery = op == IrOpcode::ImageQueryDimensions;
-        image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && image.dimension == RdnaImageDimension::Dim3D);
+        image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && !memory.imagePacked && image.dimension == RdnaImageDimension::Dim3D);
         image.flatVolumeCompatible = image.flatVolumeCompatible && (flatVolumeLoad || flatVolumeSample || flatVolumeQuery) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatLineLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const auto lineSampleFlags = memory.imageSampleFlags & ~RdnaImageSampleFlagCompare;
@@ -3539,18 +3540,19 @@ private:
         return static_cast<std::uint32_t>(m_info.samplers.size() - 1);
     }
 
-    void AddSampledPair(std::uint32_t image, std::uint32_t sampler, std::uint32_t pc, bool volumeGather) {
+    void AddSampledPair(std::uint32_t image, std::uint32_t sampler, std::uint32_t pc, bool volumeGather, bool packedGather) {
         for (auto& pair : m_info.sampledPairs) {
             if (pair.image == image && pair.sampler == sampler) {
                 pair.firstUsePc = std::min(pair.firstUsePc, pc);
                 pair.volumeGather = pair.volumeGather || volumeGather;
+                pair.packedGather = pair.packedGather || packedGather;
                 return;
             }
         }
         if (m_info.sampledPairs.size() >= ShaderInfo::MaxSampledPairs) {
             fail("sampled image/sampler pair limit exceeded");
         }
-        m_info.sampledPairs.push_back({image, sampler, pc, volumeGather});
+        m_info.sampledPairs.push_back({image, sampler, pc, volumeGather, packedGather});
     }
 
     void AddHandlePatch(IrValue* handle, std::uint32_t resource) {
@@ -3692,7 +3694,7 @@ private:
                 fail("sampler resource limit exceeded");
             }
             AddHandlePatch(samplerHandle, sampler);
-            AddSampledPair(resource, sampler, flags.pc, op == IrOpcode::ImageGatherRaw && m_info.images[resource].dimension == RdnaImageDimension::Dim3D);
+            AddSampledPair(resource, sampler, flags.pc, op == IrOpcode::ImageGatherRaw && !memory.imagePacked && m_info.images[resource].dimension == RdnaImageDimension::Dim3D, memory.imagePacked);
         }
         AddMemoryPatch(flags.index, resource, sampler, imageInfo.needsSampler);
     }

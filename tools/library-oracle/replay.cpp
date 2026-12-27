@@ -24,6 +24,7 @@ namespace {
 
 using Function = std::uint64_t(APS5_VABI*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
 
+constexpr std::size_t MaximumArguments = 16;
 constexpr unsigned char Sentinel = 0xAB;
 constexpr std::size_t DescriptorBytes = 0x80;
 constexpr std::size_t CursorUp = 0x10;
@@ -208,7 +209,7 @@ std::string Reported(const Arguments& arguments, const Argument& argument) {
     return ToHex(argument.buffer.data(), argument.buffer.size());
 }
 
-bool Build(const std::vector<std::string>& tokens, const std::map<std::string, std::unique_ptr<Arguments>>& earlier, Arguments& arguments, std::uint64_t (&registers)[6]) {
+bool Build(const std::vector<std::string>& tokens, const std::map<std::string, std::unique_ptr<Arguments>>& earlier, Arguments& arguments, std::uint64_t (&values)[MaximumArguments]) {
     arguments.resize(tokens.size());
     for (std::size_t k = 0; k < tokens.size(); ++k) {
         Argument& argument = arguments[k];
@@ -216,9 +217,9 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
         argument.kind = tokens[k].substr(0, colon);
         const std::string value = colon == std::string::npos ? "" : tokens[k].substr(colon + 1);
         if (argument.kind == "i") {
-            registers[k] = Integer(value);
+            values[k] = Integer(value);
         } else if (argument.kind == "null") {
-            registers[k] = 0;
+            values[k] = 0;
         } else if (argument.kind == "in") {
             argument.buffer = FromHex(value);
         } else if (argument.kind == "p32" || argument.kind == "p64") {
@@ -250,14 +251,14 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
             if (found == earlier.end() || parts.size() < 2 || std::stoul(parts[1]) >= found->second->size()) return false;
             const Argument& source = (*found->second)[std::stoul(parts[1])];
             if (argument.kind == "ref") {
-                registers[k] = Address(source);
+                values[k] = Address(source);
             } else {
                 if (parts.size() < 4) return false;
                 const std::size_t offset = std::stoul(parts[2]), size = std::stoul(parts[3]);
                 if (size > 8 || offset + size > source.buffer.size()) return false;
                 std::uint64_t number = 0;
                 std::memcpy(&number, source.buffer.data() + offset, size);
-                registers[k] = number;
+                values[k] = number;
             }
         } else {
             return false;
@@ -265,7 +266,7 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
     }
     for (std::size_t k = 0; k < tokens.size(); ++k) {
         const auto& kind = arguments[k].kind;
-        if (kind == "in" || kind == "out" || kind == "s" || kind == "outptr" || kind == "dcb") registers[k] = Address(arguments[k]);
+        if (kind == "in" || kind == "out" || kind == "s" || kind == "outptr" || kind == "dcb") values[k] = Address(arguments[k]);
     }
     return true;
 }
@@ -324,9 +325,9 @@ int main(int argc, char** argv) {
                 continue;
             }
             auto arguments = std::make_unique<Arguments>();
-            std::uint64_t registers[6] {};
+            std::uint64_t values[MaximumArguments] {};
             const auto tokens = spec == "-" ? std::vector<std::string>{} : Split(spec, ',');
-            if (tokens.size() > 6 || !Build(tokens, ran, *arguments, registers)) {
+            if (tokens.size() > MaximumArguments || !Build(tokens, ran, *arguments, values)) {
                 std::printf("BADSPEC\t%s\t%s\n", id.c_str(), spec.c_str());
                 ++skipped;
                 continue;
@@ -336,7 +337,7 @@ int main(int argc, char** argv) {
             std::uint64_t result = 0;
             std::string thrown;
             try {
-                result = reinterpret_cast<Function>(target)(registers[0], registers[1], registers[2], registers[3], registers[4], registers[5], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                result = reinterpret_cast<Function>(target)(values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8], values[9], values[10], values[11], values[12], values[13], values[14], values[15]);
             } catch (const std::exception& error) {
                 thrown = error.what();
                 if (thrown.empty()) thrown = "std::exception";
