@@ -1884,6 +1884,15 @@ void VerifyGraphicsFields() {
             }
         }
     }
+    const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u};
+    RecompileRequest split{};
+    split.context.splitState = state;
+    split.graphics.emplace();
+    split.graphics->specializedImageSelectors = true;
+    const auto encoded = serializer.Serialize(split);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(RequestSerializer::Version(encoded) == GraphicsFieldsRequestVersion && std::ranges::equal(replay.request.context.splitState, state));
+    Require(serializer.Serialize(replay.request) == encoded);
 }
 
 bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
@@ -1895,7 +1904,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;

@@ -957,12 +957,12 @@ void readGraphicsFields(Reader& reader, DeserializedRequest& result) {
 
 constexpr std::uint32_t GraphicsFieldsBaseVersion = 68u;
 
-std::string serializeNumbered(const RecompileRequest& request) {
+std::string serializeNumbered(const RecompileRequest& request, bool graphicsFieldsBase = false) {
     std::string buffer;
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    const bool extended = !request.context.splitState.empty();
+    const bool extended = !graphicsFieldsBase && !request.context.splitState.empty();
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
     const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
@@ -1061,7 +1061,7 @@ std::string serializeGraphicsFields(const RecompileRequest& request, std::uint32
     base.target.bindlessFragmentSubgroups = true;
     for (const auto& flag : GraphicsFieldsTargetFlags) base.target.*flag.member = false;
     if (base.graphics.has_value()) base.graphics->emulateBarycentrics = false;
-    std::string buffer = serializeNumbered(base);
+    std::string buffer = serializeNumbered(base, true);
     Reader header(buffer);
     const auto signature = header.ReadU32();
     if (header.ReadU32() != GraphicsFieldsBaseVersion) throw std::runtime_error("RequestSerializer: a request option has no place among the run-time graphics fields");
@@ -1194,7 +1194,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
-        if (version != 95u && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
+        if (version != 95u && !graphicsFields && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
