@@ -418,6 +418,20 @@ class _NamedRead:
         return {}
 
 
+def adjacent_getenv_reads(text, prefixes=PREFIXES):
+    literal = r'"(?:\\.|[^"\\])*"'
+    pattern = re.compile(r'(?<![\w:])(?:std::)?getenv\s*\(\s*' + literal
+                         + r'(?P<tail>(?:\s*' + literal + r')+)\s*\)')
+    prefix = re.compile(r"^(?:" + "|".join(re.escape(item) for item in prefixes) + r")[A-Za-z0-9_]+$")
+    reads = []
+    for match in pattern.finditer(text):
+        parts = re.findall(r'"((?:\\.|[^"\\])*)"', match.group(0))
+        name = "".join(parts)
+        if prefix.fullmatch(name):
+            reads.append(("getenv", _NamedRead(match, name)))
+    return reads
+
+
 @functools.lru_cache(maxsize=None)
 def constant_forms(prefixes=PREFIXES):
     name = _name(prefixes)
@@ -861,6 +875,8 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
         has_literal = ((quoted_prefixes is None or any(prefix in raw for prefix in quoted_prefixes))
                        and any(token in raw for token in ALL_READER_TOKENS))
         matches = line_reads(text_of(path), prefixes) if has_literal else []
+        if has_literal and path.suffix != ".py":
+            matches += adjacent_getenv_reads(text_of(path), prefixes)
         if has_literal and "to_string" in raw:
             matches += computed_reads(raw if path.suffix != ".py" else text_of(path), prefixes)
         code = None
