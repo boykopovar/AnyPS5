@@ -556,6 +556,7 @@ public:
         return generation;
     }
     std::uint64_t CollectNow(std::uint64_t address, std::size_t bytes) override {
+        if (refuseCollect) return 0u;
         std::vector<std::uint64_t> found;
         {
             std::lock_guard lock(mutex);
@@ -637,12 +638,21 @@ public:
         Write(address, words);
         return fired;
     }
+    void WriteUncollected(std::uint64_t address) {
+        {
+            std::lock_guard lock(mutex);
+            armed.erase(address / TextureService::PageBytes);
+            uncollected.insert(address / TextureService::PageBytes);
+        }
+        AgcDriver::PushChannel::Notify(address, address + TextureService::PageBytes, AgcDriver::PushNotice::Store);
+    }
     std::uint64_t Arms() {
         std::lock_guard lock(mutex);
         return arms;
     }
     bool armable = true;
     std::uint64_t writeBeforeArm = 0;
+    bool refuseCollect = false;
     void Write(std::uint64_t address, std::span<const std::uint32_t> words) {
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         Touch(address, words.size() * 4u);
@@ -3475,8 +3485,25 @@ void neighbourNoticeTests(const Device& device) {
     std::memset(reinterpret_cast<void*>(second + 64u), 0x5a, 16u);
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
     Require(service.Totals().reproved - written.reproved == 1u, "neighbour notices: a title write into the neighbour that was armed again did not re-prove it once");
+    AgcDriver::GuestMemory::Unwatch(first + 16384u, TextureService::PageBytes);
+    Require(AgcDriver::GuestMemory::CollectWritesUncached(first, 65536u) == 0u && AgcDriver::GuestMemory::CollectWritesUncached(first, TextureService::PageBytes) != 0u, "neighbour notices: a page outside the write watch did not leave its 64 KiB block uncollectable and the surface collectable");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto partial = service.Totals();
+    Require(partial.oldEntries == 0u, "neighbour notices: an entry beside a page outside the write watch is no longer late bound");
+    std::memset(reinterpret_cast<void*>(first + 64u), 0xa5, 16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved - partial.reproved == 1u, "neighbour notices: a title write into a surface whose 64 KiB block has a page outside the write watch re-proved " + std::to_string(service.Totals().reproved - partial.reproved) + " entries");
+    AgcDriver::GuestMemory::Unwatch(second, TextureService::PageBytes);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    for (const int value : {0x3c, 0xc3}) {
+        const auto unwatched = service.Totals().reproved;
+        std::memset(reinterpret_cast<void*>(second + 64u), value, 16u);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Totals().reproved > unwatched, "neighbour notices: a title write into a surface that left the write watch did not re-prove it");
+    }
     recorder.Sync();
-    std::cout << "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proves only that surface's entry\n";
+    std::cout << "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proves only that surface's entry, also with a page of the block outside the write watch\n";
 }
 
 void driverLateBindingTests(const Device& device) {
@@ -5062,7 +5089,12 @@ void lateBindingEarlyWriteTests(const Device& device) {
     Require(settled == Fixture::Records / DistinctImages, "a write between an entry's prepare and its arm did not re-prove exactly the entries over it: " + std::to_string(settled));
     service.Serve(served, recorder);
     Require(service.Totals().reproved == settled, "a write between an entry's prepare and its arm re-proved the entries again in a quiet serve");
-    std::cout << "late binding, early write: a write between the prepare and the arm re-proves the entries over it once\n";
+    fixture.memory->WriteUncollected(fixture.resolver->Surface(19u));
+    fixture.memory->refuseCollect = true;
+    service.Serve(served, recorder);
+    fixture.memory->refuseCollect = false;
+    Require(service.Totals().reproved > settled, "a title write into memory whose writes could not be collected left the entries over it as they were");
+    std::cout << "late binding, early write: a write between the prepare and the arm re-proves the entries over it once, and a write that cannot be collected re-proves them too\n";
 }
 
 void lateBindingConvertedTests(const Device& device) {
