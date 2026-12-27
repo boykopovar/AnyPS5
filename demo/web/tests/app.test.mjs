@@ -1312,6 +1312,31 @@ test("expanded failure details stay open across interface updates", async t => {
   assert.equal(Boolean(error.children[1].open), false);
 });
 
+for (const phaseKey of ["phaseDownloadingLibraries", "phaseLoadingConverter"]) {
+  for (const count of [1, 2]) {
+    test(`failure details retain the selection during ${phaseKey} for ${count} ZIPs`, async t => {
+      const { get, workers } = await setup(t, `job-progress-${phaseKey}-${count}`);
+      get("file").files = [{ name: "first.zip" }, { name: "second.zip" }].slice(0, count);
+      get("file").onchange();
+      const worker = workers[0];
+      await inspect(worker, count, []);
+      await get("convert").onclick();
+      assert.equal(worker.messages.at(-1).type, "convert");
+      await worker.onmessage({ data: { type: "progress", phaseKey: "phaseDownloadingLibraries", completed: 1, total: 2 } });
+      if (phaseKey === "phaseLoadingConverter") await worker.onmessage({ data: { type: "progress", phaseKey } });
+      await worker.onmessage({ data: { type: "error", message: "worker failed" } });
+      const report = get("error").children[1].children[1];
+      for (const locale of ["en", "de"]) {
+        selectLanguage(get, locale);
+        const input = count === 1 ? "first.zip" : translate(locale, "batchArchiveName", { count });
+        assert.ok(report.textContent.includes(translate(locale, "reportPhase", { phase: translate(locale, phaseKey) })));
+        assert.ok(report.textContent.includes(translate(locale, "reportInput", { input })));
+        if (count > 1) assert.doesNotMatch(report.textContent, /first\.zip|second\.zip/u);
+      }
+    });
+  }
+}
+
 for (const stage of ["inspection", "conversion"]) {
   test(`failure details translate the recorded ${stage} progress`, async t => {
     const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
@@ -1323,6 +1348,7 @@ for (const stage of ["inspection", "conversion"]) {
       get("acknowledge").checked = true;
       get("acknowledge").listeners.get("change")();
       await get("convert").onclick();
+      await worker.onmessage({ data: { type: "progress", phaseKey: "phaseLoadingConverter" } });
       await worker.onmessage({ data: { type: "progress", stage: 0, appCount: 2, appIndex: 1, appName: "second.zip", input: "eboot.bin" } });
     }
     await worker.onmessage({ data: { type: "error", message: "worker failed" } });
@@ -1903,20 +1929,32 @@ test("changing input after completion clears previous logs before a later error"
   assert.match(report, /Input: notes\.txt/u);
 });
 
-test("patch preflight failure reports the patch filename without stale inspection phase", async t => {
-  const { get, workers } = await setup(t, "patch-failure-context");
-  get("file").files = [{ name: "app.zip" }];
-  get("file").onchange();
-  await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
-  await inspect(workers[0], 1, []);
-  get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
-  await get("patch").onchange();
-  await get("convert").onclick();
-  const report = get("error").children[1].children[1].textContent;
-  assert.match(report, /Input: broken\.toml/u);
-  assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
-  assert.doesNotMatch(report, /Phase:/u);
-});
+for (const mode of [null, "zip", "disk"]) {
+  test(`patch preflight reports only the patch after ${mode ? mode + " picker dismissal" : "inspection"}`, async t => {
+    const dismiss = async () => { throw new DOMException("cancelled", "AbortError"); };
+    const { get, workers } = await setup(t, `patch-failure-context-${mode}`, {
+      showSaveFilePicker: dismiss,
+      showDirectoryPicker: dismiss
+    });
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
+    await inspect(workers[0], 1, []);
+    if (mode) {
+      get("save").value = mode;
+      get("save").listeners.get("change")();
+      await get("convert").onclick();
+      assert.equal(get("error").hidden, true);
+    }
+    get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
+    await get("patch").onchange();
+    await get("convert").onclick();
+    const report = get("error").children[1].children[1].textContent;
+    assert.match(report, /Input: broken\.toml/u);
+    assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
+    assert.doesNotMatch(report, /Phase:/u);
+  });
+}
 
 test("worker messageerror fails cleanly and restores selection", async t => {
   const { get, workers } = await setup(t, "worker-messageerror");
