@@ -233,6 +233,7 @@ class Symbolizer:
                     self.files.setdefault(path.name.lower(), {}).setdefault(identity, path)
         self.headers = {name.lower(): identity for name, identity in headers.items()}
         self.modules = {}
+        self.module_reasons = {}
         self.demangle = demangle and shutil.which("c++filt") is not None
         self.demangled = {}
         self.warn = warn
@@ -241,10 +242,13 @@ class Symbolizer:
     def candidate_path(self, name):
         paths = list(self.files.get(name.lower(), {}).values())
         if len(paths) <= 1:
+            if not paths:
+                self.module_reasons[name] = "missing_file"
             return (paths[0], None) if paths else (None, None)
         identity = self.headers.get(name.lower())
         if identity is None and not self.unverified:
             self.warn(f"{name}: the samples have no '# module' record; multiple candidates stay unsymbolized")
+            self.module_reasons[name] = "missing_identity"
             return None, None
         matches = []
         for path in paths:
@@ -259,8 +263,10 @@ class Symbolizer:
             return matches[0]
         if matches:
             self.warn(f"{name}: ambiguous module candidates; matching size and timestamp do not identify one file, so frames stay unsymbolized")
+            self.module_reasons[name] = "ambiguous_candidates"
         else:
             self.warn(f"{name}: no module candidate matches the sampled size and timestamp; frames stay unsymbolized")
+            self.module_reasons[name] = "no_matching_candidate"
         return None, None
 
     def module(self, name):
@@ -269,6 +275,7 @@ class Symbolizer:
         module = None
         if self.headers.get(name.lower()) is False:
             self.warn(f"{name}: multiple sampled modules share this name, so their frames stay unsymbolized")
+            self.module_reasons[name] = "duplicate_sampled_name"
             self.modules[name] = None
             return None
         path, module = self.candidate_path(name)
@@ -278,13 +285,18 @@ class Symbolizer:
                     module = PeModule(path)
                 except (OSError, ValueError, struct.error) as error:
                     self.warn(f"{name}: {error}")
+                    self.module_reasons[name] = "invalid_module"
             if module is not None and name.lower() not in self.headers and not self.unverified:
                 self.warn(f"{name}: the samples have no '# module' record for it, so {path} may be another build; its frames stay unsymbolized (--unverified symbolizes them anyway)")
                 module = None
+                self.module_reasons[name] = "missing_identity"
             if module is not None and name.lower() in self.headers and self.headers[name.lower()] != (module.size, module.timestamp):
                 size, timestamp = self.headers[name.lower()]
                 self.warn(f"{name}: the sampled module had size {size:#x} and timestamp {timestamp:#x}, but {path} has {module.size:#x} and {module.timestamp:#x}; its frames stay unsymbolized")
                 module = None
+                self.module_reasons[name] = "identity_mismatch"
+        if module is not None:
+            self.module_reasons[name] = "accepted"
         self.modules[name] = module
         return module
 
@@ -545,12 +557,24 @@ def summarize(symbolizer, samples, top):
 
 def json_report(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
+    unresolved_self = collections.Counter()
+    if samples.stacks:
+        for frames, count in samples.stacks.items():
+            name, separator, _ = frames.rsplit(";", 1)[-1].partition("+0x")
+            if separator and symbolizer.modules.get(name) is None:
+                unresolved_self[name] += count
+    else:
+        for (name, _), count in samples.self_counts.items():
+            if symbolizer.modules.get(name) is None:
+                unresolved_self[name] += count
     return {"samples": total,
             "self": [{"symbol": name, "count": count} for name, count in ranked_counts(self_counts, top)],
             "inclusive": [{"symbol": name, "count": count} for name, count in ranked_counts(inclusive, top)],
             "self_omitted": self_omitted_coverage(self_counts, top),
             "modules": [{"name": name, "candidate_accepted": module is not None, "identity_recorded": name.lower() in samples.headers,
-                         "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp)}
+                         "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp),
+                         "reason": symbolizer.module_reasons.get(name, "unknown"),
+                         "unresolved_self": unresolved_self[name]}
                         for name, module in sorted(symbolizer.modules.items())]}
 
 
