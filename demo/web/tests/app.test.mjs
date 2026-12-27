@@ -1470,6 +1470,25 @@ test("selected batch details follow a language switch", async t => {
   assert.deepEqual(rows(), names.map(name => [name, "1 Datei · 1.0 KiB entpackt · 0 Module · 1.0 KiB zur Konvertierung"]));
 });
 
+test("batch rows show only detected roots and translate them without reinspection", async t => {
+  const { get, workers } = await setup(t, "batch-detected-roots");
+  get("file").files = [{ name: "rooted.zip" }, { name: "rootless.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  const base = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings: [] };
+  await worker.onmessage({ data: { type: "inspected", index: 0, summary: { ...base, root: "GameA/" } } });
+  await worker.onmessage({ data: { type: "inspected", index: 1, summary: { ...base, root: "" } } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+
+  const details = () => get("app-list").children.map(row => row.children[1].textContent);
+  assert.match(details()[0], /Root: GameA\/$/u);
+  assert.doesNotMatch(details()[1], /Root:/u);
+  selectLanguage(get, "de");
+  assert.match(details()[0], /Wurzel: GameA\/$/u);
+  assert.doesNotMatch(details()[1], /Wurzel:/u);
+  assert.equal(workers.length, 1);
+});
+
 test("batch rows mark only pending module counts as provisional", async t => {
   const { get, workers } = await setup(t, "pending-module-counts");
   get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
