@@ -101,11 +101,12 @@ async function convertInput(item, index, native, libraries, data, destination, d
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
     const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel) };
-    const options = inputs.length > 1
-      ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
+    const outputFolder = inputs.length > 1 ? batchOutputDirectory(item.name, index, locale) : null;
+    const options = outputFolder
+      ? { prefix: `${outputFolder}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
       : { receipt, expandedLibraryBytes: libraries.expandedBytes };
     await packageArchive(current, converted, input.outputName, libraries.file, destination, itemReport, directory, options, locale);
-    return input.outputName;
+    return { outputName: input.outputName, outputFolder };
   } catch (error) {
     throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
   } finally {
@@ -182,6 +183,7 @@ self.onmessage = async ({ data }) => {
       const chunks = [];
       let size = 0;
       let outputName = "anyps5-apps";
+      const outputFolders = [];
       const send = (event, transfer = []) => new Promise(resolve => {
         pendingWrite = resolve;
         self.postMessage(event, transfer);
@@ -201,7 +203,9 @@ self.onmessage = async ({ data }) => {
             });
           }
         };
-        outputName = await convertInput(inputs[0], 0, native, libraries, data, destination, true, undefined, locale);
+        const result = await convertInput(inputs[0], 0, native, libraries, data, destination, true, undefined, locale);
+        outputName = result.outputName;
+        if (result.outputFolder) outputFolders.push({ inputName: inputs[0].name, folderName: result.outputFolder });
       } else {
         const destination = new WritableStream({
           async write(chunk) {
@@ -217,13 +221,14 @@ self.onmessage = async ({ data }) => {
         });
         const writer = inputs.length > 1 ? createPackageWriter(destination) : null;
         for (let index = 0; index < inputs.length; index++) {
-          const name = await convertInput(inputs[index], index, native, libraries, data, destination, false, writer, locale);
-          if (inputs.length === 1) outputName = name;
+          const result = await convertInput(inputs[index], index, native, libraries, data, destination, false, writer, locale);
+          if (result.outputFolder) outputFolders.push({ inputName: inputs[index].name, folderName: result.outputFolder });
+          if (inputs.length === 1) outputName = result.outputName;
         }
         if (writer) await writer.close();
         await destination.close();
       }
-      self.postMessage({ type: "complete", mode: data.mode, blob: data.mode === "memory" ? new Blob(chunks, { type: "application/zip" }) : null, outputName, size, release: libraries.release.tag, revision: libraries.revision, apps: inputs.length });
+      self.postMessage({ type: "complete", mode: data.mode, blob: data.mode === "memory" ? new Blob(chunks, { type: "application/zip" }) : null, outputName, outputFolders, size, release: libraries.release.tag, revision: libraries.revision, apps: inputs.length });
       inputs = [];
       summaries = [];
     } else throw new Error(translate(locale, "unknownWorkerRequest"));
