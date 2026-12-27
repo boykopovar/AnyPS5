@@ -59,6 +59,28 @@ class DependencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.linked_operations([a, dict(c, start_us=2)])
 
+    def test_wait_ordering_compares_mixed_timestamps_before_subtraction(self):
+        time = 2 ** 53
+        producer = dict(name="producer", lane="cpu", start_us=time - 2,
+                        end_us=time + 1, signals=["fence"])
+        consumer = dict(name="consumer", lane="gpu", start_us=float(time),
+                        end_us=time + 4, waits=["fence"])
+        for rows in ([producer, consumer], [consumer, producer]):
+            with self.subTest(order=[row["name"] for row in rows]):
+                with self.assertRaisesRegex(ValueError, "wait precedes producer completion"):
+                    subject.linked_operations(rows)
+
+        touching = subject.linked_operations([
+            dict(producer, end_us=time),
+            dict(consumer, end_us=time + 4),
+        ])
+        self.assertEqual(touching["links"][0]["gap_us"], 0)
+        fractional = subject.linked_operations([
+            dict(producer, start_us=7, end_us=10),
+            dict(consumer, start_us=10.25, end_us=14.25),
+        ])
+        self.assertEqual(fractional["links"][0]["gap_us"], 0.25)
+
     def test_nonfinite_derived_costs_fail_before_writing_reports(self):
         import gzip
         import subprocess
