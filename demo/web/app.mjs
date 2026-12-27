@@ -74,11 +74,16 @@ function updateLocaleLabels() {
 
 function renderSelection() {
   const multi = selectedInputs.length > 1;
+  const nameCounts = new Map();
+  for (const input of selectedInputs) nameCounts.set(input.name, (nameCounts.get(input.name) ?? 0) + 1);
+  const inputLabel = (input, index) => nameCounts.get(input.name) > 1
+    ? translate(locale, "appRowLabel", { name: input.name, index: index + 1 })
+    : input.name;
   $("archive-name").textContent = multi ? translate(locale, "batchArchiveName", { count: selectedInputs.length }) : selectedInputs[0].name;
   $("app-list").replaceChildren(...selectedInputs.map((input, index) => {
     const item = document.createElement("li");
     const name = document.createElement("strong");
-    name.textContent = input.name;
+    name.textContent = inputLabel(input, index);
     const details = document.createElement("span");
     const summary = summaries[index];
     details.textContent = translate(locale, "appListDetails", { files: summary.files, size: bytes(summary.totalBytes), modules: summary.pendingModules ? "≥ " + summary.modules : summary.modules });
@@ -95,10 +100,15 @@ function warningsFor(target) {
 }
 
 function renderWarnings(target = document.querySelector('input[name="target"]:checked').value) {
-  const items = warningsFor(target).map(({ name, key, values }) => {
+  const nameCounts = new Map();
+  for (const input of selectedInputs) nameCounts.set(input.name, (nameCounts.get(input.name) ?? 0) + 1);
+  const items = warningsFor(target).map(({ name, index, key, values }) => {
     const item = document.createElement("li");
     const message = translate(locale, key, values);
-    item.textContent = name === null ? message : translate(locale, "warningPrefixed", { name, message });
+    const label = name !== null && nameCounts.get(name) > 1
+      ? translate(locale, "appRowLabel", { name, index: index + 1 })
+      : name;
+    item.textContent = label === null ? message : translate(locale, "warningPrefixed", { name: label, message });
     return item;
   });
   $("warning-list").replaceChildren(...items);
@@ -419,7 +429,7 @@ async function onMessage({ data }, currentWorker) {
       renderSelection();
       inspectionWarnings = summaries.flatMap((summary, index) => {
         const name = selectedInputs.length > 1 ? selectedInputs[index].name : null;
-        return summary.warnings.map(warning => ({ ...warning, name }));
+        return summary.warnings.map(warning => ({ ...warning, name, index }));
       });
       renderWarnings();
       $("status").dataset.inspectionComplete = "";
