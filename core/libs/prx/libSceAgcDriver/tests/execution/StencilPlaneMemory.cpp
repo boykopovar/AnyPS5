@@ -302,11 +302,12 @@ void CheckStencilStoreLockOrder(AgcDriver::VulkanDevice& device, const DepthFast
 
     const auto vulkan = device.graphicsContext().device;
     bool reachable = true;
+    unsigned contended = 0;
     std::thread holder([&] {
         for (Contention.released.acquire(); !Contention.stored; Contention.released.acquire()) {
             std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
             Contention.held.release();
-            static_cast<void>(Contention.waiting.try_acquire_for(ContentionLimit));
+            if (Contention.waiting.try_acquire_for(ContentionLimit) && !Contention.stored) ++contended;
             std::binary_semaphore answered{0};
             std::thread lookup([&] {
                 static_cast<void>(AgcDriver::Graphics::DepthSurfaceOverlaps(vulkan, surface.depth, DepthBytes));
@@ -321,16 +322,26 @@ void CheckStencilStoreLockOrder(AgcDriver::VulkanDevice& device, const DepthFast
     AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(&NoteGpuLockWait);
     AgcDriver::GuestMemory::SetGpuUnlockHook(&YieldGpuLock);
     Contention.storing = std::this_thread::get_id();
-    const bool stored = !AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty();
-    Contention.storing = std::thread::id{};
-    Contention.stored = true;
-    Contention.waiting.release();
-    Contention.released.release();
-    holder.join();
-    AgcDriver::GuestMemory::SetGpuUnlockHook(nullptr);
-    AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    const auto endContention = [&] {
+        Contention.storing = std::thread::id{};
+        Contention.stored = true;
+        Contention.waiting.release();
+        Contention.released.release();
+        holder.join();
+        AgcDriver::GuestMemory::SetGpuUnlockHook(nullptr);
+        AgcDriver::GuestMemory::SetGpuMutexBlockHookForTest(nullptr);
+    };
+    bool stored = false;
+    try {
+        stored = !AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty();
+    } catch (...) {
+        endContention();
+        throw;
+    }
+    endContention();
     device.WaitIdle();
     Require(stored && Holding(stencil, 0x18u) == StencilBytes, "a stencil plane store did not reach guest memory while another thread took the GPU lock in between");
+    Require(contended != 0, "no other thread held the GPU lock when the stencil plane store asked for it");
     Require(reachable, "a stencil plane store waits for the GPU lock with the depth surfaces locked, so a thread that has the GPU lock and looks one up never ends");
 }
 
