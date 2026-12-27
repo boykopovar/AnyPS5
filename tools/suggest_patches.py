@@ -317,6 +317,7 @@ def main(argv=None):
         version = metadata.get("contentVersion")
         if not isinstance(title, str) or not title or not isinstance(version, str) or not version:
             raise ValueError("param.json needs nonempty titleId and contentVersion")
+        report["query"] = {"titleId": title, "contentVersion": version}
         invalid = [str(path) for path in (args.input, args.relinker) if not path.is_file()]
         if invalid:
             raise ValueError("input and relinker must be files: " + ", ".join(invalid))

@@ -69,6 +69,7 @@ class PatchAdvisorJsonTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(data["schemaVersion"], 1)
         self.assertEqual(data["status"], "recommended")
+        self.assertEqual(data["query"], {"titleId": "TEST00001", "contentVersion": "01.000.000"})
         self.assertEqual(data["recommended_entry"], 1)
         first, second, third, fourth, fifth, sixth = data["entries"]
         self.assertEqual(first, {"number": 1, "patch": "patch.toml", "status": "verified",
@@ -87,16 +88,29 @@ class PatchAdvisorJsonTests(unittest.TestCase):
 
     def test_json_failure_statuses(self):
         self.write_index([dict(self.entry, contentVersion="02.000.000")])
-        self.assertEqual(self.run_json(), (1, {"schemaVersion": 1, "status": "no_match", "entries": []}))
+        self.assertEqual(self.run_json(), (1, {"schemaVersion": 1, "status": "no_match", "entries": [],
+                                               "query": {"titleId": "TEST00001", "contentVersion": "01.000.000"}}))
         self.write_index()
         code, data = self.run_json(return_value=subprocess.CompletedProcess([], 2, "", "FAIL: invalid patch"))
         self.assertEqual((code, data["schemaVersion"], data["status"], data["error"]),
                          (2, 1, "error", "relinker errors occurred"))
         self.assertEqual((data["entries"][0]["status"], data["entries"][0].get("reason")),
                          ("rejected", "relinker_error"))
+        self.assertEqual(data["query"], {"titleId": "TEST00001", "contentVersion": "01.000.000"})
         self.param.write_text("[]")
         self.assertEqual(self.run_json(), (2, {"schemaVersion": 1, "status": "error", "entries": [],
                                               "error": "param.json must be an object"}))
+
+    def test_no_match_json_reports_are_attributable_to_requested_version(self):
+        reports = []
+        for version in ("01.000.000", "02.000.000"):
+            self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": version}))
+            self.write_index([])
+            code, data = self.run_json()
+            self.assertEqual((code, data["status"]), (1, "no_match"))
+            reports.append(data)
+        self.assertEqual(reports[0]["query"], {"titleId": "TEST00001", "contentVersion": "01.000.000"})
+        self.assertEqual(reports[1]["query"], {"titleId": "TEST00001", "contentVersion": "02.000.000"})
 
     def test_json_verification_rejection_reasons(self):
         mismatch_out = ("mismatch: Media/Modules/module.prx va=0x1000 off=0x1000 expected 00 found 01\n"
