@@ -2227,6 +2227,8 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool shaderCountsSamples = false;
+    std::uint64_t countingProgram = 0;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2656,11 +2658,15 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
     const bool partialWriteWithLateKill = state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; });
     const bool sampleMaskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
+    inputs.shaderCountsSamples = ShadersCountSamples(shaders);
+    if (inputs.shaderCountsSamples) inputs.countingProgram = std::ranges::find(shaders, ShaderRecompiler::ShaderStage::Fragment, &CompiledShader::stage)->codeAddress;
     const auto requireCompatibleSampleCounting = [&] {
-        if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
+        if (!inputs.shaderCountsSamples && !partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
         const auto* recorder = Recorder::Active();
         if (recorder == nullptr || !recorder->CountsDraw(state.countsSamples)) return;
-        Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        Require(!inputs.shaderCountsSamples || state.samples == 1u, "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a multisampled target while occlusion queries count samples: a merge into a multisampled target runs the pixel shader once per sample, and the shader sample counter's count of those invocations is not verified against the occlusion queries");
+        Require(!inputs.shaderCountsSamples || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.coverageSamples > 1u; }), "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a color target with several coverage samples while occlusion queries count samples: the shader sample counter counts surviving invocations, not covered samples");
+        Require((!inputs.shaderCountsSamples && !partialWriteWithLateKill) || (inputs.shaderCountsSamples && recorder->CountsShaderSamples()), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, so a shader that kills pixels under late tests counts its own samples while occlusion queries count samples, which needs the device's shader sample counter and the GPU occlusion counter");
         Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     };
     requireCompatibleSampleCounting();
@@ -3425,11 +3431,18 @@ void NoteGuestWorkIn(const Context& context, VkCommandBuffer commands) {
 struct DrawNotes {
     bool sampled = false;
     bool guestWork = false;
+    std::uint64_t countingProgram = 0;
 };
 
 void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr) {
-    if (notes != nullptr) notes->sampled = true;
-    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands, state.countsSamples);
+    const bool shaderCounted = inputs.shaderCountsSamples && state.countsSamples;
+    if (notes != nullptr) {
+        notes->sampled = true;
+        notes->countingProgram = shaderCounted ? inputs.countingProgram : 0u;
+    } else if (context.recorder != nullptr) {
+        if (shaderCounted) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
+        else context.recorder->NoteSampledDraw(commands, state.countsSamples);
+    }
     if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex)) return;
     if (notes != nullptr) notes->guestWork = true;
     else NoteGuestWorkIn(context, commands);
@@ -4252,7 +4265,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (result.error != nullptr) std::rethrow_exception(result.error);
         if (!continued) recordPassOpen(recording, true);
         try {
-            if (notes.sampled) recorder->NoteSampledDraw(recording.Commands(), state.countsSamples);
+            if (notes.sampled) {
+                if (notes.countingProgram != 0u) recorder->NoteShaderCountedDraw(recording.Commands(), notes.countingProgram);
+                else recorder->NoteSampledDraw(recording.Commands(), state.countsSamples);
+            }
             recorder->ExecuteSecondary(result.commands, std::move(result.release));
         } catch (...) {
             if (!continued) EndRenderPass(context, recording.Commands());
