@@ -40,6 +40,13 @@ test("prints a bare message when there is no context or log", () => {
   assert.equal(failureReport({ message: "cancelled", log: [] }), "cancelled");
 });
 
+test("reports output mode and Intel conversion only when the settings are known", () => {
+  const report = failureReport({ message: "failed", mode: "memory", toIntel: true });
+  assert.match(report, /Output mode: memory\nIntel CPU conversion: true/u);
+  assert.match(failureReport({ message: "failed", mode: "disk", toIntel: false, locale: "de" }), /Ausgabemodus: disk\nIntel-CPU-Konvertierung: false/u);
+  assert.equal(failureReport({ message: "failed", mode: undefined, toIntel: undefined }), "failed");
+});
+
 test("includes a valid 40-character release revision and ignores malformed revisions", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const withRevision = failureReport({

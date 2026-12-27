@@ -1779,6 +1779,45 @@ test("failure report downloads match the visible locale and release every tempor
   assert.deepEqual(revoked, ["blob:failure-1", "blob:failure-2"]);
 });
 
+for (const [mode, toIntel] of [["memory", true], ["disk", false]]) {
+  test(`failure reports capture ${mode} and Intel conversion settings`, async t => {
+    const folders = new Set();
+    const directory = {
+      async getDirectoryHandle(name, options) {
+        if (folders.has(name)) return {};
+        if (options?.create) { folders.add(name); return {}; }
+        throw Object.assign(new Error("missing"), { name: "NotFoundError" });
+      },
+      async removeEntry(name) { folders.delete(name); }
+    };
+    const { get, workers } = await setup(t, `failure-settings-${mode}`, mode === "disk"
+      ? { showDirectoryPicker: async () => directory }
+      : {});
+    document.querySelector = () => ({ value: "linux" });
+    get("save").value = mode;
+    get("intel").checked = toIntel;
+    const worker = await selected(get, workers, "settings.zip");
+    await get("convert").onclick();
+    assert.equal(worker.messages.at(-1).mode, mode);
+    assert.equal(worker.messages.at(-1).toIntel, toIntel);
+    await worker.onmessage({ data: { type: "error", message: "conversion failed" } });
+    let report = get("error").children[1].children[1].textContent;
+    assert.ok(report.includes(translate("en", "reportMode", { mode })));
+    assert.ok(report.includes(translate("en", "reportIntel", { enabled: String(toIntel) })));
+    selectLanguage(get, "de");
+    report = get("error").children[1].children[1].textContent;
+    assert.ok(report.includes(translate("de", "reportMode", { mode })));
+    assert.ok(report.includes(translate("de", "reportIntel", { enabled: String(toIntel) })));
+
+    get("change").onclick();
+    const replacement = await selected(get, workers, "before-conversion.zip");
+    await replacement.onmessage({ data: { type: "error", message: "inspection failed" } });
+    report = get("error").children[1].children[1].textContent;
+    assert.ok(!report.includes(translate("de", "reportMode", { mode })));
+    assert.ok(!report.includes(translate("de", "reportIntel", { enabled: String(toIntel) })));
+  });
+}
+
 test("simple failures do not show a failure report download", async t => {
   const { get, workers } = await setup(t, "simple-failure-no-report-download", {
     fetch: () => new Promise(() => {})
