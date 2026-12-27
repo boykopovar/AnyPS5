@@ -825,6 +825,33 @@ class ProgressHistoryTests(unittest.TestCase):
         self.assertEqual(progress_history.daily(points[:1]), "")
         self.assertIn("implemented per day", progress_history.page(points))
 
+    def test_daily_signed_scale_labels_negative_values_and_zero(self):
+        def point(day, done):
+            return {"date": day, "libraries": {"done": done, "total": 600, "percent": round(100 * done / 600, 2)},
+                    "shaders": {"done": 1, "total": 1, "percent": 100.0}}
+
+        points = [point("2026-01-01", 500), point("2026-01-02", 100), point("2026-01-03", 101)]
+        root = ET.fromstring(progress_history.daily(points))
+        labels = [element for element in root.findall("{*}text")]
+        self.assertIn("-400", [element.text for element in labels])
+        zero = next(element for element in labels if element.text == "0")
+        zero_y = float(zero.get("y")) - 4
+        grid_lines = [line for line in root.findall("{*}line")
+                      if abs(float(line.get("y1")) - zero_y) < 0.05 and line.get("y1") == line.get("y2")]
+        self.assertEqual(len(grid_lines), 1)
+        bars = [rect for rect in root.findall("{*}rect") if rect.get("fill") == progress_history.LIBRARY_SERIES[2]]
+        self.assertEqual(len(bars), 2)
+        self.assertAlmostEqual(float(bars[0].get("y")), zero_y)
+        self.assertGreater(float(bars[0].get("y")) + float(bars[0].get("height")), zero_y)
+        self.assertLess(float(bars[1].get("y")), zero_y)
+        self.assertGreater(float(bars[1].get("height")), 0)
+
+        positive = ET.fromstring(progress_history.daily([point("2026-01-01", 100), point("2026-01-02", 150)]))
+        self.assertFalse(any((element.text or "").startswith("-") for element in positive.findall("{*}text")))
+        constant = ET.fromstring(progress_history.daily([point("2026-01-01", 100), point("2026-01-02", 100)]))
+        self.assertIn("0", [element.text for element in constant.findall("{*}text")])
+        self.assertEqual(progress_history.daily([point("2026-01-01", 100)]), "")
+
     def test_daily_zero_has_a_tooltip_target(self):
         libraries = {"done": 10, "total": 100, "percent": 10}
         points = [{"date": day, "libraries": libraries} for day in ("2026-01-01", "2026-01-02")]
