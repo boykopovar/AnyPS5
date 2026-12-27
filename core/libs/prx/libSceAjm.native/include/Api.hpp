@@ -44,6 +44,18 @@ struct AjmAc3EncoderSetup {
 
 static_assert(sizeof(AjmAc3EncoderSetup) == 0x24);
 
+inline constexpr std::uint32_t AJM_CODEC_DTS_ENCODER = 0xa;
+inline constexpr std::uint64_t AJM_DTS_ENCODER_SETUP_FLAGS = 0x6001;
+
+struct AjmDtsEncoderSetup {
+    std::uint32_t channels;
+    std::uint32_t sampleRate;
+    std::uint32_t mode;
+    std::uint32_t reserved;
+};
+
+static_assert(sizeof(AjmDtsEncoderSetup) == 0x10);
+
 extern "C" {
 
 int APS5_VABI sceAjmBatchJobEncode(AjmBatchInfo* info, uint32_t instance, const void* pcmInput, size_t pcmInputSize, void* bitstreamOutput, size_t bitstreamOutputSize, void* result);
