@@ -150,7 +150,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-void Run(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, std::uint32_t wave) {
+ShaderRecompiler::RecompileResult Prepare(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, std::uint32_t wave) {
     for (std::uint32_t lane = 0; lane < MaxLanes; ++lane) {
         Input[lane] = Loaded(lane);
         Input[MaxLanes + lane] = Key(lane);
@@ -173,9 +173,7 @@ void Run(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std:
     };
     request.useCache = false;
     request.gcnGuestShaders = false;
-    const auto result = ShaderRecompiler::Recompile(request);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
+    return ShaderRecompiler::Recompile(request);
 }
 
 void Compare(LaneOperationProbeResult& result, std::span<const Form> forms, std::uint32_t wave) {
@@ -206,11 +204,19 @@ LaneOperationProbeResult ProbeLaneOperations(VulkanDevice& device, const ShaderR
                 result.unchecked.push_back(name + ": lanes are exchanged behind a branch only in subgroups of 32 lanes or more");
                 continue;
             }
+            const auto code = wave == 32u ? program.wave32 : program.wave64;
+            bool submitting = false;
             try {
-                Run(device, target, wave == 32u ? program.wave32 : program.wave64, wave);
+                const auto shader = Prepare(target, code, wave);
+                submitting = true;
+                device.Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device.WaitIdle();
                 Compare(result, program.forms, wave);
             } catch (const std::exception& error) {
                 result.unchecked.push_back(name + ": " + error.what());
+                if (!submitting) continue;
+                result.unchecked.back() += ", and nothing after it";
+                return result;
             }
         }
     }
