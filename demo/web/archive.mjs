@@ -54,6 +54,18 @@ function utf8Length(value) {
   return length;
 }
 
+function limitUtf8Bytes(value, limit) {
+  let length = 0;
+  let result = "";
+  for (const character of value) {
+    const size = utf8Length(character);
+    if (length + size > limit) break;
+    length += size;
+    result += character;
+  }
+  return result;
+}
+
 export function validPath(name, locale = "en") {
   if (!name || name.includes("\\") || /[\x00-\x1f<>:"|?*]/u.test(name)) throw new Error(translate(locale, "unsafeZipPath", { name }));
   const parts = name.replace(/\/$/u, "").split("/");
@@ -371,7 +383,8 @@ export class Archive {
     };
     const name = this.executable.name;
     const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
-    const outputName = (stem || "app") + (target === "windows" ? ".exe" : ".elf");
+    const suffix = target === "windows" ? ".exe" : ".elf";
+    const outputName = limitUtf8Bytes(stem || "app", 255 - utf8Length(suffix)) + suffix;
     const input = { name, outputName, target, toIntel, executable: await read(this.executable), modules: [], icon: null };
     for (const item of this.modules) {
       const bytes = await read(item);
