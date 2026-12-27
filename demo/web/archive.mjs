@@ -310,6 +310,7 @@ export class Archive {
     const warnings = [];
     if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push({ key: "warnSceSysMissing" });
     else if (!this.icon) warnings.push({ key: "warnIconMissing" });
+    if (!this.files.some(item => !item.entry.directory && ["sce_sys/param.json", "sce_sys/param.sfo"].includes(item.name))) warnings.push({ key: "warnMetadataMissing" });
     if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
     if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
