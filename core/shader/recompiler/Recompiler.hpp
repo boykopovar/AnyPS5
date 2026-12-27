@@ -366,6 +366,7 @@ struct GuestContext {
     std::optional<ShaderFloatMode> floatMode;
     std::span<const std::uint32_t> linkedCallFallbacks;
     std::span<const std::uint32_t> splitState;
+    std::span<const std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;
 };
@@ -615,6 +616,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    bool specializedImageSelectors = false;
 };
 
 struct RecompileRequest {
@@ -1179,6 +1181,7 @@ struct CompiledShaderArtifact {
     std::uint32_t stencilReferenceDword = 0xffffffffu;
     bool bindlessHeap = false;
     std::uint64_t variantId = 0;
+    std::vector<std::uint32_t> liftedOffsetValues;
 };
 
 struct ImageTableRecordLayout {

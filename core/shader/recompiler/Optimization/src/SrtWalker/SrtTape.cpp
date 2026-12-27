@@ -252,6 +252,8 @@ private:
             case IrOpcode::IMul64: return operation(Op::IMul64, value, context, depth, 2);
             case IrOpcode::SMin32: return operation(Op::SMin32, value, context, depth, 2);
             case IrOpcode::UMin32: return operation(Op::UMin32, value, context, depth, 2);
+            case IrOpcode::SMax32: return operation(Op::SMax32, value, context, depth, 2);
+            case IrOpcode::UMax32: return operation(Op::UMax32, value, context, depth, 2);
             case IrOpcode::ConvertF32U32: return operation(Op::ConvertF32U32, value, context, depth, 1);
             case IrOpcode::ConvertU32F32: return operation(Op::ConvertU32F32, value, context, depth, 1);
             case IrOpcode::ConvertS32F32: return operation(Op::ConvertS32F32, value, context, depth, 1);
@@ -519,6 +521,8 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::IMul64: result = a * b; return true;
         case Op::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
         case Op::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+        case Op::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+        case Op::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
         case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); return true;
         case Op::BitwiseAnd64: result = a & b; return true;
         case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); return true;

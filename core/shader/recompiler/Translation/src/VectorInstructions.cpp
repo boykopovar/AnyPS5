@@ -99,12 +99,9 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
                 return denormals == 1u || denormals == 2u;
             };
             if (!isMode1Or2(declaredFloatMode) && !isMode1Or2(floatMode)) return 0u;
-            if (directedF32Rounding()) {
-                throw std::runtime_error("f32 multiply-add at pc " + std::to_string(inst.programCounter) + " in f32 denormal mode 1 or 2 with FLOAT_MODE rounding " + std::to_string(floatMode->floatMode & 3u) + " needs f32 directed rounding, which is not implemented");
-            }
             return 3u;
         }
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {
                 if (!float32DenormPreserve || float32FlushToZero) {
@@ -185,7 +182,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return 3u;
     case RdnaOpcode::VInterpP1F32:
     case RdnaOpcode::VInterpP2F32:
-        return floatMode.has_value() && (floatMode->floatMode & 3u) != 0u ? 3u : 0u;
+        if (floatMode.has_value() && (floatMode->floatMode & 3u) != 0u) return 3u;
+        return ExactF32Arithmetic() && !(float32FlushToZero && float32FlushDeclared) && !hostInterpolated(inst.source1.value) && (!floatMode.has_value() || ((floatMode->floatMode >> 4u) & 3u) == 0u) ? 3u : 0u;
     default:
         return 0u;
     }
