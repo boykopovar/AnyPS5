@@ -91,10 +91,14 @@
       },
       "allOf": [
         { "if": { "properties": { "stage": { "const": "unknown" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "maxProperties": 0 } } } },
-        { "if": { "properties": { "stage": { "const": "loads" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["loaded"] } } } },
-        { "if": { "properties": { "stage": { "const": "starts" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["started"] } } } },
-        { "if": { "properties": { "stage": { "const": "first-draw" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["firstDraw"] } } } },
-        { "if": { "properties": { "stage": { "const": "presents" } }, "required": ["stage"] }, "then": { "properties": { "milestones": { "required": ["firstPresent"] } } } },
+        { "if": { "properties": { "stage": { "const": "loads" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["loaded"], "properties": { "started": false, "firstDraw": false, "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "starts" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["started"], "properties": { "firstDraw": false, "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "first-draw" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["firstDraw"], "properties": { "firstPresent": false } } } } },
+        { "if": { "properties": { "stage": { "const": "presents" } }, "required": ["stage"] },
+          "then": { "properties": { "milestones": { "required": ["firstPresent"] } } } },
         { "if": { "properties": { "framesPresented": { "maximum": 1 } }, "required": ["framesPresented"] }, "then": { "properties": { "averageFps": { "type": "null" }, "fpsWindowSeconds": { "type": "null" } } } },
         { "if": { "properties": { "recovered": { "const": true } }, "required": ["recovered"] }, "then": { "properties": { "incomplete": { "const": true }, "exit": { "const": "killed" }, "exitCode": { "type": "null" } } } },
         { "if": { "properties": { "exit": { "const": "killed" } }, "required": ["exit"] }, "then": { "properties": { "recovered": { "const": true } } } }
