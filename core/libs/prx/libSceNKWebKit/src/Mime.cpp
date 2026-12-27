@@ -787,12 +787,24 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry23isSupportedJSONMIMETypeERKN3WTF6St
 }
 
 const void* APS5_VABI _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv(void* result) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616)
+        return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::SupportedImageMimeTypeSet, {
+            "image/apng",
+            "image/bmp",
+            "image/gif",
+            "image/jpeg",
+            "image/jpg",
+            "image/png",
+            "image/vnd.microsoft.icon",
+            "image/webp",
+            "image/x-icon",
+            "image/x-xbitmap"
+        });
     return ReturnMimeTypes(result, NKWebKit::WebCoreAbi::SupportedImageMimeTypeSet, {
         "image/apng",
         "image/bmp",
         "image/gif",
         "image/jpeg",
-        "image/jpg",
         "image/png",
         "image/vnd.microsoft.icon",
         "image/webp",

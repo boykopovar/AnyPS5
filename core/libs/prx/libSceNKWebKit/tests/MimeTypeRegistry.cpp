@@ -190,7 +190,7 @@ struct MimeTypeSet {
     }
 };
 
-void TestVectors() {
+void TestVectors(bool listsImageJpg) {
     const MimeTypeVector pdfResult(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
     const auto& pdfTypes = pdfResult.List();
     Require(pdfTypes.size() == 2);
@@ -199,17 +199,13 @@ void TestVectors() {
 
     const MimeTypeVector imageResult(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
     const auto& imgTypes = imageResult.List();
-    Require(imgTypes.size() == 10);
-    Require(std::strcmp(imgTypes[0].characters, "image/apng") == 0);
-    Require(std::strcmp(imgTypes[1].characters, "image/bmp") == 0);
-    Require(std::strcmp(imgTypes[2].characters, "image/gif") == 0);
-    Require(std::strcmp(imgTypes[3].characters, "image/jpeg") == 0);
-    Require(std::strcmp(imgTypes[4].characters, "image/jpg") == 0);
-    Require(std::strcmp(imgTypes[5].characters, "image/png") == 0);
-    Require(std::strcmp(imgTypes[6].characters, "image/vnd.microsoft.icon") == 0);
-    Require(std::strcmp(imgTypes[7].characters, "image/webp") == 0);
-    Require(std::strcmp(imgTypes[8].characters, "image/x-icon") == 0);
-    Require(std::strcmp(imgTypes[9].characters, "image/x-xbitmap") == 0);
+    unsigned index = 0;
+    for (const char* type : {"image/apng", "image/bmp", "image/gif", "image/jpeg", "image/jpg", "image/png", "image/vnd.microsoft.icon", "image/webp", "image/x-icon", "image/x-xbitmap"}) {
+        if (!listsImageJpg && std::strcmp(type, "image/jpg") == 0) continue;
+        Require(index < imgTypes.size());
+        Require(std::strcmp(imgTypes[index++].characters, type) == 0);
+    }
+    Require(index == imgTypes.size());
 
     const MimeTypeVector textResult(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
     const auto& unsuppText = textResult.List();
@@ -244,7 +240,7 @@ void TestLists() {
     }
     for (const auto sdkVersion : sdkVersionsWithVectors) {
         ProgramSdkVersion::Set(sdkVersion);
-        TestVectors();
+        TestVectors(sdkVersion >= 0x09000000);
         for (const ListFunction function : {_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv, _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv, _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv}) {
             bool rejected = false;
             try {
