@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -18,7 +20,6 @@ using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
 using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
@@ -41,7 +42,9 @@ static const std::u16string credentialsMessage = u"Credentials flag is true, but
 static std::u16string OriginMessage(std::u16string_view origin, std::u16string_view statusCode) {
     std::u16string message = u"Origin ";
     message += origin;
-    message += u" is not allowed by Access-Control-Allow-Origin. Status code: ";
+    message += u" is not allowed by Access-Control-Allow-Origin.";
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return message;
+    message += u" Status code: ";
     message += statusCode;
     return message;
 }
@@ -63,27 +66,9 @@ static std::u16string Contents(const StringImpl* impl) {
     return {static_cast<const char16_t*>(impl->data), impl->length};
 }
 
-template<class Entry>
-static void ReleaseHeaders(NKWebKit::HttpAbi::HeaderVector<Entry>& entries) {
-    if (entries.buffer) {
-        std::destroy_n(entries.buffer, entries.size);
-        _ZN3WTF8fastFreeEPv(entries.buffer);
-    }
-}
-
-struct Response {
-    ResourceResponseStatusLayout layout{};
-
-    Response() = default;
-    Response(const Response&) = delete;
-    Response& operator=(const Response&) = delete;
-    ~Response() {
-        ReleaseHeaders(layout.head.httpHeaderFields.common);
-        ReleaseHeaders(layout.head.httpHeaderFields.uncommon);
-    }
-
+struct Response : ProgramResponse {
     void Set(HTTPHeaderName name, std::string_view value, bool wide = false) {
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&layout.head, name, Text(value, wide));
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), name, Text(value, wide));
     }
 
     void AllowOrigin(std::string_view value, bool wide = false) {
@@ -144,7 +129,7 @@ static CrossOriginAccessControlCheckDisabler Disabler(bool answer) {
 static ExpectedVoidString Run(const Response& response, StoredCredentialsPolicy policy, const Origin& origin,
                               const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
     return _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-        &response.layout.head, policy, &origin.origin, disabler);
+        &response.Head(), policy, &origin.origin, disabler);
 }
 
 static bool Passes(const ExpectedVoidString& result) {
@@ -364,10 +349,8 @@ static void TestStatusCode() {
     Origin origin("https", "example.com");
     Response response;
     response.AllowOrigin("https://other.example");
-    std::memset(&response.layout.networkLoadMetrics, 0xFF, sizeof(response.layout.networkLoadMetrics));
-    std::memset(&response.layout.certificateInfo, 0xFF, sizeof(response.layout.certificateInfo));
-    auto* bytes = reinterpret_cast<unsigned char*>(&response.layout);
-    for (std::size_t offset = 178; offset < sizeof(response.layout); ++offset) bytes[offset] = 0xFF;
+    constexpr std::size_t headSize = sizeof(NKWebKit::WebCoreAbi::ResourceResponseBase);
+    std::memset(response.bytes.data() + headSize, 0xFF, response.bytes.size() - headSize);
 
     struct Case {
         short code;
@@ -375,8 +358,7 @@ static void TestStatusCode() {
     };
     for (const Case& item : {Case{0, u"0"}, Case{200, u"200"}, Case{404, u"404"}, Case{258, u"258"}, Case{32767, u"32767"}, Case{-1, u"-1"},
                              Case{-32768, u"-32768"}}) {
-        std::memcpy(bytes + 176, &item.code, sizeof(item.code));
-        Require(response.layout.httpStatusCode == item.code);
+        response.SetStatus(item.code);
         Require(Fails(Run(response, doNotUse, origin), OriginMessage(u"https://example.com", item.text)));
         Require(Fails(Run(response, use, origin), OriginMessage(u"https://example.com", item.text)));
     }
@@ -421,7 +403,7 @@ static void TestArgumentsAreLeftAlone() {
     Response response;
     response.AllowOrigin("https://example.com");
     response.AllowCredentials("true");
-    const auto& headers = response.layout.head.httpHeaderFields.common;
+    const auto& headers = response.Head().httpHeaderFields.common;
     Require(headers.size == 2);
     const unsigned originCount = headers.buffer[0].value.impl->refCount;
     const unsigned credentialsCount = headers.buffer[1].value.impl->refCount;
@@ -446,7 +428,7 @@ static void TestInvalidArguments() {
     }));
     Require(ThrowsInvalidArgument([&] {
         _ZN7WebCore24passesAccessControlCheckERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &response.layout.head, doNotUse, nullptr, nullptr);
+            &response.Head(), doNotUse, nullptr, nullptr);
     }));
     CrossOriginAccessControlCheckDisabler withoutTable{nullptr, false};
     Require(ThrowsInvalidArgument([&] { Run(response, use, origin, &withoutTable); }));
@@ -454,18 +436,21 @@ static void TestInvalidArguments() {
 }
 
 int main() {
-    TestWildcard();
-    TestWildcardSkipsTheOrigin();
-    TestDisabler();
-    TestOriginComparison();
-    TestSeveralOrigins();
-    TestOpaqueAndFileOrigins();
-    TestEmptyOrigin();
-    TestCredentials();
-    TestStatusCode();
-    TestReturnedObject();
-    TestArgumentsAreLeftAlone();
-    TestInvalidArguments();
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestWildcard();
+        TestWildcardSkipsTheOrigin();
+        TestDisabler();
+        TestOriginComparison();
+        TestSeveralOrigins();
+        TestOpaqueAndFileOrigins();
+        TestEmptyOrigin();
+        TestCredentials();
+        TestStatusCode();
+        TestReturnedObject();
+        TestArgumentsAreLeftAlone();
+        TestInvalidArguments();
+    }
     std::puts("passesAccessControlCheck tests passed");
     return 0;
 }

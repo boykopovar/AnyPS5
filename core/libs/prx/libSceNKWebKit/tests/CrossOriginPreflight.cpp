@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -37,7 +38,6 @@ using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCache;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCacheItem;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
@@ -146,22 +146,14 @@ struct Request {
     }
 };
 
-struct Response {
-    ResourceResponseStatusLayout layout{};
-
+struct Response : ProgramResponse {
     explicit Response(std::string_view allowOrigin = kOrigin, int status = 200) {
-        layout.httpStatusCode = static_cast<short>(status);
+        SetStatus(status);
         Set(HTTPHeaderName::AccessControlAllowOrigin, allowOrigin);
-    }
-    Response(const Response&) = delete;
-    Response& operator=(const Response&) = delete;
-    ~Response() {
-        ReleaseHeaders(layout.head.httpHeaderFields.common);
-        ReleaseHeaders(layout.head.httpHeaderFields.uncommon);
     }
 
     Response& Set(HTTPHeaderName name, std::string_view value) {
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&layout.head, name, Text(value));
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), name, Text(value));
         return *this;
     }
     Response& Methods(std::string_view value) {
@@ -215,7 +207,7 @@ static ExpectedVoidString Validate(const Request& request, const Response& respo
                                    const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
     Origin origin;
     return _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-        &request.base, &response.layout.head, policy, &origin.origin, disabler);
+        &request.base, &response.Head(), policy, &origin.origin, disabler);
 }
 
 static bool Passes(const ExpectedVoidString& result) {
@@ -802,6 +794,9 @@ static void TestGuestItems() {
         unknown.map.common.buffer[0].key = static_cast<HTTPHeaderName>(-1);
         Require(Throws([&] { CanSkip("GET", doNotUse, unknown.map); }));
         unknown.map.common.buffer[0].key = HTTPHeaderName::Authorization;
+        Require(!CanSkip("GET", doNotUse, unknown.map));
+        AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"authorization"}));
+        Require(CanSkip("GET", doNotUse, unknown.map));
 
         HTTPHeaderMap broken = unknown.map;
         broken.common.size = broken.common.capacity + 1;
@@ -842,7 +837,7 @@ static void TestNullArguments() {
     Origin origin;
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            nullptr, &response.layout.head, doNotUse, &origin.origin, nullptr);
+            nullptr, &response.Head(), doNotUse, &origin.origin, nullptr);
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
@@ -850,7 +845,7 @@ static void TestNullArguments() {
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &request.base, &response.layout.head, doNotUse, nullptr, nullptr);
+            &request.base, &response.Head(), doNotUse, nullptr, nullptr);
     }));
     request.base.url.impl = nullptr;
     Require(Throws([&] { Validate(request, response); }));
@@ -1164,21 +1159,23 @@ static void TestRangeOfProgram(std::uint32_t sdkVersion, bool isSafe) {
 }
 
 int main() {
-    ProgramSdkVersion::Set(0x09000000u);
-    TestSingleton();
-    TestLifetime();
-    TestStatusAndAccessCheck();
-    TestAllowLists();
-    TestMethods();
-    TestHeaders();
-    TestSafeRequestHeaders();
-    TestCacheKeys();
-    TestExpiry();
-    TestAtomItems();
-    TestGuestItems();
-    TestStaticStringEntries();
-    TestNullArguments();
-    TestGuestPointers();
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestSingleton();
+        TestLifetime();
+        TestStatusAndAccessCheck();
+        TestAllowLists();
+        TestMethods();
+        TestHeaders();
+        TestSafeRequestHeaders();
+        TestCacheKeys();
+        TestExpiry();
+        TestAtomItems();
+        TestGuestItems();
+        TestStaticStringEntries();
+        TestNullArguments();
+        TestGuestPointers();
+    }
     TestHeaderNumbersOfProgram(0x03200000, 25);
     TestHeaderNumbersOfProgram(0x08000000, 25);
     TestHeaderNumbersOfProgram(0x09000000, 26);
