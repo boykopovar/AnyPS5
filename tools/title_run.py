@@ -1790,14 +1790,8 @@ def render_saved_smoke_comparison(titles, provenance):
                       f"({display_value(baseline['driver_cache'])}) and candidate "
                       f"({display_value(candidate['driver_cache'])})."])
     lines.extend(["", "FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
-             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"])
-=======
-def render_saved_smoke_comparison(titles):
-    lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
              "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range | Cancelled during |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |"]
->>>>>>> c4df4bdee1 (fix(tools): retain cancellations in saved smoke comparisons)
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |"])
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
