@@ -11290,6 +11290,13 @@ void verifyMeshConfiguration() {
         std::vector<std::uint64_t> full;
         RecompileCacheKey::Build(fragment, full);
         require(masked != full, "the quad pixel mask is not part of the recompile cache key");
+        for (const std::uint8_t mask : {std::uint8_t{0x1}, std::uint8_t{0x6}, std::uint8_t{0x8}, std::uint8_t{0x9}}) {
+            fragment.context.pixel->quadPixelMask = mask;
+            std::vector<std::uint64_t> other;
+            RecompileCacheKey::Build(fragment, other);
+            require(other == masked, "quad pixel masks the shader reads at run time gave different recompile cache keys");
+        }
+        fragment.context.pixel->quadPixelMask = 0xfu;
         fragment.context.pixel->quadSampleMask = {0x1u, 0x2u, 0x0u, 0xffffu};
         const auto sampled = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(fragment));
         require(sampled.request.context.pixel.has_value() && sampled.request.context.pixel->quadSampleMask == std::array<std::uint16_t, 4>{0x1u, 0x2u, 0x0u, 0xffffu}, "the quad sample masks were lost in serialization");
@@ -14230,6 +14237,36 @@ void verifyScaledAndSliceFilteredSamplers() {
     const auto valueOf = [&](std::uint32_t id) { const auto found = constants.find(id); return found == constants.end() ? 0u : found->second; };
     require(valueOf(PipelineSpecialization::ScaleUnnormalizedBase) == 1u && valueOf(PipelineSpecialization::ScaleUnnormalizedBase + 1u) == 0u, "scaled and slice filtered samplers: only the 2D image's sampler has to scale its coordinates");
     require((valueOf(PipelineSpecialization::VolumeFilterBase + 1u) & VolumeFilter::NearestSlice) != 0u && valueOf(PipelineSpecialization::VolumeFilterBase) == 0u, "scaled and slice filtered samplers: only the 3D image's sampler has to filter slices");
+}
+
+void verifyGatheredHalfBorderSampler() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    const auto clampWord = [&](std::uint32_t uses, std::uint32_t word0) {
+        SamplerResource sampler{};
+        sampler.uses = uses;
+        ShaderInfo info;
+        info.images = {plane};
+        info.samplers = {sampler};
+        info.sampledPairs.push_back({0u, 0u, 0u});
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+        ResourceSnapshot snapshot;
+        snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}};
+        snapshot.samplers = {DescriptorValue{{word0, 0x00fff000u, 0x04000000u, 0u}, 4u}};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+        allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u}});
+        DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+        return allocation.bindings.back().guestDescriptor.at(0);
+    };
+    require(clampWord(SamplerUseExplicitLod, 0x124u) == 0x124u, "half border sampler: a sampler that no gather uses was changed");
+    require(clampWord(SamplerUseGather, 0x124u) == 0x136u, "half border sampler: a gather does not keep the border on X and Y");
+    require(clampWord(SamplerUseGather | SamplerUseExplicitLod, 0x124u) == 0x136u, "half border sampler: a sampler shared by a sample and a gather does not keep the border");
+    require(clampWord(SamplerUseGather, 0x114u) == 0x116u && clampWord(SamplerUseGather, 0x0a2u) == 0x0b2u, "half border sampler: a gather changed an axis that is not in mode 4");
 }
 
 void verifyNullVolumeUnnormalizedSampler() {
@@ -18280,6 +18317,7 @@ int main(int argc, char** argv) {
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
         verifyScaledAndSliceFilteredSamplers();
+        verifyGatheredHalfBorderSampler();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();

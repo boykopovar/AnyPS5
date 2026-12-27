@@ -87,6 +87,8 @@ public:
     void WaitDeviceIdle();
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait);
     void ResetReplayQueueState();
+    void SetPacketObserver(IPacketObserver* observer);
+    void FinishObservedWork(std::uint32_t queue);
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -211,6 +213,7 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
     static void noteCensusCommands(Submission& submission);
     static QueueCensusSegment censusSegment(const Submission& submission);
     static void censusFailureReport() noexcept;
@@ -651,6 +654,7 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
+    std::atomic<IPacketObserver*> packetObserver{nullptr};
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;

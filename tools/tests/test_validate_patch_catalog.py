@@ -92,6 +92,28 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertIn("may match entry 1", errors)
 
+    def test_duplicate_id_checks_prior_conflicting_entries(self):
+        first = dict(self.entry, id="sample_fix")
+        (self.catalog / "other.toml").write_text(self.patch.read_text().replace("module.prx", "other.prx"))
+        second = dict(first, patch="other.toml", targets={"other.prx": "a" * 64})
+        third = dict(first, targets={"module.prx": "b" * 64})
+        self.assertEqual(self.run_validator([first, third])[0], 0)
+        _, _, errors = self.run_validator([first, dict(second, category="invalid"), third])
+        self.assertIn("invalid category", errors)
+        self.assertNotIn("duplicate id", errors)
+
+        result, _, errors = self.run_validator([first, second, third])
+        self.assertEqual(result, 2)
+        self.assertIn("may match entry 1", errors)
+        self.assertIn("may match entry 2", errors)
+        self.assertIn("2 invalid of 3 entries", errors)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(validate_patch_catalog.validate(self.catalog, json_output=True), 2)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["invalid"], 2)
+        self.assertEqual([entry["valid"] for entry in report["entries"]], [True, False, False])
+        self.assertIn("may match entry 2", report["entries"][2]["error"])
+
     def test_target_path_must_be_relative(self):
         self.patch.write_text('format = 1\n[[patch]]\ntarget = "../outside.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')
         self.entry["targets"] = {"../outside.prx": "0" * 64}
