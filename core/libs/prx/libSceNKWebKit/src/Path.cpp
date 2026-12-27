@@ -85,6 +85,7 @@
 
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 using WebCore::FloatPoint;
@@ -99,29 +100,36 @@ enum class CairoPathType {
     ClosePath,
 };
 
-CairoContext* EnsureContext(Path& self) {
+template<typename TPath>
+CairoContext* EnsureContext(TPath& self) {
     if (!self.context) self.context = CairoCreatePathContext_nid_no_patch();
     return self.context;
 }
 
-void ReplaceContext(Path& self, CairoContext* context) {
+template<typename TPath>
+void ReplaceContext(TPath& self, CairoContext* context) {
     CairoContext* const old = std::exchange(self.context, context);
     if (old) CairoDestroyPathContext_nid_no_patch(old);
 }
 
-void CopyElements(Path& self, const Path& other) {
+template<typename TPath>
+void CopyElements(TPath& self, const TPath& other) {
     if (!other.elements) {
         self.elements.reset();
         return;
     }
-    if (!self.elements) self.elements.emplace();
+    if (!self.elements) {
+        self.elements.emplace();
+        if constexpr (std::is_same_v<TPath, Path610>) self.elements->Reserve(other.elements->Capacity());
+    }
     if (other.elements->Size() > self.elements->Capacity()) self.elements->Clear();
     self.elements->Reserve(other.elements->Size());
     self.elements->Resize(0);
     self.elements->Append(other.elements->begin(), other.elements->Size());
 }
 
-void CopyContents(Path& self, const Path& other) {
+template<typename TPath>
+void CopyContents(TPath& self, const TPath& other) {
     CairoAppendPathAndMatrix_nid_no_patch(EnsureContext(self), other.context);
     CopyElements(self, other);
 }
@@ -177,7 +185,8 @@ void ForEachElement(const Path& self, TCallback&& callback) {
     ApplyCairoPath(*path, callback);
 }
 
-void ClearPath(Path& self) {
+template<typename TPath>
+void ClearPath(TPath& self) {
     if (!self.context) return;
     CairoResetPath_nid_no_patch(self.context);
     self.elements.emplace();
@@ -199,12 +208,14 @@ void ConstructPath(Path& self, Path&& other) {
 
 }  // namespace
 
-void ConstructPath(Path& self, const Path& other) {
-    new (&self) Path;
+template<typename TPath>
+void ConstructPath(TPath& self, const TPath& other) {
+    new (&self) TPath;
     if (other.context) CopyContents(self, other);
 }
 
-void AssignPath(Path& self, const Path& other) {
+template<typename TPath>
+void AssignPath(TPath& self, const TPath& other) {
     if (&self == &other) return;
     if (!other.context) {
         ReplaceContext(self, nullptr);
@@ -215,10 +226,18 @@ void AssignPath(Path& self, const Path& other) {
     CopyContents(self, other);
 }
 
-void DestroyPath(Path& self) {
+template<typename TPath>
+void DestroyPath(TPath& self) {
     self.elements.reset();
     ReplaceContext(self, nullptr);
 }
+
+template void ConstructPath(Path& self, const Path& other);
+template void ConstructPath(Path610& self, const Path610& other);
+template void AssignPath(Path& self, const Path& other);
+template void AssignPath(Path610& self, const Path610& other);
+template void DestroyPath(Path& self);
+template void DestroyPath(Path610& self);
 
 }  // namespace NKWebKit::WebCoreAbi
 

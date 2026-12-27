@@ -33,7 +33,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <utility>
 
 struct CairoContext;
 
@@ -59,6 +61,42 @@ struct Path {
     std::optional<PathElements> elements;
 };
 
+template<typename T>
+class Optional610 {
+public:
+    Optional610() {}
+    Optional610(const Optional610&) = delete;
+    Optional610& operator=(const Optional610&) = delete;
+    ~Optional610() { reset(); }
+
+    explicit operator bool() const { return m_isEngaged; }
+    T& operator*() { return m_value; }
+    const T& operator*() const { return m_value; }
+    T* operator->() { return &m_value; }
+    const T* operator->() const { return &m_value; }
+
+    T& emplace() {
+        reset();
+        std::construct_at(&m_value);
+        m_isEngaged = true;
+        return m_value;
+    }
+    void reset() {
+        if (std::exchange(m_isEngaged, false)) std::destroy_at(&m_value);
+    }
+
+private:
+    bool m_isEngaged{false};
+    union {
+        T m_value;
+    };
+};
+
+struct Path610 {
+    CairoContext* context{nullptr};
+    Optional610<PathElements> elements;
+};
+
 struct PathFunctionWrapper;
 
 struct PathFunctionVtable {
@@ -79,10 +117,15 @@ static_assert(sizeof(PathElement) == 28 && offsetof(PathElement, type) == 24);
 static_assert(sizeof(std::optional<PathElements>) == 24);
 static_assert(sizeof(Path) == 32);
 static_assert(offsetof(Path, elements) == 8);
+static_assert(sizeof(Path610) == 32);
+static_assert(offsetof(Path610, elements) == 8);
 static_assert(sizeof(PathFunction) == 8);
 
-void ConstructPath(Path& self, const Path& other);
-void AssignPath(Path& self, const Path& other);
-void DestroyPath(Path& self);
+template<typename TPath>
+void ConstructPath(TPath& self, const TPath& other);
+template<typename TPath>
+void AssignPath(TPath& self, const TPath& other);
+template<typename TPath>
+void DestroyPath(TPath& self);
 
 }  // namespace NKWebKit::WebCoreAbi

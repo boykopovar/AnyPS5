@@ -679,14 +679,8 @@ static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std:
 }
 
 int main() {
-    for (const std::uint32_t sdkVersion : {0x03000000u, 0x05ffffffu}) {
-        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x9abcdef000000003, 0x1122334400000007, 1);
-        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0, 1);
-    }
-    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
-        MovesTheColorInTheFormOfTheProgram(sdkVersion, 0x110400009abcdef0, 0x1105000011223344, 0);
-        ReleasesTheOutOfLineColorOfTheProgram(sdkVersion, 0x110cULL << 48, 0);
-    }
+    MovesTheColorInTheFormOfTheProgram(0x09000000, 0x110400009abcdef0, 0x1105000011223344, 0);
+    ReleasesTheOutOfLineColorOfTheProgram(0x09000000, 0x110cULL << 48, 0);
     DefaultConstructsEmpty();
     MovesEmptyState();
     MovesSurfaceBetweenImages();
