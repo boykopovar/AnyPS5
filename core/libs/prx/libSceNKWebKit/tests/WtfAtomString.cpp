@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
@@ -14,6 +15,13 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -262,6 +270,108 @@ void TestReleaseThatAddsText() {
     Require(!(free.added.impl->hashAndFlags & StringImplIsAtom));
 }
 
+class PageEnd {
+public:
+    PageEnd() {
+#ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous = 0;
+        Require(pages && VirtualProtect(pages + size, size, PAGE_NOACCESS, &previous));
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        pages = static_cast<unsigned char*>(mapped);
+        Require(!mprotect(pages + size, size, PROT_NONE));
+#endif
+    }
+    PageEnd(const PageEnd&) = delete;
+    PageEnd& operator=(const PageEnd&) = delete;
+
+    ~PageEnd() {
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, 2 * size);
+#endif
+    }
+
+    template <typename TUnit>
+    const TUnit* Put(std::string_view text) {
+        auto* units = reinterpret_cast<TUnit*>(pages + size) - text.size();
+        for (std::size_t index = 0; index < text.size(); ++index) units[index] = static_cast<TUnit>(text[index]);
+        return units;
+    }
+
+private:
+    std::size_t size{};
+    unsigned char* pages{};
+};
+
+template <typename TCall>
+bool IsUnreadable(TCall&& call) {
+    try {
+        static_cast<void>(call());
+    } catch (const std::invalid_argument& error) {
+        return std::strstr(error.what(), ": unreadable characters");
+    }
+    return false;
+}
+
+void TestTextAtTheEndOfMemory(const std::string& text) {
+    PageEnd latin1Page;
+    PageEnd utf16Page;
+    const auto* bytes = latin1Page.Put<unsigned char>(text);
+    const auto* chars = reinterpret_cast<const char*>(bytes);
+    const auto* units = utf16Page.Put<char16_t>(text);
+    const auto length = static_cast<unsigned>(text.size());
+    static StringImpl latin1;
+    static StringImpl utf16;
+    static StringImpl longLatin1;
+    static StringImpl longUtf16;
+    latin1 = {1, length, bytes, StringImplIs8Bit};
+    utf16 = {1, length, units, 0};
+    longLatin1 = {1, length + 1, bytes, StringImplIs8Bit};
+    longUtf16 = {1, length + 1, units, 0};
+    {
+        const String atom = _ZN3WTF14AtomStringImpl3addEPKhj(bytes, length);
+        Require(IsAtom(atom, text));
+        Require(_ZN3WTF14AtomStringImpl3addEPKDsj(units, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl10addLiteralEPKcj(chars, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(&latin1).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl14lookUpSlowCaseERNS_10StringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(bytes, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKDsj(units, length).impl == atom.impl);
+        Require(_ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(chars, chars + length).string.impl == atom.impl);
+        const String part = _ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(&latin1, 1, length);
+        Require(IsAtom(part, std::string_view(text).substr(1)));
+        Require(_ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(&longUtf16, 1, length - 1).impl == part.impl);
+    }
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKhj(bytes, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKDsj(units, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKhj(bytes, std::numeric_limits<unsigned>::max()); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl10addLiteralEPKcj(chars, length + 1); }));
+    for (StringImpl* string : {&longLatin1, &longUtf16}) {
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl14lookUpSlowCaseERNS_10StringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(string, 1, length); }));
+        const AtomString mixed{String(string)};
+        string->refCount += 2;
+        Require(IsUnreadable([&] { return _ZNK3WTF10AtomString23convertToASCIILowercaseEv(&mixed); }));
+        Require(IsUnreadable([&] { return _ZNK3WTF10AtomString23convertToASCIIUppercaseEv(&mixed); }));
+    }
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKhj(bytes, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKDsj(units, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKhj(nullptr, 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(chars, chars + length + 1); }));
+}
+
 struct ThreadExitMemory {
     ~ThreadExitMemory() {
         static std::vector<std::vector<unsigned char>> blocks;
@@ -345,6 +455,8 @@ int main() {
     TestReleasedAtomsEndWithTheirThread();
     TestFoundWhileAnotherThreadReleases();
     TestReleaseThatAddsText();
+    TestTextAtTheEndOfMemory("end of a page");
+    TestTextAtTheEndOfMemory(std::string(300, 'x') + "end of a page");
     TestThreadExit();
     TestStaticString();
     TestSymbol();
