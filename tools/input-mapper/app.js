@@ -220,6 +220,7 @@ function resolveDraft(restore) {
 
 async function confirmReplacement(dirty) {
     if (!dirty) return true;
+    if (captureTarget) cancelCapture();
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -662,6 +663,7 @@ byId('file').addEventListener('change', async event => {
         const titleId = inputTitleId(file.name);
         const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
         if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
+        if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
         renderImportReport();

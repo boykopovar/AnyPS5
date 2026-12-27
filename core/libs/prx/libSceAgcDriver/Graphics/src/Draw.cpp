@@ -1755,8 +1755,13 @@ bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
     return found != reads.onCpu.end() && found->second;
 }
 
+std::atomic<std::uint64_t> IndirectRecordChecks{0};
+
+std::uint64_t IndirectRecordCheckCountForTest() { return IndirectRecordChecks.load(std::memory_order_relaxed); }
+
 bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return false;
+    IndirectRecordChecks.fetch_add(1, std::memory_order_relaxed);
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
     if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
@@ -3725,6 +3730,13 @@ bool StencilReplayStrip(const Context& context, const State& state, std::span<co
         std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::none_of(shader.program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat || parameter.perVertex || parameter.flatP10 || parameter.flatP20 || parameter.vertexOrder; }); });
 }
 
+struct ResumeSamples {
+    Recorder* recorder;
+    ~ResumeSamples() {
+        if (recorder != nullptr) recorder->ResumeSampledDraws();
+    }
+};
+
 struct StencilReplayPass {
     std::uint32_t word;
     std::uint32_t reference;
@@ -3772,12 +3784,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
     bool bitwise = false;
     auto passes = StencilReplayPasses(state, pipeline, replay, false, bitwise);
     bool held = false;
-    struct ResumeSamples {
-        Recorder* recorder;
-        ~ResumeSamples() {
-            if (recorder != nullptr) recorder->ResumeSampledDraws();
-        }
-    } resume{sampleHolder};
+    const ResumeSamples resume{sampleHolder};
     const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed) {
         std::uint32_t unusedSubdraw = 0;
         if (held) sampleHolder->HoldSampledDraws();
@@ -4245,6 +4252,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
+        const ResumeSamples resume{recorder};
+        recorder->HoldSampledDraws();
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
     }
     };
@@ -4618,7 +4627,7 @@ bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
-    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
+    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnTileMode == b.gcnTileMode && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
 }
 
 struct AttachmentMemo {
@@ -6033,6 +6042,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
+        const ResumeSamples resume{recorded ? recorder : nullptr};
+        if (recorded) recorder->HoldSampledDraws();
         recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
     }
     if (meshArguments != nullptr && recorded) recorder->Keep(meshArguments);
@@ -6651,10 +6662,18 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         for (const auto& color : pass.targets) MaterializeMultisampleTargetClear(context, color);
         return;
     }
+    const auto requireSupportedKeys = [&](const ColorTarget& color, DccKeys keys) {
+        if (keys == DccKeys::Uncompressed) return;
+        if (keys == DccKeys::ClearSingle) {
+            Require(pass.mode == ColorMetadataPass::Mode::DccDecompress, "CB fast-clear eliminate over comp-to-single DCC keys (whether it expands them is not modeled)");
+        } else {
+            Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
+            static_cast<void>(clearTexel(color, keys));
+        }
+        RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+    };
     for (const auto& color : pass.targets) {
-        if (color.samples != 1u || color.dccAddress == 0) continue;
-        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
-        if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
+        if (color.samples == 1u && color.dccAddress != 0) requireSupportedKeys(color, CurrentDccKeys(color.dccAddress, color.bytes));
     }
     for (const auto& color : pass.targets) {
         if (color.samples != 1u) {
@@ -6669,14 +6688,12 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         if (color.dccAddress == 0) continue;
         auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
         if (keys == DccKeys::Uncompressed) continue;
+        requireSupportedKeys(color, keys);
         if (keys == DccKeys::ClearSingle) {
-            Require(pass.mode == ColorMetadataPass::Mode::DccDecompress, "CB fast-clear eliminate over comp-to-single DCC keys (whether it expands them is not modeled)");
             storeSingleTexels(context, color);
             if (const auto resident = metadataPassResident(context, color)) resident->Refresh();
             continue;
         }
-        Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
-        RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
         const auto texel = clearTexel(color, keys);
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {

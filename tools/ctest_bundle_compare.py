@@ -534,6 +534,10 @@ def render_ctest_bundle_comparison(report):
                     "run": manifest["ci"].get("run_id"), "attempt": manifest["ci"].get("run_attempt"),
                     "job": manifest["ci"].get("job"), "matrix": manifest.get("matrix")}
         lines.append(f"{side}: " + json.dumps(identity, ensure_ascii=False, sort_keys=True))
+        test = manifest["test"]
+        exit_code = test.get("exit_code")
+        lines.append(f"  step outcome: {test.get('step_outcome') or 'unknown'}; "
+                     f"exit code: {exit_code if exit_code is not None else 'unknown'}")
         lines.append(f"  cases: {summary[side + '_cases']}; states: " +
                      json.dumps(summary["state_counts"][side], sort_keys=True))
     lines += ["", "Transitions:"]
