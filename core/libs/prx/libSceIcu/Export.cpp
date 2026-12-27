@@ -39,10 +39,6 @@ int APS5_VABI u_enumCharNames_nid_postfix() {
 }
 
 
-int APS5_VABI ubrk_setUText() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucurr_getName() {
     NotImplemented_nid_no_patch(__func__);
 }

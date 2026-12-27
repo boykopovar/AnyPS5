@@ -1,0 +1,10 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_lifted_scalar_offsets_shader_data COMMAND agc_driver_lifted_scalar_offsets_tests shader-data)
+    set_tests_properties(agc_driver_lifted_scalar_offsets_shader_data PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_lifted_scalar_offsets_refusals COMMAND agc_driver_lifted_scalar_offsets_tests refusals)
+    set_tests_properties(agc_driver_lifted_scalar_offsets_refusals PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_lifted_scalar_offsets_shader_data agc_driver_lifted_scalar_offsets_refusals PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
