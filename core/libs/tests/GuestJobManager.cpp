@@ -986,20 +986,33 @@ static void ConcurrentWaitCase() {
     }
 }
 
-static void ShutdownCrossWaitCase() {
+enum class ShutdownWork { Active, BehindSync, Queued, Partial };
+
+static void ShutdownCrossWaitCase(ShutdownWork work) {
     Block block(SizeFor(2, 2, 4, 2, 2));
     ManagerObject manager;
     Require(Initialize(manager.storage, block.memory, block.bytes, 2, 2, nullptr) == 0);
     auto* factory = Factories(manager.storage, 0);
     ISequence* producer = nullptr;
     ISequence* consumer = nullptr;
-    Require(factory->Create(&producer, 1, 1, 1, 1, nullptr) == 0);
-    Require(factory->Create(&consumer, 1, 1, 1, 1, nullptr) == 0);
+    Require(factory->Create(&producer, 4, 2, 1, 1, nullptr) == 0);
+    Require(Factories(manager.storage, 1)->Create(&consumer, 2, 2, 1, 1, nullptr) == 0);
+    Order reservation;
+    if (work == ShutdownWork::Partial || work == ShutdownWork::Queued) {
+        Require(consumer->Dispatch(GateJob, &reservation, 1, nullptr) == 0);
+        while (!reservation.started) std::this_thread::yield();
+    }
     Order order;
-    Require(producer->Dispatch(ShutdownGateJob, &order, 1, nullptr) == 0);
+    const std::uint32_t count = work == ShutdownWork::Partial ? 4 : 1;
+    Require(producer->Dispatch(ShutdownGateJob, &order, count, nullptr) == 0);
     while (!order.started) std::this_thread::yield();
+    if (work == ShutdownWork::BehindSync) Require(producer->SyncPoint() == 0);
+    if (work == ShutdownWork::BehindSync || work == ShutdownWork::Queued) {
+        Require(producer->Dispatch(LowJob, &order, 1, nullptr) == 0);
+    }
     ShutdownCrossWait state{producer};
     Require(consumer->Dispatch(ShutdownWaitOther, &state, 1, nullptr) == 0);
+    reservation.release = true;
     while (!state.entered) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Require(!state.returned);
@@ -1012,10 +1025,18 @@ static void ShutdownCrossWaitCase() {
     });
     while (!stopping) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    Require(!stopped);
+    Require(!stopped && !state.returned);
     order.release = true;
     shutdown.join();
     Require(state.returned && stopped && order.next == 1);
+    Require(Initialize(manager.storage, block.memory, block.bytes, 2, 2, nullptr) == 0);
+    Require(Shutdown(manager.storage) == 0);
+}
+
+static void ShutdownCrossWaitCase() {
+    for (auto work : {ShutdownWork::Active, ShutdownWork::BehindSync, ShutdownWork::Queued, ShutdownWork::Partial}) {
+        ShutdownCrossWaitCase(work);
+    }
 }
 
 int RunJobManagerCase(const char* caseName) {

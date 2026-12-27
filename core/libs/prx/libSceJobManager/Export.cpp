@@ -412,7 +412,10 @@ void Sequence::Advance() {
             if (!profileActive) Profile(3);
             profileActive = true;
             profileCpu = true;
-            if (!manager->running) return;
+            if (!manager->running) {
+                if (outstanding == 0) CancelWaits();
+                return;
+            }
             ++outstanding;
             cursor = item.next;
             manager->runQueues[priority].Push(&item);
@@ -977,6 +980,14 @@ void StopManager(Manager& manager) {
     {
         const std::lock_guard guard(manager.lock);
         manager.running = false;
+        for (auto& queue : manager.runQueues) {
+            while (queue.first != nullptr) {
+                Item* item = queue.first;
+                queue.Pop();
+                item->cpu.count = item->cpu.handedOut;
+                if (item->cpu.completed == item->cpu.count) item->sequence->DispatchCompleted(item->cpu.count);
+            }
+        }
         manager.workEpoch.fetch_add(1, std::memory_order_release);
         manager.work.notify_all();
     }
