@@ -173,6 +173,7 @@ void TestSymbol(const Operation& operation, bool ownerIsLast) {
     Require(Read(string) == operation.result);
     if (!ownerIsLast) {
         Require(buffer.order.empty() && owner.impl->refCount == 2);
+        buffer.target = nullptr;
         return;
     }
     RequireFreedOnce(buffer, true, string);
@@ -197,6 +198,8 @@ void TestRegisteredSymbol(const Operation& operation, bool holdsReferences) {
         Require(registry.table.KeyCount() == 0 && registry.table.DeletedCount() == 1 && !buffer.keysAtFree);
         RequireFreedOnce(buffer, true, string);
     }
+    buffer.target = nullptr;
+    buffer.registry = nullptr;
     _ZN3WTF14SymbolRegistryD1Ev(&registry);
     Require(buffer.order == "cd");
 }
