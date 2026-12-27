@@ -442,6 +442,11 @@ int main() {
         outC = 0x33333333;
         Require(!Decoder::Jpeg::DecodeInto(rgbJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, output, shortPitch, outW, outH, outC));
         Require(outW == 0x11111111 && outH == 0x22222222 && outC == 0x33333333);
+        const std::uint32_t fullPitch = scaledWidth * 4;
+        std::vector<std::uint8_t> fullOutput(static_cast<std::size_t>(fullPitch) * scaledHeight, 0x55);
+        Require(Decoder::Jpeg::DecodeInto(rgbJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, fullOutput, fullPitch, outW, outH, outC));
+        Require(outW == scaledWidth && outH == scaledHeight && outC == 3);
+
     }
 
 
