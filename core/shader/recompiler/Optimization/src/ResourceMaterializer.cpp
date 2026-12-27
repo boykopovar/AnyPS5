@@ -1115,8 +1115,8 @@ private:
         }
         tableCounters().selected.fetch_add(1, std::memory_order_relaxed);
         const auto offset = selection.dwords[0];
-        const auto entry = (column.addend + column.offset) & ~3u;
-        records.base = base + ((offset + column.offset) & ~3u) - entry;
+        const auto entry = (column.addend & ~3u) + (column.offset & ~3u);
+        records.base = base + ((offset & ~3u) + (column.offset & ~3u)) - entry;
         records.size = entry + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
         records.records = 1u;
         records.keys = 1u;
