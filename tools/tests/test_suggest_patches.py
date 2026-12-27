@@ -571,6 +571,7 @@ class PatchAdvisorTests(unittest.TestCase):
                    ("tested", [{"stage": "gameplay", "result": "passed"}], "invalid tested record fields"),
                    ("tested", [{"stage": "gameplay", "result": "passed", "evidence": "ran", "date": "2026-02-30"}], "tested date must be a valid calendar date"),
                    ("notes", "", "notes must be"), ("contributors", ["Ada", "ada"], "duplicate contributor"),
+                   ("contributors", ["Alice", " alice "], "duplicate contributor"),
                    ("source", "file:///tmp/patch", "source must be an HTTPS URL"),
                    ("revision", True, "revision must be a positive integer"),
                    ("unexpected", "value", "invalid fields"))
@@ -852,6 +853,15 @@ class ValidateMetadataTests(unittest.TestCase):
         entry = {"titleId": "PPSA00001", "contentVersion": "01.00", "patch": "p.toml", "targets": {}, **self.valid()}
         self.assertEqual(suggest_patches.validate_metadata(entry), self.valid())
         self.assertEqual(suggest_patches.validate_metadata({"titleId": "PPSA00001"}), {})
+
+    def test_contributor_duplicates_ignore_outer_whitespace_and_preserve_spelling(self):
+        with self.assertRaisesRegex(ValueError, "duplicate contributor"):
+            suggest_patches.validate_metadata({"contributors": ["Alice", " alice "]})
+        contributors = [" Alice ", "Grace Hopper"]
+        metadata = suggest_patches.validate_metadata({"contributors": contributors})
+        self.assertEqual(metadata["contributors"], contributors)
+        self.assertEqual(suggest_patches.validate_metadata({"contributors": ["Ada Lovelace", "Grace Hopper"]})[
+            "contributors"], ["Ada Lovelace", "Grace Hopper"])
 
     def test_each_invalid_field_is_refused_with_its_message(self):
         cases = (
