@@ -22,6 +22,7 @@ struct StringView {
 };
 
 using CodeUnitMatchFunction = bool (APS5_VABI*)(char16_t);
+using StringDestroyFunction = void (*)(StringImpl*);
 
 struct String {
     StringImpl* impl;
