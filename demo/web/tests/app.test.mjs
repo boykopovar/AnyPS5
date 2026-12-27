@@ -103,6 +103,100 @@ test("the language selector restores the preference and opens any language direc
   assert.equal(storage.get("anyps5.converter.locale"), "es");
 });
 
+function droppedFile(name) {
+  return { kind: "file", getAsFile: () => ({ name }), webkitGetAsEntry: () => ({ name, isFile: true, isDirectory: false }) };
+}
+
+function fileEntry(fullPath, read = resolve => resolve({ name: fullPath })) {
+  return { name: fullPath.split("/").at(-1), fullPath, isFile: true, isDirectory: false, file: read };
+}
+
+function folderEntry(fullPath, batches) {
+  return {
+    name: fullPath.split("/").at(-1), fullPath, isFile: false, isDirectory: true,
+    createReader() {
+      const pending = [...batches];
+      return { readEntries: resolve => resolve(pending.shift() ?? []) };
+    }
+  };
+}
+
+function drop(get, items) {
+  get("drop").classList = { add() {}, remove() {} };
+  get("drop").ondrop({ preventDefault() {}, dataTransfer: { items, files: items.filter(item => item.kind === "file").map(item => item.getAsFile()) } });
+}
+
+const droppedFolder = entry => ({ kind: "file", getAsFile: () => ({ name: entry.name }), webkitGetAsEntry: () => entry });
+
+test("a dropped folder is inspected with every file below it", async t => {
+  const { get, workers } = await setup(t, "drop-folder");
+  const media = Array.from({ length: 150 }, (_, index) => fileEntry(`/app/Media/${index}.dat`));
+  drop(get, [droppedFolder(folderEntry("/app", [
+    [fileEntry("/app/eboot.bin"), folderEntry("/app/sce_sys", [[fileEntry("/app/sce_sys/icon0.png")]])],
+    [folderEntry("/app/Media", [media.slice(0, 100), media.slice(100)]), folderEntry("/app/empty", [])]
+  ]))]);
+  assert.equal(get("error").hidden, true);
+  assert.equal(get("cancel").hidden, false);
+  assert.equal(get("choose").disabled, true);
+  await setImmediate();
+  const [{ type, inputs }] = workers[0].messages;
+  assert.equal(type, "inspect");
+  assert.deepEqual(inputs.map(input => input.name), ["app"]);
+  assert.deepEqual(new Set(inputs[0].files.map(({ path }) => path)),
+    new Set(["app/eboot.bin", "app/sce_sys/icon0.png", ...media.map(entry => entry.fullPath.slice(1))]));
+  assert.ok(inputs[0].files.every(({ path, file }) => file.name === `/${path}`));
+  await inspect(workers[0], 1);
+  assert.equal(get("archive-name").textContent, "app");
+});
+
+test("dropped ZIP files are inspected and other dropped content is ignored", async t => {
+  const { get, workers } = await setup(t, "drop-zip");
+  drop(get, [{ kind: "string", getAsFile: () => null, webkitGetAsEntry: () => null }]);
+  assert.equal(workers.length, 0);
+  assert.equal(get("error").hidden, true);
+  drop(get, [droppedFile("first.zip"), droppedFile("second.zip")]);
+  assert.deepEqual(workers[0].messages[0].inputs, ["first.zip", "second.zip"].map(name => ({ name, file: { name } })));
+});
+
+for (const other of ["zip", "folder"]) {
+  test(`a folder dropped with another ${other} is refused`, async t => {
+    const { get, workers } = await setup(t, `drop-mixed-${other}`);
+    drop(get, [droppedFolder(folderEntry("/app", [])), other === "zip" ? droppedFile("other.zip") : droppedFolder(folderEntry("/other", []))]);
+    await setImmediate();
+    assert.equal(workers.length, 0);
+    assert.equal(get("error").children[0].textContent, translate("en", "batchZipOnly"));
+  });
+}
+
+for (const outcome of ["finishes", "fails"]) {
+  test(`cancelling a dropped folder holds when its read ${outcome} later`, async t => {
+    const { get, workers } = await setup(t, `drop-cancel-${outcome}`);
+    const pending = deferred();
+    drop(get, [droppedFolder(folderEntry("/app", [[fileEntry("/app/eboot.bin", (resolve, reject) => { pending.promise.then(resolve, reject); })]]))]);
+    await setImmediate();
+    await get("cancel").onclick();
+    if (outcome === "finishes") pending.resolve({ name: "eboot.bin" });
+    else pending.reject(new DOMException("late failure", "NotReadableError"));
+    await setImmediate();
+    assert.equal(workers[0].terminated, true);
+    assert.deepEqual(workers[0].messages, []);
+    assert.equal(get("error").children[0].textContent, translate("en", "cancelled"));
+    assert.equal(get("drop").hidden, false);
+    assert.equal(get("choose").disabled, false);
+  });
+}
+
+test("a dropped folder that cannot be read reports the cause and permits retry", async t => {
+  const { get, workers } = await setup(t, "drop-unreadable");
+  drop(get, [droppedFolder(folderEntry("/app", [[fileEntry("/app/eboot.bin", (_resolve, reject) => reject(new DOMException("file is gone", "NotFoundError")))]]))]);
+  await setImmediate();
+  assert.equal(workers[0].terminated, true);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, "file is gone");
+  drop(get, [droppedFile("replacement.zip")]);
+  assert.equal(workers[1].messages[0].inputs[0].name, "replacement.zip");
+});
+
 async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
