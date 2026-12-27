@@ -297,6 +297,8 @@ def split(lines, programs=(), classes=(), include_program_diagnostics=False, inc
 
 def text_report(result):
     cycled = cycle_length(result["config"]) is not None
+    neutral = cycled or any("arm" in row for row in result["metrics"])
+    candidate = "candidate" if neutral else "B"
     counts = any("sample_counts" in row for row in result["metrics"])
     comparison = f"{'n A/B/paired':>13}   " if counts else ""
     lines = [result["config"] or "[ab] configuration line missing", "",
@@ -308,7 +310,7 @@ def text_report(result):
         rate = phase["metrics"].get("presents/10s")
         lines.append(f"{phase['kind']} {phase['index']:<3} {phase['begin_present']:>7} / {settled:>7} / {end:>7}   {reports:<45}  "
                      + ("unfinished" if rate is None else f"{rate:.2f}"))
-    lines.extend(["", f"{'metric':<30} {'A':>10} {'B':>10} {'B-A':>10} {'B/A-1':>8}   {comparison}" + ("arm vs A of its cycle" if cycled else "B vs neighbouring A") + ": mean +- SE (SD, n)"])
+    lines.extend(["", f"{'metric':<30} {'A':>10} {candidate:>10} {candidate + '-A':>10} {candidate + '/A-1':>8}   {comparison}" + ("arm vs A of its cycle" if cycled else f"{candidate} vs neighbouring A") + ": mean +- SE (SD, n)"])
     for row in result["metrics"]:
         spread = row["noise"]
         if spread is None:
