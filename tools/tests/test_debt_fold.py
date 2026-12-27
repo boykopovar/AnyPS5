@@ -731,7 +731,7 @@ class StaleTests(unittest.TestCase):
         self.commit("other.md", "other\n")
         self.git("checkout", "-q", "main")
         self.change_entry()
-        self.git("merge", "-q", "--no-commit", "branch")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "branch")
         self.change_fragment()
         self.assertEqual(self.git("rev-list", "--count", "--merges", "HEAD"), "1")
         self.assertEqual(self.run_fold("--stale"), "")
