@@ -6249,8 +6249,13 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
         const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
         const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
         if (stencilBegin >= end || address >= stencilEnd || !GuestMemory::Watched(stencilBegin, stencilBytes)) continue;
-        if (stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) retireStencil(*surface);
-        else if (const auto* recorder = Recorder::Active(); recorder == nullptr || !recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) surface->TakeStencilBaseline(true);
+        if (stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
+            retireStencil(*surface);
+            surface->TakeStencilBaseline(true);
+            if (!surface->stencilBaseline.empty()) surface->stencilBaseline.front() = ~surface->stencilBaseline.front();
+        } else if (const auto* recorder = Recorder::Active(); recorder == nullptr || !recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
+            surface->TakeStencilBaseline(true);
+        }
     }
 }
 
