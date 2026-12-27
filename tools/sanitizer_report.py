@@ -45,17 +45,19 @@ def results(path, *, root=None):
         skipped, status = case.find("skipped"), case.get("status")
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name}")
-        reason = (skipped.get("message") or "").strip() if skipped is not None else ""
+        ctest_skip = skipped is not None and CTEST_SKIP.fullmatch(skipped.get("message", "").strip())
         if case.find("failure") is not None or case.find("error") is not None:
             outcome = "failed"
-        elif status == "notrun" and not CTEST_SKIP.fullmatch(reason):
+        elif status == "notrun" and not ctest_skip:
             outcome = "notrun"
-        elif status in SKIPPED_STATUSES or (skipped is not None and (CTEST_SKIP.fullmatch(reason) or status not in FAILED_STATUSES)):
+        elif status in SKIPPED_STATUSES:
             outcome = "skipped"
-        elif status in FAILED_STATUSES:
+        elif status in FAILED_STATUSES and not ctest_skip:
             outcome = "failed"
-        elif first_report(case_output(case), FAILURE_LINES):
+        elif (skipped is None or ctest_skip) and first_report(case_output(case), FAILURE_LINES):
             outcome = "failed"
+        elif skipped is not None:
+            outcome = "skipped"
         else:
             outcome = "passed"
         found[name] = outcome

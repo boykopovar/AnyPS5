@@ -106,7 +106,9 @@ async function setup(t, name, storage) {
         replaceDialog.returnValue = dialogDecision;
         queueMicrotask(() => replaceDialog.dispatchEvent(new Event('close')));
     };
-    get('capture-dialog').close = () => {};
+    const captureDialog = get('capture-dialog');
+    captureDialog.showModal = () => { captureDialog.open = true; };
+    captureDialog.close = () => { captureDialog.open = false; };
     get('picker-dialog').close = () => {};
     const draftDialog = get('draft-dialog');
     draftDialog.showModal = () => { draftDialog.open = true; };
@@ -233,6 +235,62 @@ for (const outcome of ['valid', 'invalid', 'failed']) {
         assert.equal(app.get('status').textContent, status);
         assert.equal(app.get('import-report').children[0].textContent, 'Import read successfully');
         assert.equal(app.dialogOpens(), 0);
+    });
+}
+
+for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
+    test('capture during a delayed import: ' + outcome, async t => {
+        const storage = draftStorage();
+        const app = await setup(t, 'capture-import-' + outcome, storage);
+        await app.importFile('first.ini', 'Cross = KEY:J\n');
+        const read = Promise.withResolvers();
+        const replacement = outcome === 'invalid' ? 'Square = invalid\n' : 'Square = KEY:Z\n';
+        await app.importFile('second.ini', replacement, read.promise);
+
+        const cross = app.get('mappings').querySelector('[data-action="Cross"]');
+        const confirmation = app.get('replace-dialog');
+        const dirty = outcome === 'cancel' || outcome === 'discard';
+        if (dirty) {
+            changeValue(cross.querySelectorAll('select')[1], 'F');
+            confirmation.showModal = () => { confirmation.open = true; };
+        }
+        const draft = storage.getItem(draftKey);
+        const capture = cross.querySelectorAll('button').find(button => button.textContent === 'Capture');
+        capture.click();
+        assert.equal(app.get('capture-dialog').open, true);
+        read.resolve();
+        await setImmediate();
+
+        const key = Object.assign(new Event('keydown', {cancelable: true}), {code: dirty ? 'Enter' : 'KeyV'});
+        if (outcome === 'invalid') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:J\n');
+            assert.equal(app.get('capture-dialog').open, true);
+            assert.equal(window.dispatchEvent(key), false);
+            assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+            return;
+        }
+
+        assert.equal(app.get('capture-dialog').open, false);
+        assert.equal(window.dispatchEvent(key), true);
+        if (dirty) {
+            assert.equal(confirmation.open, true);
+            assert.ok(draft);
+            assert.equal(storage.getItem(draftKey), draft);
+            confirmation.open = false;
+            confirmation.returnValue = outcome;
+            if (outcome === 'discard') capture.click();
+            confirmation.dispatchEvent(new Event('close'));
+            await setImmediate();
+        }
+        if (outcome === 'cancel') {
+            assert.equal(app.get('preview').value, 'Cross = KEY:F\n');
+            assert.equal(storage.getItem(draftKey), draft);
+        } else {
+            assert.equal(app.get('capture-dialog').open, false);
+            assert.equal(app.get('preview').value, replacement);
+            assert.equal(app.get('status').textContent, 'Imported second.ini.');
+            assert.equal(storage.getItem(draftKey), null);
+        }
     });
 }
 

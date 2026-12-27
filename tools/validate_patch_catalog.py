@@ -69,10 +69,15 @@ def validate(directory, json_output=False):
             identifier = metadata.get("id")
             if identifier is not None:
                 key = (entry["titleId"], entry["contentVersion"], identifier)
-                for previous, previous_targets in seen_ids.get(key, []):
+                prior_entries = seen_ids.setdefault(key, [])
+                conflict = None
+                for previous, previous_targets in prior_entries:
                     if not any(name in previous_targets and previous_targets[name] != digest for name, digest in targets.items()):
-                        raise ValueError(f"duplicate id {identifier!r} for {key[0]} {key[1]} may match entry {previous}")
-                seen_ids.setdefault(key, []).append((number, targets))
+                        conflict = previous
+                        break
+                prior_entries.append((number, targets))
+                if conflict is not None:
+                    raise ValueError(f"duplicate id {identifier!r} for {key[0]} {key[1]} may match entry {conflict}")
         except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
             record.update(valid=False, error=str(error))
             if not json_output:
