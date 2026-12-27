@@ -635,6 +635,23 @@ class RunReportTriageTests(unittest.TestCase):
                 ],
             )
 
+    def test_red_zone_accepts_whole_valued_floats_and_rejects_invalid_values(self):
+        report = json.loads((ROOT / "docs/run-report-fixtures/stop-none.json").read_text(encoding="utf-8"))
+        report["run"]["redZone"] = {"leaves": 760.0, "unframed": 2.0, "imagesWithoutBounds": 1.0}
+        self.assertIn("Red-zone: 2/760 unframed, 1 image without bounds", render(report))
+        with tempfile.TemporaryDirectory() as directory:
+            int_run = self.write_report(directory, "int.json", run={"id": "7" * 32, "redZone": {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 0}})
+            float_run = self.write_report(directory, "float.json", run={"id": "8" * 32, "redZone": {"leaves": 760.0, "unframed": 2.0, "imagesWithoutBounds": 0.0}})
+            triaged = self.triage(int_run, float_run)
+            self.assertEqual(triaged.returncode, 0, triaged.stderr)
+            self.assertEqual(json.loads(triaged.stdout)["red_zone_gaps"][0]["runs"], 2)
+            for bad in (1.5, -1.0, True, "1"):
+                with self.subTest(bad=bad):
+                    bad_path = self.write_report(directory, "bad.json", run={"id": "9" * 32, "redZone": {"leaves": bad, "unframed": 0, "imagesWithoutBounds": 0}})
+                    res = self.triage(bad_path)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn("run.redZone.leaves", res.stderr)
+
     def test_triage_marks_missing_function_evidence_by_coverage(self):
         clean = self.fixtures / "stop-none.json"
         recovered = self.fixtures / "killed-recovered.json"

@@ -86,12 +86,23 @@ def render_build(build):
     return ", ".join(parts) if parts else None
 
 
+def red_zone_count(value):
+    if type(value) is int:
+        return value if 0 <= value <= MAX_REPORT_COUNT else None
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        integer = int(value)
+        return integer if 0 <= integer <= MAX_REPORT_COUNT else None
+    return None
+
+
 def render_red_zone(run):
     rz = run.get("redZone")
     if not isinstance(rz, dict):
         return None
-    leaves, unframed, missing_bounds = rz.get("leaves"), rz.get("unframed"), rz.get("imagesWithoutBounds")
-    if any(type(value) is not int or value < 0 for value in (leaves, unframed, missing_bounds)):
+    leaves = red_zone_count(rz.get("leaves"))
+    unframed = red_zone_count(rz.get("unframed"))
+    missing_bounds = red_zone_count(rz.get("imagesWithoutBounds"))
+    if any(value is None for value in (leaves, unframed, missing_bounds)):
         return None
     summary = f"{unframed}/{leaves} unframed"
     if missing_bounds:
@@ -345,11 +356,13 @@ def triage_record(report):
     rz = run.get("redZone")
     red_zone = None
     if isinstance(rz, dict):
-        red_zone = (
-            triage_count(rz.get("leaves"), "run.redZone.leaves"),
-            triage_count(rz.get("unframed"), "run.redZone.unframed"),
-            triage_count(rz.get("imagesWithoutBounds"), "run.redZone.imagesWithoutBounds"),
-        )
+        values = []
+        for key in ("leaves", "unframed", "imagesWithoutBounds"):
+            parsed = red_zone_count(rz.get(key))
+            if parsed is None:
+                raise ValueError(f"invalid report field 'run.redZone.{key}'")
+            values.append(parsed)
+        red_zone = tuple(values)
     elif rz is not None:
         raise ValueError("invalid report field 'run.redZone'")
     return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions, red_zone)
