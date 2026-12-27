@@ -1285,6 +1285,89 @@ OpStore %slot3 %sum
     }
 }
 
+void testUnchangedOptimizerOutput() {
+    const auto empty = assemble(R"(OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)");
+    const auto stored = assemble(R"(OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 8 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buffer DescriptorSet 0
+OpDecorate %buffer Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%block = OpTypeStruct %uint
+%ptr = OpTypePointer StorageBuffer %block
+%uintPtr = OpTypePointer StorageBuffer %uint
+%zero = OpConstant %uint 0
+%value = OpConstant %uint 42
+%buffer = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%element = OpAccessChain %uintPtr %buffer %zero
+OpStore %element %value
+OpReturn
+OpFunctionEnd
+)");
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+    for (const auto* source : {&empty, &stored}) {
+        const auto output = ShaderRecompiler::ValidateAndOptimizeSpirv(*source, Vulkan11, Spirv13, false);
+        check(output == *source, "optimizer changed a module with nothing to fold");
+        check(tools.Validate(output), "unchanged optimizer output is invalid");
+    }
+}
+
+void testValidatedInputUnchangedModuleIsRejected() {
+    const auto invalid = assemble(R"(OpCapability Shader
+OpExtension "SPV_KHR_storage_buffer_storage_class"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %buffer DescriptorSet 0
+OpDecorate %buffer Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%block = OpTypeStruct %uint
+%ptr = OpTypePointer StorageBuffer %block
+%uintPtr = OpTypePointer StorageBuffer %uint
+%zero = OpConstant %uint 0
+%fvalue = OpConstant %float 1.5
+%buffer = OpVariable %ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%element = OpAccessChain %uintPtr %buffer %zero
+OpStore %element %fvalue
+OpReturn
+OpFunctionEnd
+)");
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+    check(!tools.Validate(invalid), "the unchanged-module fixture is valid");
+    bool rejected = false;
+    try {
+        static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(invalid, Vulkan11, Spirv13, false, true, false, true));
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "the validated-input flag let an unchanged invalid module through");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--none-duplicate-ballots") {
         testNoneDuplicateBallotModule();
@@ -1313,6 +1396,8 @@ int main(int argc, char** argv) {
     testSharedBooleanConstantsKeepTheirValues();
     testSpecializedPrivateCompositeTableLoad();
     testBallotsMergedIntoOneBlockShareOneBallot(optimizationEnabled);
+    testUnchangedOptimizerOutput();
+    testValidatedInputUnchangedModuleIsRejected();
     if (failures != 0) {
         std::fprintf(stderr, "%d optimizer check(s) failed\n", failures);
         return 1;
@@ -1320,4 +1405,3 @@ int main(int argc, char** argv) {
     std::puts("SPIR-V optimizer checks passed");
     return 0;
 }
-

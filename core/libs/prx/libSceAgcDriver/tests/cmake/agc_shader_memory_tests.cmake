@@ -2,6 +2,7 @@ add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
         Execution/src/GuestMemory.cpp
+        Execution/src/ProfileOutput.cpp
         Graphics/src/RuntimeSwitches.cpp
         Execution/src/PerformanceTraceThread.cpp
         Graphics/src/GuestTextureResource.cpp
@@ -21,6 +22,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_MASKED_RESULT_MEMO=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_shader_base_formatted_read_extent PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_shader_mesh_heap_limits COMMAND agc_shader_memory_tests --mesh-heap-limits)
+    set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_shader_mesh_heap_limits PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_shared_runtime_image_modes COMMAND agc_shader_memory_tests --shared-runtime-image-modes)
     if(WIN32)
@@ -192,6 +198,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_shader_memory_coherent_atomic_loads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_shader_memory agc_shader_memory_coherent_atomic_loads APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_DESCRIPTOR_FIELDS=unset:")
 
 endif()
 

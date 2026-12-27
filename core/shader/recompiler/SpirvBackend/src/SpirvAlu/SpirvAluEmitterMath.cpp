@@ -1,6 +1,7 @@
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "PipelineSpecialization.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrValue.hpp"
@@ -1955,12 +1956,9 @@ std::uint32_t EmitBallot(SpirvValueEmitContext& ctx, const IrValue* predicate) {
 
 std::uint32_t NarrowReadFirstLaneSlot(SpirvEmitterState& state, std::uint32_t index, std::uint32_t slots) {
     if (state.narrowReadFirstLaneVariable == 0u) {
-        state.narrowReadFirstLaneVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, slots), spv::StorageClassWorkgroup);
-        state.module.AddName(state.narrowReadFirstLaneVariable, state.program.WaveSize() == 32u ? "wave32_readfirstlane_exchange" : "wave64_readfirstlane_exchange");
+        state.narrowReadFirstLaneVariable = DefineWorkgroupU32Array(state, state.program.WaveSize() == 32u ? "wave32_readfirstlane_exchange" : "wave64_readfirstlane_exchange", slots);
     }
-    const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.narrowReadFirstLaneVariable, index);
-    return pointer;
+    return EmitWorkgroupU32ElementPointer(state, state.narrowReadFirstLaneVariable, index);
 }
 
 void NarrowReadFirstLaneBarrier(SpirvEmitterState& state) {

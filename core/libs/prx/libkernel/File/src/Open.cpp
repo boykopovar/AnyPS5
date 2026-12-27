@@ -43,6 +43,7 @@
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include "prx/libc/include/CreationMask.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include <utility>
 static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
     DWORD attributes, bool& created) {
@@ -176,7 +177,9 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        EdgeWatch::PipeRead read(fd);
         const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
+        read.Took(result);
         if (result < 0) {
             if (done != 0) break;
             if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
@@ -540,7 +543,7 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = *__error_nid_postfix();
             else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
                 RecordWrittenPath_nid_no_patch(native);
-        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && File::TruncateLockedOpen(fd) != 0)) {
             error = *__error_nid_postfix();
         }
     } catch (...) {
@@ -805,6 +808,11 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
         path = copy.c_str();
         if (copy.empty()) return SceErrorFromErrno(2);
+        if (File::IsDevicePath(copy)) {
+            FileStat device{};
+            if (!File::FillDeviceStat(&device)) return SceErrorFromErrno(errno);
+            return sb != nullptr && GuestCopyOut_nid_no_patch(sb, &device, sizeof(device)) ? 0 : SceErrorFromErrno(GuestEfault);
+        }
         std::filesystem::path native;
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);
