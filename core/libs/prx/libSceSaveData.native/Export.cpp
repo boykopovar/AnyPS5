@@ -58,6 +58,7 @@ static constexpr char SAVE_DIR[] = "_sd";
 static constexpr char TRANSACTION_DIR[] = "_sd_transaction";
 static constexpr char PUBLICATION_DIR[] = "_sd_transaction/publication";
 static constexpr char PUBLICATION_LOCK[] = "_sd_transaction/publication.lock";
+static constexpr char WORKING_COPIES_LOCK[] = "_sd_transaction/working.lock";
 
 static std::atomic<std::int32_t> g_transaction_counter{1};
 static std::atomic<int> g_initializations{0};
@@ -828,14 +829,55 @@ private:
 #endif
 };
 
+static void remove_abandoned_working_copies() try {
+    std::error_code error;
+    std::filesystem::directory_iterator entry(TRANSACTION_DIR, error);
+    for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        const auto name = entry->path().filename().native();
+        if (!std::ranges::all_of(name, [](auto digit) { return digit >= '0' && digit <= '9'; })) continue;
+        const auto status = entry->symlink_status(error);
+        if (error) return;
+        if (is_link(entry->path(), status) || !std::filesystem::is_directory(status)) continue;
+        std::error_code ignored;
+        RemoveTree(entry->path(), ignored);
+    }
+} catch (const std::exception&) {
+}
+
+static bool hold_working_copies() {
+#ifdef _WIN32
+    const HANDLE lease = CreateFileW(std::filesystem::path(WORKING_COPIES_LOCK).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lease == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED range{};
+    if (LockFileEx(lease, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+        remove_abandoned_working_copies();
+        UnlockFileEx(lease, 0, 1, 0, &range);
+    }
+    if (LockFileEx(lease, 0, 0, 1, 0, &range)) return true;
+    CloseHandle(lease);
+    return false;
+#else
+    const int lease = ::open(WORKING_COPIES_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lease < 0) return false;
+    if (::flock(lease, LOCK_EX | LOCK_NB) == 0) remove_abandoned_working_copies();
+    while (::flock(lease, LOCK_SH) != 0) {
+        if (errno == EINTR) continue;
+        ::close(lease);
+        return false;
+    }
+    return true;
+#endif
+}
+
 struct TransactionDirectory {
     std::string path;
 
     TransactionDirectory() {
         static std::uint64_t next = 0;
         ensure_transaction_directory();
+        static const std::string copy = std::string(TRANSACTION_DIR) + (hold_working_copies() ? "/" : "/unlocked-");
         do {
-            path = std::string(TRANSACTION_DIR) + "/" + std::to_string(++next);
+            path = copy + std::to_string(++next);
         } while (!std::filesystem::create_directory(path));
     }
 

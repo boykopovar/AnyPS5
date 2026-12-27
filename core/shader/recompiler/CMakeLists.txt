@@ -325,7 +325,7 @@ function(add_shader_recompiler target runtimeTarget)
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
-            RelocateVertexLayerOutput
+            RelocateVertexOutputs
             RetargetTableCallPointer
             SamplerMaxLod
             SamplerMinLod

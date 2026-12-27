@@ -47,6 +47,7 @@
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "AllocationCounter.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
@@ -1578,12 +1579,14 @@ void ShaderStageTests() {
     Require(stages.path == AgcDriver::Graphics::ShaderPath::Tessellation && stages.tessellation, "tessellation routing changed");
     const auto& tessellation = *stages.tessellation;
     Require(tessellation.inputControlPoints == 3 && tessellation.outputControlPoints == 3 && tessellation.domain == 1 && tessellation.partitioning == 2 && tessellation.outputTopology == 2 && stages.minTessellationLevel == 1.0f && stages.maxTessellationLevel == 64.0f && tessellation.patchesPerGroup == 85 && tessellation.primitiveGroupSize == 85 && !tessellation.breakAtInstance, "the passthrough triangle-patch configuration decoded differently");
-    for (const auto [parameters, reason] : {std::pair{0x44049u, "VGT_TF_PARAM"}, std::pair{0x140049u, "VGT_TF_PARAM"}, std::pair{0x2040049u, "VGT_TF_PARAM"}, std::pair{0x40059u, "fractional-odd partitioning"}, std::pair{0x40045u, "fractional-odd partitioning"}, std::pair{0x40048u, "fractional-odd partitioning"}, std::pair{0x40029u, "fractional-odd partitioning"}, std::pair{0x4004bu, "fractional-odd partitioning"}}) {
+    for (const auto [parameters, reason] : {std::pair{0x44049u, "VGT_TF_PARAM"}, std::pair{0x140049u, "VGT_TF_PARAM"}, std::pair{0x2040049u, "VGT_TF_PARAM"}, std::pair{0x40059u, "fractional-odd partitioning"}, std::pair{0x40048u, "fractional-odd partitioning"}, std::pair{0x40029u, "fractional-odd partitioning"}, std::pair{0x4004bu, "fractional-odd partitioning"}}) {
         queue.context[0x2db] = parameters;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, reason);
     }
     queue.context[0x2db] = 0x40041;
     Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 0, "integer-partitioned triangle patches decoded differently");
+    queue.context[0x2db] = 0x40045;
+    Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 1, "power-of-two-partitioned triangle patches decoded differently");
     queue.context[0x2db] = 0x4004d;
     Require(AgcDriver::Graphics::DecodeState(queue).stages.tessellation->partitioning == 3, "fractional-even-partitioned triangle patches decoded differently");
     queue.context[0x2d6] = 0x1043f;
@@ -1688,9 +1691,16 @@ void UnsupportedTessellationFieldTests() {
     queue.userConfig[0x25b] = 0x1fe55;
     queue.context[0x286] = 0x42800000;
     queue.context[0x287] = 0x3f800000;
+    for (const auto [config, parameters, domain, topology] : {
+             std::tuple{0xc355u, 0x40045u, 1u, 2u},
+             std::tuple{0x1033fu, 0x40066u, 2u, 3u}}) {
+        queue.context[0x2d6] = config;
+        queue.context[0x2db] = parameters;
+        const auto tess = AgcDriver::Graphics::DecodeState(queue).stages.tessellation;
+        Require(tess && tess->partitioning == 1u && tess->domain == domain && tess->outputTopology == topology,
+                "power-of-two partitioning did not decode as a tessellation configuration");
+    }
     for (const auto [config, parameters, fields] : {
-             std::tuple{0xc355u, 0x40045u, "VGT_TF_PARAM=0x40045 (TYPE=1 TESS_TRIANGLE, PARTITIONING=1 PART_POW2, TOPOLOGY=2 OUTPUT_TRIANGLE_CW), VGT_LS_HS_CONFIG=0xc355 (NUM_PATCHES=85, HS_NUM_INPUT_CP=3, HS_NUM_OUTPUT_CP=3)"},
-             std::tuple{0x1033fu, 0x40066u, "VGT_TF_PARAM=0x40066 (TYPE=2 TESS_QUAD, PARTITIONING=1 PART_POW2, TOPOLOGY=3 OUTPUT_TRIANGLE_CCW), VGT_LS_HS_CONFIG=0x1033f (NUM_PATCHES=63, HS_NUM_INPUT_CP=3, HS_NUM_OUTPUT_CP=4)"},
              std::tuple{0xc355u, 0x40048u, "VGT_TF_PARAM=0x40048 (TYPE=0 TESS_ISOLINE, PARTITIONING=2 PART_FRAC_ODD, TOPOLOGY=2 OUTPUT_TRIANGLE_CW)"},
              std::tuple{0xc355u, 0x40029u, "(TYPE=1 TESS_TRIANGLE, PARTITIONING=2 PART_FRAC_ODD, TOPOLOGY=1 OUTPUT_LINE)"},
              std::tuple{0xc355u, 0x4000du, "(TYPE=1 TESS_TRIANGLE, PARTITIONING=3 PART_FRAC_EVEN, TOPOLOGY=0 OUTPUT_POINT)"},
@@ -1700,7 +1710,7 @@ void UnsupportedTessellationFieldTests() {
         queue.context[0x2db] = parameters;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "VGT_SHADER_STAGES_EN=0x200210d: VGT_TF_PARAM=0x");
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, fields);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "): only triangle and quad domains with integer, fractional-even or fractional-odd partitioning and triangle output are supported by the reference path");
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "): only triangle and quad domains with integer, power-of-two, fractional-even or fractional-odd partitioning and triangle output are supported by the reference path");
     }
 }
 
@@ -11208,7 +11218,7 @@ std::vector<std::uint32_t> makeModule(const ModuleShape& shape) {
     if (shape.fragmentMode) emit(words, spv::OpExecutionMode, {main, *shape.fragmentMode});
     if (shape.tessellationModel == spv::ExecutionModelTessellationControl) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeOutputVertices, 3});
     if (shape.tessellationModel == spv::ExecutionModelTessellationEvaluation) {
-        for (const auto mode : {spv::ExecutionModeQuads, spv::ExecutionModeSpacingFractionalOdd, spv::ExecutionModeVertexOrderCw}) emit(words, spv::OpExecutionMode, {main, mode});
+        for (const auto mode : {spv::ExecutionModeQuads, spv::ExecutionModeSpacingEqual, spv::ExecutionModeVertexOrderCw}) emit(words, spv::OpExecutionMode, {main, mode});
     }
     if (shape.fragment) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeOriginUpperLeft});
     if (shape.fragDepth) emit(words, spv::OpExecutionMode, {main, spv::ExecutionModeDepthReplacing});
@@ -12718,6 +12728,17 @@ void barycentricEmulationTests() {
         narrow.tessellation = TessellationTargetLimits{32u, 16u, 128u, 120u, 4096u, 128u, 128u};
         expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(sparseVertex, sparse, narrow, 128u, 0u)); }, "exceeds device limits");
     }
+    {
+        constexpr std::uint32_t CullDistances = 3u;
+        constexpr std::uint32_t Passed = 8u;
+        auto culled = vertex;
+        culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = CullDistances});
+        auto narrow = tessellationTarget;
+        narrow.tessellation = TessellationTargetLimits{32u, Passed + 4u * CullDistances, Passed, 120u, 4096u, Passed, 128u};
+        static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(culled, fragment, narrow, 128u, 0u)); }, "exceeds device limits");
+    }
     vertex.parameterExports.clear();
     expectFailure([&] { static_cast<void>(BuildBarycentricTessellationShaders(vertex, fragment, tessellationTarget, 128u, 0u)); }, "not exported by the vertex shader");
     expectFailure([&] { static_cast<void>(BuildBarycentricGeometryShader(vertex, fragment, target, limits)); }, "not exported by the vertex shader");
@@ -13097,6 +13118,24 @@ void vertexLayerRelocationTests() {
     expectFailure([&] { static_cast<void>(FindVertexLayerOutput(truncated)); }, "malformed");
 }
 
+void vertexCullDistanceRelocationTests() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t CullDistances = 3u;
+    Require(FindVertexCullDistances({}).count == 0u && RelocateVertexOutputs({}).empty(), "an empty vertex module was given cull distances");
+    const auto plain = makeModule({.parameterOutput = true});
+    Require(FindVertexCullDistances(plain).count == 0u && RelocateVertexOutputs(plain).empty(), "a vertex module without gl_CullDistance was relocated");
+    for (const auto [parameterLocation, layerOutput, expected] : {std::tuple{0u, false, 1u}, std::tuple{2u, false, 3u}, std::tuple{3u, false, 0u}, std::tuple{1u, true, 2u}, std::tuple{0u, true, 2u}}) {
+        const auto words = makeModule({.parameterOutput = true, .parameterLocation = parameterLocation, .cullDistanceLength = CullDistances, .layerOutput = layerOutput});
+        const auto cull = FindVertexCullDistances(words);
+        Require(cull.count == CullDistances && cull.location == expected, "the vertex cull distances were not given the first run of locations no other vertex output covers");
+        RecompileResult result;
+        result.spirv = RelocateVertexOutputs(words);
+        Require(result.spirv.size() == words.size() && VariableBuiltIns(result, spv::BuiltInCullDistance) == 0u && DecoratedLocation(result.spirv, words[cull.decoration + 1u]) == expected, "the relocated vertex cull distances are not a plain output at their location");
+        Require(VariableBuiltIns(result, spv::BuiltInLayer) == 0u, "the vertex gl_Layer stayed a built-in beside relocated cull distances");
+        if (layerOutput) Require(DecoratedLocation(result.spirv, FindVertexLayerOutput(words)->variable) == FindVertexLayerOutput(words)->location, "the relocated vertex gl_Layer lost its location beside cull distances");
+    }
+}
+
 void rectListTests() {
     using namespace ShaderRecompiler;
     using namespace AgcDriver::Graphics;
@@ -13198,6 +13237,33 @@ void rectListTests() {
             const auto layerLocations = entry.layer ? 1u : 0u;
             Require(LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept + layerLocations && LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept + layerLocations, "the rect-list stages do not keep every parameter that fits the per-vertex components next to the position, the clip distances and a one-component layer");
         }
+    }
+    {
+        struct CullCase {
+            std::uint32_t cullDistances;
+            bool oneSource;
+            std::uint32_t parameters;
+            std::size_t kept;
+        };
+        RecompileResult culled;
+        for (const auto& entry : {CullCase{1, true, 31, 31}, CullCase{1, false, 30, 30}, CullCase{1, false, 31, 30}, CullCase{4, false, 28, 27}}) {
+            culled.spirv = makeModule({.parameterOutput = true, .cullDistanceLength = entry.cullDistances});
+            RecompileResult pixel;
+            pixel.spirv = makeModule({.fragment = true});
+            culled.parameterExports.clear();
+            for (std::uint32_t location = 0; location < entry.parameters; ++location) {
+                const std::uint32_t source = location == 0u || entry.oneSource ? 0u : location + entry.cullDistances;
+                culled.parameterExports.push_back(source);
+                pixel.fragmentParameters.push_back({location, source, false, false});
+            }
+            const auto rect = BuildRectListShaders(culled, pixel, target);
+            Require(LocatedVariables(rect.control, spv::StorageClassOutput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassInput) == entry.kept && LocatedVariables(rect.evaluation, spv::StorageClassOutput) == entry.kept, "the rect-list stages do not keep every parameter that fits, with the vertex cull distances counted as input locations of the control stage only");
+        }
+        auto narrow = target;
+        narrow.tessellation->maxControlPerVertexInputComponents = 4u * 5u;
+        static_cast<void>(BuildRectListShaders(culled, fragment, narrow));
+        --narrow.tessellation->maxControlPerVertexInputComponents;
+        expectFailure([&] { static_cast<void>(BuildRectListShaders(culled, fragment, narrow)); }, "device limits");
     }
     vertex.spirv = makeModule({.parameterOutput = true});
     fragment.spirv = makeModule({.fragment = true, .rectParameters = true});
@@ -14997,6 +15063,17 @@ void unorm10_11_11TargetTests() {
     changed.context[0x31c] |= 7u << 8u;
     const auto floating = AgcDriver::Graphics::DecodeState(changed);
     Require(floating.color.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && floating.color.packing == ColorExportPacking::None, "a 10_11_11 float target changed");
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1800u) | (2u << 11u);
+    const auto swapped = AgcDriver::Graphics::DecodeState(changed);
+    Require(swapped.color.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && swapped.color.componentMapping == 0xc6u && swapped.color.packing == ColorExportPacking::None, "a reversed 10_11_11 float target did not decode with swapped components");
+    Require(AgcDriver::Graphics::ExportMappings(swapped)[0] == 0xc6u, "a reversed 10_11_11 float target did not reverse its exports");
+    changed = queue;
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1800u) | (2u << 11u);
+    const auto swappedUnorm = AgcDriver::Graphics::DecodeState(changed);
+    Require(swappedUnorm.color.format == VK_FORMAT_R32_UINT && swappedUnorm.color.componentMapping == 0xc6u && swappedUnorm.color.packing == ColorExportPacking::Unorm10_11_11, "a reversed 10_11_11 unorm target did not decode with swapped components");
+    changed = queue;
+    changed.context[0x31c] = (changed.context[0x31c] & ~0x1f7cu) | (6u << 2u) | (7u << 8u) | (1u << 11u);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 6 number type 7 component swap 1");
     changed = queue;
     changed.context[0x31c] |= 1u << 8u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 6 number type 1");
@@ -20196,6 +20273,7 @@ int main(int argc, char** argv) {
         parallelCompareTests();
         pixelParameterSlotTests();
         vertexLayerRelocationTests();
+        vertexCullDistanceRelocationTests();
         rectListTests();
         quadListTests();
         floatControlsModeTests();

@@ -186,6 +186,7 @@ enum SamplerUse : std::uint16_t {
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
     SamplerUseGatherLod = 1u << 9u,
+    SamplerUsePackedGather = 1u << 10u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
@@ -237,6 +238,7 @@ struct SampledResourcePair {
     std::uint32_t sampler = 0;
     std::uint32_t firstUsePc = 0;
     bool volumeGather = false;
+    bool packedGather = false;
 
     bool operator==(const SampledResourcePair& other) const = default;
 };
