@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,70 @@ class ResolveCliPathTests(unittest.TestCase):
             with self.assertRaises(ValueError) as error:
                 runner.resolve_cli_path(loop)
             self.assertIn("symbolic link loop", str(error.exception))
+
+
+class CaseSelectionTests(unittest.TestCase):
+    def run_suite(self, *options, host=True):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            helper = root / "tests/job_manager_reference.prx"
+            helper.parent.mkdir()
+            helper.write_bytes(b"helper")
+            relinker = root / "relinker"
+            relinker.touch()
+            output = root / "output"
+            provider = ["--host"]
+            if not host:
+                module = root / "module"
+                module.write_bytes(fixtures.build_elf([]))
+                provider = ["--module", str(module)]
+            argv = [runner.__file__, *provider, "--build", str(root), "--relinker", str(relinker),
+                    "--output", str(output), *options]
+            launched = []
+
+            def process(command, **kwargs):
+                if command[0] == str(relinker):
+                    Path(command[-1]).touch()
+                if "env" in kwargs:
+                    launched.append(kwargs["env"]["ANYPS5_JOB_MANAGER_CASE"])
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(runner.subprocess, "run", side_effect=process), \
+                    mock.patch.object(runner, "read_host_imports", return_value=[]), \
+                    mock.patch.object(runner, "stage_libraries"), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(runner.main(), 0)
+            summary = json.loads((output / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["case"] for item in summary["cases"]], launched)
+            return launched, summary["excluded_cases"]
+
+    def test_host_suite_covers_registered_cases(self):
+        cmake = runner.ROOT / "core/libs/prx/libSceJobManager/CMakeLists.txt"
+        registered = re.search(r"foreach\(testCase IN ITEMS ([^)]+)\)", cmake.read_text(encoding="utf-8"))
+        self.assertIsNotNone(registered)
+        for options in ((), ("--suite", "all")):
+            with self.subTest(options=options):
+                launched, excluded = self.run_suite(*options)
+                self.assertCountEqual(launched, registered.group(1).split())
+                self.assertEqual(excluded, [])
+
+    def test_explicit_shutdown_case_selection(self):
+        launched, excluded = self.run_suite("--cases", "shutdown_queued")
+        self.assertEqual(launched, ["shutdown_queued"])
+        self.assertCountEqual(excluded, [name for name in runner.HOST_CASES if name != "shutdown_queued"])
+        with self.assertRaises(SystemExit) as error:
+            self.run_suite("--cases", "shutdown_queued", host=False)
+        self.assertEqual(error.exception.code, 2)
+
+    def test_provider_suites_keep_shared_coverage(self):
+        shared = "memory owned_state concurrent_wait validation dispatch ordering nested limits node_pool priority " \
+                 "shutdown worker_policy worker_wake worker_wait worker_count worker_spin"
+        self.assertEqual(self.run_suite(host=False), (shared.split(), []))
+        for host in (False, True):
+            launched, excluded = self.run_suite("--suite", "parity", host=host)
+            self.assertEqual(launched, [case for case in shared.split() if case not in ("node_pool", "worker_wait")])
+            self.assertCountEqual(excluded, [case for case in (runner.HOST_CASES if host else shared.split()) if case not in launched])
 
 
 class CaseLogTests(unittest.TestCase):

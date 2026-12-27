@@ -19,6 +19,9 @@ sys.path.insert(0, str(ROOT / "core/relinker/relinker/tests"))
 from guest_import_fixtures import executable
 
 CASES = ("memory", "owned_state", "concurrent_wait", "validation", "dispatch", "ordering", "nested", "limits", "node_pool", "priority", "shutdown", "worker_policy", "worker_wake", "worker_wait", "worker_count", "worker_spin")
+HOST_ONLY_CASES = ("sequence_create", "shutdown_running", "shutdown_waiter", "shutdown_queued", "shutdown_destroy",
+                   "shutdown_partial", "shutdown_cross_wait")
+HOST_CASES = CASES + HOST_ONLY_CASES
 PARITY_CASES = tuple(case for case in CASES if case not in ("node_pool", "worker_wait"))
 
 
@@ -139,7 +142,7 @@ def run(args, directory):
         write_stdout(json.dumps(results[-1]) + "\n")
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
-               "excluded_cases": [case for case in CASES if case not in args.cases], "cases": results}
+               "excluded_cases": [case for case in (HOST_CASES if args.host else CASES) if case not in args.cases], "cases": results}
     (directory / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0 if all(result["status"] == "passed" for result in results) else 1
 
@@ -183,13 +186,18 @@ def main():
     parser.add_argument("--toolchain", type=Path, help="Directory containing the matching compiler runtime DLLs (required on Windows)")
     parser.add_argument("--output", type=Path, help="New directory for staged modules, per-case logs and results.json; defaults to a temporary directory")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--cases", nargs="+", choices=CASES)
-    selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case (default); parity excludes original-module node_pool and worker_wait stalls with host kernel services")
+    selection.add_argument("--cases", nargs="+", choices=HOST_CASES, help="Host-only cases: " + ", ".join(HOST_ONLY_CASES))
+    selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case for the provider (default); parity runs shared cases except node_pool and worker_wait")
     parser.add_argument("--timeout", type=float, default=20)
     args = parser.parse_args()
+    available = HOST_CASES if args.host else CASES
     if args.cases is None:
         args.suite = args.suite or "all"
-        args.cases = list(PARITY_CASES if args.suite == "parity" else CASES)
+        args.cases = list(PARITY_CASES if args.suite == "parity" else available)
+    else:
+        for case in args.cases:
+            if case not in available:
+                parser.error(f"{case} requires --host")
     if sys.platform not in ("win32", "linux"):
         parser.error("The reference adapter supports Windows and Linux")
     if sys.platform == "win32" and args.toolchain is None:
