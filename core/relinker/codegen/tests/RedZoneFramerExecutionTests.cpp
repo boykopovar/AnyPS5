@@ -748,7 +748,7 @@ Codegen::RedZoneFrameReport runGuardedLeaves(const std::vector<Leaf>& leaves, co
 
 void verifyUnrelocatedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
-    const auto framing = load(image, true, true);
+    const auto framing = load(image, true, false, true);
     for (std::size_t index = 0; index < leaves.size(); ++index) {
         const auto executed = run(image.Starts[index], false);
         require(executed.Result == leaves[index].Expected,
