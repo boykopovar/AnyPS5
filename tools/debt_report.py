@@ -20,6 +20,7 @@ LINK = re.compile(r"\[([^\]]+)\]\((?:\.\./)+core/[^)#\s]+")
 TICKED = re.compile(r"`([a-z_][A-Za-z0-9_]*)`")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SEPARATOR = re.compile(r",\s*|\s+and\s+|\s+or\s+")
+TABLE_DELIMITER = re.compile(r"\|(?:[ \t]*:?-+:?[ \t]*\|)+")
 HELPER_SUFFIX = re.compile(r"_nid_(?:postfix|no_patch(?:_cut)?)$")
 _HELPER_SUFFIXES = ("_nid_postfix", "_nid_no_patch_cut", "_nid_no_patch")
 _HELPER_SUFFIX_BYTES = (b"_nid_postfix", b"_nid_no_patch_cut", b"_nid_no_patch")
@@ -127,6 +128,8 @@ def entries(root, libraries=None):
                 export_table = True
             elif not line.startswith("| "):
                 export_table = False
+            elif export_table and TABLE_DELIMITER.fullmatch(line):
+                continue
             if number in items and (export_table or line.startswith("- ")):
                 found.append(Entry(rel, number, section, items[number]))
     return found

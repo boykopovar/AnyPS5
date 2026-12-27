@@ -222,7 +222,7 @@ class ReportTests(unittest.TestCase):
             "| `PartyNetworkGetNetworkDescriptor` | `5xYxiOtOccA` |\n"
             "| `libExampleQuery` | `abc123def46` |\n"
             "| `Unknown` | `abc123def47` |\n\n"
-            "### Missing data exports\n\n| Name | NID | Bytes |\n| --- | --- | --- |\n"
+            "### Missing data exports\n\n| Name | NID | Bytes |\n| :--- | :---: | ---: |\n"
             "| `example_class` | `1234567890A` | 72 |\n\n"
             "| Call | Titles importing it |\n| --- | --- |\n| `sceOther` | 3 |\n"
         )
