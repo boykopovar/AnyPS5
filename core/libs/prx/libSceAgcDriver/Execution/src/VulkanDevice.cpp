@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -71,6 +72,7 @@
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -343,12 +345,13 @@ public:
         static LostDeviceCheckedDispatchArguments instance;
         return instance;
     }
-    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer) noexcept {
+    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer, VkDeviceSize offset) noexcept {
         try {
             const std::scoped_lock lock(mutex);
             auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
             slot.token = token;
             slot.buffer = std::move(buffer);
+            slot.offset = offset;
             slot.checked = true;
         } catch (...) {
         }
@@ -372,8 +375,8 @@ public:
             static auto* keptPastDeviceLoss = new std::vector<std::shared_ptr<Graphics::Buffer>>();
             keptPastDeviceLoss->push_back(buffer);
             const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
-            if (!buffer->Mapped() || buffer->Size() < bytes) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
-            std::memcpy(words, buffer->Bytes().data(), bytes);
+            if (!buffer->Mapped() || slot.offset > buffer->Size() || bytes > buffer->Size() - slot.offset) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+            std::memcpy(words, buffer->Bytes().data() + slot.offset, bytes);
             return AgcDriver::DeviceFaultCheckedWords::read;
         } catch (...) {
             return AgcDriver::DeviceFaultCheckedWords::none;
@@ -384,6 +387,7 @@ private:
     struct Slot {
         AgcDriver::FaultToken token = 0;
         std::weak_ptr<Graphics::Buffer> buffer;
+        VkDeviceSize offset = 0;
         bool checked = false;
     };
     std::mutex mutex;
@@ -2822,6 +2826,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.shaderStorageImageArrayDynamicIndexing = available.shaderStorageImageArrayDynamicIndexing;
     if (enabled.shaderSampledImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilitySampledImageArrayDynamicIndexing);
     if (enabled.shaderStorageImageArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageImageArrayDynamicIndexing);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+        enabled.shaderStorageBufferArrayDynamicIndexing = available.shaderStorageBufferArrayDynamicIndexing;
+        if (enabled.shaderStorageBufferArrayDynamicIndexing) state->capabilities.push_back(spv::CapabilityStorageBufferArrayDynamicIndexing);
+    }
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT descriptorIndexingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
     if (hasExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &descriptorIndexingFeatures};
@@ -4378,13 +4386,14 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::uint64_t fills = 0, synced = 0, ordered = 0;
     static double syncedMs = 0;
-    static double decideMs = 0, recordMs = 0, notesMs = 0;
-    static std::uint64_t uniformFills = 0, patternFills = 0, doublingSteps = 0, patternBuffersReused = 0, patternBuffersMade = 0, elidedFills = 0, elidedBytes = 0;
+    static double decideMs = 0, recordMs = 0, deferMs = 0, notesMs = 0, deferredRecordMs = 0;
+    static std::uint64_t deferredFills = 0, uniformFills = 0, patternFills = 0, doublingSteps = 0, patternBuffersReused = 0, patternBuffersMade = 0, elidedFills = 0, elidedBytes = 0;
     static auto lastReport = std::chrono::steady_clock::now();
     static const bool chainInPlace = std::getenv("APS5_FILL_CHAIN") != nullptr;
-    constexpr std::size_t PatternBufferBytes = 16u << 20u;
+    static constexpr std::size_t PatternBufferBytes = 16u << 20u;
     constexpr std::size_t PatternBuffersKept = 8;
     const auto fillStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto fillDeferredRecordMs = deferredRecordMs;
     ++fills;
     if (recorder.PendingWriteOverlaps(address, bytes)) {
         bool sync = alwaysSync || state->CopiedWriterOverlaps(address, bytes);
@@ -4409,15 +4418,17 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
         const auto now = std::chrono::steady_clock::now();
         if (now - lastReport > std::chrono::seconds(10)) {
             lastReport = now;
-            AgcDriver::ProfilePrint_nid_no_patch("[fill-sync] fills (cumulative): %llu synced (%llu with a completion label pending) waited %.0f ms, %llu ordered by barrier, %llu with no pending write; phases ms: decide %.0f record %.0f notes %.0f; %llu uniform, %llu pattern (%llu doubling steps in place; pattern buffers reused %llu, made %llu); %llu repeated fills elided (%.0f MiB)\n", static_cast<unsigned long long>(synced), static_cast<unsigned long long>(fillCompletionSyncs), syncedMs, static_cast<unsigned long long>(ordered), static_cast<unsigned long long>(fills - synced - ordered), decideMs, recordMs, notesMs, static_cast<unsigned long long>(uniformFills), static_cast<unsigned long long>(patternFills), static_cast<unsigned long long>(doublingSteps), static_cast<unsigned long long>(patternBuffersReused), static_cast<unsigned long long>(patternBuffersMade), static_cast<unsigned long long>(elidedFills), static_cast<double>(elidedBytes) / 1048576.0);
+            AgcDriver::ProfilePrint_nid_no_patch("[fill-sync] fills (cumulative): %llu synced (%llu with a completion label pending) waited %.0f ms, %llu ordered by barrier, %llu with no pending write; phases ms: decide %.0f record %.0f defer %.0f notes %.0f; %llu deferred past the open pass; %llu uniform, %llu pattern (%llu doubling steps in place; pattern buffers reused %llu, made %llu); %llu repeated fills elided (%.0f MiB)\n", static_cast<unsigned long long>(synced), static_cast<unsigned long long>(fillCompletionSyncs), syncedMs, static_cast<unsigned long long>(ordered), static_cast<unsigned long long>(fills - synced - ordered), decideMs, recordMs, deferMs, notesMs, static_cast<unsigned long long>(deferredFills), static_cast<unsigned long long>(uniformFills), static_cast<unsigned long long>(patternFills), static_cast<unsigned long long>(doublingSteps), static_cast<unsigned long long>(patternBuffersReused), static_cast<unsigned long long>(patternBuffersMade), static_cast<unsigned long long>(elidedFills), static_cast<double>(elidedBytes) / 1048576.0);
         }
     }
     auto phaseStart = fillStart;
+    auto phaseDeferredRecordMs = fillDeferredRecordMs;
     const auto phase = [&](double& total) {
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
-        total += std::chrono::duration<double, std::milli>(now - phaseStart).count();
+        total += std::chrono::duration<double, std::milli>(now - phaseStart).count() - (deferredRecordMs - phaseDeferredRecordMs);
         phaseStart = now;
+        phaseDeferredRecordMs = deferredRecordMs;
     };
     phase(decideMs);
     using CommandClass = Graphics::Recorder::CommandClass;
@@ -4467,54 +4478,71 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
         recorder.Keep(patternBuffer);
     }
     recorder.FlushStoresOverlapping(address, bytes);
-    VkAccessFlags covered = 0;
-    VkPipelineStageFlags coveredStages = 0;
-    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered, &coveredStages);
-    const auto timing = recorder.BeginGpuTiming(CommandClass::Fill);
-    if (Graphics::Recorder::BarrierValidate()) {
-        const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
-        recorder.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
-    }
-    const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
-    if (transferStageCovered && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
-        Graphics::Recorder::CountMerged(CommandClass::Fill);
-    } else {
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    }
     const auto offset = Graphics::HostImportOffset(*import, address);
-    if (uniform) {
-        ++uniformFills;
-        context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, import->buffer, offset, bytes, pattern[0]);
-    } else if (patternBuffer != nullptr) {
-        ++patternFills;
-        std::vector<VkBufferCopy> copies;
-        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) copies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
-    } else {
-        ++patternFills;
-        auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(seed->Bytes().data(), pattern.data(), 16);
-        recorder.Keep(seed);
-        const VkBufferCopy first{0, offset, 16};
-        const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
-        copyBuffer(commands, seed->Handle(), import->buffer, 1, &first);
-        for (std::size_t done = 16; done < bytes;) {
-            const auto chunk = std::min(done, bytes - done);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            Graphics::Recorder::CountBarriers(CommandClass::Fill);
-            const VkBufferCopy copy{offset, offset + done, chunk};
-            copyBuffer(commands, import->buffer, import->buffer, 1, &copy);
-            done += chunk;
-            ++doublingSteps;
-        }
+    const auto target = import->buffer;
+    std::vector<VkBufferCopy> patternCopies;
+    if (!uniform && patternBuffer != nullptr) {
+        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) patternCopies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
     }
-    constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
-    Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    recorder.EndGpuTiming(timing, bytes);
-    recorder.MarkCovered(filledAccess);
-    phase(recordMs);
+    const auto record = [address, bytes, offset, target, uniform, patternWords, patternBuffer, patternCopies](const Graphics::Context& context, Graphics::Recorder& on) {
+        VkAccessFlags covered = 0;
+        VkPipelineStageFlags coveredStages = 0;
+        const auto commands = on.Commands(Graphics::PassBreak::Fill, &covered, &coveredStages);
+        const auto timing = on.BeginGpuTiming(CommandClass::Fill);
+        if (Graphics::Recorder::BarrierValidate()) {
+            const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
+            on.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
+        }
+        const bool transferStageCovered = (coveredStages & (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) != 0;
+        if (transferStageCovered && (covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
+            Graphics::Recorder::CountMerged(CommandClass::Fill);
+        } else {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        }
+        if (uniform) {
+            ++uniformFills;
+            context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, target, offset, bytes, patternWords[0]);
+        } else if (patternBuffer != nullptr) {
+            ++patternFills;
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), target, static_cast<std::uint32_t>(patternCopies.size()), patternCopies.data());
+        } else {
+            ++patternFills;
+            auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(seed->Bytes().data(), patternWords.data(), 16);
+            on.Keep(seed);
+            const VkBufferCopy first{0, offset, 16};
+            const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+            copyBuffer(commands, seed->Handle(), target, 1, &first);
+            for (std::size_t done = 16; done < bytes;) {
+                const auto chunk = std::min(done, bytes - done);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                Graphics::Recorder::CountBarriers(CommandClass::Fill);
+                const VkBufferCopy copy{offset, offset + done, chunk};
+                copyBuffer(commands, target, target, 1, &copy);
+                done += chunk;
+                ++doublingSteps;
+            }
+        }
+        constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
+        Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        on.EndGpuTiming(timing, bytes);
+        on.MarkCovered(filledAccess);
+    };
+    static const bool deferFills = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr;
+    const std::pair<std::uint64_t, std::uint64_t> filled{address, address + bytes};
+    const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !Graphics::Recorder::GpuTimingEnabled() && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes) && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) {
+        const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        record(context, after);
+        if (!profile) return;
+        const auto spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        recordMs += spent;
+        deferredRecordMs += spent;
+    });
+    if (!deferred) record(context, recorder);
+    if (deferred) ++deferredFills;
+    phase(deferred ? deferMs : recordMs);
     if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
     else recorder.NotePendingWrite(address, bytes);
     const auto generation = GuestMemory::MarkWritten(address, bytes);
@@ -6035,7 +6063,8 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
-    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+    if (state->bindlessImages || ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ||
+        ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
         Graphics::Context tables{};
         tables.physical = state->physical;
         tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
@@ -6111,6 +6140,37 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     const auto found = state->scratchPools.find(shader.Identity());
     if (found == state->scratchPools.end() || found->second == nullptr) return {VK_NULL_HANDLE, 0};
     return {found->second->buffer->Handle(), found->second->headerBytes};
+}
+
+namespace {
+
+struct DescriptorLimitClamp {
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageResources = 0;
+    std::uint32_t setStorageBuffers = 0;
+};
+
+DescriptorLimitClamp& descriptorLimitClamp() {
+    static DescriptorLimitClamp clamp;
+    return clamp;
+}
+
+void clampDescriptorLimits(Graphics::Context& context) {
+    const auto& clamp = descriptorLimitClamp();
+    const auto apply = [](std::uint32_t value, auto&... limits) {
+        if (value == 0u) return;
+        ((limits = std::min<std::uint32_t>(limits, value)), ...);
+    };
+    auto& indexed = context.descriptorIndexingLimits;
+    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    apply(clamp.stageResources, context.limits.maxPerStageResources, indexed.maxPerStageUpdateAfterBindResources);
+    apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+}
+
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
+    descriptorLimitClamp() = {stageStorageBuffers, stageResources, setStorageBuffers};
 }
 
 Graphics::Context VulkanDevice::graphicsContext() const {
@@ -6231,6 +6291,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
     context.imageInt64Atomics = state->imageInt64Atomics;
     describeDescriptorIndexing(context);
+    clampDescriptorLimits(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;
@@ -6289,6 +6350,10 @@ VulkanDevice::IndirectDrawSupport VulkanDevice::DrawIndirectSupport() const {
 
 std::optional<std::string> VulkanDevice::KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
     return Graphics::KnownValidationFailure(graphicsContext(), shaders, graphics);
+}
+
+bool VulkanDevice::DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
+    return Graphics::DrawDescriptorsFit(graphicsContext(), shaders, static_cast<std::uint32_t>(graphics.colors.size()));
 }
 
 void VulkanDevice::ColorMetadataPass(const Graphics::ColorMetadataPass& pass) {
@@ -6695,13 +6760,17 @@ void reportDispatchMove() {
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto last = moves.lastReport.load();
     if (nowMs - last < 10000 || !moves.lastReport.compare_exchange_strong(last, nowMs)) return;
-    const auto take = [](std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed)); };
-    const auto list = [&](std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters) {
+    static DispatchMoveCounters previous;
+    const auto take = [](const std::atomic<std::uint64_t>& counter, std::atomic<std::uint64_t>& prior) {
+        const auto current = counter.load(std::memory_order_relaxed);
+        return static_cast<unsigned long long>(current - prior.exchange(current, std::memory_order_relaxed));
+    };
+    const auto list = [&](const std::array<std::atomic<std::uint64_t>, MoveRefusals>& counters, std::array<std::atomic<std::uint64_t>, MoveRefusals>& priors) {
         std::string text;
         unsigned long long total = 0;
         char item[80];
         for (std::size_t i = 1; i < MoveRefusals; ++i) {
-            const auto count = take(counters[i]);
+            const auto count = take(counters[i], priors[i]);
             total += count;
             if (count == 0) continue;
             std::snprintf(item, sizeof(item), "%s %s %llu", text.empty() ? "" : ",", Graphics::ShaderResources::MoveRefusalName(static_cast<Graphics::ShaderResources::MoveRefusal>(i)), count);
@@ -6710,25 +6779,25 @@ void reportDispatchMove() {
         std::snprintf(item, sizeof(item), "%llu (", total);
         return std::string(item) + text + ")";
     };
-    const auto checked = take(moves.checked);
-    const auto exact = take(moves.exact);
-    const auto moved = take(moves.moved);
-    const auto buffers = take(moves.buffers);
-    const auto bytes = take(moves.bytes);
-    const auto inPlace = take(moves.inPlace);
-    const auto rebuilt = take(moves.rebuilt);
-    const auto kept = take(moves.kept);
-    const auto served = take(moves.served);
-    const auto recipeChecked = take(moves.recipeChecked);
-    const auto recipeMoved = take(moves.recipeMoved);
-    const auto recipeBuffers = take(moves.recipeBuffers);
-    const auto recipeInPlace = take(moves.recipeInPlace);
-    const auto recipeBytes = take(moves.recipeBytes);
-    const auto recipeRefused = take(moves.recipeRefused);
+    const auto checked = take(moves.checked, previous.checked);
+    const auto exact = take(moves.exact, previous.exact);
+    const auto moved = take(moves.moved, previous.moved);
+    const auto buffers = take(moves.buffers, previous.buffers);
+    const auto bytes = take(moves.bytes, previous.bytes);
+    const auto inPlace = take(moves.inPlace, previous.inPlace);
+    const auto rebuilt = take(moves.rebuilt, previous.rebuilt);
+    const auto kept = take(moves.kept, previous.kept);
+    const auto served = take(moves.served, previous.served);
+    const auto recipeChecked = take(moves.recipeChecked, previous.recipeChecked);
+    const auto recipeMoved = take(moves.recipeMoved, previous.recipeMoved);
+    const auto recipeBuffers = take(moves.recipeBuffers, previous.recipeBuffers);
+    const auto recipeInPlace = take(moves.recipeInPlace, previous.recipeInPlace);
+    const auto recipeBytes = take(moves.recipeBytes, previous.recipeBytes);
+    const auto recipeRefused = take(moves.recipeRefused, previous.recipeRefused);
     unsigned long long sizes[5];
-    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i]);
-    const auto refused = list(moves.refused);
-    const auto filtered = list(moves.filtered);
+    for (std::size_t i = 0; i < 5; ++i) sizes[i] = take(moves.sizes[i], previous.sizes[i]);
+    const auto refused = list(moves.refused, previous.refused);
+    const auto filtered = list(moves.filtered, previous.filtered);
     AgcDriver::ProfilePrint_nid_no_patch("[dispmove] (10 s) %llu template hits checked: %llu with every read-only buffer where it was built, %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted; per dispatch up to 1 KiB %llu, 16 KiB %llu, 256 KiB %llu, 4 MiB %llu, more %llu); refused %s at stage A (the hit was dropped before the record), %s at record; after a refusal: %llu rebuilt, %llu inserted beside the movable template (kept), %llu served by an exact entry; moved-buffer recipe hits %llu: %llu with %llu moved ones (%llu bound in place, %.2f MiB snapshotted), %llu rebuilt\n", checked, exact, moved, buffers, inPlace, static_cast<double>(bytes) / 1048576.0, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], filtered.c_str(), refused.c_str(), rebuilt, kept, served, recipeChecked, recipeMoved, recipeBuffers, recipeInPlace, static_cast<double>(recipeBytes) / 1048576.0, recipeRefused);
 }
 
@@ -6911,7 +6980,7 @@ bool VulkanDevice::DmaBufImportSelected() const {
 
 VulkanDevice::DispatchMoveCount VulkanDevice::DispatchMoveCounts() {
     auto& moves = DispatchMoves();
-    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load()};
+    DispatchMoveCount count{moves.checked.load(), moves.exact.load(), moves.moved.load(), 0, 0, moves.rebuilt.load(), moves.kept.load(), moves.served.load(), moves.inPlace.load(), moves.recipeMoved.load()};
     for (std::size_t i = 1; i < MoveRefusals; ++i) {
         count.refused += moves.refused[i].load();
         count.filtered += moves.filtered[i].load();
@@ -7332,7 +7401,13 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
     const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
-    std::vector<Graphics::Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    struct RunAccessesLoan {
+        std::vector<Graphics::Recorder::RunAccess>& kept;
+        std::vector<Graphics::Recorder::RunAccess> taken = std::move(kept);
+        ~RunAccessesLoan() { kept = std::move(taken); }
+    } runAccessesLoan{HostThreadLocal<std::vector<Graphics::Recorder::RunAccess>, RunAccessesStorage>()};
+    auto& runAccesses = runAccessesLoan.taken;
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None, record.shader->program->bindlessHeap);
     if (overlapCapable && record.bindings != nullptr) resources.MovedRunAccesses(*record.bindings, runAccesses);
     VkAccessFlags covered = 0;
@@ -7383,6 +7458,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     const Graphics::Recorder::IndirectSite indirectSite{record.programAddress, record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0, arguments, GuestMemory::GpuLockThreadTag()};
     std::shared_ptr<Graphics::Buffer> threadArguments;
+    VkDeviceSize threadArgumentsOffset = 0;
     if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
         const bool readsLimit = record.shader->program->dispatchThreadLimit;
         const auto bound = readsLimit ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
@@ -7392,9 +7468,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         const VkDeviceSize limitByte = readsLimit ? bound->offset + static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
         Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         if (argumentImport != nullptr) {
-            threadArguments = std::make_shared<Graphics::Buffer>(context, 24, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), threadArguments->DeviceAddress(), &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
-            const VkBufferCopy limit{12, limitByte, 12};
+            const auto slice = recorder.DispatchArguments(24);
+            threadArguments = slice.buffer;
+            threadArgumentsOffset = slice.offset;
+            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            const VkBufferCopy limit{threadArgumentsOffset + 12, limitByte, 12};
             if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
             threadArgsComputed = true;
         } else if (readsLimit) {
@@ -7453,18 +7531,19 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     std::weak_ptr<Graphics::Buffer> checkedArguments;
+    VkDeviceSize checkedArgumentsOffset = 0;
     if (threadArguments != nullptr) {
         indirectBuffer = threadArguments->Handle();
-        indirectOffset = 0;
+        indirectOffset = threadArgumentsOffset;
         checkedArguments = threadArguments;
-        recorder.Keep(std::move(threadArguments));
-    } else if (argumentImport != nullptr && argumentImport->address != 0) {
-        auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite)) {
-            indirectBuffer = checked->Handle();
-            indirectOffset = 0;
-            checkedArguments = checked;
-            recorder.Keep(std::move(checked));
+        checkedArgumentsOffset = threadArgumentsOffset;
+    } else if (argumentImport != nullptr && argumentImport->address != 0 && recorder.DispatchArgumentsReady()) {
+        const auto slice = recorder.DispatchArguments(12);
+        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, nullptr, &indirectSite)) {
+            indirectBuffer = slice.buffer->Handle();
+            indirectOffset = slice.offset;
+            checkedArguments = slice.buffer;
+            checkedArgumentsOffset = slice.offset;
         }
     }
     std::uint32_t splitGroups = 0;
@@ -7520,7 +7599,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken != 0) {
             if (checkedArguments.expired()) LostDeviceCheckedDispatchArguments::Instance().Clear(faultToken);
-            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments));
+            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments), checkedArgumentsOffset);
             AgcDriver::FaultTokenEntry entry;
             entry.submitSerial = recorder.OpenSerial();
             entry.programAddress = record.programAddress;
