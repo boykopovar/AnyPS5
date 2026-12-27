@@ -162,6 +162,7 @@ namespace AgcDriver::Graphics {
             context.customBorderColorSamplers->fetch_sub(1);
             customBorder = false;
         }
+        if (created != VK_SUCCESS && created != VK_ERROR_DEVICE_LOST) throw SamplerCreationError(created, "vkCreateSampler");
         Check(created, "vkCreateSampler");
     }
 

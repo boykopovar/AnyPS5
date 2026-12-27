@@ -286,7 +286,7 @@ private:
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
-    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
+    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false, bool retrySampler = true);
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
@@ -294,6 +294,7 @@ private:
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
     void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
+    bool evictSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
     std::uint64_t idleSerial(const Recorder& recorder) const;
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;

@@ -509,18 +509,28 @@ std::uint64_t TextureService::idleSerial(const Recorder& recorder) const {
 void TextureService::reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock) {
     auto& heap = table.Heap();
     heap.Collect(recorder.CompletedThrough());
-    if (heap.HasFreeSlot(array)) return;
-    if (!evictIdle(recorder, 0u, idleSerial(recorder), 0u, false, array) && heap.PendingReleases() == 0u) return;
+    if (!heap.HasFreeSlot(array)) {
+        static_cast<void>(evictSlots(array, recorder, lock));
+    } else if (array == DescriptorHeap::Array::Samplers && samplerSlots.size() >= heap.SamplerShare()) {
+        static_cast<void>(evictIdle(recorder, 0u, idleSerial(recorder), 0u, false, array));
+    }
+}
+
+bool TextureService::evictSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock) {
+    auto& heap = table.Heap();
+    if (!evictIdle(recorder, 0u, idleSerial(recorder), 0u, false, array) && heap.PendingReleases() == 0u) return false;
     lock.unlock();
     try {
         static_cast<void>(recorder.Commands());
         recorder.Sync();
+        if (array == DescriptorHeap::Array::Samplers) Recorder::ReleaseFinishedKeeps();
     } catch (...) {
         lock.lock();
         throw;
     }
     lock.lock();
     heap.Collect(recorder.CompletedThrough());
+    return true;
 }
 
 std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock) {
@@ -777,7 +787,7 @@ void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution
     ++totals.created;
 }
 
-void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early, bool producerPending) {
+void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early, bool producerPending, bool retrySampler) {
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     BindlessPrepared prepared;
@@ -797,6 +807,10 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         } catch (const VulkanCallError& error) {
             if (error.AllocationFailed()) {
                 lock.lock();
+                if (retrySampler && dynamic_cast<const SamplerCreationError*>(&error) != nullptr && evictSlots(DescriptorHeap::Array::Samplers, recorder, lock)) {
+                    replace(key, recorder, lock, early, producerPending, false);
+                    return;
+                }
                 throw;
             }
             refusal = error.what();
@@ -941,6 +955,7 @@ bool TextureService::serveLargestOnDemand(const char* reason) {
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed, const Tracked* primed) {
     std::size_t index = 0;
     std::size_t deferred = 0;
+    std::optional<std::size_t> samplerRetry;
     std::list<std::vector<BindlessPrepared>> retried;
     const auto keepRetried = [&] {
         if (!retried.empty() && !retried.front().empty()) missBatches.splice(missBatches.end(), retried);
@@ -960,18 +975,24 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             BindlessResolution resolution;
             std::string refusal = item.refusal;
             bool again = false;
+            bool samplersFull = false;
             if (refusal.empty()) {
                 try {
                     resolution = settle(item);
                 } catch (const VulkanCallError& error) {
                     if (error.AllocationFailed()) again = true;
                     else refusal = error.what();
+                    samplersFull = again && dynamic_cast<const SamplerCreationError*>(&error) != nullptr;
                 } catch (const std::runtime_error& error) {
                     refusal = error.what();
                     resolution = {};
                 }
             }
             lock.lock();
+            if (samplersFull && samplerRetry != index && evictSlots(DescriptorHeap::Array::Samplers, recorder, lock)) {
+                samplerRetry = index--;
+                continue;
+            }
             bool retryProducer = false;
             if (!refusal.empty()) {
                 resolution = {};
