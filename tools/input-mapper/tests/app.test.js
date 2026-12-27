@@ -593,6 +593,110 @@ for (const result of ['success', 'failure']) {
     });
 }
 
+test('clipboard failure reports an unchanged valid empty configuration', async t => {
+    const app = await setup(t, 'copy-empty-failure');
+    viewLink('configuration').dispatchEvent(viewClick());
+    const preview = app.get('preview');
+    const writes = [];
+    preview.select = () => {};
+    navigator.clipboard.writeText = async text => {
+        writes.push(text);
+        throw new Error('Clipboard unavailable');
+    };
+    assert.equal(app.get('copy').disabled, false);
+    app.get('copy').click();
+    await setImmediate();
+
+    assert.deepEqual(writes, ['']);
+    assert.equal(app.get('status').textContent, translate('en', 'clipboardFailed'));
+});
+
+for (const result of ['success', 'failure']) {
+    test(`a late clipboard ${result} ignores an invalidated empty configuration`, async t => {
+        const app = await setup(t, `copy-empty-invalid-${result}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['']);
+        inputSetting(app, 'LeftStickDeadzone').focus();
+        editInputSetting(app, 'LeftStickDeadzone', '91');
+        assert.equal(app.get('copy').disabled, true);
+        assert.equal(preview.value, '');
+        const status = app.get('status').textContent;
+        const focus = document.activeElement;
+        if (result === 'success') clipboard.resolve();
+        else clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        assert.deepEqual(selections, []);
+        assert.equal(document.activeElement, focus);
+        assert.equal(app.get('status').textContent, status);
+    });
+}
+
+for (const scenario of ['edited', 'invalid', 'hidden', 'unchanged']) {
+    test(`clipboard failure when the preview is ${scenario}`, async t => {
+        const app = await setup(t, `copy-preview-${scenario}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        editInputSetting(app, 'LeftStickDeadzone', '20');
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['LeftStickDeadzone = 20\n']);
+
+        if (scenario === 'edited' || scenario === 'invalid') {
+            inputSetting(app, 'LeftStickDeadzone').focus();
+            editInputSetting(app, 'LeftStickDeadzone', scenario === 'edited' ? '40' : '91');
+        } else if (scenario === 'hidden') {
+            viewLink('controls').dispatchEvent(viewClick());
+        }
+        const focus = document.activeElement;
+        const status = app.get('status').textContent;
+        clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        const fallback = scenario === 'unchanged';
+        assert.deepEqual(selections, fallback ? writes : []);
+        assert.equal(document.activeElement, fallback ? preview : focus);
+        assert.equal(app.get('status').textContent, fallback ? translate('en', 'clipboardFailed') : status);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    });
+}
+
+test('a delayed clipboard success saves only the setting value sent to the clipboard', async t => {
+    const app = await setup(t, 'copy-preview-success');
+    viewLink('configuration').dispatchEvent(viewClick());
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    const clipboard = Promise.withResolvers();
+    navigator.clipboard.writeText = () => clipboard.promise;
+    app.get('copy').click();
+    editInputSetting(app, 'LeftStickDeadzone', '40');
+    const status = app.get('status').textContent;
+    clipboard.resolve();
+    await setImmediate();
+
+    assert.equal(app.get('status').textContent, status);
+    assert.equal(app.get('preview').value, 'LeftStickDeadzone = 40\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
 test('a late clipboard failure leaves focus on a newer import report', async t => {
     const app = await setup(t, 'late-copy-report');
     const clipboard = Promise.withResolvers();

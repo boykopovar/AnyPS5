@@ -708,18 +708,21 @@ byId('download').addEventListener('click', () => {
 });
 byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
+    const preview = byId('preview');
+    let content;
+    const matchesPreview = () => !byId('copy').disabled && preview.value === content;
     try {
-        const content = configurationText();
+        content = configurationText();
         const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
         savedConfiguration.mapping = copiedMapping;
         storeDraft();
-        setStatus('copied');
+        if (matchesPreview()) setStatus('copied');
     } catch {
-        if (request !== saveRequest) return;
-        byId('preview').focus();
-        byId('preview').select();
+        if (request !== saveRequest || activeView !== 'configuration' || !matchesPreview()) return;
+        preview.focus();
+        preview.select();
         setStatus('clipboardFailed');
     }
 });
