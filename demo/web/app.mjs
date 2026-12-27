@@ -112,7 +112,8 @@ function renderSelection(target = document.querySelector('input[name="target"]:c
     details.textContent = translate(locale, "appListDetails", {
       fileCount: pluralCount(locale, "file", summary.files),
       size: bytes(summary.totalBytes),
-      moduleCount: (summary.pendingModules ? "≥ " : "") + pluralCount(locale, "module", summary.modules)
+      moduleCount: (summary.pendingModules ? "≥ " : "") + pluralCount(locale, "module", summary.modules),
+      selected: (summary.pendingSelf ? "≥ " : "") + bytes(target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)
     });
     item.append(name, details);
     if (blockers[index].length) {
