@@ -14,6 +14,7 @@ QUEUE_SIZE = 30
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
+IMPORT_CHECK = "Import resolution evidence"
 BUILD_CHECKS = {"linux", "windows", "relinker", "relinker-asan", "register-context", "write-watch", "pipe-write", "edge-watch"}
 FAILED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale", "error"}
 PASSED = {"success", "neutral"}
@@ -152,7 +153,8 @@ def latest_checks(checks):
         key = check["name"], check["source"]
         if key not in latest or check["id"] > latest[key]["id"]:
             latest[key] = check
-    return [check for check in latest.values() if check["name"] not in BOT_CHECKS]
+    return [check for check in latest.values() if check["name"] not in BOT_CHECKS
+            and (check["name"], check["conclusion"]) != (IMPORT_CHECK, "action_required")]
 
 
 def blockers(pr, base="main"):
@@ -315,13 +317,13 @@ def closed_with_label(repo, base="main"):
         connection = page["data"]["repository"]["pullRequests"]
         closed += [node["number"] for node in listed(connection)]
         if not connection["pageInfo"]["hasNextPage"]:
-            return closed
+            return list(dict.fromkeys(closed))
         after = pagination_cursor(connection, seen, "closed pull request")
 
 
 def apply(repo, prs, queue, dry_run, closed=()):
     chosen = {pr["number"] for pr in queue}
-    changes = [(number, "--remove-label") for number in closed]
+    changes = [(number, "--remove-label") for number in dict.fromkeys(closed)]
     for pr in prs:
         if pr["number"] in chosen and QUEUE_LABEL not in pr["labels"]:
             changes.append((pr["number"], "--add-label"))
@@ -366,6 +368,11 @@ def main(argv=None):
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         parser.error(f"cannot read pull requests: {error}")
+    open_numbers = {pr["number"] for pr in prs}
+    inconsistent = sorted(open_numbers & set(closed))
+    if inconsistent:
+        numbers = ", ".join(f"#{number}" for number in inconsistent)
+        parser.error(f"open and closed pull request snapshots disagree for {numbers}; retry the queue update")
     if args.author is not None:
         mine = sorted((pr for pr in prs if pr["author"].casefold() == args.author.casefold()), key=lambda pr: pr["number"])
         for pr in mine:

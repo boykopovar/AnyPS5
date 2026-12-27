@@ -56,6 +56,31 @@ class StutterTests(unittest.TestCase):
                 self.assertNotIn("Traceback", run.stderr)
 
 
+    def test_phase_classification(self):
+        self.assertEqual(subject.category("Driver.shader_compile"), "compile")
+        self.assertEqual(subject.category("Driver.shader_compile_and_link"), "compile")
+        self.assertEqual(subject.category("Vulkan.GraphicsPipeline.create"), "create")
+        self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
+        self.assertEqual(subject.category("Shader.PrepareArtifact"), "prepare")
+        self.assertEqual(subject.category("Vulkan.ShaderWait"), "wait")
+        self.assertEqual(subject.category("Vulkan.PipelineBarrierWait"), "wait")
+
+    def test_union_of_intervals(self):
+        self.assertEqual(subject.union_ms([(0, 1000), (500, 2000), (3000, 4000)]), 3.0)
+        self.assertEqual(subject.union_ms([(5000, 6000), (0, 1000)]), 2.0)
+        self.assertEqual(subject.union_ms([]), 0)
+
+    def test_invalid_job_records_are_refused(self):
+        job = dict(shader="a", queued_us=0, start_us=1000, end_us=2000, cache="miss")
+        invalid = (
+            dict(job, shader=""), dict(job, shader=5), dict(job, cache="unknown"),
+            dict(job, queued_us=True), dict(job, start_us=-1), dict(job, end_us=float("nan")),
+            dict(job, start_us=500, queued_us=1000),
+        )
+        for record in invalid:
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                subject.analyze_stutter(self.trace(), 16, [record])
+
     def test_pipeline_events(self):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
         self.assertIsNone(subject.category("unrelated.create"))

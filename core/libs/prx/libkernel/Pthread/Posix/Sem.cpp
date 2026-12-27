@@ -23,6 +23,8 @@ struct PosixSemaphore {
     std::mutex lock;
     TimedWait::Condition available;
     unsigned int count;
+    unsigned int sleeping = 0;
+    bool destroyed = false;
     bool named = false;
 };
 
@@ -55,13 +57,27 @@ static PosixSemaphore* Get(void* sem) {
     return ok ? semaphore : nullptr;
 }
 
+static void Leave(PosixSemaphore* semaphore, std::unique_lock<std::mutex>& lock) {
+    const bool last = semaphore->destroyed && semaphore->sleeping == 0;
+    lock.unlock();
+    if (last) delete semaphore;
+}
+
+struct RetireSemaphore {
+    void operator()(PosixSemaphore* semaphore) const {
+        std::unique_lock lock(semaphore->lock);
+        semaphore->destroyed = true;
+        Leave(semaphore, lock);
+    }
+};
+
 struct NamedSemaphoreMapping {
     PosixSemaphore* semaphore;
     std::uint64_t reserved;
 };
 
 struct NamedSemaphore {
-    std::unique_ptr<PosixSemaphore> semaphore;
+    std::unique_ptr<PosixSemaphore, RetireSemaphore> semaphore;
     std::unique_ptr<NamedSemaphoreMapping> mapping;
     int openCount = 0;
 };
@@ -107,10 +123,21 @@ static int NamedFileError(const char* function, const std::string& name) {
 static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> deadlineNanos) {
     ThreadCancel::Check();
     std::unique_lock lock(semaphore->lock);
-    const auto ready = [&] { return semaphore->count > 0; };
-    if (!ThreadCancel::WaitUntil(semaphore->available, lock, deadlineNanos, ready)) return Fail(PosixThread::GUEST_ETIMEDOUT);
-    --semaphore->count;
-    return 0;
+    bool signaled = true;
+    while (semaphore->count == 0 && signaled) {
+        ++semaphore->sleeping;
+        signaled = ThreadCancel::Wait(semaphore->available, lock, deadlineNanos);
+        --semaphore->sleeping;
+        if (ThreadCancel::Requested()) {
+            semaphore->available.NotifyOne();
+            Leave(semaphore, lock);
+            ThreadCancel::Check();
+        }
+    }
+    const bool acquired = semaphore->count > 0;
+    if (acquired) --semaphore->count;
+    Leave(semaphore, lock);
+    return acquired ? 0 : Fail(PosixThread::GUEST_ETIMEDOUT);
 }
 
 extern "C" {
@@ -131,7 +158,7 @@ int APS5_VABI sem_destroy_nid_postfix(void* sem) {
     if (!semaphore || IsNamed(sem)) return Fail(PosixThread::GUEST_EINVAL);
     PosixSemaphore* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(sem, &cleared, sizeof(cleared))) return Fail(PosixThread::GUEST_EINVAL);
-    delete semaphore;
+    RetireSemaphore{}(semaphore);
     return 0;
 }
 
@@ -256,7 +283,7 @@ void* APS5_VABI sem_open_nid_postfix(const char* name, int flags, ...) {
             return nullptr;
         }
         object = std::make_shared<NamedSemaphore>();
-        object->semaphore = std::make_unique<PosixSemaphore>();
+        object->semaphore.reset(new PosixSemaphore);
         object->semaphore->count = value & GUEST_SEM_VALUE_MAX;
         named.linked.emplace(file, object);
     }

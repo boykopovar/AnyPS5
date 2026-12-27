@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -670,7 +671,7 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     return EQUEUE_OK;
 }
 
-int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
+int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter, const std::function<bool(const KernelEqueueEvent&)>& matches) {
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -680,7 +681,7 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
             return e.event.ident == ident && e.event.filter == filter;
         }
     );
-    if (it == m_events.end()) {
+    if (it == m_events.end() || (matches && !matches(*it))) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
     if (it->filter.deleteEventFunc != nullptr) {
@@ -1138,8 +1139,41 @@ static void NotifyDescriptorCloseObservers(int descriptor) {
     for (const auto observer : observers) observer(descriptor);
 }
 
+struct MessageQueueDescriptors {
+    std::mutex mutex;
+    std::set<int> descriptors;
+};
+
+static MessageQueueDescriptors& GetMessageQueueDescriptors() {
+    static auto* descriptors = new MessageQueueDescriptors;
+    return *descriptors;
+}
+
+extern "C" void RecordMessageQueueDescriptor_nid_no_patch(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    recorded.descriptors.insert(descriptor);
+}
+
+extern "C" bool IsMessageQueueDescriptor_nid_no_patch(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    return recorded.descriptors.contains(descriptor);
+}
+
+void DuplicateMessageQueueDescriptor(int from, int to) {
+    if (IsMessageQueueDescriptor_nid_no_patch(from)) RecordMessageQueueDescriptor_nid_no_patch(to);
+}
+
+static void ForgetMessageQueueDescriptor(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    recorded.descriptors.erase(descriptor);
+}
+
 void EqueueDescriptorClosed(int descriptor) {
     KqueueDescriptorClosed(descriptor);
+    ForgetMessageQueueDescriptor(descriptor);
     NotifyDescriptorCloseObservers(descriptor);
 }
 

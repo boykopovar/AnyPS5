@@ -1,0 +1,5 @@
+# libSceCommonDialog
+
+## change [Zaa6fhiKQDE, SDpCfY9uB0g, mVRnPerBcK0, yxjgDvqUbGQ, aUS4PgJye98, D-V35OhFeIM, p9TTq4bLdFU and afLdI6i0lQw]
+
+- [Zaa6fhiKQDE, SDpCfY9uB0g, mVRnPerBcK0, yxjgDvqUbGQ, aUS4PgJye98, D-V35OhFeIM, p9TTq4bLdFU and afLdI6i0lQw](../../../core/libs/prx/libSceCommonDialog/AdditionalExports.cpp) (libSceCommonDialog) - read from the 13.42 disassembly, not measured on a console. `D-V35OhFeIM` and `p9TTq4bLdFU` return 0 and read no argument. The next five take a client like the `Client` methods and answer only while the pointer at its offset 8 is null: `aUS4PgJye98` returns 0 and the other four `0x80B8000E`; a null or unreadable client calls `GuestFault_nid_no_patch`, and a readable non-null pointer enters the implementation, which is not modelled and throws. `Zaa6fhiKQDE` passes four more arguments on, which are not declared. `afLdI6i0lQw` returns 0 for a valid common dialog base parameter (magic matching its address, size 0x30, 36 zero reserved bytes) and `0x80B8000A` otherwise; it reads the magic at 0x2C first, so a block with a wrong magic returns the error even when its start is unreadable.

@@ -128,7 +128,7 @@ constexpr std::array<SampleSuffix, 10> SampleSuffixes{{
     constexpr std::string_view FieldNames(const Type&) { return #__VA_ARGS__ ", "; }
 
 EVERY_FIELD(RdnaOperand, kind, value, signedVal, reg, sdwaSel, sdwaDstUnused, omod, dppCtrl, dppRowMask, dppBankMask, explicitSdwaDst, sdwaSext, dppFetchInactive, dppBoundCtrl, opSel, opSelHi, negate, negateHi, absolute, clamp, dpp, dpp8)
-EVERY_FIELD(RdnaInstruction, op, programCounter, destination, source0, source1, source2, source3, branchOffset, memoryOffset, dataDwordCount, clampResult, is64Bit, exportTarget, exportEnableMask, exportIsCompressed, exportIsLast, imageOpcodeId, imageDmask, imageDimension, imageR128, imageSampler, imageGlc, imageSlc, imageA16, imageD16, imageNsaDwordCount, imageNsaVectorRegisters, wordCount, rawWords, family, opcodeId, destination2, sourceCount, secondaryOffset, offsetFromAddress, dataComponents, dataBits, dataFormat, numberFormat, imageSampleFlags, imageAddressComponents, memorySegment, dataSigned, typed, formatted, gds, glc, dlc, slc, idxen, offen, lds, branchTarget, exportValidMask, unsupportedReason)
+EVERY_FIELD(RdnaInstruction, op, programCounter, destination, source0, source1, source2, source3, branchOffset, memoryOffset, dataDwordCount, clampResult, is64Bit, exportTarget, exportEnableMask, exportIsCompressed, exportIsLast, imageOpcodeId, imageDmask, imageDimension, imageR128, imageSampler, imageGlc, imageSlc, imageA16, imageD16, imageNsaDwordCount, imageNsaVectorRegisters, wordCount, rawWords, family, opcodeId, destination2, sourceCount, secondaryOffset, offsetFromAddress, dataComponents, dataBits, dataFormat, numberFormat, imageSampleFlags, imageAddressComponents, memorySegment, dataSigned, typed, formatted, gds, glc, dlc, slc, idxen, offen, addr64, lds, branchTarget, exportValidMask, unsupportedReason)
 
 template <typename T>
 std::string Difference(const T& expected, const T& decoded) {
@@ -638,7 +638,7 @@ void ExpectImage(Expectation& expected) {
     auto dimension = reading.value("dim").value_or("SQ_RSRC_IMG_1D");
     if (dimension == "SQ_RSRC_IMG_CUBE") dimension = "SQ_RSRC_IMG_2D_ARRAY";
     i.imageDimension = static_cast<RdnaImageDimension>(IndexIn(ImageDimensions, dimension.substr(std::string_view("SQ_RSRC_IMG_").size())));
-    i.dataComponents = expected.starts("image_gather4") || expected.starts("image_msaa_load") ? 4u : static_cast<std::uint32_t>(std::popcount(i.imageDmask));
+    i.dataComponents = expected.starts("image_gather4") ? 4u : static_cast<std::uint32_t>(std::popcount(i.imageDmask));
     i.imageSampleFlags = intersects ? 0u : SampleFlags(expected);
     i.imageNsaDwordCount = expected.bits(2u, 1u);
     ExpectImageAddress(expected, reading.operands.at(1u));
@@ -654,7 +654,6 @@ std::uint32_t DataDwords(const Expectation& expected) {
         const auto count = name.substr(name.find_last_of('x') + 1u);
         return IsNumber(count) ? Number(count) : 1u;
     }
-    if (name == "image_msaa_load") return i.imageD16 ? 2u : 4u;
     if (i.formatted) return static_cast<std::uint32_t>(name.size() - name.find_last_of('_') - 1u);
     if (i.family == Family::DS) return (contains("128") ? 4u : contains("96") ? 3u : contains("64") && !contains("2st64_b32") && !contains("2st64_rtn_b32") ? 2u : 1u) * (contains("read2") || contains("write2") || contains("wrxchg2") ? 2u : 1u);
     const bool dataLast = i.family == Family::FLAT && (contains("store") || (contains("atomic") && !i.glc));

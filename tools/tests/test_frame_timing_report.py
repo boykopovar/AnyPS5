@@ -12,9 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import frame_timing_report
 
 
-def frame(at_ms, metrics):
+def frame(at_ms, metrics, *, number=1, output=None, interval=None):
     fields = ' '.join(f'{name}={value}' for name, value in metrics)
-    return f'[FrameTiming] frame=1 submissions=1:2 flip_complete_at_ms={at_ms:.3f} metrics=inclusive(count,sum_ms,max_ms[,bytes]) {fields}\n'
+    output_field = '' if output is None else f' output={output}'
+    interval_field = '' if interval is None else f' flip_interval_ms={interval}'
+    return (f'[FrameTiming] frame={number} submissions=1:2{output_field} flip_complete_at_ms={at_ms:.3f}'
+            f'{interval_field} metrics=inclusive(count,sum_ms,max_ms[,bytes]) {fields}\n')
 
 
 LOG = [
@@ -24,11 +27,21 @@ LOG = [
     frame(3000.0, [('Driver.Draw.total', '(10,100.000,50.000)')]),
 ]
 
+OUTLIER_LOG = [
+    frame(1000, [], number=1, output=7),
+    frame(1016, [('Driver.Draw.total', '(1,3.000,3.000)')], number=2, output=7, interval='16.000'),
+    frame(1096, [('Driver.WorkerWait.total', '(1,20.000,20.000)'), ('Driver.Draw.total', '(2,45.000,30.000)')],
+          number=3, output=7, interval='80.000'),
+    frame(1112, [], number=4, output=7, interval='16.000'),
+    frame(1192, [], number=5, output=7, interval='80.000'),
+]
+
 
 class FrameTimingReportTest(unittest.TestCase):
     def test_sums_per_frame_in_window(self):
-        frames, rows = frame_timing_report.summarize(LOG, 0.0, 1.0)
-        self.assertEqual(frames, 2)
+        report = frame_timing_report.summarize(LOG, 0.0, 1.0)
+        self.assertEqual(report['frames'], 2)
+        rows = report['stages']
         by_name = {row['stage']: row for row in rows}
         self.assertEqual([row['stage'] for row in rows], ['Async.Graphics.Draw.total', 'Driver.Draw.total', 'Driver.Packet.dispatch'])
         self.assertAlmostEqual(by_name['Async.Graphics.Draw.total']['ms_per_frame'], 10.0)
@@ -38,21 +51,70 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(by_name['Driver.Packet.dispatch']['bytes'], 4096)
 
     def test_window_start_skips_early_frames(self):
-        frames, rows = frame_timing_report.summarize(LOG, 1.5, None)
-        self.assertEqual(frames, 1)
-        self.assertEqual(rows[0]['stage'], 'Driver.Draw.total')
-        self.assertAlmostEqual(rows[0]['ms_per_frame'], 100.0)
+        report = frame_timing_report.summarize(LOG, 1.5, None)
+        self.assertEqual(report['frames'], 1)
+        self.assertEqual(report['stages'][0]['stage'], 'Driver.Draw.total')
+        self.assertAlmostEqual(report['stages'][0]['ms_per_frame'], 100.0)
 
     def test_empty_window(self):
-        frames, rows = frame_timing_report.summarize(LOG, 10.0, 20.0)
-        self.assertEqual(frames, 0)
-        self.assertEqual(rows, [])
+        self.assertEqual(frame_timing_report.summarize(LOG, 10.0, 20.0), {'frames': 0, 'stages': []})
+
+    def test_outliers_rank_logged_intervals_and_keep_earlier_ties(self):
+        report = frame_timing_report.summarize(OUTLIER_LOG, outlier_limit=3)
+        self.assertEqual(report['frames'], 5)
+        self.assertEqual([row['frame'] for row in report['outliers']], [3, 5, 2])
+        self.assertEqual(report['outliers'][0], {
+            'frame': 3, 'output': 7, 'line': 3, 'offset_s': 0.096, 'interval_ms': 80.0,
+            'stages': [
+                {'stage': 'Driver.Draw.total', 'calls': 2, 'total_ms': 45.0, 'max_ms': 30.0},
+                {'stage': 'Driver.WorkerWait.total', 'calls': 1, 'total_ms': 20.0, 'max_ms': 20.0},
+            ],
+        })
+        self.assertEqual(frame_timing_report.summarize(OUTLIER_LOG, outlier_limit=1)['outliers'],
+                         report['outliers'][:1])
+
+    def test_outliers_use_flip_completion_window_and_skip_unrecorded_intervals(self):
+        report = frame_timing_report.summarize(OUTLIER_LOG, '0.096', '0.096', outlier_limit=5)
+        self.assertEqual(report['frames'], 1)
+        self.assertEqual([row['interval_ms'] for row in report['outliers']], [80.0])
+        report = frame_timing_report.summarize(LOG, outlier_limit=5)
+        self.assertEqual(report['frames'], 3)
+        self.assertEqual(report['outliers'], [])
+
+    def test_outliers_reject_invalid_logged_intervals_with_line_number(self):
+        for interval in ('', '1..2', '-1', 'NaN', 'sNaN', 'Infinity', '1e1000'):
+            with self.subTest(interval=interval):
+                lines = [*OUTLIER_LOG, frame(1208, [], interval=interval)]
+                with self.assertRaisesRegex(ValueError, 'line 6: invalid flip_interval_ms'):
+                    frame_timing_report.summarize(lines, outlier_limit=1)
+                self.assertEqual(frame_timing_report.summarize(lines)['frames'], 6)
+
+    def test_cli_outliers_text_json_and_stage_filters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(OUTLIER_LOG), encoding='utf-8')
+            args = [str(path), '--outliers', '1', '--match', 'WorkerWait', '--top', '1']
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([*args, '--json'])
+            self.assertEqual(status, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual([row['stage'] for row in report['stages']], ['Driver.WorkerWait.total'])
+            self.assertEqual(len(report['outliers']), 1)
+            outlier = report['outliers'][0]
+            self.assertEqual(outlier['interval_ms'], 80)
+            self.assertEqual([row['stage'] for row in outlier['stages']], ['Driver.WorkerWait.total'])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main(args)
+            self.assertEqual(status, 0)
+            self.assertIn('80.000 ms at +0.096 s  frame=3 output=7 line=3', output.getvalue())
+            self.assertIn('20.000 ms total', output.getvalue())
+            self.assertNotIn('Driver.Draw.total', output.getvalue())
 
     def test_closed_output_preserves_frame_status(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
             path.write_text(''.join(LOG), encoding='utf-8')
-            for options in ([], ['--json']):
+            for options in ([], ['--json'], ['--outliers', '1'], ['--outliers', '1', '--json']):
                 for window, expected in (([], 0), (['--from', '10'], 1)):
                     with self.subTest(options=options, window=window):
                         reader, writer = os.pipe()
@@ -103,6 +165,8 @@ class FrameTimingReportTest(unittest.TestCase):
             path.write_text(''.join(LOG), encoding='utf-8')
             for options, message in (
                 (['--top', '-1'], '--top must be non-negative'),
+                (['--outliers', '0'], '--outliers must be positive'),
+                (['--outliers', '-1'], '--outliers must be positive'),
                 (['--from', '1', '--to', '0'], '--to must be greater than or equal to --from'),
                 (['--from=inf'], 'expected a decimal number of seconds'),
                 (['--to=Infinity'], 'expected a decimal number of seconds'),
