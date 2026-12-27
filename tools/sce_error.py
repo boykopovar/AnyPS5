@@ -77,6 +77,12 @@ class ErrorDefinition:
         }
 
 
+class IncompleteScanError(OSError):
+    def __init__(self, diagnostics):
+        self.diagnostics = tuple(diagnostics)
+        super().__init__("source scan incomplete:\n" + "\n".join("- " + item for item in self.diagnostics))
+
+
 def to_signed_int32(value):
     unsigned = value & 0xFFFFFFFF
     return unsigned - 0x100000000 if unsigned & 0x80000000 else unsigned
@@ -145,10 +151,12 @@ def library_for_path(path, prx_root):
     return relative.parts[0] if relative.parts else prx_root.name
 
 
-def scan_file(path, prx_root, repo_root):
+def scan_file(path, prx_root, repo_root, diagnostics=None):
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as error:
+        if diagnostics is not None:
+            diagnostics.append(f"cannot read {path}: {error}")
         return []
     library = library_for_path(path, prx_root)
     try:
@@ -187,18 +195,28 @@ def scan_file(path, prx_root, repo_root):
     return results
 
 
-def scan_definitions(prx_root, repo_root=None):
+def scan_definitions(prx_root, repo_root=None, *, strict=False):
     root = Path(prx_root)
     base = Path(repo_root) if repo_root is not None else root
     definitions = []
     if not root.exists():
+        if strict:
+            raise IncompleteScanError([f"scan root does not exist: {root}"])
         return definitions
-    for dirpath, dirnames, filenames in os.walk(root):
+    diagnostics = []
+
+    def record_walk_error(error):
+        path = error.filename or root
+        diagnostics.append(f"cannot scan {path}: {error}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=record_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
         for filename in sorted(filenames):
             if not filename.endswith(SOURCE_EXTENSIONS):
                 continue
-            definitions.extend(scan_file(Path(dirpath) / filename, root, base))
+            definitions.extend(scan_file(Path(dirpath) / filename, root, base, diagnostics))
+    if strict and diagnostics:
+        raise IncompleteScanError(diagnostics)
     return definitions
 
 
@@ -413,6 +431,8 @@ def main(argv=None):
     parser.add_argument("--facility", help="filter by facility (e.g. 0x002, 0x8002, or 0x80020016)")
     parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
+    parser.add_argument("--strict-scan", action="store_true",
+                        help="fail with diagnostics if any source file or directory cannot be scanned")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     args = parser.parse_args(argv)
@@ -427,11 +447,11 @@ def main(argv=None):
     if not args.root.is_dir():
         parser.error(f"scan root must be an existing directory: {args.root}")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
-    definitions = filter_definitions(
-        scan_definitions(args.root, repo_root),
-        library=args.library,
-        facility=facility_filter,
-    )
+    try:
+        scanned = scan_definitions(args.root, repo_root, strict=args.strict_scan)
+    except IncompleteScanError as error:
+        parser.error(str(error))
+    definitions = filter_definitions(scanned, library=args.library, facility=facility_filter)
 
     if args.facilities:
         rows = build_facilities(definitions)
