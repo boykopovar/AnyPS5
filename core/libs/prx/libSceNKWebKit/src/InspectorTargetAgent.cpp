@@ -32,6 +32,7 @@
 #include "prx/libSceNKWebKit/include/InspectorTargetExports.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringKey.hpp"
@@ -68,7 +69,16 @@ using NKWebKit::JsonAbi::SetValue;
 using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
 
-using TargetTable = NKWebKit::WtfAbi::HashTable<NKWebKit::WtfAbi::StringKeyTraits<TargetEntry, &TargetEntry::identifier>>;
+struct TargetProbe {
+    unsigned growth;
+    unsigned step;
+
+    explicit TargetProbe(unsigned hash)
+        : growth(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616 ? 1 : 0), step(growth ? 0 : NKWebKit::WtfAbi::DoubleHashProbe(hash).step) {}
+    unsigned Next() { return step += growth; }
+};
+
+using TargetTable = NKWebKit::WtfAbi::HashTable<NKWebKit::WtfAbi::StringKeyTraits<TargetEntry, &TargetEntry::identifier>, TargetProbe>;
 
 InspectorTarget* FindTarget(const InspectorTargetAgent& agent, const String& identifier) {
     const TargetEntry* entry = TargetTable{agent.targets}.Find(identifier);
