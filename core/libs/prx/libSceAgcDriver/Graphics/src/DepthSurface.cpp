@@ -7165,8 +7165,13 @@ namespace {
 
 thread_local bool depthCopySourceActive = false;
 
-std::vector<DepthTarget> sampledHtileTargets(const Context& context, const GuestTextureResource& resource) {
-    std::vector<DepthTarget> targets;
+struct SampledHtileTarget {
+    DepthTarget target;
+    SampledHtileClears taken;
+};
+
+std::vector<SampledHtileTarget> sampledHtileTargets(const Context& context, const GuestTextureResource& resource) {
+    std::vector<SampledHtileTarget> targets;
     if (resource.dccAddress == 0u || resource.tileMode != TextureTileMode::kZ64KBX || !resource.dccPipeAligned || resource.mipCount != 1u) return targets;
     const bool cube = resource.dimension == TextureDimension::kCube;
     const bool layered = cube || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray != 0);
@@ -7177,7 +7182,7 @@ std::vector<DepthTarget> sampledHtileTargets(const Context& context, const Guest
         if (surface == nullptr || surface->retired || surface->target.samples != 1u || surface->htileTarget.htileAddress == 0u) return;
         const auto& target = surface->htileTarget;
         const auto slicePitch = target.htileSlicePitch != 0u ? target.htileSlicePitch : DepthHtileBytes(target);
-        if (target.htileAddress == resource.dccAddress + layer * slicePitch) targets.push_back(target);
+        if (target.htileAddress == resource.dccAddress + layer * slicePitch) targets.push_back({target, surface->sampledClears});
     };
     if (!layered) {
         take(resource.baseAddress, 0u);
@@ -7190,10 +7195,11 @@ std::vector<DepthTarget> sampledHtileTargets(const Context& context, const Guest
 }
 
 void takeSampledHtileClears(const Context& context, const GuestTextureResource& resource) {
-    for (const auto& target : sampledHtileTargets(context, resource)) {
+    for (const auto& [target, taken] : sampledHtileTargets(context, resource)) {
         const auto bound = newestHtileBindRead(target.htileAddress);
         const auto clears = readSampledHtileClears(context, target);
-        if (clears.depth == 0u && clears.stencil == 0u) continue;
+        const bool takesStencil = target.htileStencil && target.stencilAddress != 0u;
+        if ((clears.depth == 0u || clears.depth == taken.depth) && (!takesStencil || clears.stencil == 0u || clears.stencil == taken.stencil)) continue;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
         if (newestHtileBindRead(target.htileAddress) != bound) {
