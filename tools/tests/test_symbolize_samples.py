@@ -731,6 +731,42 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertIn("13 260.0%  libSceAgcDriver.prx!short", inclusive[0])
         self.assertIn("5 100.0%  libSceAgcDriver.prx!AgcDriver_long_function_name", inclusive[1])
 
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
     def test_address_file_rejects_nonhexadecimal_offsets(self):
         samples = self.root / "bad-address.txt"
         for offset in ("0xNOTHEX", "0x", "0x101g", "1011"):
@@ -1074,8 +1110,7 @@ class SymbolizeSamplesTests(unittest.TestCase):
 
         address = self.root / "unicode-address.txt"
         address.write_text(
-            "# 9 samples\n"
-            + header
+            header
             + "thread 7 samples 9\n"
             + f"  {unicode_name} 0x1011 4 9\n"
             + f"  {unicode_name} 0x1045 0 5\n",
