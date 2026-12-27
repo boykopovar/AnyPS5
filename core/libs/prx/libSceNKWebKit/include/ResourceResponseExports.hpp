@@ -2,6 +2,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libSceNKWebKit/src/ResourceResponseAbi.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedPair.hpp"
 
 extern "C" {
 
@@ -28,11 +29,11 @@ bool APS5_VABI _ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoCacheEv
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoStoreEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase29cacheControlContainsImmutableEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase34cacheControlContainsMustRevalidateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(void* first, const void* second);
 
 }
