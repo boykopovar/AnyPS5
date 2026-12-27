@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import re
 import subprocess
 import sys
@@ -257,6 +258,58 @@ class KnownTests(unittest.TestCase):
             known = library_oracle.load_known(path)
             library_oracle.write_known(path, known, {"a": ("diff", "x"), "n": ("crash", "y")}, {"a", "n", "old"})
             self.assertEqual(path.read_text(encoding="utf-8"), "a\tdiff\t#1\nn\tcrash\ns\tskip\tenvironment\n")
+
+    def test_write_known_partial_write_failure_preserves_original_and_cleans_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            original = b"old\tcrash\tmanual reason\n"
+            path.write_bytes(original)
+            actual_named_temporary_file = tempfile.NamedTemporaryFile
+
+            class PartialWrite:
+                def __init__(self, **kwargs):
+                    self.file = actual_named_temporary_file(**kwargs)
+                    self.name = self.file.name
+
+                def __enter__(self):
+                    self.file.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self.file.__exit__(*args)
+
+                def write(self, data):
+                    self.file.write(data[:4])
+                    self.file.flush()
+                    raise OSError("injected partial write failure")
+
+            with mock.patch.object(library_oracle.tempfile, "NamedTemporaryFile", side_effect=PartialWrite), \
+                    self.assertRaisesRegex(OSError, re.escape(str(path))):
+                library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_write_known_replace_failure_preserves_original_and_cleans_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            original = b"old\tcrash\tmanual reason\n"
+            path.write_bytes(original)
+            with mock.patch.object(library_oracle.os, "replace", side_effect=OSError("injected replace failure")), \
+                    self.assertRaisesRegex(OSError, re.escape(str(path))):
+                library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_write_known_preserves_existing_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known.tsv"
+            path.write_text("old\tcrash\tmanual reason\n", encoding="utf-8")
+            path.chmod(0o640)
+            expected_mode = path.stat().st_mode & 0o777
+            library_oracle.write_known(path, {}, {"new": ("throw", "failure")}, {"new"})
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, expected_mode)
+            self.assertEqual(path.read_text(encoding="utf-8"), "new\tthrow\n")
 
     def test_a_byte_order_mark_is_not_part_of_the_first_case(self):
         with tempfile.TemporaryDirectory() as directory:
