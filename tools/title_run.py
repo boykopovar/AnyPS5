@@ -506,6 +506,18 @@ def shader_count(run, name):
     return (report_field(run, "shaders") or {}).get(name)
 
 
+def shader_cache_reuse(run):
+    cache_hits, compiled = shader_count(run, "cacheHits"), shader_count(run, "compiled")
+    if type(cache_hits) is not int or cache_hits < 0 or type(compiled) is not int or compiled < 0:
+        return {"cacheHits": cache_hits, "compiled": compiled, "hitsPerCompile": None,
+                "unavailable": "missing-or-invalid-count"}
+    if compiled == 0:
+        return {"cacheHits": cache_hits, "compiled": compiled, "hitsPerCompile": None,
+                "unavailable": "zero-compiles"}
+    return {"cacheHits": cache_hits, "compiled": compiled, "hitsPerCompile": cache_hits / compiled,
+            "unavailable": None}
+
+
 def distinct(entries, keys):
     return None if entries is None else len({json.dumps([entry.get(name) for name in keys]) for entry in entries})
 
@@ -617,6 +629,7 @@ def compare_runs(summary, previous, include_fps_distribution=False):
                                                      report_field(now, "longestFrameMs")),
                               "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                               "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
+                              "shaderCacheReuse": pair(shader_cache_reuse(before), shader_cache_reuse(now)),
                               "missingFunctions": missing_diff,
                               "missingFunctionCallChanges": missing_function_call_changes(missing_diff, missing_truncated),
                               "missingFunctionsCount": pair(distinct(missing_functions(before), ("library", "name")), distinct(missing_functions(now), ("library", "name"))),
@@ -667,6 +680,13 @@ def display_fps_distribution(value):
     return f"{value['count']} samples; median {display(value['median'])}; range {span}"
 
 
+def display_shader_cache_reuse(value):
+    if value["hitsPerCompile"] is not None:
+        return f"{value['hitsPerCompile']:.3f}"
+    reason = "zero compiles" if value["unavailable"] == "zero-compiles" else "missing or invalid input"
+    return f"unavailable ({reason})"
+
+
 def render_compare(compared):
     columns = ["Title", "ID", "Measure", "Before", "Now"]
     lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
@@ -681,6 +701,8 @@ def render_compare(compared):
             ("Shaders compiled", title["shaders"]["compiled"]),
             ("Shaders failed", title["shaders"]["failed"]),
             ("Shader cache hits", title["shaders"]["cacheHits"]),
+            ("Shader cache hits per compile", {side: display_shader_cache_reuse(value)
+                                                for side, value in title["shaderCacheReuse"].items()}),
         ]
         if "fpsDistribution" in title:
             distributions = title["fpsDistribution"]
