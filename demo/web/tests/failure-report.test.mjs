@@ -45,3 +45,8 @@ test("includes a valid 40-character release revision and ignores malformed revis
     assert.match(ignored, /^failed\n\nLibraries: v0\.1\.6$/u);
   }
 });
+
+test("distinguishes preview metadata from a verified downloaded release", () => {
+  assert.match(failureReport({ message: "failed", release: { tag: "v1-preview" }, releaseVerified: false }), /Advertised libraries: v1-preview/u);
+  assert.match(failureReport({ message: "failed", release: { tag: "v1.2.3" }, releaseVerified: true }), /Libraries: v1\.2\.3/u);
+});
