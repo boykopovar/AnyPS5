@@ -212,11 +212,19 @@ public:
 
 private:
     void Serve() {
-        while (!stopping) {
-            if (mbedtls_net_poll(&listener, MBEDTLS_NET_POLL_READ, 20) != MBEDTLS_NET_POLL_READ) continue;
+        for (;;) {
+            const bool last = stopping;
+            if (mbedtls_net_poll(&listener, MBEDTLS_NET_POLL_READ, last ? 0 : 20) != MBEDTLS_NET_POLL_READ) {
+                if (last) return;
+                continue;
+            }
             mbedtls_net_context client;
             mbedtls_net_init(&client);
-            if (mbedtls_net_accept(&listener, &client, nullptr, 0, nullptr) != 0) continue;
+            if (mbedtls_net_accept(&listener, &client, nullptr, 0, nullptr) != 0) {
+                if (!last) continue;
+                failure = "a waiting connection was not accepted";
+                return;
+            }
             Peer peer(client);
             try { handler(peer, accepted++); } catch (const std::exception& error) { failure = error.what(); }
         }

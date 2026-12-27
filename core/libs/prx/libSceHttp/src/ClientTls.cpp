@@ -24,18 +24,23 @@ void Require(int result, const char* message) {
     if (result != 0) throw std::runtime_error(message);
 }
 
+struct Descriptor {
+    int value;
+    ~Descriptor() {
+        if (value < 0) return;
+        try { sceKernelClose(value); } catch (...) {}
+    }
+};
+
 std::string ReadSystemAuthorities(const std::string& path) {
-    const int descriptor = sceKernelOpen(path.c_str(), 0, 0);
-    if (descriptor < 0) throw std::runtime_error("HTTP client: cannot open the system CA list " + path);
+    const Descriptor descriptor{sceKernelOpen(path.c_str(), 0, 0)};
+    if (descriptor.value < 0) throw std::runtime_error("HTTP client: cannot open the system CA list " + path);
     std::string text;
     std::array<char, 16384> buffer;
     for (;;) {
-        const auto count = sceKernelRead(descriptor, buffer.data(), buffer.size());
-        if (count <= 0) {
-            sceKernelClose(descriptor);
-            if (count < 0) throw std::runtime_error("HTTP client: cannot read the system CA list " + path);
-            return text;
-        }
+        const auto count = sceKernelRead(descriptor.value, buffer.data(), buffer.size());
+        if (count < 0) throw std::runtime_error("HTTP client: cannot read the system CA list " + path);
+        if (count == 0) return text;
         text.append(buffer.data(), static_cast<std::size_t>(count));
     }
 }
