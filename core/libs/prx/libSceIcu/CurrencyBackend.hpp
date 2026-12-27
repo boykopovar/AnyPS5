@@ -5,7 +5,6 @@ struct UEnumeration;
 
 namespace Icu::CurrencyBackend {
 
-bool HasNames();
 bool AcceptsLocale(const char* locale);
 bool HasPluralNames(const char16_t* currency, const char* locale);
 bool ReadsMissingDate(const char* locale, double date, std::int32_t index);

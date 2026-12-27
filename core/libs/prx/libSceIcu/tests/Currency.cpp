@@ -2,13 +2,9 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
-#include "ucmndata.h"
-#include "udataswp.h"
 #include "unicode/ucurr.h"
-#include "unicode/udata.h"
 #include "unicode/uenum.h"
 #include "unicode/uloc.h"
-#include "uresdata.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,8 +14,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <fstream>
-#include <iterator>
 #include <limits>
 #include <set>
 #include <source_location>
@@ -539,64 +533,6 @@ void InaccessibleMemoryFaults() {
     RequireFault([&] { ucurr_unregister_nid_postfix(nullptr, unreadable); });
 }
 
-void PluralNamesNeedData() {
-    std::int32_t status = 0;
-    std::int32_t length = 77;
-    bool threw = false;
-    try {
-        ucurr_getPluralName_nid_postfix(u"USD", "en", nullptr, "one", &length, &status);
-    } catch (const GuestFaultError&) {
-        Require(false);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw && status == 0 && length == 77);
-    Require(!ucurr_getPluralName_nid_postfix(nullptr, "en@=x", nullptr, nullptr, nullptr, &status) && status == IllegalArgument);
-}
-
-std::vector<char> LoadResource(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    Require(file.is_open(), path.c_str());
-    std::vector<char> raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    const auto length = static_cast<std::int32_t>(raw.size());
-    UErrorCode status = U_ZERO_ERROR;
-    auto* swapper = udata_openSwapperForInputData(raw.data(), length, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
-    Require(swapper && U_SUCCESS(status));
-    ures_swap(swapper, raw.data(), length, raw.data(), &status);
-    udata_closeSwapper(swapper);
-    Require(U_SUCCESS(status));
-    return raw;
-}
-
-void RegisterNames(const std::string& directory) {
-    struct Item {
-        const char* name;
-        const void* data;
-    };
-    struct Package {
-        DataHeader header;
-        std::uint32_t count;
-        std::uint32_t reserved;
-        Item items[4];
-    };
-    static const auto english = LoadResource(directory + "/en.res");
-    static const auto japanese = LoadResource(directory + "/ja.res");
-    static const auto pool = LoadResource(directory + "/pool.res");
-    static const auto root = LoadResource(directory + "/root.res");
-    alignas(16) static const Package package{
-        {{sizeof(DataHeader), 0xda, 0x27},
-         {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, U_SIZEOF_UCHAR, 0, {'T', 'o', 'C', 'P'}, {1, 0, 0, 0}, {}}},
-        4,
-        0,
-        {{U_ICUDATA_NAME "/curr/en.res", english.data()},
-         {U_ICUDATA_NAME "/curr/ja.res", japanese.data()},
-         {U_ICUDATA_NAME "/curr/pool.res", pool.data()},
-         {U_ICUDATA_NAME "/curr/root.res", root.data()}}};
-    std::int32_t status = 0;
-    udata_setCommonData_nid_postfix(&package, &status);
-    Require(status == 0);
-}
-
 void PluralNames() {
     std::int32_t status = 0;
     uloc_setDefault_nid_postfix("ja_JP", &status);
@@ -619,7 +555,8 @@ void PluralNames() {
     Require(run(u"USD", "en", nullptr, 0, 7) == dollars);
     Require(Text(run(u"USD", "en_US", "one", FallbackWarning, 7)) == u"US dollar");
     Require(Text(run(u"JPY", nullptr, "other", FallbackWarning, 7)) == u"\u5186");
-    Require(Text(run(u"JPY", "sv", "other", DefaultWarning, 7)) == u"\u5186");
+    Require(Text(run(u"JPY", "sv", "other", 0, 7)) == u"japanska yen");
+    Require(Text(run(u"JPY", "tlh", "other", DefaultWarning, 7)) == u"\u5186");
     Require(run(u"USD", "en", "one", 0, 7) == dollar);
 
     const char16_t unknown[] = u"QQQ";
@@ -654,18 +591,16 @@ void PluralNames() {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 2) {
-        std::fprintf(stderr, "usage: %s [ICU4J_CURRENCY_DIRECTORY]\n", argv[0]);
+    const bool names = argc == 2 && std::string_view(argv[1]) == "names";
+    if (argc > 1 && !names) {
+        std::fprintf(stderr, "usage: %s [names]\n", argv[0]);
         return 1;
     }
     try {
         RegisterHeap();
-        if (argc == 2) {
-            char16_t code[4]{};
-            std::int32_t status = 0;
-            Require(ucurr_forLocale_nid_postfix("en_US", code, 4, &status) == 3 && status == 0);
-            RegisterNames(argv[1]);
+        if (names) {
             PluralNames();
+            Require(liveAllocations == 0);
             return 0;
         }
         LocaleCurrencies();
@@ -683,7 +618,6 @@ int main(int argc, char** argv) {
         ConcurrentRegistration();
         MatchesIcu();
         InaccessibleMemoryFaults();
-        PluralNamesNeedData();
         Require(liveAllocations == 0);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "ICU currency check threw: %s\n", error.what());

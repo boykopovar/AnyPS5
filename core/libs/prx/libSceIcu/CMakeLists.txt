@@ -1273,8 +1273,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_icu_currency_tests PRIVATE libSceIcu libc icu_common)
     configure_windows_unwind(guest_icu_currency_tests)
     add_test(NAME guest_icu_currency COMMAND guest_icu_currency_tests)
-    add_test(NAME guest_icu_currency_names COMMAND guest_icu_currency_tests
-        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr")
+    add_test(NAME guest_icu_currency_names COMMAND guest_icu_currency_tests names)
     set_tests_properties(guest_icu_currency guest_icu_currency_names PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_currency guest_icu_currency_names PROPERTIES ENVIRONMENT_MODIFICATION

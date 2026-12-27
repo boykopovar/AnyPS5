@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/DateFormat.hpp"
 #include "prx/libSceIcu/BorrowedCalendar.hpp"
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -268,10 +269,14 @@ UDateFormat* APS5_VABI udat_open_nid_postfix(std::int32_t timeStyle, std::int32_
         const auto name = InputString(locale, -1, __func__);
         const auto zoneId = InputString(zone, zoneLength, __func__);
         const auto pat = InputString(timeStyle == UDAT_PATTERN ? pattern : nullptr, patternLength, __func__);
-        std::unique_ptr<UDateFormat, decltype(&udat_close)> format(
-            udat_open(static_cast<UDateFormatStyle>(timeStyle), static_cast<UDateFormatStyle>(timeStyle == UDAT_PATTERN ? UDAT_PATTERN : dateStyle),
-                      locale ? name.c_str() : Icu::DefaultLocaleName(), zone ? zoneId.c_str() : nullptr, zoneLength,
-                      pattern ? pat.c_str() : nullptr, patternLength, &error), &udat_close);
+        std::unique_ptr<UDateFormat, decltype(&udat_close)> format(nullptr, &udat_close);
+        {
+            const auto registrations = Icu::KeepCurrencyRegistrations();
+            format.reset(
+                udat_open(static_cast<UDateFormatStyle>(timeStyle), static_cast<UDateFormatStyle>(timeStyle == UDAT_PATTERN ? UDAT_PATTERN : dateStyle),
+                          locale ? name.c_str() : Icu::DefaultLocaleName(), zone ? zoneId.c_str() : nullptr, zoneLength,
+                          pattern ? pat.c_str() : nullptr, patternLength, &error));
+        }
         if (!format) {
             StoreStatus(status, incoming, error, __func__);
             return nullptr;

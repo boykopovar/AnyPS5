@@ -473,6 +473,7 @@ void TestGermanLocaleAndHostCompat() {
 }
 
 bool FormatWithDefaultCurrency() {
+    constexpr std::int32_t PatternDate = -2;
     constexpr std::int32_t PatternDecimal = 0;
     constexpr std::int32_t MaximumFractionDigits = 6;
     constexpr std::int32_t InternationalCurrencySymbol = 9;
@@ -498,6 +499,12 @@ bool FormatWithDefaultCurrency() {
     valid = valid && unumf_resultToString_nid_postfix(result, text.data(), 32, &status) > 0;
     unumf_closeResult_nid_postfix(result);
     unumf_close_nid_postfix(formatter);
+
+    static std::atomic<std::uint32_t> uncached = 0;
+    const std::string dateLocale = "en_NZ@x=" + std::to_string(uncached++);
+    auto* const date = udat_open_nid_postfix(PatternDate, PatternDate, dateLocale.c_str(), u"GMT", -1, u"y", -1, &status);
+    valid = valid && date && udat_format_nid_postfix(date, 0.0, text.data(), 32, nullptr, &status) == 4;
+    udat_close_nid_postfix(date);
     return valid && status <= 0;
 }
 

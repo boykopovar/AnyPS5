@@ -222,7 +222,6 @@ const char16_t* APS5_VABI ucurr_getPluralName_nid_postfix(const char16_t* curren
         std::string count;
         if (Backend::AcceptsLocale(localeText.c_str())) {
             if (!readable) GuestFault_nid_no_patch(__func__);
-            if (!Backend::HasNames()) NotImplemented_nid_no_patch(__func__);
             if (pluralCount && Backend::HasPluralNames(code.data(), localeText.c_str())) {
                 count = ReadText(pluralCount, __func__);
             }

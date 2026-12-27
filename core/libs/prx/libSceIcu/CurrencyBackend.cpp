@@ -5,7 +5,6 @@
 #include "ureslocs.h"
 #include "ulocimp.h"
 #include "unicode/ucurr.h"
-#include "unicode/udata.h"
 #include "unicode/ures.h"
 #include "uresimp.h"
 #include <cstdint>
@@ -41,15 +40,6 @@ bool ReadDate(const UResourceBundle* currency, const char* key, double& date) {
 
 std::vector<const void*> g_registrations;
 
-}
-
-bool HasNames() {
-    UErrorCode status = U_ZERO_ERROR;
-    UDataMemory* memory = udata_open(U_ICUDATA_CURR, "res", "root", &status);
-    if (U_FAILURE(status)) return false;
-    udata_close(memory);
-    ures_close(ures_openDirect(U_ICUDATA_CURR, "root", &status));
-    return U_SUCCESS(status);
 }
 
 bool AcceptsLocale(const char* locale) {
