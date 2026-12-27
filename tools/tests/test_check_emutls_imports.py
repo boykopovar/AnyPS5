@@ -1,3 +1,4 @@
+import ast
 import io
 import os
 import shutil
@@ -172,6 +173,30 @@ class ModuleImportsTests(unittest.TestCase):
         with patch.object(subprocess, "run", return_value=result):
             self.assertEqual(check_emutls_imports.module_imports(Path("module.prx"), "objdump"),
                              "libgcc_s_seh-1.dll")
+
+
+class AllowedListTests(unittest.TestCase):
+    def test_print_allowed_emits_a_set_for_empty_and_populated_inventories(self):
+        cases = (({"clean.prx": None}, set()),
+                 ({"first.prx": "libgcc_s_seh-1.dll", "second.prx": "libgcc_s_seh-1.dll"},
+                  {"first.prx", "second.prx"}))
+        for imports, expected in cases:
+            with self.subTest(modules=imports), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for module in imports:
+                    (root / module).write_bytes(b"MZ")
+                output = io.StringIO()
+                with patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                        patch.object(check_emutls_imports, "module_imports",
+                                     side_effect=lambda path, _: imports.get(path.name)), \
+                        patch.object(check_emutls_imports.sys, "stdout", output):
+                    self.assertEqual(check_emutls_imports.main([directory, "--print-allowed"]), 0)
+                assignment = ast.parse(output.getvalue()).body[0]
+                allowed = ast.literal_eval(assignment.value)
+                self.assertIsInstance(allowed, set)
+                self.assertEqual(allowed, expected)
+                self.assertEqual(allowed & {"first.prx"}, expected & {"first.prx"})
+                self.assertEqual(expected - allowed, set())
 
 
 class StaleNoteTests(unittest.TestCase):
