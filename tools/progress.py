@@ -256,6 +256,32 @@ def code(text):
     return _BLANK_LINE_RUNS.sub("\n", text) if "\n" in text else text
 
 
+def function_body_end(text, start):
+    end = body_end(text, start)
+    while end < len(text):
+        cursor = end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        handler = re.match(r"catch\b", text[cursor:])
+        if handler is None:
+            break
+        cursor += handler.end()
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "(":
+            break
+        params_end = closing(text, cursor)
+        if params_end >= len(text) or text[params_end] != ")":
+            break
+        cursor = params_end + 1
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if cursor >= len(text) or text[cursor] != "{":
+            break
+        end = body_end(text, cursor)
+    return end
+
+
 def body_end(text, start):
     if start < len(text) and text[start] == "{":
         close = text.find("}", start + 1)
@@ -551,7 +577,7 @@ class Definition:
         self._maximum = 0
         self._templates = None
         self.signature = match.group()
-        self.body = text[match.end() - 1:body_end(text, match.end() - 1)]
+        self.body = text[match.end() - 1:function_body_end(text, match.end() - 1)]
         self.calls, self.reaches, self.variables_cache = [], False, None
 
     def _ensure_signature(self):
@@ -858,7 +884,7 @@ def inert_statement(statement, wrappers, parameters):
     return bool(call) and call.group(1) in wrappers
 
 
-def _classify_inert(body, wrappers, signature):
+def _classify_inert(body, signature):
     parameters = None
     terminals = 0
     wrapper_target = None
@@ -881,40 +907,49 @@ def _classify_inert(body, wrappers, signature):
             continue
         call = WRAPPER_RETURN.fullmatch(statement)
         if call:
-            target = call.group(1)
-            if target in wrappers:
-                terminals = 1
-                continue
-            wrapper_target = target
+            wrapper_target = call
             terminals = 1
             continue
         return False, None
     return wrapper_target is None, wrapper_target
 
 
-def inert_body(body, wrappers, signature):
-    is_inert, _ = _classify_inert(body, wrappers, signature)
-    return is_inert
+def inert_body(body, inert_definitions, signature, helpers=None, types=None, caller=None):
+    is_inert, call = _classify_inert(body, signature)
+    if is_inert:
+        return True
+    if call is None or helpers is None or caller is None:
+        return False
+    targets = helpers.get(call.group(1), [])
+    if not targets:
+        return False
+    arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+    targets = resolve(caller, arguments, targets, types)
+    return bool(targets) and all(id(target) in inert_definitions for target in targets)
 
 
-def inert_wrappers(helpers):
-    names = set()
+def inert_wrappers(helpers, types=None):
+    inert = set()
     pending = {}
-    for name, group in helpers.items():
-        latest = group[-1]
-        is_inert, target = _classify_inert(latest.body, names, latest.signature)
-        if is_inert:
-            names.add(name)
-        elif target is not None and target in helpers:
-            pending[name] = target
+    for group in helpers.values():
+        for definition in group:
+            is_inert, call = _classify_inert(definition.body, definition.signature)
+            if is_inert:
+                inert.add(id(definition))
+            elif call is not None and call.group(1) in helpers:
+                arguments = split_arguments(call.group(2)) if call.group(2).strip() else []
+                targets = resolve(definition, arguments, helpers[call.group(1)], types)
+                if targets:
+                    pending[id(definition)] = targets
     while pending:
-        found = [name for name, target in pending.items() if target in names]
+        found = [definition_id for definition_id, targets in pending.items()
+                 if all(id(target) in inert for target in targets)]
         if not found:
             break
-        for name in found:
-            names.add(name)
-            del pending[name]
-    return names
+        for definition_id in found:
+            inert.add(definition_id)
+            del pending[definition_id]
+    return inert
 
 
 def shared_source_owners(path):
@@ -970,10 +1005,18 @@ def scan_library(path):
                 loaded.append(code(handle.read()))
         return loaded
 
+    wrapper_types = None
+
+    def get_wrapper_types():
+        nonlocal wrapper_types
+        if wrapper_types is None:
+            wrapper_types = TypeIndex(texts + load_headers())
+        return wrapper_types
+
     for text, (helpers, definitions) in zip(texts, reaching_definitions(texts, load_headers, assembled)):
         if not definitions:
             continue
-        wrappers = None
+        inert_definitions = None
         linkage = None
         for definition in definitions:
             name = definition.name
@@ -988,9 +1031,10 @@ def scan_library(path):
                 todo.add(name)
                 continue
             done.add(name)
-            if wrappers is None:
-                wrappers = inert_wrappers(helpers)
-            (inert if inert_body(definition.body, wrappers, definition.signature) else live).add(name)
+            if inert_definitions is None:
+                inert_definitions = inert_wrappers(helpers, get_wrapper_types)
+            (inert if inert_body(definition.body, inert_definitions, definition.signature, helpers,
+                                 get_wrapper_types, definition) else live).add(name)
     todo -= done
     inert -= live
     group = {"name": path.name, "label": path.name.removeprefix("libSce"), "done": len(done), "todo": len(todo),
@@ -1036,6 +1080,49 @@ def camel(name):
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def opcode_enumerators(source):
+    code = list(source)
+    for token in tokenizer.CPP_TOKEN.finditer(source):
+        if token.group("code") is None:
+            for index in range(token.start(), token.end()):
+                if code[index] != "\n":
+                    code[index] = " "
+    code = "".join(code)
+    enum = re.search(r"\benum\s+class\s+RdnaOpcode\b[^{};]*\{", code)
+    if not enum:
+        raise ValueError("has no enum class RdnaOpcode")
+    start = enum.end()
+    depth = 1
+    end = start
+    while end < len(code) and depth:
+        if code[end] == "{":
+            depth += 1
+        elif code[end] == "}":
+            depth -= 1
+        end += 1
+    if depth:
+        raise ValueError("enum class RdnaOpcode has an unclosed body")
+    body = code[start:end - 1]
+    names = []
+    item_start = 0
+    nesting = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for index, char in enumerate(body):
+        if char in "([{":
+            nesting.append(char)
+        elif char in ")]}" and nesting and nesting[-1] == pairs[char]:
+            nesting.pop()
+        elif char == "," and not nesting:
+            match = re.match(r"\s*([A-Z]\w*)", body[item_start:index])
+            if match:
+                names.append(match.group(1))
+            item_start = index + 1
+    match = re.match(r"\s*([A-Z]\w*)", body[item_start:])
+    if match:
+        names.append(match.group(1))
+    return names
+
+
 def collect_shaders():
     isa = {}
     for line in ISA.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1046,11 +1133,11 @@ def collect_shaders():
             name, encoding = parts
             isa[name] = encoding
     by_camel = {camel(name): name for name in isa}
-    enum = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", OPCODES.read_text(encoding="utf-8", errors="ignore"), re.S)
-    if not enum:
-        raise ValueError(f"{OPCODES} has no enum class RdnaOpcode")
-    enum = enum.group(1)
-    opcodes = [o for o in re.findall(r"^\s*([A-Z]\w*)\s*[,=]", enum, re.M) if o not in OPCODE_SENTINELS]
+    try:
+        opcodes = opcode_enumerators(OPCODES.read_text(encoding="utf-8", errors="ignore"))
+    except ValueError as error:
+        raise ValueError(f"{OPCODES} {error}") from error
+    opcodes = [opcode for opcode in opcodes if opcode not in OPCODE_SENTINELS]
     supported, extra = set(), []
     for opcode in opcodes:
         variants = [name for name in OPCODE_VARIANTS.get(opcode, ()) if name in isa]
@@ -1497,6 +1584,23 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
     ]) + "\n"
 
 
+def comparison_owners(groups):
+    direct = {name: group["shared_sources"] for name, group in groups.items() if "shared_sources" in group}
+    terminal = {}
+    for name in direct:
+        path = set()
+        owner = name
+        while owner in direct and owner not in terminal:
+            if owner in path:
+                raise ValueError(f"shared-source cycle at {owner!r}")
+            path.add(owner)
+            owner = direct[owner]
+        owner = terminal.get(owner, owner)
+        for wrapper in path:
+            terminal[wrapper] = owner
+    return {name: owner for name, owner in terminal.items() if owner in groups}
+
+
 def names(data, state, owners=None):
     owners = owners or {}
     return {(owners.get(g["name"], g["name"]), n) for g in data["groups"] for n in g.get(f"{state}_names", [])}
@@ -1527,9 +1631,10 @@ def small_delta(delta):
 
 
 def compare(title, column, unit, base, head):
-    owners = {g["name"]: g["shared_sources"] for g in head["groups"] if "shared_sources" in g}
+    direct_owners = {group["name"]: group["shared_sources"] for group in head["groups"] if "shared_sources" in group}
+    owners = comparison_owners({group["name"]: group for group in head["groups"]})
     previous = {g["name"]: g.get("shared_sources") for g in base["groups"]}
-    shared = {(name, owner) for name, owner in owners.items() if previous.get(name) != owner}
+    shared = {(name, owner) for name, owner in direct_owners.items() if previous.get(name) != owner}
     base_done, head_done = names(base, "done", owners), names(head, "done", owners)
     base_all, head_all = base_done | names(base, "todo", owners), head_done | names(head, "todo", owners)
     implemented, declared = head_done - base_done, head_all - base_all - head_done
@@ -1613,6 +1718,54 @@ def gfx1013_comparison_values(snapshot):
     )
 
 
+def gfx1013_form_entries(snapshot):
+    source = snapshot.get("shader_source")
+    profiles = source.get("profiles") if isinstance(source, dict) else None
+    profile = profiles.get("gfx1013") if isinstance(profiles, dict) else None
+    forms = profile.get("forms") if isinstance(profile, dict) else None
+    if not isinstance(forms, list):
+        return None
+    result = {}
+    for item in forms:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) for key in ("encoding", "form")):
+            return None
+        if type(item.get("total")) is not int or item["total"] < 0:
+            return None
+        key = item["encoding"], item["form"]
+        if key in result:
+            return None
+        states = {}
+        for state in ("missing", "untranslated"):
+            names = item.get(state)
+            if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                return None
+            states[state] = set(names)
+        result[key] = {"total": item["total"], **states}
+    return result
+
+
+def gfx1013_form_changes(base, head):
+    before, after = gfx1013_form_entries(base), gfx1013_form_entries(head)
+    if before is None or after is None:
+        return []
+    rows = []
+    for encoding, form in sorted(before.keys() - after.keys()):
+        rows.append(("Form removed", encoding, form, str(before[encoding, form]["total"])))
+    for encoding, form in sorted(after.keys() - before.keys()):
+        rows.append(("Form added", encoding, form, str(after[encoding, form]["total"])))
+    for key in sorted(before.keys() & after.keys()):
+        encoding, form = key
+        old, new = before[key], after[key]
+        if old["total"] != new["total"]:
+            rows.append(("Form total changed", encoding, form, f'{old["total"]} → {new["total"]}'))
+        for state, label in (("missing", "not decoded"), ("untranslated", "without translator")):
+            for name in sorted(new[state] - old[state]):
+                rows.append((f"Newly listed as {label}", encoding, form, name))
+            for name in sorted(old[state] - new[state]):
+                rows.append((f"No longer listed as {label}", encoding, form, name))
+    return sorted(rows, key=lambda row: tuple(part.casefold() for part in row[1:]) + (row[0].casefold(),))
+
+
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
@@ -1622,6 +1775,12 @@ def report(base, head):
         measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
         lines += ["#### gfx1013 reference shader forms", "", "| Measure | Before | After |", "| - | - | - |"]
         lines += [f"| {measure} | {previous} | {current} |" for measure, previous, current in zip(measures, before, after)]
+        lines.append("")
+    form_changes = gfx1013_form_changes(base, head)
+    if form_changes:
+        lines += ["#### gfx1013 form inventory and status changes", "",
+                  "| Change | Encoding | Form | Entry |", "| - | - | - | - |"]
+        lines += [f"| {change} | {encoding} | {form} | `{entry}` |" for change, encoding, form, entry in form_changes]
         lines.append("")
     return "\n".join(lines)
 
@@ -1730,6 +1889,8 @@ def validate_snapshot(snapshot):
                 raise ValueError(f"gfx1013.{field} must contain non-negative integer counts")
             if any(counts[key] > counts["total"] for key in keys[1:]):
                 raise ValueError(f"gfx1013.{field} count exceeds its total")
+            if field == "instructions" and counts["translated"] > counts["decoded"]:
+                raise ValueError("gfx1013.instructions.translated must not exceed decoded")
     for section in ("libraries", "shaders"):
         data = snapshot.get(section)
         if not isinstance(data, dict):

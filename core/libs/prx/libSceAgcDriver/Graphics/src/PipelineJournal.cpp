@@ -51,7 +51,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1080, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1088, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -1722,6 +1722,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.stages.fragmentWaveSize = state.stages.fragmentWaveSize;
     canonical.meshLayerBase = state.meshLayerBase;
     canonical.meshLayerCount = state.meshLayerCount;
+    canonical.countsSamples = state.countsSamples;
     canonical.stages.mesh = state.stages.mesh;
     canonical.stages.tessellation = state.stages.tessellation;
     canonical.stages.hullWaveSize = state.stages.hullWaveSize;

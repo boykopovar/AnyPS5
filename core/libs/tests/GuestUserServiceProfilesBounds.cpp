@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -14,6 +15,16 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 bool MemoryMatches(const char* buffer, std::size_t offset, std::size_t count, char expected) {
@@ -81,9 +92,9 @@ void TestInvalidUserIdRejection() {
         Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(invalidId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, &color); }));
         Require(color == -1);
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
 
         char name[32]{};
         Require(sceUserServiceGetUserName(invalidId, name, sizeof(name)) == USER_SERVICE_ERROR_NOT_INITIALIZED);

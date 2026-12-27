@@ -1203,9 +1203,31 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     if (tracked.surfaceKeys.empty()) return;
     const auto surfaces = tracked.surfaces;
     const auto keys = tracked.surfaceKeys;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
     lock.unlock();
-    for (const auto& [begin, end] : surfaces) memory->Collect(begin, static_cast<std::size_t>(end - begin));
+    for (const auto& [begin, end] : surfaces) {
+        if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
+    }
     lock.lock();
+    if (!uncollected.empty()) {
+        std::set<std::pair<std::uint64_t, std::uint64_t>> exact;
+        for (const auto& key : keys) {
+            const auto found = entries.find(key);
+            if (found == entries.end()) continue;
+            const auto& resolution = found->second.resolution;
+            const auto begin = resolution.address;
+            const auto end = begin + resolution.bytes;
+            if (begin == end) continue;
+            if (std::ranges::any_of(uncollected, [&](const auto& range) { return begin < range.second && range.first < end; }))
+                exact.emplace(begin, end);
+        }
+        uncollected.clear();
+        lock.unlock();
+        for (const auto& [begin, end] : exact) {
+            if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
+        }
+        lock.lock();
+    }
     scanProducers(keys);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
     for (const auto& key : keys) {
@@ -1219,7 +1241,9 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         }
         if (resolution.owner == nullptr || resolution.bytes == 0u) continue;
         ++totals.servedChecked;
-        if (!entry.producerPending && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
+        const auto range = std::pair{resolution.address, resolution.address + resolution.bytes};
+        const bool collected = !std::ranges::binary_search(uncollected, range);
+        if (!entry.producerPending && collected && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
         stale.emplace_back(key, entry.producerPending);
     }
     for (const auto& [key, pending] : stale) {
@@ -1359,6 +1383,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<DeviceImageKeys::Key> protectedImages;
     std::set<BindlessUse> servedUses;
+    std::set<BindlessUse> lazyUses;
     const auto imageOf = [](DeviceImageKeys::Key key) {
         std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
         return key;
@@ -1366,6 +1391,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     for (const auto& [id, tracked] : tables) {
         if (tracked.lastUsed < idleBefore) continue;
         if (!missedKeys.empty()) servedUses.insert(tracked.registration.uses.begin(), tracked.registration.uses.end());
+        if (targetBytes != 0u && (options.lazy || tracked.words.empty())) lazyUses.insert(tracked.registration.uses.begin(), tracked.registration.uses.end());
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
             for (const auto& key : recordKeys(tracked, record)) {
                 protectedKeys.insert(key);
@@ -1383,6 +1409,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     for (const auto& [key, entry] : entries) {
         if (entry.lastUsed >= idleBefore || protectedKeys.contains(key) || retiring.contains(key)) continue;
         if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass && protectedImages.contains(imageOf(key))) continue;
+        if (std::ranges::any_of(lazyUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) continue;
         if (keepRecent && frame - entry.createdFrame < options.keepPresents) {
             ++totals.keptRecent;
             continue;
@@ -1694,6 +1721,7 @@ void TextureService::Revalidate(Recorder& recorder) {
         if (entry.resolution.bytes != 0 && (entry.resolution.owner != nullptr || entry.retryProducer)) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
     }
     std::sort(ranges.begin(), ranges.end());
+    ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
     for (const auto& range : ranges) {
         if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
@@ -1701,7 +1729,15 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     lock.unlock();
     const auto collectStarted = std::chrono::steady_clock::now();
-    for (const auto& [begin, end] : merged) memory->Collect(begin, static_cast<std::size_t>(end - begin));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
+    for (const auto& [begin, end] : merged) {
+        if (memory->CollectForPresent(begin, static_cast<std::size_t>(end - begin))) continue;
+        const auto first = std::lower_bound(ranges.begin(), ranges.end(), std::pair{begin, std::uint64_t{0}});
+        for (auto range = first; range != ranges.end() && range->first < end; ++range) {
+            if (!memory->CollectForPresent(range->first, static_cast<std::size_t>(range->second - range->first)))
+                uncollected.push_back(*range);
+        }
+    }
     const auto collectNanoseconds = Elapsed(collectStarted);
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;
@@ -1720,7 +1756,10 @@ void TextureService::Revalidate(Recorder& recorder) {
             continue;
         }
         ++totals.revalidated;
-        const bool unchanged = entry.resolution.bytes == 0 || memory->Unchanged(entry.resolution.address, static_cast<std::size_t>(entry.resolution.bytes), entry.resolution.generation);
+        const auto begin = entry.resolution.address;
+        const auto bytes = entry.resolution.bytes;
+        const bool covered = !std::binary_search(uncollected.begin(), uncollected.end(), std::pair{begin, begin + bytes});
+        const bool unchanged = bytes == 0u || (covered && memory->Unchanged(begin, static_cast<std::size_t>(bytes), entry.resolution.generation));
         if (!entry.producerPending && unchanged && resolver->Current(entry.resolution)) continue;
         stale.emplace_back(key, entry.producerPending);
     }

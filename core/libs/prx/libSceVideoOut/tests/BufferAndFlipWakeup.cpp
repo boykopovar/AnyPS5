@@ -25,6 +25,20 @@ enum class ReleaseAction {
     Fail,
 };
 
+void CheckRegisteredSetRefusesMoreBuffers() {
+    constexpr int slotOccupied = static_cast<int>(0x80290010u);
+    constexpr int invalidValue = static_cast<int>(0x80290001u);
+    VideoOutConfig cfg;
+    cfg.groups[0].occupied = true;
+    cfg.buffers[0].groupIndex = 0;
+    cfg.buffers[1].groupIndex = 0;
+    Require(CheckBufferSlots_nid_no_patch(cfg, 0, 0, 2) == slotOccupied, "a set registered again did not answer that its slots are occupied");
+    Require(CheckBufferSlots_nid_no_patch(cfg, 0, 0, 3) == slotOccupied, "a set registered again with one more buffer did not answer that its slots are occupied");
+    Require(CheckBufferSlots_nid_no_patch(cfg, 0, 2, 1) == invalidValue, "one more buffer for a registered set was not refused with the invalid-value code");
+    Require(CheckBufferSlots_nid_no_patch(cfg, 1, 0, 3) == slotOccupied, "a second set over registered slots did not answer that its slots are occupied");
+    Require(CheckBufferSlots_nid_no_patch(cfg, 1, 2, 1) == 0, "a second set over free slots was refused");
+}
+
 void CheckFlipQueueWakeup(ReleaseAction action) {
     auto cfg = std::make_shared<VideoOutConfig>();
     auto queue = std::make_shared<FlipQueue>();
@@ -87,6 +101,7 @@ int main() {
     CheckFlipQueueWakeup(ReleaseAction::Destroy);
     CheckFlipQueueWakeup(ReleaseAction::Cancel);
     CheckFlipQueueWakeup(ReleaseAction::Fail);
+    CheckRegisteredSetRefusesMoreBuffers();
     std::puts("video_out_buffer_and_flip_wakeup: ok");
     return 0;
 }
