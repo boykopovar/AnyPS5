@@ -522,6 +522,15 @@ struct GuardedPages {
 #endif
     }
 
+    void ProtectFirst(bool readOnly) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(base, pageSize, readOnly ? PROT_READ : PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+
     unsigned char* ReadOnly() const { return base + pageSize; }
     unsigned char* Guard() const { return base + pageSize * 2; }
 };
@@ -534,6 +543,47 @@ static bool ThrowsNotImplemented(TFunction&& function, const char* symbol) {
         return std::string(error.what()) == std::string(symbol) + " not implemented";
     }
     return false;
+}
+
+static bool RefusesCompletionCallback(CrossThreadTaskHandler* handler, VoidFunction* callback) {
+    return ThrowsNotImplemented([&] { _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(handler, callback); }, "_ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE");
+}
+
+static void TestGuestPointersOfTheCompletionCallback(GuardedPages& pages, VoidCallableWrapper* badCall, VoidCallableWrapper* badDelete) {
+    Handler handler;
+    handler.OnCompletion("kept");
+    VoidCallableWrapper* const kept = handler.CompletionCallback();
+    VoidFunction empty{nullptr};
+    Require(RefusesCompletionCallback(reinterpret_cast<CrossThreadTaskHandler*>(pages.Guard()), &empty));
+    for (unsigned char* const page : {pages.ReadOnly(), pages.Guard(), reinterpret_cast<unsigned char*>(0x10)}) {
+        Require(RefusesCompletionCallback(handler.get(), reinterpret_cast<VoidFunction*>(page)));
+        Require(handler.CompletionCallback() == kept);
+    }
+    for (VoidCallableWrapper* const wrapper : {reinterpret_cast<VoidCallableWrapper*>(pages.Guard()), badCall, badDelete}) {
+        VoidFunction callback{wrapper};
+        Require(RefusesCompletionCallback(handler.get(), &callback));
+        Require(callback.callableWrapper == wrapper && handler.CompletionCallback() == kept);
+    }
+
+    VoidFunction next = Make("next");
+    VoidCallableWrapper* const wrapper = next.callableWrapper;
+    handler.CompletionCallback() = badDelete;
+    Require(RefusesCompletionCallback(handler.get(), &next));
+    Require(next.callableWrapper == wrapper && handler.CompletionCallback() == badDelete);
+    handler.CompletionCallback() = kept;
+
+    auto* const last = reinterpret_cast<CrossThreadTaskHandler*>(pages.ReadOnly() - 256);
+    construct(last, "nkwebkit test", 0);
+    pages.ProtectFirst(true);
+    Require(RefusesCompletionCallback(last, &next));
+    Require(next.callableWrapper == wrapper);
+    pages.ProtectFirst(false);
+    _ZN3WTF22CrossThreadTaskHandler21setCompletionCallbackEONS_8FunctionIFvvEEE(last, &next);
+    Require(!next.callableWrapper);
+    destroy(last);
+    destroy(handler.get());
+    Require(Same(TakeLog(), {"delete:next:main", "delete:kept:main"}));
+    Require(liveCallables.load() == 0);
 }
 
 static void TestGuestPointers() {
@@ -612,6 +662,8 @@ static void TestGuestPointers() {
     Require(nonExecDeleteTask.callableWrapper == &nonExecDeleteWrapper);
     Require(ThrowsNotImplemented([&] { postTaskReply(handler.get(), &nonExecDeleteTask); }, "_ZN3WTF22CrossThreadTaskHandler13postTaskReplyEONS_15CrossThreadTaskE"));
     Require(nonExecDeleteTask.callableWrapper == &nonExecDeleteWrapper);
+
+    TestGuestPointersOfTheCompletionCallback(pages, &nonExecCallWrapper, &nonExecDeleteWrapper);
 
     handler.CompletionCallback() = reinterpret_cast<VoidCallableWrapper*>(pages.Guard());
     Require(ThrowsNotImplemented([&] { destroy(handler.get()); }, "_ZN3WTF22CrossThreadTaskHandlerD1Ev"));

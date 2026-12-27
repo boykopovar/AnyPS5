@@ -504,11 +504,33 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
 void SetCompletionCallback(CrossThreadTaskHandler* self, VoidFunction* callback, const char* function) {
     StateRef state = AcquireLiveState(self, function);
     if (!callback) throw std::invalid_argument("null WTF::Function reference for WTF::CrossThreadTaskHandler");
-    auto& completionCallback = *reinterpret_cast<VoidCallableWrapper**>(reinterpret_cast<unsigned char*>(self) + ProgramHandlerLayout().completionCallback);
-    const QueuedCallable previous = ValidateCallableWrapper(completionCallback, false, function);
+    unsigned char* const slot = reinterpret_cast<unsigned char*>(self) + ProgramHandlerLayout().completionCallback;
+    RequireReadableGuestBytes(callback, sizeof(VoidFunction), function);
+    RequireReadableGuestBytes(slot, sizeof(VoidCallableWrapper*), function);
+    const GuestArena::HostWrite callbackWriteGuard(callback, sizeof(VoidFunction));
+    const GuestArena::HostWrite slotWriteGuard(slot, sizeof(VoidCallableWrapper*));
+    if (!callbackWriteGuard.Open() || !GuestWritable_nid_no_patch(callback, sizeof(VoidFunction))
+        || !slotWriteGuard.Open() || !GuestWritable_nid_no_patch(slot, sizeof(VoidCallableWrapper*))) {
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    VoidCallableWrapper* incoming = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&incoming, callback, sizeof(incoming)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    ValidateCallableWrapper(incoming, true, function);
+    QueuedCallable previous;
     {
         std::lock_guard lock(state.ptr->mutex);
-        completionCallback = std::exchange(callback->callableWrapper, nullptr);
+        VoidCallableWrapper* current = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&current, slot, sizeof(current)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        previous = ValidateCallableWrapper(current, false, function);
+        if (!GuestCopyOut_nid_no_patch(slot, &incoming, sizeof(incoming)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        VoidCallableWrapper* cleared = nullptr;
+        if (!GuestCopyOut_nid_no_patch(callback, &cleared, sizeof(cleared))) {
+            static_cast<void>(GuestCopyOut_nid_no_patch(slot, &current, sizeof(current)));
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
         if (previous.wrapper && state.ptr->completionRunning && !state.ptr->completionToDelete.wrapper) {
             state.ptr->completionToDelete = previous;
             return;

@@ -136,7 +136,7 @@ SharedTask* ClaimTask(ParallelHelperClient& client) {
 }
 
 void RunTask(ParallelHelperClient& client, SharedTask* task) {
-    if (!client.activeCount || !task) GuestFault_nid_no_patch("WTF::ParallelHelperClient::runTask");
+    if (!task) GuestFault_nid_no_patch("WTF::ParallelHelperClient::runTask");
     task->vtable->run(task);
     const LockHolder locker(client.pool->lock->lock);
     if (!client.activeCount || (client.task && client.task != task)) GuestFault_nid_no_patch("WTF::ParallelHelperClient::runTask");
