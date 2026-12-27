@@ -18,6 +18,7 @@ let working = false;
 let failing = false;
 let sink;
 let sinkName = null;
+let sinkErrorName = null;
 let outputDirectory;
 let outputTransaction;
 let downloadUrl;
@@ -383,6 +384,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
   const activeSink = sink;
   sink = null;
   sinkName = null;
+  sinkErrorName = null;
   errorState.appended = await abortAndDiscardOutput(transaction, activeSink, locale);
   clearProgress();
   $("error").hidden = false;
@@ -469,6 +471,7 @@ async function onMessage({ data }, currentWorker) {
           }
           sink = writable;
           sinkName = data.name;
+          sinkErrorName = data.name;
         } catch (error) {
           throw outputFileError(data.name, error);
         }
@@ -477,17 +480,18 @@ async function onMessage({ data }, currentWorker) {
     } else if (data.type === "close-file") {
       if (!sink) throw localizedError(() => translate(locale, "noOutputFileOpen"));
       const activeSink = sink;
-      const name = sinkName;
+      const name = sinkErrorName;
       try { await activeSink.close(); }
       catch (error) { throw outputFileError(name, error); }
       if (currentWorker !== worker) return;
       sink = null;
       sinkName = null;
+      sinkErrorName = null;
       currentWorker.postMessage({ type: "written" });
     } else if (data.type === "write") {
       if (!sink) throw localizedError(() => translate(locale, "noOutputFileOpen"));
       const activeSink = sink;
-      const name = sinkName;
+      const name = sinkErrorName;
       try { await activeSink.write(data.bytes); }
       catch (error) { throw outputFileError(name, error); }
       if (currentWorker === worker) currentWorker.postMessage({ type: "written" });
@@ -499,21 +503,24 @@ async function onMessage({ data }, currentWorker) {
     } else if (data.type === "complete") {
       const focusResult = document.activeElement === $("cancel");
       $("cancel").hidden = true;
+      let zipName = null;
       if (sink) {
         const activeSink = sink;
-        const name = sinkName;
+        const name = sinkErrorName;
         try { await activeSink.close(); }
         catch (error) { throw outputFileError(name, error); }
         if (currentWorker !== worker) return;
+        if (data.mode === "zip") zipName = sinkName;
         sink = null;
         sinkName = null;
+        sinkErrorName = null;
       }
       working = false;
       $("done").hidden = false;
       $("status").hidden = true;
       const { apps, mode, size, release: tag, revision, outputName } = data;
       completedResult = {
-        apps, mode, size, tag, revision, outputName,
+        apps, mode, size, tag, revision, outputName, zipName,
         folderName: mode === "disk" ? outputTransaction.name : null,
         target: document.querySelector('input[name="target"]:checked').value
       };
@@ -555,12 +562,14 @@ async function onMessage({ data }, currentWorker) {
 
 function renderResult() {
   if (!completedResult || $("done").hidden) return;
-  const { apps, mode, size, tag, revision, outputName, folderName, target } = completedResult;
+  const { apps, mode, size, tag, revision, outputName, folderName, zipName, target } = completedResult;
   const unit = mode === "disk" ? translate(locale, "resultUnitFiles") : "ZIP";
   const values = { apps, size: bytes(size), unit, release: revision ? tag + " (" + revision + ")" : tag, outputName };
   let info = translate(locale, apps > 1 ? "resultInfoBatch" : "resultInfoSingle", values);
   if (mode === "zip") {
-    info += translate(locale, "resultZipSavedToDisk");
+    info += zipName
+      ? translate(locale, "resultZipSavedAs", { name: zipName })
+      : translate(locale, "resultZipSavedToDisk");
   } else if (mode === "disk") {
     info += translate(locale, "resultSavedIn", { name: folderName });
     if (target === "linux") info += translate(locale, "resultLinuxChmod", { name: outputName });
@@ -725,7 +734,7 @@ async function createZipSink(name, current) {
       await writable.abort().catch(() => {});
       return null;
     }
-    return writable;
+    return { writable, name: typeof handle.name === "string" && handle.name ? handle.name : null };
   } catch (error) {
     if (error.name === "AbortError" && handle) {
       throw localizedError(() => translate(locale, "errorPrefixed", { name: handle.name, message: error.message || error.name }));
@@ -802,10 +811,11 @@ $("convert").onclick = async () => {
     if ($("save").value === "zip") {
       $("cancel").hidden = false;
       const name = zipFilename(selectedInputs, target);
-      const writable = await createZipSink(name, () => currentWorker === worker);
-      if (writable === null) return;
-      sink = writable;
-      sinkName = name;
+      const output = await createZipSink(name, () => currentWorker === worker);
+      if (output === null) return;
+      sink = output.writable;
+      sinkName = output.name;
+      sinkErrorName = output.name ?? name;
     } else if ($("save").value === "disk") {
       $("cancel").hidden = false;
       const stem = inputStem(selectedInputs[0]);
