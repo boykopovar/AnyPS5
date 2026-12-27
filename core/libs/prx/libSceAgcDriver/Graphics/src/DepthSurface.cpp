@@ -5702,11 +5702,10 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
-        const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
-        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) {
-            if (keepsMetadata && surfaceFootprintOverlaps(*surface, address, end)) surface->ForgetMetadataClear();
-            continue;
-        }
+        const bool singleSample = surface->target.samples == 1u;
+        const auto& htile = surface->htileTarget;
+        if (singleSample && htile.htileAddress != 0u && htile.htileAddress < end && address < htile.htileAddress + DepthHtileBytes(htile)) surface->ForgetMetadataClear();
+        if (!surfaceFootprintOverlaps(*surface, address, end, !singleSample || !surface->retired)) continue;
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
         if (surface->retired) continue;
@@ -7681,6 +7680,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
     settleImportsUnderFill(address, bytes);
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
+    if (HtileFillClears(pattern, false) == 0u && std::erase_if(clearedHtiles(), [&](const auto& cleared) { return PlaneFillCovers(cleared.first, cleared.second, address, bytes); }) != 0u) publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         const auto& target = surface->target;

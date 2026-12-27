@@ -1043,6 +1043,12 @@ void TestHtileClearFollowsBinding(const Context& context) {
         Require(!clears(second), "a clear of an HTILE was applied twice");
     }
 
+    start(first);
+    NoteHtileDepthClear(first.htileAddress, bytes);
+    Require(!clears(second), "a shader clear of an HTILE cleared the surface when it left that HTILE");
+    NoteDepthMetadataFill(first.htileAddress, bytes, 0xffffffffu);
+    Require(!clears(first), "a shader clear of an HTILE was applied after a later fill of that HTILE without a clear");
+
     auto sharer = first;
     sharer.address = 0x36000000;
     for (const bool sharedBefore : {true, false}) {
@@ -1088,6 +1094,14 @@ void TestHtileClearFollowsBinding(const Context& context) {
     Require(!clears(first), "a shader clear that a sample had applied to a surface was applied to it again when it was bound, because another surface with the HTILE still waits for it");
     image = sharing[1].second;
     Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
+
+    for (const bool replaced : {false, true}) {
+        start(none);
+        DepthSurfaceView(context, sharer);
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        if (replaced) RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first.htileAddress), 4096u);
+        Require(clears(first) != replaced, replaced ? "a surface that joined an HTILE after a page of it was replaced took a shader clear from before that" : "a surface that joined an HTILE did not take the shader clear that another surface holds for it");
+    }
 
     auto paired = first;
     paired.stencilAddress = 0x37000000;
