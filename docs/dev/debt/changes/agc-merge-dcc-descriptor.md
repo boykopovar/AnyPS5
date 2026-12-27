@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Pixel-interlock merges into DCC color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestTextureResource.cpp) (libSceAgcDriver) - not measured on a console. A merge into a multisampled DCC target or into a 2D array DCC target throws. A merge into one mip of a pipe-aligned 2D mipmapped DCC target binds the keys of that mip's slice, as Mipmapped DCC color-target fast clears places it; an execution test draws into mip 1 of a four-mip chain under each key state (uncompressed, the four clear codes and `ClearRegister`) with another state on mip 0, and checks that mip 0's texels and keys stay as they were. Other mipmapped DCC targets keep the gaps of mipmapped DCC color targets. As for targets without DCC, a merge throws when its target has no resident image (`APS5_NO_RESIDENT_TARGETS`, a proxied target or an unrecorded draw). A one-sample merge binds a descriptor that carries the keys' address, alpha position and pipe alignment, so the descriptor names the same keys as the resident image the merge stores into.

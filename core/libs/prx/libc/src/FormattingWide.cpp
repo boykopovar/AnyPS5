@@ -437,7 +437,7 @@ int FormatWideSecure(const char* name, bool terminated, char16_t* buffer, std::s
 extern "C" {
 extern FileStream* __stdoutp_nid_postfix;
 
-int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
+int APS5_VABI vswprintf_nid_no_patch(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
     if (buffer == nullptr && size != 0) { errno = 22; return -1; }
     const auto store = [buffer, size](const std::u16string& text) {
         if (size == 0) return true;
@@ -460,6 +460,10 @@ int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const ch
         errno = 22;
         return -1;
     }
+}
+
+int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
+    return vswprintf_nid_no_patch(buffer, size, format, args);
 }
 
 int APS5_VABI swprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) {
@@ -487,8 +491,12 @@ int APS5_VABI swprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const c
     return result;
 }
 
-int APS5_VABI vsnwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
+int APS5_VABI vsnwprintf_s_nid_no_patch(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
     return FormatWideSecure("vsnwprintf_s", false, buffer, size, format, args);
+}
+
+int APS5_VABI vsnwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
+    return vsnwprintf_s_nid_no_patch(buffer, size, format, args);
 }
 
 static bool WriteWideBytes(const std::string& bytes, std::FILE* native) {

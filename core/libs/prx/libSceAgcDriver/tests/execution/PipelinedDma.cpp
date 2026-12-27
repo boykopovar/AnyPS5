@@ -131,14 +131,23 @@ int main() {
             Append(words, DmaSelect(2, source, 0, 64));
             Append(words, DmaData(false, source, 0, other, 0));
             Append(words, DmaSelect(1, source, 0, 4));
-            Append(words, DmaData(false, source, 0, other, 2));
             Append(words, std::array<std::uint32_t, 4>{0xc0022000u, 0x41100u, static_cast<std::uint32_t>(held), static_cast<std::uint32_t>(held >> 32u)});
             Append(words, std::array<std::uint32_t, 2>{0xc000102cu, 0x00636261u});
             Append(words, std::array<std::uint32_t, 2>{0xc0001030u, 0u});
-            Submit(words);
-            ExpectNoDrain(0x50, dmaBefore, "a prefetch, a zero-byte copy, a GDS copy or an unaligned copy off the pending range drained");
+            Append(words, std::array<std::uint32_t, 2>{0xc0001301u, 32u});
+            ExpectDrains(words, 0x13, gate, "the predicated packet behind the packets that keep the pipeline did not drain");
+            ExpectNoDrain(0x50, dmaBefore, "a prefetch, a zero-byte copy or a GDS copy drained");
             ExpectNoDrain(0x20, predicationBefore, "a BOOL32 SET_PREDICATION drained the pipeline");
             ExpectNoDrain(0x10, nopBefore, "a marker push or pop drained the pipeline");
+        }
+        AgcDriverWaitIdle_nid_postfix();
+
+        {
+            Gate gate;
+            Hold(gate, held, sizeof(pending));
+            words.clear();
+            Append(words, DmaData(false, source, 0, other, 2));
+            ExpectDrains(words, 0x50, gate, "an unaligned copy, which runs outside the pipeline, did not wait for it");
         }
         AgcDriverWaitIdle_nid_postfix();
 
@@ -197,7 +206,8 @@ int main() {
             const auto resetBefore = DrawPipeline::DrainRequestsByOpcode(0x10);
             words.clear();
             Append(words, std::array<std::uint32_t, 2>{0xc0001024u, 0u});
-            Submit(words);
+            Append(words, DmaData(false, source, 0, held, 2));
+            ExpectDrains(words, 0x50, gate, "the copy after a DISPATCH_RESET did not drain");
             ExpectNoDrain(0x10, resetBefore, "DISPATCH_RESET drained the pipeline");
         }
 

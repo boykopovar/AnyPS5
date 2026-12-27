@@ -1565,7 +1565,7 @@ void VerifyLiftedOffsets() {
                 const bool present = withLimits && writesLimits;
                 const std::size_t tail = 6u + (present ? limitBytes : 0u) + span;
                 const auto option = bytes.size() - tail;
-                Require(bytes[4] == 94u && RequestSerializer::Version(encoded) == LiftedOffsetsRequestVersion);
+                Require(bytes[4] == LiftedOffsetsRequestVersion && RequestSerializer::Version(encoded) == LiftedOffsetsRequestVersion);
                 Require(bytes[option] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u) && bytes[option + 1u] == (heap ? 1u : 0u) && bytes[option + 2u] == (fragmentSubgroups ? 1u : 0u) && bytes[option + 3u] == (present ? 1u : 0u));
                 Require(bytes[bytes.size() - span - 2u] == (sharedAtomics ? 1u : 0u) && bytes[bytes.size() - span - 1u] == (coupled ? 1u : 0u));
                 const auto replay = serializer.Deserialize(encoded);
@@ -1585,7 +1585,7 @@ void VerifyLiftedOffsets() {
                     }
                     Require(rejected);
                 }
-                for (const std::uint8_t unwritten : {70u, 93u, 95u}) {
+                for (const std::uint8_t unwritten : {70u, 93u, 94u, 95u, 97u}) {
                     auto other = bytes;
                     other[4] = unwritten;
                     bool rejected = false;
