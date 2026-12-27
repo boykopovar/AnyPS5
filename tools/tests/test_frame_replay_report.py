@@ -654,6 +654,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(report.replay_tree_manifest(self.root), before)
         return result
 
+    def test_self_baseline_compares_effective_environment(self):
+        bundle = self.bundle("redundant")
+        path = bundle / "comparison.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        recipe = original["recipe"]
+        recipe["environment"] = dict(recipe["arms"]["candidate"]["environment"])
+        path.write_text(json.dumps(original), encoding="utf-8")
+        self.seal(bundle)
+        rendered = sweep._offline_report(bundle)
+        self.assertTrue(rendered["self_baseline"])
+        markdown = report.replay_comparison_report(rendered, markdown=True)
+        self.assertIn("Self-baseline: yes", markdown)
+        self.assertIn("Self-baselines characterize observed repeatability", markdown)
+
+        self.assertEqual(rendered["paired_observations"]["fps"]["median_change_pct"], 0)
+        different_gpu = copy.deepcopy(rendered)
+        different_gpu["runs"][1]["assessment"]["host"]["gpu"]["device"] = "Other GPU"
+        paired = report.replay_comparison_report(different_gpu)["paired_observations"]
+        self.assertIsNone(paired["fps"]["median_change_pct"])
+
+        for override in ({"APS5_TEST_SETTING": "changed"}, {"APS5_OTHER_SETTING": ""}, None):
+            with self.subTest(override=override):
+                rendered["recipe"]["arms"]["candidate"]["environment"] = override
+                self.assertFalse(report.replay_comparison_report(rendered)["self_baseline"])
+
     def test_renders_success_failure_and_unattempted_cases_from_sealed_evidence(self):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
