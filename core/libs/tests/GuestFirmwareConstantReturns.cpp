@@ -170,6 +170,22 @@ void CheckSsl() {
     std::memcpy(&initialized, key, sizeof(initialized));
     Require(initialized == 1);
     for (int index = 4; index < 24; ++index) Require(key[index] == 0xa5);
+
+    const auto sslFaults = [](auto call, const char* function) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    errno = 71;
+    Require(sslFaults([&] { CRYPTO_initAsymmetricKey(nullptr); }, "CRYPTO_initAsymmetricKey") && errno == 71);
+    Require(sslFaults([&] { CRYPTO_initAsymmetricKey(unmapped); }, "CRYPTO_initAsymmetricKey") && errno == 71);
+    Require(sslFaults([&] { sceSslGetNanoSSLModuleId(7, static_cast<int*>(unmapped)); }, "sceSslGetNanoSSLModuleId") && errno == 71);
+    Require(sslFaults([&] { CA_MGMT_extractKeyBlobEx(0, blob, 4, unmapped); }, "CA_MGMT_extractKeyBlobEx") && errno == 71);
 }
 
 void CheckVisionManager() {
