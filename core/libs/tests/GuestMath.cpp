@@ -4574,6 +4574,91 @@ static void CheckLongDoubleExponentialHyperbolic() {
     Require(ExtendedBitsAt53Bits(tanhl_nid_postfix, 0xbd70a3d70a3d70a4ull, 0x3ffd, 0xb53dad0a7672c000ull, 0x3ffd));
 }
 
+static void CheckExtendedExpStatus() {
+    const RestoreFloatingPointState saved;
+    Require(std::fesetround(FE_TONEAREST) == 0);
+    for (const auto multiplier : {MakeExtended(0x8000000000000237ull, 0x7fff), MakeExtended(1, 0)}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = 0.0L;
+        const auto kind = _LExp_nid_postfix(&value, multiplier, 0);
+        Require((X87StatusWord() & 0x3fu) == 0 && _mm_getcsr() == 0x1f84 && errno == 37);
+        if (ExtendedBits(multiplier, 1, 0)) Require(kind == -1 && ExtendedBits(value, 1, 0));
+        else Require(kind == 2 && ExtendedBits(value, 0x8000000000000237ull, 0x7fff));
+    }
+    const auto tiny = MakeExtended(1, 0);
+    const auto infinity = std::numeric_limits<long double>::infinity();
+    for (auto multiplier : {0.0L, infinity}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = tiny;
+        const auto kind = _LExp_nid_postfix(&value, multiplier, 0);
+        Require((X87StatusWord() & 0x3fu) == 2 && _mm_getcsr() == 0x1f84 && errno == 37);
+        Require(kind == (multiplier == 0.0L ? 0 : 1) && value == multiplier);
+    }
+    for (auto x : {infinity, -infinity, 1.0L}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = x;
+        const auto kind = _LExp_nid_postfix(&value, tiny, 0);
+        Require((X87StatusWord() & 0x3fu) == (x == 1.0L ? 0x32u : 2u));
+        Require(_mm_getcsr() == 0x1f84 && errno == 37);
+        if (x == 1.0L) Require(kind == -1 && ExtendedBits(value, 2, 0));
+        else if (x > 0) Require(kind == 1 && value == infinity);
+        else Require(kind == 0 && value == 0.0L);
+    }
+    for (auto x : {30000.0L, -30000.0L, std::numeric_limits<long double>::min()}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = x;
+        const auto kind = _LExp_nid_postfix(&value, tiny, 0);
+        const auto flags = X87StatusWord() & 0x3fu;
+        if (x == 30000.0L) {
+            Require(flags == 0x2a && _mm_getcsr() == 0x1fac && errno == ERANGE);
+            Require(kind == 1 && value == infinity);
+        } else if (x < 0) {
+            Require(flags == 2 && _mm_getcsr() == 0x1f84 && errno == 37);
+            Require(kind == 0 && value == 0.0L);
+        } else {
+            Require(flags == 0x20 && _mm_getcsr() == 0x1f84 && errno == 37);
+            Require(kind == -1 && ExtendedBits(value, 1, 0));
+        }
+    }
+    for (int step = 0; step <= 3; ++step) {
+        for (auto x : {2.0L, -2.0L}) {
+            const auto offset = x > 0 ? std::numeric_limits<std::int64_t>::max() - step
+                                      : std::numeric_limits<std::int64_t>::min() + step;
+            const bool overflow = (x > 0) == (step == 3);
+            asm volatile("fnclex");
+            _mm_setcsr(0x1f84);
+            errno = 37;
+            long double value = x;
+            const auto kind = _LExp_nid_postfix(&value, 1.0L, offset);
+            Require(kind == (overflow ? 1 : 0) && value == (overflow ? infinity : 0.0L));
+            Require((X87StatusWord() & 0x3fu) == (overflow ? 0x28u : 0x30u));
+            Require(_mm_getcsr() == (overflow ? 0x1facu : 0x1fb4u) && errno == ERANGE);
+        }
+    }
+    for (auto exponential : {expl_nid_postfix, expm1l_nid_postfix}) {
+        for (long double x : {20000.0L, -20000.0L, 0.0L}) {
+            const unsigned flags = x > 0 ? 0x28u : x < 0 ? 0x30u : 0u;
+            asm volatile("fnclex");
+            _mm_setcsr(0x1f84);
+            errno = 37;
+            const auto result = exponential(x);
+            Require(_mm_getcsr() == (0x1f84u | flags));
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(errno == (x == 0 ? 37 : ERANGE));
+            const long double offset = exponential == expm1l_nid_postfix ? 1.0L : 0.0L;
+            Require(result == (x > 0 ? INFINITY : x < 0 ? -offset : 1.0L - offset));
+        }
+    }
+}
+
 static void CheckLongDoubleExpm1() {
     const long double infinity = std::numeric_limits<long double>::infinity();
     const long double nan = std::numeric_limits<long double>::quiet_NaN();
@@ -6658,6 +6743,7 @@ int main() {
     CheckLongDoubleHyperbolic();
     CheckLongDoubleTrigonometry();
     CheckLongDoubleExponentialHyperbolic();
+    CheckExtendedExpStatus();
     CheckLongDoubleExpm1();
     CheckLongDoubleErf();
     CheckDinkumwareFloatCharacteristics();
