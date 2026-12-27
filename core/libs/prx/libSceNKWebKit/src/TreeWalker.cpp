@@ -52,7 +52,6 @@
  *
  */
 
-#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -195,8 +194,7 @@ void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
 }
 
 void RequireReleasable(const Node* old, const Node* replacement) {
-    if (old != replacement && old->refCountAndParentBit == NodeRefCountIncrement && Dom::TypeOf(*old) == Dom::NodeType::Unknown)
-        NotImplemented_nid_no_patch("_ZN7WebCore4Node14removedLastRefEv");
+    if (old != replacement && old->refCountAndParentBit == NodeRefCountIncrement) Dom::RequireDestructible(*old);
 }
 
 void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
