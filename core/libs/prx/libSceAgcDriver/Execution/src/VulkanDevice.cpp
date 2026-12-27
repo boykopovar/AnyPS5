@@ -7310,7 +7310,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
     }
-    if (overlapCapable && unordered && Graphics::Recorder::WritesMayOverlap() && recorder.RunHolds(overlapQueue, runOwners)) {
+    if (overlapCapable && unordered && record.bindings == nullptr && Graphics::Recorder::WritesMayOverlap() && recorder.RunHolds(overlapQueue, runOwners)) {
         if (auto own = resources.PrepareOwnData(recorder, *record.shader); own != nullptr) {
             runOwners = {own.get(), own.get()};
             Graphics::Recorder::CountOwnDispatchData();
