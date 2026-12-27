@@ -140,6 +140,12 @@ void TestTreeWalkerOnParsedTree() {
     _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, detached.Get());
     detached = nullptr;
     Require(id.string.impl->refCount > 2 && !next());
+    walker.current->wrapper = &walker;
+    const Node* const current = walker.current;
+    const auto references = document->refCountAndParentBit;
+    RequireThrows<std::runtime_error>([&] { _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, document.Get()); });
+    Require(walker.current == current && document->refCountAndParentBit == references && current->refCountAndParentBit == WebCoreAbi::NodeRefCountIncrement);
+    walker.current->wrapper = nullptr;
     _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(&walker, document.Get());
     Require(id.string.impl->refCount == 2);
     document->refCountAndParentBit -= 2 * WebCoreAbi::NodeRefCountIncrement;

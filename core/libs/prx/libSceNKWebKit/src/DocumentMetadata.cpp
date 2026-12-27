@@ -118,6 +118,7 @@ namespace {
 
 constexpr std::u16string_view HtmlSpaces = u" \t\n\f\r";
 constexpr std::u16string_view ViewportSeparators = u" \t\n\r=,";
+constexpr std::u16string_view ViewportSeparatorsBeforeValue = u" \t\n\r=";
 
 std::u16string TextOf(const StringImpl* string) {
     const auto view = WtfAbi::ViewOf(string);
@@ -145,17 +146,13 @@ void ProcessViewport(Document& document, const StringImpl& features) {
 
     const std::u16string storage = TextOf(&features);
     const std::u16string_view text = storage;
-    const auto skip = [&](std::size_t position, bool isSeparator) {
-        const std::size_t end = isSeparator ? text.find_first_not_of(ViewportSeparators, position) : text.find_first_of(ViewportSeparators, position);
-        return std::min(end, text.size());
-    };
+    const auto end = [&](std::size_t found) { return std::min(found, text.size()); };
     for (std::size_t position = 0; position < text.size();) {
-        const std::size_t keyStart = skip(position, true);
-        const std::size_t keyEnd = skip(keyStart, false);
-        const std::size_t equalsSign = std::min(text.find_first_of(u"=,", keyEnd), text.size());
-        const std::size_t comma = std::min(text.find(u',', equalsSign), text.size());
-        const std::size_t valueStart = std::min(skip(equalsSign, true), comma);
-        position = skip(valueStart, false);
+        const std::size_t keyStart = end(text.find_first_not_of(ViewportSeparators, position));
+        const std::size_t keyEnd = end(text.find_first_of(ViewportSeparators, keyStart));
+        const std::size_t equalsSign = end(text.find_first_of(u"=,", keyEnd));
+        const std::size_t valueStart = end(text.find_first_not_of(ViewportSeparatorsBeforeValue, equalsSign));
+        position = end(text.find_first_of(ViewportSeparators, valueStart));
         WebCore::SetDocumentViewportFeature(arguments, ViewOf(text.substr(keyStart, keyEnd - keyStart)), ViewOf(text.substr(valueStart, position - valueStart)));
     }
     document.viewportArguments = arguments;

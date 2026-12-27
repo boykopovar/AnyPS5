@@ -592,6 +592,17 @@ void TestTitles() {
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
     }
+    {
+        std::string html = "<meta name=viewport content='";
+        for (int count = 0; count < 200000; ++count) html += "width=1 ";
+        html += "'><picture>";
+        for (int count = 0; count < 200000; ++count) html += "<img>";
+        std::fputs("libSceNKWebKit page load: nothing after this line means that a long viewport or many images in a picture take too long\n", stderr);
+        Scene scene("a long viewport and many images in a picture");
+        scene.Load((html + "</picture><title>yes</title>").c_str());
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+    }
     Scene scene("long title");
     scene.Load(("<title>" + std::string(1200, 'x') + "</title>").c_str());
     scene.Turn();
@@ -604,6 +615,7 @@ void TestDocumentsThatStop() {
         {"<p>a<IMG src=x>", "the element img"},
         {"<img srcset='x 1x'>", "the element img"},
         {"<picture><source srcset=x><img></picture>", "the element img"},
+        {"<picture><source srcset=x><p><picture><source srcset=y></picture></p><img></picture>", "the element img"},
         {"<svg><script>x()</script></svg>", "the element script"},
         {"<script src='' onerror='x()'></script>", "the attribute onerror"},
         {"<svg><image href=x /></svg>", "the element image"},
@@ -701,7 +713,8 @@ void TestDocumentsThatNeedNothing() {
         "<html xmlns:xlink='http://www.w3.org/1999/xlink'><svg><use><set attributeName=xlink:href to='x#a'/></use></svg>",
         "<table background=' '><caption background=x></caption><tr><td></table><hr background=x>",
         "<math><mi>&alpha;</mi></math>",
-        "<img><img src=' '><img alt=x><picture><img><source srcset=x></picture>",
+        "<img><img src=' '><img alt=x><picture><img><source srcset=x></picture><p><source srcset=x><img></p>",
+        "<picture><source srcset=x><p><img></p></picture><picture><source><source srcset=' '><img></picture>",
         "<link href=x><link rel=stylesheet><link rel=stylesheet href=' '><link rel=stylesheet disabled href=x><link rel=stylesheet type=text/plain href=x><link rel=stylesheet type='' href=x>",
         "<link rel=icon href=x><link rel='shortcut icon' href=x><link rel=canonical href=x><link rel=alternate href=x><link rel=dns-prefetch href=x>",
         "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",

@@ -47,6 +47,7 @@ enum class NodeType : std::uint16_t {
 
 void Retain(Node& node);
 void Release(Node& node);
+void RequireDestructible(const Node& node);
 void RemovedLastRef(Node& node);
 
 template <typename TNode>

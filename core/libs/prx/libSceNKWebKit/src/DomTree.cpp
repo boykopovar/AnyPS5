@@ -377,6 +377,14 @@ const NodeClass* ClassOf(const Node& node) {
     return nullptr;
 }
 
+const NodeClass& DestructibleClassOf(const Node& node) {
+    const NodeClass* nodeClass = ClassOf(node);
+    if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || node.rareDataWithBitfields & CompactPointerMask)
+        NotImplemented_nid_no_patch("WebCore::Node::~Node");
+    if (HasFlag(node, NodeFlagHasEventTargetData)) NotImplemented_nid_no_patch("WebCore::EventTarget::~EventTarget");
+    return *nodeClass;
+}
+
 class DeletionQueue {
 public:
     void Add(Node& node) {
@@ -387,19 +395,11 @@ public:
         while (first) {
             Node& node = *first;
             first = std::exchange(node.next, nullptr);
-            RequireDestructible(node).destroy(node, *this);
+            DestructibleClassOf(node).destroy(node, *this);
         }
     }
 
 private:
-    static const NodeClass& RequireDestructible(const Node& node) {
-        const NodeClass* nodeClass = ClassOf(node);
-        if (!nodeClass || node.wrapper || node.rendererWithStyleFlags & CompactPointerMask || node.rareDataWithBitfields & CompactPointerMask)
-            NotImplemented_nid_no_patch("WebCore::Node::~Node");
-        if (HasFlag(node, NodeFlagHasEventTargetData)) NotImplemented_nid_no_patch("WebCore::EventTarget::~EventTarget");
-        return *nodeClass;
-    }
-
     Node* first{nullptr};
 };
 
@@ -771,6 +771,10 @@ void Retain(Node& node) {
 void Release(Node& node) {
     if (node.refCountAndParentBit == NodeRefCountIncrement) RemovedLastRef(node);
     else node.refCountAndParentBit -= NodeRefCountIncrement;
+}
+
+void RequireDestructible(const Node& node) {
+    DestructibleClassOf(node);
 }
 
 void RemovedLastRef(Node& node) {
