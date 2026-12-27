@@ -114,7 +114,7 @@ static bool IsFaultOf(const char* name, const Length& from, const Length& to) {
     try {
         BlendLength(from, to, {1, false, CompositeOperation::Add});
     } catch (const std::runtime_error& error) {
-        return std::string(error.what()).find(name) != std::string::npos;
+        return std::string(error.what()).starts_with(std::string(name) + " called with ");
     }
     return false;
 }
