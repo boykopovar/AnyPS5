@@ -607,6 +607,48 @@ static void UniversalDaylightAmountReachesPastSummerTime() {
 #endif
 
 #ifdef _WIN32
+static bool replacedZoneHasSummerTime = false;
+
+static DWORD WINAPI ReplacedTimeZoneInformation(TIME_ZONE_INFORMATION* information) {
+    *information = {};
+    if (!replacedZoneHasSummerTime) return TIME_ZONE_ID_UNKNOWN;
+    information->StandardDate.wMonth = 10;
+    information->StandardDate.wDay = 5;
+    information->StandardDate.wHour = 2;
+    information->DaylightDate.wMonth = 3;
+    information->DaylightDate.wDay = 5;
+    information->DaylightDate.wHour = 1;
+    information->DaylightBias = -60;
+    return TIME_ZONE_ID_STANDARD;
+}
+
+static void WriteCode(unsigned char* target, const std::array<unsigned char, 12>& code) {
+    DWORD protection = 0;
+    Require(VirtualProtect(target, code.size(), PAGE_EXECUTE_READWRITE, &protection));
+    std::memcpy(target, code.data(), code.size());
+    Require(VirtualProtect(target, code.size(), protection, &protection));
+    Require(FlushInstructionCache(GetCurrentProcess(), target, code.size()));
+}
+
+static void UniversalDaylightAmountFollowsTheSystemZone() {
+    const HMODULE system = GetModuleHandleW(L"kernelbase.dll");
+    Require(system != nullptr);
+    auto* const target = reinterpret_cast<unsigned char*>(GetProcAddress(system, "GetTimeZoneInformation"));
+    Require(target != nullptr);
+    std::array<unsigned char, 12> original{};
+    std::memcpy(original.data(), target, original.size());
+    std::array<unsigned char, 12> jump{0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+    const auto replacement = reinterpret_cast<std::uintptr_t>(&ReplacedTimeZoneInformation);
+    std::memcpy(jump.data() + 2, &replacement, sizeof(replacement));
+    WriteCode(target, jump);
+    for (const bool summerTime : {true, false, true, false}) {
+        replacedZoneHasSummerTime = summerTime;
+        RequireUniversalDaylight("", 1768478400, 0, summerTime ? 3600 : 0);
+    }
+    WriteCode(target, original);
+    SetTimeZone("UTC0");
+}
+
 static void ExplicitDaylightRulesRefreshAZeroHostBias() {
     SetTimeZone("EST5EDT");
     long savedBias = 0;
@@ -748,6 +790,7 @@ int main() {
     ZoneBlockHoldsTheLastTransition();
     ZoneBlockFollowsTheZoneHistory();
 #ifdef _WIN32
+    UniversalDaylightAmountFollowsTheSystemZone();
     ExplicitDaylightRulesRefreshAZeroHostBias();
 #else
     UniversalDaylightAmountReachesPastSummerTime();
