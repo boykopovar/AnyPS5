@@ -248,6 +248,23 @@ void TileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
 }
 
+void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
+    constexpr VkExtent2D extent{512, 256};
+    const std::string what = "PS4 depth tile mode " + std::to_string(static_cast<int>(first)) + " then " + std::to_string(static_cast<int>(second)) + " with another stencil plane";
+    auto* plane = static_cast<std::byte*>(AllocateWatched(3u * Block));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    Surface firstDepth{address, address + Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    firstDepth.gcnTileMode = first;
+    Surface secondDepth{address, address + 2u * Block, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    secondDepth.gcnTileMode = second;
+    DrawPattern(device, shaders, firstDepth, extent, pixels);
+    Draw(device, shaders, secondDepth, {}, extent, pixels);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
+    device.WaitIdle();
+    RequirePattern(plane, Describe(first, extent), what + ": the plane drawn in the first tiling, after a draw that only tests depth in the second");
+}
+
 void UnwatchedTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
     constexpr VkExtent2D extent{512, 256};
     const auto firstLayout = Describe(first, extent);
@@ -282,6 +299,8 @@ int main() {
         }
         TileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         TileModeSwitch(*device, shaders, Modes[1], Modes[0]);
+        TileModeSwitchWithOtherStencil(*device, shaders, Modes[0], Modes[1]);
+        TileModeSwitchWithOtherStencil(*device, shaders, Modes[1], Modes[0]);
         UnwatchedTileModeSwitch(*device, shaders, Modes[0], Modes[1]);
         if (!AgcDriver::GuestMemory::WriteWatched()) std::puts("guest memory is not write-watched here: a guest write into a PS4 depth plane is not exercised");
         std::puts("GCN depth plane buffer memory tests passed");
