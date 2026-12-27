@@ -97,6 +97,24 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
     return threads <= program.WaveSize() ? spv::ScopeWorkgroup : 0u;
 }
 
+bool WaitsForWaveStores(const IrProgram& program) {
+    bool reads = false;
+    bool writes = false;
+    bool waits = false;
+    for (const auto* block : program.BlockOrder()) {
+        for (const auto* instruction : block->Instructions()) {
+            const auto opcode = instruction->Opcode();
+            const auto buffer = BufferAccessOf(opcode);
+            const auto address = AddressOpcodeInfoOf(opcode).access;
+            const auto image = ImageOpcodeInfoOf(opcode).access;
+            reads |= buffer == BufferAccess::Read || address == AddressAccess::Read || image == ImageAccess::Read;
+            writes |= buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic;
+            waits |= opcode == IrOpcode::Waitcnt && instruction->Flags<WaitcntFlags>().stores;
+        }
+    }
+    return reads && writes && waits;
+}
+
 }
 
 SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo) : module(program.Resources().stage == IrShaderStage::Mesh ? 0x00010400u : 0x00010300u), program(program), inputInfo(inputInfo), requirements(AnalyzeProgramRequirements(program)) {
@@ -329,6 +347,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.nextWorkgroupOffset = LdsDwordCount(state) * 4u;
     }
     const bool int64Atomics = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != state.supportedCapabilities.end();
+    if (program.Metadata().scalarMemoryAtomics64 && !int64Atomics) {
+        FailProgram(program, "64-bit scalar memory atomics require shaderBufferInt64Atomics");
+    }
     if (!int64Atomics && state.requirements.bufferInt64Atomics && !state.requirements.bufferInt64AtomicsExact) {
         state.requirements.bufferInt64Atomics = false;
         state.requirements.bufferInt64AtomicsSplit = true;
@@ -378,6 +399,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
     state.narrowWave = program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave && state.laneCount == 1u && !state.requirements.computeDerivatives && !HostSubgroupSingleLane(state) && state.hostSubgroupSize < program.WaveSize() && (!state.requirements.readFirstLane || state.narrowReadFirstLaneExchange);
+    if (program.Metadata().scalarMemoryAtomics && !state.spannedWave && !state.narrowWave) {
+        std::uint32_t guestLanes = program.WaveSize();
+        if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr) {
+            const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
+            guestLanes = std::min(guestLanes, threads);
+        }
+        if (guestLanes > state.hostSubgroupSize * state.laneCount) {
+            FailProgram(program, "scalar memory atomics cannot elect one invocation across this guest wave");
+        }
+    }
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
     state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && !faults && workgroupThreads > state.hostSubgroupSize && workgroupThreads <= program.WaveSize();
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
@@ -398,9 +429,10 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount, state.spannedWave);
+    state.waveStoreBarriers = state.spannedWave && (state.splitWaves > 1u || spannedThreads == 64u) && WaitsForWaveStores(program);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
-    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
+    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.waveStoreBarriers && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;

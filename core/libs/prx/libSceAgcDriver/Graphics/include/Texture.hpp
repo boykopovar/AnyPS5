@@ -75,6 +75,7 @@ private:
 
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
+bool LabelReadTrapsReady();
 
 // The Vulkan format storage images of a guest format use (sRGB formats store as their UNORM form).
 // Throws when the format has no storage form; the query is cached per format (a lookup cost a
@@ -331,6 +332,7 @@ public:
     void Evict(const char* reason);
     void Detach();
     bool Dirty() const;
+    bool HasUnstoredResults() const;
     bool CanReclaimCompleted(const Recorder& recorder) const;
     // Stores every pending image overlapping the range, except `except`; returns whether any was.
     // Stores into host-imported memory are recorded (not waited for): a CPU reader syncs afterwards.
@@ -403,9 +405,9 @@ public:
     static bool ScanPending(std::span<PendingQuery> queries);
     // APS5_PROFILE_DRAW, for the flush hook's recorded-store attribution ([hooksync]): the pending
     // images overlapping a CPU access, whether a store of them would leave every 64 KiB block of the
-    // access to the CPU (the write-back keep rule: a block of a pending layer stamped since the
-    // layer's generation, after an uncached collect; a generation-0 layer is stored whole), and how
-    // many of them no consumer proved current for DeadImagePresents presents. No state changes.
+    // access to the CPU (the write-back keep rule, after an uncached collect; a generation-0 layer
+    // is stored whole), and how many of them no consumer proved current for DeadImagePresents
+    // presents. No state changes.
     struct AccessClassification {
         std::size_t images = 0;
         std::size_t dead = 0;
@@ -418,8 +420,8 @@ public:
     static constexpr std::uint64_t CapIdlePresents = 120;
     static void ClassifyAccess(std::uint64_t address, std::size_t bytes, AccessClassification& out);
     // The flush hook's skip (C4, Recorder.cpp FlushForAccess): whether every image FlushPending
-    // would store for the access keeps every 64 KiB block of it (the keep rule of writeBackLayers:
-    // stamped since the layer's generation, decided after an uncached collect over the access), so
+    // would store for the access keeps every 64 KiB block of it (the keep rule of writeBackLayers,
+    // decided after an uncached collect over the access), so
     // the access reads the same bytes with or without the store and the images stay pending, dirty
     // and at their generation, except the layers a store for the access would leave empty-handed
     // (evictStale; `evicted` receives the images that left the registry so). False when no image
@@ -555,6 +557,7 @@ public:
         std::uint64_t hitEnd;
     };
     static std::vector<DccKeyWriterHit> DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes);
+    static void TraceDccKeyWriters(const char* writer, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes);
     static std::size_t ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
     // Results pending in images lying wholly inside the range are dead (a fill overwrites every
     // byte of them): they are dropped instead of stored. Returns how many images were.
@@ -591,7 +594,8 @@ public:
     // captures, snapshots) takes the bytes through the flush hook, and this image alone is current.
     // False, naming why in `refusal`, when the fill must be stored as before.
     static constexpr std::uint32_t WholeImage = ~0u;
-    bool FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear = false);
+    using FillBytes = std::function<void(std::uint64_t address, std::size_t bytes)>;
+    bool FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear = false, const FillBytes& fillBetweenTexels = {});
     bool ClearMip(const std::array<std::byte, 16>& texel, std::uint32_t level, bool verifiedCodeClear, const char*& refusal);
     // The cached, live image whose surface is exactly [address, address + bytes), if any (the newest
     // of several: see ClassifyFill).
@@ -739,6 +743,8 @@ private:
     void storeLayers(const std::vector<bool>& layers);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
+    bool stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
+    bool blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
     bool keptAtUnwatchHolds(std::uint64_t from, std::uint32_t unit) const;
@@ -786,6 +792,7 @@ private:
     // covered tile blocks and of linear rows, tail blocks, the bytes between mips; every byte of a
     // thick surface), ascending: a write-back keeps the guest's bytes there.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> uncoveredBytes(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bytesBetweenTexels(std::uint32_t layer) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> coveredBytes(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs) const;
     // The seed of a write-back's tiled scratch where its copies would carry bytes no element holds:
     // those bytes' current contents (a fresh unit shadow's, else the import's), copied into the
@@ -912,14 +919,11 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
-    // Whether every 64 KiB block of [address, address + bytes) inside a pending layer of the images
-    // is stamped since that layer's generation (the caller collected the range first): the keep
-    // rule of writeBackLayers over the access. A generation-0 layer is stored whole: false.
     static bool blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes);
     // Under GuestMemory::GpuMutex, after blocksKept approved the access: the layers a write-back for
     // it would select (see writeBack; every pending one of an image no consumer proved current for
     // DeadImagePresents presents with APS5_STALE_EVICT=1, H3) are left as that write-back would
-    // leave them when every one of their blocks is stamped since its generation (it would store
+    // leave them when its keep rule leaves every one of their blocks to the CPU (it would store
     // nothing: no results pending, the generation unchanged, `original` no longer vouching).
     // Returns whether they were; `dropped` counts the image once it left the registry.
     bool evictStale(std::uint64_t address, std::size_t bytes, std::size_t& dropped);

@@ -98,13 +98,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
 
-    @unittest.skipUnless(os.path.exists("/dev/null"), "requires a character device")
     def test_rejects_nonregular_seed(self):
         cache = self.root / "cache"
         cache.write_bytes(b"OPT:BOOL=ON\n")
-        result = self.run_tool(cache, "/dev/null")
+        result = self.run_tool(cache, os.devnull)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("/dev/null", result.stderr)
+        self.assertIn(os.devnull, result.stderr)
         self.assertIn("regular file", result.stderr)
         self.assertEqual(result.stdout, "")
 
