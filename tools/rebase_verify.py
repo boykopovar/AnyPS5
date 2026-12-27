@@ -39,6 +39,36 @@ def people(root, base, tip):
     return collections.Counter(line.decode("utf-8", "surrogateescape") for line in lines if line)
 
 
+def display_commit_text(text, limit=120):
+    escaped = []
+    for character in text:
+        code = ord(character)
+        if character == "\n":
+            escaped.append("\\n")
+        elif character == "\r":
+            escaped.append("\\r")
+        elif character == "\t":
+            escaped.append("\\t")
+        elif not character.isprintable():
+            escaped.append(f"\\u{code:04x}" if code <= 0xffff else f"\\U{code:08x}")
+        else:
+            escaped.append(character)
+    displayed = "".join(escaped)
+    if len(displayed) > limit:
+        marker = f"... <{len(displayed)} chars>"
+        displayed = displayed[:limit - len(marker)] + marker
+    return displayed
+
+
+def people_differences(old_people, new_people):
+    differences = []
+    for label, entries in (("missing", old_people - new_people), ("extra", new_people - old_people)):
+        for pair, count in sorted(entries.items()):
+            author, _, subject = pair.partition("\x1f")
+            differences.append(f"{label} {count}x: {display_commit_text(author)} — {display_commit_text(subject)}")
+    return differences
+
+
 def patch_path(header, prefix):
     path = header[4:].removesuffix("\t")
     if path.startswith('"') and path.endswith('"'):
@@ -208,15 +238,43 @@ def expected_deletions(deleted, positions, upstream_added, upstream_deleted, ups
     return expected
 
 
-def verify(root, old, new, onto):
+def unique_merge_base(root, first, second, side):
+    result = subprocess.run(["git", "-C", str(root), "merge-base", "--all", first, second],
+                            capture_output=True, encoding="utf-8", errors="replace")
+    candidates = result.stdout.splitlines()
+    if result.returncode == 1 or (result.returncode == 0 and not candidates):
+        raise RuntimeError(f"{side}: histories have no common merge base between {first} and {second}")
+    if result.returncode:
+        raise RuntimeError(f"git merge-base --all failed: {result.stderr.strip() or result.returncode}")
+    if len(candidates) > 1:
+        raise RuntimeError(f"{side}: ambiguous merge base between {first} and {second}; candidates: "
+                           + ", ".join(candidates))
+    return candidates[0]
+
+
+def is_ancestor(root, ancestor, descendant):
+    result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+                            capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise RuntimeError(f"git merge-base --is-ancestor failed: "
+                       f"{result.stderr.strip() or result.returncode}")
+
+
+def verify(root, old, new, onto, require_onto_ancestor=False):
     old, new, onto_commit = (git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^0").strip()
                              for ref in (old, new, onto))
-    old_base = git(root, "merge-base", old, onto_commit).strip()
-    new_base = git(root, "merge-base", new, onto_commit).strip()
+    old_base = unique_merge_base(root, old, onto_commit, "old branch")
+    new_base = unique_merge_base(root, new, onto_commit, "new branch")
     problems = []
+    if require_onto_ancestor and not is_ancestor(root, onto_commit, new):
+        problems.append(f"new tip {new} does not contain requested base {onto_commit}")
     old_people, new_people = people(root, old_base, old), people(root, new_base, new)
     if old_people != new_people:
         problems.append("authors or subjects differ between the old and the new commits")
+        problems.extend(people_differences(old_people, new_people))
     count_old, count_new = sum(old_people.values()), sum(new_people.values())
     if count_old != count_new:
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
@@ -241,11 +299,15 @@ def main(argv=None):
     parser.add_argument("old", help="the branch or commit before the rebase")
     parser.add_argument("new", help="the branch or commit after the rebase")
     parser.add_argument("--onto", help="the branch the new commits sit on (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--require-onto-ancestor", action="store_true",
+                        help="require the resolved --onto commit to be an ancestor of the new tip; use a pinned commit")
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     args = parser.parse_args(argv)
     try:
         onto = default_onto(args.repo, args.onto)
-        old_base, count_old, count_new, problems = verify(args.repo, args.old, args.new, onto)
+        old_base, count_old, count_new, problems = verify(
+            args.repo, args.old, args.new, onto, require_onto_ancestor=args.require_onto_ancestor
+        )
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     print(f"{args.new} rebases {args.old} onto {onto} (old base {old_base[:10]}): {count_old} commits before, {count_new} after")

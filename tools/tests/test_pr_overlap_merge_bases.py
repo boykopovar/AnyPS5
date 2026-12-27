@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,11 +39,31 @@ def merge(ours, theirs, message):
     return run("rev-parse", "HEAD")
 
 
-class MergeBaseTests(unittest.TestCase):
+class HistoryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Path(directory.name)
+        previous = os.getcwd()
+        try:
+            os.chdir(cls.template)
+            cls.create_history()
+        finally:
+            os.chdir(previous)
+
     def setUp(self):
-        self.old = os.getcwd()
-        self.tmp = tempfile.TemporaryDirectory()
-        os.chdir(self.tmp.name)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name) / "repo"
+        shutil.copytree(self.template, root, symlinks=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(root)
+
+
+class MergeBaseTests(HistoryTests):
+    @classmethod
+    def create_history(cls):
         run("init", "-q")
         write("shared.txt", "one\ntwo\nthree\n")
         for name in MAIN_FILES:
@@ -54,15 +75,11 @@ class MergeBaseTests(unittest.TestCase):
         side = commit(root, "stale copy of part of main", {MAIN_FILES[0]: "main\n"}, "2026-01-03T00:00:00")
         main = merge(main_side, side, "main takes the stale copy")
         head = merge(side, main_side, "pull request takes main")
-        self.bases = run("merge-base", "--all", main, head).split()
-        self.side = side
-        self.main = main
-        self.head = head
+        cls.bases = run("merge-base", "--all", main, head).split()
+        cls.side = side
+        cls.main = main
+        cls.head = head
         run("update-ref", "refs/pr/base", main)
-
-    def tearDown(self):
-        os.chdir(self.old)
-        self.tmp.cleanup()
 
     def pull_request(self, files):
         files = {**files, "core/libs/prx/lib/Pull.cpp": "int APS5_VABI pulled_nid_postfix(int value) { return value; }\n"}
@@ -102,25 +119,19 @@ class MergeBaseTests(unittest.TestCase):
         self.assertEqual(files, {"shared.txt"})
 
 
-class PrerequisiteHistoryTests(unittest.TestCase):
-    def setUp(self):
-        self.old = os.getcwd()
-        self.tmp = tempfile.TemporaryDirectory()
-        os.chdir(self.tmp.name)
+class PrerequisiteHistoryTests(HistoryTests):
+    @classmethod
+    def create_history(cls):
         run("init", "-q")
         run("config", "commit.gpgsign", "false")
         write("config.txt", "fence=old\ninline=old\nend\n")
         write("main.txt", "base\n")
         run("add", "-A")
         run("commit", "-q", "-m", "base")
-        self.root = run("rev-parse", "HEAD")
-        self.parent = commit(self.root, "shared prerequisite", {"config.txt": "fence=old\nescape=shared\ninline=new\nend\n"})
-        self.main = commit(self.root, "main advances independently", {"main.txt": "main\n"})
-        run("update-ref", "refs/pr/base", self.main)
-
-    def tearDown(self):
-        os.chdir(self.old)
-        self.tmp.cleanup()
+        cls.root = run("rev-parse", "HEAD")
+        cls.parent = commit(cls.root, "shared prerequisite", {"config.txt": "fence=old\nescape=shared\ninline=new\nend\n"})
+        cls.main = commit(cls.root, "main advances independently", {"main.txt": "main\n"})
+        run("update-ref", "refs/pr/base", cls.main)
 
     def pull_requests(self, conflict=False):
         left = commit(self.parent, "left follow-up", {"config.txt": "fence=left\nfence=expanded\nescape=shared\ninline=new\nend\n"})
