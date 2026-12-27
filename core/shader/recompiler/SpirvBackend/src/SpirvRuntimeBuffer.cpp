@@ -459,9 +459,9 @@ ScalarBufferAddress scalarBufferAddress(SpirvValueEmitContext& context, const Ir
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
-    const auto address = EmitAddU32(state, offset, ConstantU32(state, displacement));
-    const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset);
-    const auto byte = EmitAndConstant(state, address, ~3u);
+    const auto alignedOffset = EmitAndConstant(state, offset, ~3u);
+    const auto byte = EmitAddU32(state, alignedOffset, ConstantU32(state, displacement & ~3u));
+    const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), byte, alignedOffset);
     const auto wideByte = Unary(state, spv::OpUConvert, u64, byte);
     const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
     const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
@@ -1723,17 +1723,17 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
         fieldCache(context)[descriptorKey(context, *handle)].emplace_back(state.currentBlock, fields);
     }
     const auto& memory = context.Memory(instruction);
-    const auto offset = context.Arg(instruction, 1u);
+    const auto offset = EmitAndConstant(state, context.Arg(instruction, 1u), ~3u);
     const auto immediate = memory.liftedOffsetSlot != MemoryInfo::NoLiftedOffset
-        ? EmitAddU32(state, EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.LiftedOffsetDword() + memory.liftedOffsetSlot), ConstantU32(state, memory.componentIndex * 4u))
-        : memory.offset != 0u ? ConstantU32(state, memory.offset) : 0u;
+        ? EmitAddU32(state, EmitAndConstant(state, EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.LiftedOffsetDword() + memory.liftedOffsetSlot), ~3u), ConstantU32(state, memory.componentIndex * 4u))
+        : (memory.offset & ~3u) != 0u ? ConstantU32(state, memory.offset & ~3u) : 0u;
     const auto address = immediate != 0u ? EmitAddU32(state, offset, immediate) : offset;
     const auto noCarry = immediate != 0u ? Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset) : 0u;
     const ScalarWordRange range{Select(state, u32, resource.valid, limit, ConstantU32(state, 0u)), whole};
     if (direct) return readBuffer(context, instruction, address, 32u, noCarry, &range);
     const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2u)), range.end);
     return EmitValueOrZeroIfCondition(state, noCarry != 0u ? both(state, noCarry, inRange) : inRange, [&] {
-        const auto byte = Unary(state, spv::OpUConvert, u64, EmitAndConstant(state, address, ~3u));
+        const auto byte = Unary(state, spv::OpUConvert, u64, address);
         return readBuffer(context, instruction, AddBdaAddress(context, instruction, resource.base, byte, false), 32u);
     });
 }
