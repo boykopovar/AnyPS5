@@ -211,6 +211,27 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual(codes["SCE_ALPHA_ERROR_ENUM"], 0x80AA0005)
         self.assertNotIn("SCE_ALPHA_ERROR_DISABLED", codes)
 
+    def test_scan_ignores_block_commented_declarations_and_preserves_lines(self):
+        path = self.root / "libSceAlpha" / "BlockComments.hpp"
+        path.write_text("/* old declaration\n"
+                        "#define SCE_ALPHA_ERROR_BLOCK 0x80AA0007\n"
+                        "*/\n"
+                        "#define SCE_ALPHA_ERROR_BLOCK 0x80AA0008\n"
+                        "const char* marker = \"escaped \\\" /* // text\";\n"
+                        "constexpr int SCE_ALPHA_ERROR_AFTER_STRING = 0x80AA0009;\n", encoding="utf-8")
+        definitions = sce_error.scan_definitions(self.root)
+        matches = [item for item in definitions if item.name == "SCE_ALPHA_ERROR_BLOCK"]
+        self.assertEqual([(item.code, item.line) for item in matches], [(0x80AA0008, 4)])
+        conflicts = sce_error.find_conflicts(definitions)
+        self.assertFalse(any(item["name"] == "SCE_ALPHA_ERROR_BLOCK" for item in conflicts["name_conflicts"]))
+        after = next(item for item in definitions if item.name == "SCE_ALPHA_ERROR_AFTER_STRING")
+        self.assertEqual((after.code, after.line), (0x80AA0009, 6))
+
+        path.write_text("#define SCE_ALPHA_ERROR_BLOCK 0x80AA0007\n"
+                        "#define SCE_ALPHA_ERROR_BLOCK 0x80AA0008\n", encoding="utf-8")
+        conflicts = sce_error.find_conflicts(sce_error.scan_definitions(self.root))
+        self.assertEqual(conflicts["name_conflicts"][0]["name"], "SCE_ALPHA_ERROR_BLOCK")
+
     def test_scan_finds_signed_constants_whose_names_do_not_say_error(self):
         path = self.root / "libSceAlpha" / "Results.cpp"
         path.write_text("constexpr int AlreadySent = static_cast<int>(0x80AA0010);\n"
