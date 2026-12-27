@@ -277,6 +277,29 @@ class PadInputTests(unittest.TestCase):
         self.assertEqual(self.queue(1000, "cross", "--left-stick", "0", "255", "--touch", "0", "0", "0", "1"),
                          [1003, 16384, 300, 0, 255, 128, 128, "touch(0,0,0,1)"])
 
+    def test_touch_confirmation_reports_active_and_lifted_contacts_and_preserves_omitted_output(self):
+        cases = (
+            (["release", "--touch", "117", "205", "8", "1"],
+             "1000 0 300 touch(117,205,8,1)\n",
+             f"Queued release for 300 ms with touch contact 8 at (117, 205) active in {self.path}\n"),
+            (["release", "--left-stick", "0", "255", "--touch", "117", "205", "8", "0"],
+             "1001 0 300 0 255 128 128 touch(117,205,8,0)\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms with touch contact 8 at (117, 205) lifted in {self.path}\n"),
+            (["release"], "1002 0 300\n", f"Queued release for 300 ms in {self.path}\n"),
+            (["release", "--left-stick", "0", "255"], "1003 0 300 0 255 128 128\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms in {self.path}\n"),
+        )
+        for index, (arguments, command, confirmation) in enumerate(cases):
+            with self.subTest(arguments=arguments):
+                self.path.unlink(missing_ok=True)
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", ["pad_input.py", str(self.path), *arguments]), \
+                        mock.patch.object(pad_input.time, "monotonic_ns", return_value=1000 + index), \
+                        contextlib.redirect_stdout(output):
+                    pad_input.main()
+                self.assertEqual(self.path.read_bytes().decode("utf-8"), command)
+                self.assertEqual(output.getvalue(), confirmation)
+
     def test_full_dualsense_touch_height_preserves_sequence(self):
         for y in (942, 943, 1079):
             with self.subTest(y=y):
