@@ -84,7 +84,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 
 | Library | Families |
 |---|---|
-| libc | `libc` |
+| libc | `libc libcnum` |
 | libkernel | `kernel kernelx posix` |
 | libSceRtc | `rtc` |
 | libSceAgc packet builders | `agc agcargs agcbuild` |
