@@ -213,10 +213,15 @@ def case_ids(golden):
 
 
 def default_replay(build):
-    for name in ("library_oracle_replay.exe", "library_oracle_replay"):
-        found = sorted(build.rglob(name))
-        if found:
-            return found[0]
+    native_name = "library_oracle_replay.exe" if sys.platform == "win32" else "library_oracle_replay"
+    other_name = "library_oracle_replay" if sys.platform == "win32" else "library_oracle_replay.exe"
+    native = sorted(path for path in build.rglob(native_name) if path.is_file())
+    found = native or sorted(path for path in build.rglob(other_name) if path.is_file())
+    if len(found) == 1:
+        return found[0]
+    if found:
+        paths = "\n  ".join(str(path) for path in found)
+        raise SystemExit(f"multiple library_oracle_replay candidates under {build}:\n  {paths}\npass --replay to select one")
     raise SystemExit(f"no library_oracle_replay under {build}; build it with: cmake --build {build} --target library_oracle_replay")
 
 
