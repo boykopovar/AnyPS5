@@ -1,0 +1,244 @@
+# console-oracle golden v1
+# source: calls of a PS5 (firmware 11.60, homebrew payload process), 2026-11-12 to 2026-12-16; two equal runs each, except the mutexattr_proto_ rows (one run)
+# published with their probes in boykopovar/AnyPS5 #32950 (mutexattr_mattr_) and #31114 (mutexattr_ceil_), and for mutexattr_proto_ in the pull request that added this file
+# an output of ab bytes is one the console left unchanged
+# the probes did not print the result of the setup calls; their ret column is a placeholder
+# columns: id	lib	func	args	expect	status	ret	retn	buffers...
+mutexattr_mattr_1_0	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_mattr_1_1	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_1_2	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020001	-
+mutexattr_mattr_1_3	libkernel.sprx	scePthreadMutexattrGetpshared	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_2_0	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:0		ok	0x0000000080020016	-
+mutexattr_mattr_2_0g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_2_0k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020001	-
+mutexattr_mattr_2_1	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:1		ok	0x0000000000000000	-
+mutexattr_mattr_2_1g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_2_1k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020001	-
+mutexattr_mattr_2_2	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:2		ok	0x0000000000000000	-
+mutexattr_mattr_2_2g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_mattr_2_2k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020002	-
+mutexattr_mattr_2_3	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:3		ok	0x0000000000000000	-
+mutexattr_mattr_2_3g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=03000000
+mutexattr_mattr_2_3k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020003	-
+mutexattr_mattr_2_4	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:4		ok	0x0000000000000000	-
+mutexattr_mattr_2_4g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_2_4k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020004	-
+mutexattr_mattr_2_5	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:5		ok	0x0000000080020016	-
+mutexattr_mattr_2_5g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_2_5k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020004	-
+mutexattr_mattr_2_6	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:-1		ok	0x0000000080020016	-
+mutexattr_mattr_2_6g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_2_6k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020004	-
+mutexattr_mattr_2_7	libkernel.sprx	scePthreadMutexattrSettype	ref:mutexattr_mattr_1_0.0,i:256		ok	0x0000000080020016	-
+mutexattr_mattr_2_7g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_2_7k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020004	-
+mutexattr_mattr_3_0	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:0		ok	0x0000000000000000	-
+mutexattr_mattr_3_0k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000000000000	-
+mutexattr_mattr_3_0g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_3_1	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:1		ok	0x0000000000000000	-
+mutexattr_mattr_3_1k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020001	-
+mutexattr_mattr_3_1g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_3_2	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:2		ok	0x0000000000000000	-
+mutexattr_mattr_3_2k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020002	-
+mutexattr_mattr_3_2g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_mattr_3_3	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:3		ok	0x0000000000000000	-
+mutexattr_mattr_3_3k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020003	-
+mutexattr_mattr_3_3g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=03000000
+mutexattr_mattr_3_4	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:4		ok	0x0000000000000000	-
+mutexattr_mattr_3_4k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020004	-
+mutexattr_mattr_3_4g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_3_5	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:5		ok	0x0000000000000000	-
+mutexattr_mattr_3_5k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020005	-
+mutexattr_mattr_3_5g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_mattr_3_6	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:-1		ok	0x0000000000000000	-
+mutexattr_mattr_3_6k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x000000008001ffff	-
+mutexattr_mattr_3_6g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=ffffffff
+mutexattr_mattr_3_7	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:65538		ok	0x0000000000000000	-
+mutexattr_mattr_3_7k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080020002	-
+mutexattr_mattr_3_7g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_mattr_3_8	libkernel.sprx	scePthreadMutexattrSetkind	ref:mutexattr_mattr_1_0.0,i:32769		ok	0x0000000000000000	-
+mutexattr_mattr_3_8k	libkernel.sprx	scePthreadMutexattrGetkind	use:mutexattr_mattr_1_0.0.0.8	ret	ok	0x0000000080018001	-
+mutexattr_mattr_3_8g	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=0180ffff
+mutexattr_mattr_4_0	libkernel.sprx	scePthreadMutexattrSetpshared	ref:mutexattr_mattr_1_0.0,i:0		ok	0x0000000000000000	-
+mutexattr_mattr_4_0g	libkernel.sprx	scePthreadMutexattrGetpshared	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_4_1	libkernel.sprx	scePthreadMutexattrSetpshared	ref:mutexattr_mattr_1_0.0,i:1		ok	0x0000000080020016	-
+mutexattr_mattr_4_1g	libkernel.sprx	scePthreadMutexattrGetpshared	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_4_2	libkernel.sprx	scePthreadMutexattrSetpshared	ref:mutexattr_mattr_1_0.0,i:2		ok	0x0000000080020016	-
+mutexattr_mattr_4_2g	libkernel.sprx	scePthreadMutexattrGetpshared	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_4_3	libkernel.sprx	scePthreadMutexattrSetpshared	ref:mutexattr_mattr_1_0.0,i:-1		ok	0x0000000080020016	-
+mutexattr_mattr_4_3g	libkernel.sprx	scePthreadMutexattrGetpshared	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_5_0	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_mattr_1_0.0		ok	0x0000000000000000	-
+mutexattr_mattr_5_2	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_mattr_1_0.0		ok	0x0000000080020016	-
+mutexattr_mattr_5_3	libkernel.sprx	scePthreadMutexattrGettype	ref:mutexattr_mattr_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_mattr_5_4	libkernel.sprx	scePthreadMutexattrSettype	null,i:1		ok	0x0000000080020016	-
+mutexattr_mattr_5_5	libkernel.sprx	scePthreadMutexattrDestroy	null		ok	0x0000000080020016	-
+mutexattr_mattr_6_0	libkernel.sprx	pthread_mutexattr_init	out:8	ret	ok	0x0000000000000000	-
+mutexattr_mattr_6_1	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_6_2	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x0000000000000001	-
+mutexattr_mattr_7_0	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:0		ok	0x0000000000000016	-
+mutexattr_mattr_7_0g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_7_1	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:1		ok	0x0000000000000000	-
+mutexattr_mattr_7_1g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_mattr_7_2	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:2		ok	0x0000000000000000	-
+mutexattr_mattr_7_2g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_mattr_7_3	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:3		ok	0x0000000000000000	-
+mutexattr_mattr_7_3g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=03000000
+mutexattr_mattr_7_4	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:4		ok	0x0000000000000000	-
+mutexattr_mattr_7_4g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_7_5	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:5		ok	0x0000000000000016	-
+mutexattr_mattr_7_5g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_7_6	libkernel.sprx	pthread_mutexattr_settype	ref:mutexattr_mattr_6_0.0,i:-1		ok	0x0000000000000016	-
+mutexattr_mattr_7_6g	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=04000000
+mutexattr_mattr_8_0	libkernel.sprx	pthread_mutexattr_setkind_np	ref:mutexattr_mattr_6_0.0,i:0		ok	0x0000000000000000	-
+mutexattr_mattr_8_0k	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x0000000000000000	-
+mutexattr_mattr_8_1	libkernel.sprx	pthread_mutexattr_setkind_np	ref:mutexattr_mattr_6_0.0,i:1		ok	0x0000000000000000	-
+mutexattr_mattr_8_1k	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x0000000000000001	-
+mutexattr_mattr_8_2	libkernel.sprx	pthread_mutexattr_setkind_np	ref:mutexattr_mattr_6_0.0,i:5		ok	0x0000000000000000	-
+mutexattr_mattr_8_2k	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x0000000000000005	-
+mutexattr_mattr_8_3	libkernel.sprx	pthread_mutexattr_setkind_np	ref:mutexattr_mattr_6_0.0,i:-1		ok	0x0000000000000000	-
+mutexattr_mattr_8_3k	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x00000000ffffffff	-
+mutexattr_mattr_8_4	libkernel.sprx	pthread_mutexattr_setkind_np	ref:mutexattr_mattr_6_0.0,i:65538		ok	0x0000000000000000	-
+mutexattr_mattr_8_4k	libkernel.sprx	pthread_mutexattr_getkind_np	use:mutexattr_mattr_6_0.0.0.8	ret	ok	0x0000000000000002	-
+mutexattr_mattr_9_0	libkernel.sprx	pthread_mutexattr_setpshared	ref:mutexattr_mattr_6_0.0,i:0		ok	0x0000000000000000	-
+mutexattr_mattr_9_0g	libkernel.sprx	pthread_mutexattr_getpshared	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_9_1	libkernel.sprx	pthread_mutexattr_setpshared	ref:mutexattr_mattr_6_0.0,i:1		ok	0x0000000000000016	-
+mutexattr_mattr_9_1g	libkernel.sprx	pthread_mutexattr_getpshared	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_9_2	libkernel.sprx	pthread_mutexattr_setpshared	ref:mutexattr_mattr_6_0.0,i:2		ok	0x0000000000000016	-
+mutexattr_mattr_9_2g	libkernel.sprx	pthread_mutexattr_getpshared	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_9_3	libkernel.sprx	pthread_mutexattr_setpshared	ref:mutexattr_mattr_6_0.0,i:-1		ok	0x0000000000000016	-
+mutexattr_mattr_9_3g	libkernel.sprx	pthread_mutexattr_getpshared	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_mattr_10_0	libkernel.sprx	pthread_mutexattr_destroy	ref:mutexattr_mattr_6_0.0		ok	0x0000000000000000	-
+mutexattr_mattr_10_1	libkernel.sprx	pthread_mutexattr_destroy	ref:mutexattr_mattr_6_0.0		ok	0x0000000000000016	-
+mutexattr_mattr_10_2	libkernel.sprx	pthread_mutexattr_gettype	ref:mutexattr_mattr_6_0.0,out:4		ok	0x0000000000000016	-	a1=abababab
+mutexattr_mattr_10_3	libkernel.sprx	pthread_mutexattr_settype	null,i:1		ok	0x0000000000000016	-
+mutexattr_mattr_10_4	libkernel.sprx	pthread_mutexattr_destroy	null		ok	0x0000000000000016	-
+mutexattr_proto_1_0	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_proto_1_1	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_proto_1_2	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_2_0	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:0		ok	0x0000000000000000	-
+mutexattr_proto_2_0g	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=00000000
+mutexattr_proto_2_1	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:1		ok	0x0000000000000000	-
+mutexattr_proto_2_1g	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=01000000
+mutexattr_proto_2_2	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:2		ok	0x0000000000000000	-
+mutexattr_proto_2_2g	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_proto_2_3	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:3		ok	0x0000000080020016	-
+mutexattr_proto_2_3g	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_proto_2_4	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:-1		ok	0x0000000080020016	-
+mutexattr_proto_2_4g	libkernel.sprx	scePthreadMutexattrGetprotocol	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=02000000
+mutexattr_proto_3_0_pre	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:0	setup	ok	0x0000000000000000	-
+mutexattr_proto_3_0_0	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:0		ok	0x0000000080020016	-
+mutexattr_proto_3_0_0g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_3_0_1	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:1		ok	0x0000000080020016	-
+mutexattr_proto_3_0_1g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_3_0_2	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:255		ok	0x0000000080020016	-
+mutexattr_proto_3_0_2g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_3_0_3	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:-1		ok	0x0000000080020016	-
+mutexattr_proto_3_0_3g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_3_0_4	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:2147483647		ok	0x0000000080020016	-
+mutexattr_proto_3_0_4g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000080020016	-	a1=abababab
+mutexattr_proto_3_1_pre	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:2	setup	ok	0x0000000000000000	-
+mutexattr_proto_3_1_0	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:0		ok	0x0000000080020016	-
+mutexattr_proto_3_1_0g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_proto_3_1_1	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:1		ok	0x0000000080020016	-
+mutexattr_proto_3_1_1g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_proto_3_1_2	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:255		ok	0x0000000080020016	-
+mutexattr_proto_3_1_2g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_proto_3_1_3	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:-1		ok	0x0000000080020016	-
+mutexattr_proto_3_1_3g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_proto_3_1_4	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:2147483647		ok	0x0000000080020016	-
+mutexattr_proto_3_1_4g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_proto_1_0.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_proto_4_pre1	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_proto_1_0.0,i:2	setup	ok	0x0000000000000000	-
+mutexattr_proto_4_pre2	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_proto_1_0.0,i:255	setup	ok	0x0000000000000000	-
+mutexattr_proto_4_1	libkernel.sprx	scePthreadMutexInit	out:8,ref:mutexattr_proto_1_0.0,s:f_h1	ret	ok	0x0000000000000000	-
+mutexattr_proto_4_2	libkernel.sprx	scePthreadMutexLock	ref:mutexattr_proto_4_1.0		ok	0x0000000080020016	-
+mutexattr_proto_4_3	libkernel.sprx	scePthreadMutexUnlock	ref:mutexattr_proto_4_1.0		ok	0x0000000080020001	-
+mutexattr_proto_4_4	libkernel.sprx	scePthreadMutexDestroy	ref:mutexattr_proto_4_1.0		ok	0x0000000000000000	-
+mutexattr_proto_5_1	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_proto_1_0.0		ok	0x0000000000000000	-
+mutexattr_ceil_m_2a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_m_2b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_m_2a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_m_2c	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_m_2a.0,i:700		ok	0x0000000000000000	-
+mutexattr_ceil_m_2d	libkernel.sprx	scePthreadMutexInit	out:8,ref:mutexattr_ceil_m_2a.0,s:aps5ceil	ret	ok	0x0000000000000000	-
+mutexattr_ceil_m_3	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=bc020000
+mutexattr_ceil_m_4	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:600,out:4		ok	0x0000000000000000	-	a2=bc020000
+mutexattr_ceil_m_4g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=58020000
+mutexattr_ceil_m_5	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:256,out:4		ok	0x0000000000000000	-	a2=58020000
+mutexattr_ceil_m_5g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=00010000
+mutexattr_ceil_m_6	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:767,out:4		ok	0x0000000000000000	-	a2=00010000
+mutexattr_ceil_m_6g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_m_7	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:0,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_m_7g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_m_8	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:1000,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_m_8g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_m_9	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:-1,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_m_9g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_m_11	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_m_2d.0,i:600,null		ok	0x0000000000000000	-
+mutexattr_ceil_m_12	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_m_2d.0,out:4		ok	0x0000000000000000	-	a1=58020000
+mutexattr_ceil_m_13	libkernel.sprx	scePthreadMutexDestroy	ref:mutexattr_ceil_m_2d.0		ok	0x0000000000000000	-
+mutexattr_ceil_m_end	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_m_2a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_2a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_2b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_edges_m_2a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_2c	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_edges_m_2a.0,i:700		ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_2d	libkernel.sprx	scePthreadMutexInit	out:8,ref:mutexattr_ceil_edges_m_2a.0,s:aps5ceil	ret	ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_3	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=bc020000
+mutexattr_ceil_edges_m_4	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:255,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_edges_m_4g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=bc020000
+mutexattr_ceil_edges_m_5	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:768,out:4		ok	0x0000000000000000	-	a2=bc020000
+mutexattr_ceil_edges_m_5g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=00030000
+mutexattr_ceil_edges_m_6	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:1,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_edges_m_6g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=00030000
+mutexattr_ceil_edges_m_7	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:300,out:4		ok	0x0000000000000000	-	a2=00030000
+mutexattr_ceil_edges_m_7g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=2c010000
+mutexattr_ceil_edges_m_8	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:256,out:4		ok	0x0000000000000000	-	a2=2c010000
+mutexattr_ceil_edges_m_8g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=00010000
+mutexattr_ceil_edges_m_9	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:767,out:4		ok	0x0000000000000000	-	a2=00010000
+mutexattr_ceil_edges_m_9g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_edges_m_11	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,i:600,null		ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_12	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_edges_m_2d.0,out:4		ok	0x0000000000000000	-	a1=58020000
+mutexattr_ceil_edges_m_13	libkernel.sprx	scePthreadMutexDestroy	ref:mutexattr_ceil_edges_m_2d.0		ok	0x0000000000000000	-
+mutexattr_ceil_edges_m_end	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_edges_m_2a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_2a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_2b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_m_2a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_2c	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_m_2a.0,i:700		ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_2d	libkernel.sprx	scePthreadMutexInit	out:8,ref:mutexattr_ceil_upper_m_2a.0,s:aps5ceil	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_3	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=bc020000
+mutexattr_ceil_upper_m_4	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:769,out:4		ok	0x0000000000000000	-	a2=bc020000
+mutexattr_ceil_upper_m_4g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=01030000
+mutexattr_ceil_upper_m_5	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:800,out:4		ok	0x0000000000000000	-	a2=01030000
+mutexattr_ceil_upper_m_5g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=20030000
+mutexattr_ceil_upper_m_6	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:900,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_upper_m_6g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=20030000
+mutexattr_ceil_upper_m_7	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:999,out:4		ok	0x0000000080020016	-	a2=abababab
+mutexattr_ceil_upper_m_7g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=20030000
+mutexattr_ceil_upper_m_8	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:768,out:4		ok	0x0000000000000000	-	a2=20030000
+mutexattr_ceil_upper_m_8g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=00030000
+mutexattr_ceil_upper_m_9	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:600,out:4		ok	0x0000000000000000	-	a2=00030000
+mutexattr_ceil_upper_m_9g	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=58020000
+mutexattr_ceil_upper_m_11	libkernel.sprx	scePthreadMutexSetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,i:600,null		ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_12	libkernel.sprx	scePthreadMutexGetprioceiling	ref:mutexattr_ceil_upper_m_2d.0,out:4		ok	0x0000000000000000	-	a1=58020000
+mutexattr_ceil_upper_m_13	libkernel.sprx	scePthreadMutexDestroy	ref:mutexattr_ceil_upper_m_2d.0		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_1a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_1b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_a_1a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_1	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_a_1a.0,i:255		ok	0x0000000080020016	-
+mutexattr_ceil_upper_a_1g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_ceil_upper_a_1a.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_upper_a_1d	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_a_1a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_2a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_2b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_a_2a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_2	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_a_2a.0,i:256		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_2g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_ceil_upper_a_2a.0,out:4		ok	0x0000000000000000	-	a1=00010000
+mutexattr_ceil_upper_a_2d	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_a_2a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_3a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_3b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_a_3a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_3	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_a_3a.0,i:767		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_3g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_ceil_upper_a_3a.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_upper_a_3d	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_a_3a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_4a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_4b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_a_4a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_4	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_a_4a.0,i:768		ok	0x0000000080020016	-
+mutexattr_ceil_upper_a_4g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_ceil_upper_a_4a.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_upper_a_4d	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_a_4a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_5a	libkernel.sprx	scePthreadMutexattrInit	out:8	ret	ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_5b	libkernel.sprx	scePthreadMutexattrSetprotocol	ref:mutexattr_ceil_upper_a_5a.0,i:2		ok	0x0000000000000000	-
+mutexattr_ceil_upper_a_5	libkernel.sprx	scePthreadMutexattrSetprioceiling	ref:mutexattr_ceil_upper_a_5a.0,i:1000		ok	0x0000000080020016	-
+mutexattr_ceil_upper_a_5g	libkernel.sprx	scePthreadMutexattrGetprioceiling	ref:mutexattr_ceil_upper_a_5a.0,out:4		ok	0x0000000000000000	-	a1=ff020000
+mutexattr_ceil_upper_a_5d	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_a_5a.0	setup	ok	0x0000000000000000	-
+mutexattr_ceil_upper_m_end	libkernel.sprx	scePthreadMutexattrDestroy	ref:mutexattr_ceil_upper_m_2a.0	setup	ok	0x0000000000000000	-
