@@ -433,7 +433,7 @@ struct CredentialSdk400 {
 
 template<typename TSpace, typename TCredential, typename TResponse, typename TError>
 struct ChallengeBase {
-    bool isNull = true;
+    unsigned char isNull = 1;
     TSpace protectionSpace;
     TCredential proposedCredential;
     unsigned previousFailureCount{};
