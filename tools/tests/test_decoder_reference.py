@@ -178,6 +178,35 @@ class DecoderReferenceTests(unittest.TestCase):
     def test_encodings_are_read_from_llvm_output(self):
         output = "\t.text\n\tds_add_u32 v1, v2 offset:4 ; encoding: [0x04,0x00,0x00,0xd8,0x01,0x02,0x00,0x00]\n"
         self.assertEqual(tool.encodings(output), [("ds_add_u32 v1, v2 offset:4", (0xD8000004, 0x00000201))])
+        four_bytes = "v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03,0x04]"
+        self.assertEqual(tool.encodings(four_bytes)[0][1], (0x04030201,))
+        five_bytes = "v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03,0x04,0x05]"
+        with self.assertRaisesRegex(tool.TableError, "output line 1 has 5 bytes"):
+            tool.encodings(five_bytes)
+
+    def test_partial_llvm_word_does_not_rewrite_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text(HEADER, encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            calls = 0
+
+            def fake_run(arguments, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return SimpleNamespace(stdout="LLVM version 20.1.0")
+                return SimpleNamespace(returncode=0, stderr="", stdout="v_add_u32 v0, v1, v2 ; encoding: [0x01,0x02,0x03,0x04,0x05]\n")
+
+            with mock.patch.object(tool, "HEADER", header), mock.patch.object(tool, "OPCODES", opcodes), \
+                    mock.patch.object(tool.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(sys, "argv", ["decoder_reference.py", "--llvm-mc", "fake-llvm-mc"]), \
+                    self.assertRaises(SystemExit) as raised:
+                tool.main()
+            self.assertIn("output line 1 has 5 bytes", str(raised.exception))
+            self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
 
 
 if __name__ == "__main__":
