@@ -66,6 +66,8 @@ enum class Opcode : std::uint32_t {
     AmmRemapIntoPrt = 27,
     AmmUnmapToPrt = 28,
     CompactReadFileGather = 29,
+    CompactReadFileScatter = 30,
+    CompactReadFileGatherScatter = 31,
 };
 
 struct CommandHeader {
@@ -88,6 +90,23 @@ struct CompactReadFileGatherCommand {
     std::uint32_t offsetLow;
 };
 static_assert(sizeof(CompactReadFileGatherCommand) == 12);
+
+struct CompactReadFileScatterCommand {
+    std::uint32_t opcodeAndDestinationHigh;
+    std::uint32_t sizeMinusOne;
+    std::uint32_t destinationLow;
+    std::uint32_t offsetLow;
+    std::uint32_t offsetHigh;
+};
+static_assert(sizeof(CompactReadFileScatterCommand) == 20);
+
+inline constexpr std::uint32_t CompactWideOffset = 0x80000000u;
+
+constexpr std::uint32_t ReadFileScatterBytes = 12;
+
+constexpr std::uint32_t ReadFileGatherScatterBytes(std::uint64_t offset) {
+    return offset < 0x100000000ull ? 16u : 20u;
+}
 
 inline constexpr std::uint32_t NopHeaderBytes = 4;
 inline constexpr std::uint32_t NopHeaderMask = 0xffff00ffu;
