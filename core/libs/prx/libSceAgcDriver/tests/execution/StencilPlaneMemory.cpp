@@ -533,6 +533,13 @@ struct LeftPlane {
         Require(Shows(value) == LateGuestBytes, "a draw does not see the guest's write");
     }
 
+    void ShowsGuestWriteThroughBothSlices() {
+        for (const std::uint32_t slice : {1u, 0u}) {
+            surface.slice = slice;
+            Require(Shows(LateGuestStencil) == LateGuestBytes, "a draw through slice " + std::to_string(slice) + " does not see the guest's write");
+        }
+    }
+
     void KeepsGuestWriteOverClear(std::uint8_t value) const {
         FlushesStencil();
         Require(std::all_of(stencil, stencil + LateGuestBytes, [&](std::uint8_t byte) { return byte == value; }) && Holds(ClearedStencil) == 0u, "a clear replaced the guest's write");
@@ -565,6 +572,17 @@ constexpr LeftCase LeftCases[]{
         plane.StoresBesideGuestWrite();
         plane.surface.depth += LeftDepthBytes;
         Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw does not see the guest's write");
+    }},
+    {"draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.ShowsGuestWriteThroughBothSlices();
+    }},
+    {"store by a draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite([&] {
+            plane.surface.slice = 1u;
+            static_cast<void>(plane.Shows(DrawnStencil));
+        });
+        plane.ShowsGuestWriteThroughBothSlices();
     }},
     {"guest clear", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();

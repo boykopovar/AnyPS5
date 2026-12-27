@@ -30,6 +30,7 @@
 #include <mutex>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <span>
 #include <string>
@@ -191,13 +192,25 @@ struct LeftPlane {
         AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, htileBytes, pattern);
     }
 
-    void StoresBesideGuestWrite(void (*hook)(std::uint64_t, std::size_t) = GuestWritesUnitDuringStore) const {
+    void StoresBesideGuestWrite(void (*hook)(std::uint64_t, std::size_t), const std::function<void()>& store) const {
         guestWrittenUnit = plane + LeftUnit * UnitTexels;
         AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(hook);
-        Flushes(LeftUnit, 1);
+        store();
         AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
         Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
-        Require(Holds(LateGuestDepth) == UnitTexels && Holds(0.25f) == LeftTexels - UnitTexels, "a depth store did not keep the guest's write made during it");
+        Require(Holds(LateGuestDepth) == UnitTexels, "a depth store did not keep the guest's write made during it");
+    }
+
+    void StoresBesideGuestWrite(void (*hook)(std::uint64_t, std::size_t) = GuestWritesUnitDuringStore) const {
+        StoresBesideGuestWrite(hook, [this] { Flushes(LeftUnit, 1); });
+        Require(Holds(0.25f) == LeftTexels - UnitTexels, "a depth store of one unit stored other units");
+    }
+
+    void ShowsGuestWriteThroughBothSlices() {
+        for (const std::uint32_t slice : {1u, 0u}) {
+            surface.slice = slice;
+            Require(ShowsBeyond(0.6f) == UnitTexels, "a draw through slice " + std::to_string(slice) + " does not see the guest's write");
+        }
     }
 
     void HoldsClear() const {
@@ -230,6 +243,17 @@ constexpr LeftCase LeftCases[]{
         plane.surface.stencil += LeftStencilBytes;
         Require(plane.ShowsBeyond(0.6f) == UnitTexels, "a draw does not see the guest's write");
     }, true},
+    {"draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.ShowsGuestWriteThroughBothSlices();
+    }},
+    {"store by a draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite(GuestWritesUnitDuringStore, [&] {
+            plane.surface.slice = 1u;
+            static_cast<void>(plane.ShowsBeyond(0.6f));
+        });
+        plane.ShowsGuestWriteThroughBothSlices();
+    }},
     {"draw writing depth", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.WritesDepth();
