@@ -78,6 +78,16 @@ class ImportedFromTests(unittest.TestCase):
     def test_libgcc_import(self):
         self.assertEqual(check_emutls_imports.imported_from(IMPORTS), "libgcc_s_seh-1.dll")
 
+    def test_libgcc_dll_name_is_case_insensitive_and_preserves_spelling(self):
+        imports = IMPORTS.replace("libgcc_s_seh-1.dll", "LIBGCC_S_SEH-1.DLL")
+        self.assertEqual(check_emutls_imports.imported_from(imports), "LIBGCC_S_SEH-1.DLL")
+
+    def test_emutls_symbol_match_requires_exact_case_and_boundaries(self):
+        for symbol in ("x__emutls_get_address", "__emutls_get_address_debug", "__EMUTLS_GET_ADDRESS"):
+            with self.subTest(symbol=symbol):
+                imports = IMPORTS.replace("__emutls_get_address", symbol)
+                self.assertIsNone(check_emutls_imports.imported_from(imports))
+
     def test_other_dll(self):
         self.assertIsNone(check_emutls_imports.imported_from(OTHER_DLL))
 
