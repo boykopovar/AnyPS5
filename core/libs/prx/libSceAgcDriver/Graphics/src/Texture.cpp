@@ -6019,6 +6019,12 @@ void StorageTexture::listPending() {
     pending.textures.push_back(this);
 }
 
+bool StorageTexture::HasUnstoredResults() const {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return dirty || holdsSlot;
+}
+
 bool StorageTexture::Dirty() const {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
