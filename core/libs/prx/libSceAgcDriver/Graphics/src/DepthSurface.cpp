@@ -5129,19 +5129,17 @@ std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& su
     return {surface.target.stencilAddress, surface.target.stencilAddress + surface.StencilMirrorBytes()};
 }
 
-void forgetStaleStencil(const DepthSurface& surface) {
-    const auto plane = staleStencilRange(surface);
-    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return other->stencilStale && staleStencilRange(*other) == plane; })) return;
+void forgetStaleRange(std::pair<std::uint64_t, std::uint64_t> plane) {
+    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return (other->AnyStale() && stalePlaneRange(*other) == plane) || (other->stencilStale && staleStencilRange(*other) == plane); })) return;
     auto& planes = stalePlanes();
     std::lock_guard lock(planes.mutex);
-    std::erase(planes.ranges, plane);
-    publishStaleHull(planes);
+    if (std::erase(planes.ranges, plane) != 0u) publishStaleHull(planes);
 }
 
 void retireStencil(DepthSurface& surface) {
     if (!surface.stencilStale) return;
     surface.stencilStale = false;
-    forgetStaleStencil(surface);
+    forgetStaleRange(staleStencilRange(surface));
 }
 
 void settleUntouchedPages(DepthSurface& surface) {
@@ -5174,7 +5172,7 @@ void storeStaleStencil(DepthSurface& surface) {
         return;
     }
     static_cast<void>(surface.StoreStencilPlane(stencilResource(surface.target)));
-    forgetStaleStencil(surface);
+    forgetStaleRange(staleStencilRange(surface));
     if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store")) return;
     GuestMemory::CollectWrites(begin, bytes);
     surface.NoteStencilStored(GuestMemory::TrackerGeneration());
@@ -5187,14 +5185,8 @@ void retire(DepthSurface& surface) {
         std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
     }
     retireStencil(surface);
-    if (!surface.AnyStale()) return;
     surface.ClearStale();
-    const auto plane = stalePlaneRange(surface);
-    if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& other) { return other->AnyStale() && stalePlaneRange(*other) == plane; })) return;
-    auto& planes = stalePlanes();
-    std::lock_guard lock(planes.mutex);
-    std::erase(planes.ranges, plane);
-    publishStaleHull(planes);
+    if (mirrorable(surface.target)) forgetStaleRange(stalePlaneRange(surface));
 }
 
 void retireStoringStale(DepthSurface& surface) {
