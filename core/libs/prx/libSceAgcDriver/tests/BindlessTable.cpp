@@ -8,6 +8,7 @@
 #include <SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -1277,17 +1278,21 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         std::printf("mode %u %-52s %9.3f ms  %7.4f ns/sample  (%u records, %u read, %s)\n", mode, names[mode], best[mode] / 1e6, best[mode] / samples, records, workingSet != 0u ? std::min(workingSet, records) : records, mode == 3u ? "not checked" : mismatches == 0u ? "results exact" : "RESULTS WRONG");
         Require(mismatches == 0u, std::string(names[mode]) + " read wrong results");
     };
+    const auto pairEntries = records + std::min(records, PairSamplers * PairVariants);
+    const auto sharedBuckets = std::max<std::uint32_t>(DeviceImageKeys::InitialBuckets, std::bit_ceil(2u * pairEntries));
     const auto run = [&](FixtureKeys keys, std::uint32_t entries, std::initializer_list<std::uint32_t> modes) {
-        Fixture fixture(device, records, 0u, 1u << 20u, workingSet, BindlessTable::DefaultRingCapacity, 0u, 0u, keys, inputs);
+        Fixture fixture(device, records, 0u, 1u << 20u, workingSet, BindlessTable::DefaultRingCapacity, 0u, sharedBuckets, keys, inputs);
         publish(fixture);
-        const auto buckets = fixture.table->Totals().buckets;
+        const auto totals = fixture.table->Totals();
+        const auto buckets = totals.buckets;
+        Require(buckets == sharedBuckets && totals.entries == entries, "a benchmark key table does not hold its entries in the shared number of buckets");
         std::printf("key table: %u entries in %llu buckets, %.1f%% full\n", entries, static_cast<unsigned long long>(buckets), 100.0 * entries / static_cast<double>(buckets));
         for (const auto mode : modes) measure(fixture, mode);
         device.WaitIdle();
     };
     run(FixtureKeys::Image, records, {0u, 1u, 6u, 2u, 3u});
     run(FixtureKeys::Joined, records, {5u});
-    run(FixtureKeys::Halves, records + std::min(records, PairSamplers * PairVariants), {4u});
+    run(FixtureKeys::Halves, pairEntries, {4u});
     context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     device.WaitIdle();
     return (best[2] - best[0]) / (static_cast<double>(Threads) * Iterations);
