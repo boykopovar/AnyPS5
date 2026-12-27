@@ -137,56 +137,79 @@ bool ComputeSizes(const SdecConfig2& config, const SdecRecord& record, std::uint
     return true;
 }
 
-int CheckCreate(const SdecConfig2& config, const SdecRecord2& record, const SdecMemory& memory) {
-    if (memory.blocks[0].size - HandleHeaderSize <= MinimumDecoderSize) return SdecInvalid;
-    if (record.unknown10 == 0) return SdecInvalid;
-    if (record.instanceMode > 2u) return SdecInvalid;
-    if (record.instanceMode == 2u && record.instanceCount > MaxInstances) return SdecInvalid;
-    if (record.unknown18 != -1 && (record.unknown18 < 0x100 || record.unknown18 > 0x2ff)) return SdecInvalid;
-    if (record.unknown20 > 0x7fu) return SdecInvalid;
-    if (!ValidDepths(config)) return SdecInvalid;
-    const bool dividesByZero = config.frameCount < 0 && config.widthInMbs >= 0 && config.heightInMbs >= 0 &&
-        (config.widthInMbs == 0 || config.heightInMbs == 0);
-    if (dividesByZero) return SdecInvalid;
-    if (const int status = CheckShape(config, nullptr); status != 0) return status;
-    const SdecRecord queryRecord{record.reserved0, record.instanceMode, record.instanceCount, record.extraFrames};
-    SdecSizes sizes{};
-    if (!ComputeSizes(config, queryRecord, DpbFrames(config), true, &sizes)) {
-        NotImplemented_nid_no_patch("sceSdecCreateSw2 for a picture past the layout limits");
-    }
-    if (memory.blocks[0].alignment != 0 ||
-        memory.blocks[1].alignment != PictureAlignment ||
-        memory.blocks[2].alignment != PictureAlignment) {
-        return SdecMemoryMismatch;
-    }
-    if (memory.blocks[0].size < sizes.first ||
-        memory.blocks[1].size < sizes.second ||
-        memory.blocks[2].size < sizes.third) {
-        return SdecMemoryMismatch;
-    }
-    return 0;
-}
-
 } // namespace
 
 extern "C" {
 
 int APS5_VABI sceSdecCreateSw2(const SdecConfig2* config, const void* attributes, const SdecRecord2* record, const SdecMemory* memory, void** handle) {
-    if (config == nullptr) return SdecInvalid;
-    SdecConfig2 localConfig{};
+    const char* const caller = __func__;
     const int savedErrno = errno;
-    const bool configReadable = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig));
-    errno = savedErrno;
-    if (!configReadable || localConfig.reserved0 != 0) return SdecInvalid;
+    const auto readGuest = [&](void* destination, const void* source, const std::size_t bytes) {
+        const bool readable = GuestCopyIn_nid_no_patch(destination, source, bytes);
+        errno = savedErrno;
+        if (!readable) GuestFault_nid_no_patch(caller);
+    };
+    if (config == nullptr) GuestFault_nid_no_patch(caller);
+    std::uint32_t firstWord = 0;
+    readGuest(&firstWord, config, sizeof(firstWord));
+    if (firstWord != 0) return SdecInvalid;
     if (attributes == nullptr || record == nullptr || memory == nullptr || handle == nullptr) return SdecInvalid;
-    SdecRecord2 localRecord{};
+
+    SdecMemoryBlock firstBlock{};
+    readGuest(&firstBlock, memory, offsetof(SdecMemoryBlock, alignment));
+    if (firstBlock.base == 0 || firstBlock.size < HandleHeaderSize) return SdecInvalid;
+    if (firstBlock.size - HandleHeaderSize <= MinimumDecoderSize) return SdecInvalid;
+
+    const auto* const recordBytes = reinterpret_cast<const std::byte*>(record);
+    std::uint64_t unknown10 = 0;
+    readGuest(&unknown10, recordBytes + offsetof(SdecRecord2, unknown10), sizeof(unknown10));
+    if (unknown10 == 0) return SdecInvalid;
+    std::uint32_t instanceMode = 0;
+    readGuest(&instanceMode, recordBytes + offsetof(SdecRecord2, instanceMode), sizeof(instanceMode));
+    if (instanceMode > 2u) return SdecInvalid;
+    std::uint32_t instanceCount = 0;
+    if (instanceMode == 2u) {
+        readGuest(&instanceCount, recordBytes + offsetof(SdecRecord2, instanceCount), sizeof(instanceCount));
+        if (instanceCount > MaxInstances) return SdecInvalid;
+    }
+    std::int32_t unknown18 = 0;
+    readGuest(&unknown18, recordBytes + offsetof(SdecRecord2, unknown18), sizeof(unknown18));
+    if (unknown18 != -1 && (unknown18 < 0x100 || unknown18 > 0x2ff)) return SdecInvalid;
+    std::uint64_t unknown20 = 0;
+    readGuest(&unknown20, recordBytes + offsetof(SdecRecord2, unknown20), sizeof(unknown20));
+    if (unknown20 > 0x7fu) return SdecInvalid;
+
+    SdecConfig2 localConfig{};
+    readGuest(&localConfig, config, sizeof(localConfig));
+    if (!ValidDepths(localConfig)) return SdecInvalid;
+    const bool dividesByZero = localConfig.frameCount < 0 && localConfig.widthInMbs >= 0 && localConfig.heightInMbs >= 0 &&
+        (localConfig.widthInMbs == 0 || localConfig.heightInMbs == 0);
+    if (dividesByZero) return SdecInvalid;
+    if (const int status = CheckShape(localConfig, nullptr); status != 0) return status;
+
+    std::int32_t extraFrames = 0;
+    readGuest(&extraFrames, recordBytes + offsetof(SdecRecord2, extraFrames), sizeof(extraFrames));
+    SdecRecord queryRecord{};
+    queryRecord.instanceMode = instanceMode;
+    queryRecord.unknown8 = instanceCount;
+    queryRecord.extraFrames = extraFrames;
+    SdecSizes sizes{};
+    if (!ComputeSizes(localConfig, queryRecord, DpbFrames(localConfig), true, &sizes)) {
+        NotImplemented_nid_no_patch("sceSdecCreateSw2 for a picture past the layout limits");
+    }
+
     SdecMemory localMemory{};
-    const bool readable = GuestCopyIn_nid_no_patch(&localRecord, record, sizeof(localRecord)) &&
-        GuestCopyIn_nid_no_patch(&localMemory, memory, sizeof(localMemory));
-    errno = savedErrno;
-    if (!readable) return SdecInvalid;
-    if (localMemory.blocks[0].base == 0 || localMemory.blocks[0].size < HandleHeaderSize) return SdecInvalid;
-    if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) return status;
+    readGuest(&localMemory, memory, sizeof(localMemory));
+    if (localMemory.blocks[0].alignment != 0 ||
+        localMemory.blocks[1].alignment != PictureAlignment ||
+        localMemory.blocks[2].alignment != PictureAlignment) {
+        return SdecMemoryMismatch;
+    }
+    if (localMemory.blocks[0].size < sizes.first ||
+        localMemory.blocks[1].size < sizes.second ||
+        localMemory.blocks[2].size < sizes.third) {
+        return SdecMemoryMismatch;
+    }
     NotImplemented_nid_no_patch("sceSdecCreateSw2 decoder setup");
 }
 

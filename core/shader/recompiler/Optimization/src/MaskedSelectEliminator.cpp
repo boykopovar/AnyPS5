@@ -10,7 +10,6 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -296,14 +295,32 @@ bool alwaysTrue(const IrValue* value, std::uint32_t waveSize, std::uint32_t dept
     return bit && isImmediate(bit->low, 0xffffffffu) && isImmediate(bit->high, 0xffffffffu);
 }
 
-using BlockSet = std::unordered_set<const IrBlock*>;
+class BlockBitSet {
+public:
+    BlockBitSet() = default;
+    explicit BlockBitSet(std::size_t capacity) : bits(capacity, 0u) {}
 
-BlockSet uniformEntryBlocks(const IrProgram& program) {
-    BlockSet result;
-    if (program.BlockOrder().empty()) return result;
+    [[nodiscard]] bool Contains(const IrBlock* block) const {
+        return block != nullptr && block->Id() < bits.size() && bits[block->Id()] != 0u;
+    }
+
+    bool Insert(const IrBlock* block) {
+        if (block == nullptr) return false;
+        const std::size_t id = block->Id();
+        if (id >= bits.size()) bits.resize(id + 1u, 0u);
+        return std::exchange(bits[id], std::uint8_t{1}) == 0u;
+    }
+
+private:
+    std::vector<std::uint8_t> bits;
+};
+
+BlockBitSet uniformEntryBlocks(const IrProgram& program) {
+    if (program.BlockOrder().empty()) return {};
+    BlockBitSet result(program.BlockOrder().size() + 8u);
     const IrBlock* block = program.BlockOrder().front();
-    while (block->Predecessors().empty() || (block->Predecessors().size() == 1u && result.contains(block->Predecessors().front()))) {
-        if (!result.insert(block).second || block->Successors().size() != 1u) break;
+    while (block->Predecessors().empty() || (block->Predecessors().size() == 1u && result.Contains(block->Predecessors().front()))) {
+        if (!result.Insert(block) || block->Successors().size() != 1u) break;
         block = block->Successors().front();
     }
     return result;
@@ -317,13 +334,13 @@ bool sameCondition(const IrValue* condition, const IrValue* predicate, std::uint
     return condition->Opcode() == IrOpcode::LogicalAnd && (sameCondition(condition->Argument(0), predicate, depth + 1u) || sameCondition(condition->Argument(1), predicate, depth + 1u));
 }
 
-bool withinBallotWord(const IrValue* condition, const IrValue* word, std::uint32_t half, const BlockSet& uniform, std::uint32_t depth) {
+bool withinBallotWord(const IrValue* condition, const IrValue* word, std::uint32_t half, const BlockBitSet& uniform, std::uint32_t depth) {
     if (word->Opcode() != IrOpcode::CompositeExtractU32x4 || !isImmediate(word->Argument(1)->Resolve(), half)) return false;
     const IrValue* ballot = word->Argument(0)->Resolve();
-    return ballot->Opcode() == IrOpcode::Ballot && uniform.contains(ballot->Parent()) && sameCondition(condition, ballot->Argument(0), depth + 1u);
+    return ballot->Opcode() == IrOpcode::Ballot && uniform.Contains(ballot->Parent()) && sameCondition(condition, ballot->Argument(0), depth + 1u);
 }
 
-bool withinWords(const IrValue* condition, const IrValue* low, const IrValue* high, std::uint32_t waveSize, const BlockSet& uniform, std::uint32_t depth) {
+bool withinWords(const IrValue* condition, const IrValue* low, const IrValue* high, std::uint32_t waveSize, const BlockBitSet& uniform, std::uint32_t depth) {
     if (depth > DepthLimit) return false;
     if (low->Opcode() == IrOpcode::CompositeExtractU32x4) {
         return withinBallotWord(condition, low, 0u, uniform, depth) && (waveSize == 32u || withinBallotWord(condition, high, 1u, uniform, depth));
@@ -363,41 +380,64 @@ bool followable(const std::vector<Region>& regions, const IrBlock* block, bool a
 std::vector<Region> blockRegions(const IrProgram& program) {
     const auto& order = program.BlockOrder();
     if (order.empty()) return {};
-    std::unordered_map<const IrBlock*, int> state;
-    std::unordered_set<const IrBlock*> looping;
+    std::size_t maxId = 0u;
+    for (const IrBlock* block : order) {
+        if (block != nullptr) maxId = std::max<std::size_t>(maxId, block->Id());
+    }
+    std::vector<std::uint8_t> state(maxId + 1u, 0u);
+    std::vector<std::uint8_t> looping(maxId + 1u, 0u);
+    std::vector<std::uint32_t> bodyStamp(maxId + 1u, 0u);
+    std::uint32_t stamp = 0u;
+    std::vector<const IrBlock*> pending;
     std::vector<std::pair<const IrBlock*, std::size_t>> stack;
-    state[order.front()] = 1;
+    stack.reserve(order.size());
+    const auto ensureId = [&](std::size_t id) {
+        if (id >= state.size()) {
+            state.resize(id + 1u, 0u);
+            looping.resize(id + 1u, 0u);
+            bodyStamp.resize(id + 1u, 0u);
+        }
+    };
+    state[order.front()->Id()] = 1u;
     stack.emplace_back(order.front(), 0u);
     while (!stack.empty()) {
         auto& [block, next] = stack.back();
         if (next == block->Successors().size()) {
-            state[block] = 2;
+            state[block->Id()] = 2u;
             stack.pop_back();
             continue;
         }
         const IrBlock* source = block;
         const IrBlock* successor = block->Successors()[next++];
-        int& successorState = state[successor];
-        if (successorState == 0) {
-            successorState = 1;
+        const std::size_t succId = successor->Id();
+        ensureId(succId);
+        std::uint8_t& successorState = state[succId];
+        if (successorState == 0u) {
+            successorState = 1u;
             stack.emplace_back(successor, 0u);
-        } else if (successorState == 1) {
-            std::unordered_set<const IrBlock*> body{successor};
-            std::vector<const IrBlock*> pending{source};
+        } else if (successorState == 1u) {
+            ++stamp;
+            bodyStamp[succId] = stamp;
+            looping[succId] = 1u;
+            pending.clear();
+            pending.push_back(source);
             while (!pending.empty()) {
                 const IrBlock* member = pending.back();
                 pending.pop_back();
-                if (!body.insert(member).second) continue;
+                const std::size_t memberId = member->Id();
+                ensureId(memberId);
+                if (bodyStamp[memberId] == stamp) continue;
+                bodyStamp[memberId] = stamp;
+                looping[memberId] = 1u;
                 for (const IrBlock* predecessor : member->Predecessors()) pending.push_back(predecessor);
             }
-            looping.insert(body.begin(), body.end());
         }
     }
-    std::vector<Region> result;
-    for (const auto& [block, visited] : state) {
-        if (visited != 2) continue;
-        if (block->Id() >= result.size()) result.resize(block->Id() + 1u, Region::Unreached);
-        result[block->Id()] = looping.contains(block) ? Region::Loop : Region::Once;
+    std::vector<Region> result(state.size(), Region::Unreached);
+    for (std::size_t id = 0u; id < state.size(); ++id) {
+        if (state[id] == 2u) {
+            result[id] = looping[id] != 0u ? Region::Loop : Region::Once;
+        }
     }
     return result;
 }
@@ -409,18 +449,25 @@ public:
     static constexpr MaskSet None = 0;
     static constexpr MaskSet All = 1;
 
-    explicit MaskSets(std::uint64_t& steps) : steps(steps), sets(2) {}
+    explicit MaskSets(std::uint64_t& steps) : steps(steps), slices(2) {
+        pool.reserve(64u);
+        slices.reserve(32u);
+    }
 
     MaskSet Single(std::uint32_t mask) {
-        sets.push_back({mask});
-        return static_cast<MaskSet>(sets.size() - 1u);
+        const auto offset = static_cast<std::uint32_t>(pool.size());
+        pool.push_back(mask);
+        slices.push_back(Slice{offset, 1u});
+        return static_cast<MaskSet>(slices.size() - 1u);
     }
 
     MaskSet Of(std::vector<std::uint32_t>&& masks) {
         if (masks.empty()) return None;
         std::sort(masks.begin(), masks.end());
-        sets.push_back(std::move(masks));
-        return static_cast<MaskSet>(sets.size() - 1u);
+        const auto offset = static_cast<std::uint32_t>(pool.size());
+        pool.insert(pool.end(), masks.begin(), masks.end());
+        slices.push_back(Slice{offset, static_cast<std::uint32_t>(masks.size())});
+        return static_cast<MaskSet>(slices.size() - 1u);
     }
 
     MaskSet Union(MaskSet left, MaskSet right) {
@@ -428,7 +475,9 @@ public:
         if (left == None) return right;
         if (left == All || right == All) return All;
         scratch.clear();
-        std::set_union(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        const Slice ls = slices[left];
+        const Slice rs = slices[right];
+        std::set_union(pool.begin() + ls.offset, pool.begin() + ls.offset + ls.count, pool.begin() + rs.offset, pool.begin() + rs.offset + rs.count, std::back_inserter(scratch));
         return keep(left, right);
     }
 
@@ -437,30 +486,49 @@ public:
         if (left == All) return right;
         if (left == None || right == None) return None;
         scratch.clear();
-        std::set_intersection(sets[left].begin(), sets[left].end(), sets[right].begin(), sets[right].end(), std::back_inserter(scratch));
+        const Slice ls = slices[left];
+        const Slice rs = slices[right];
+        std::set_intersection(pool.begin() + ls.offset, pool.begin() + ls.offset + ls.count, pool.begin() + rs.offset, pool.begin() + rs.offset + rs.count, std::back_inserter(scratch));
         return keep(left, right);
     }
 
     [[nodiscard]] bool Contains(MaskSet set, std::uint32_t mask) const {
-        return set == All || (set != None && std::binary_search(sets[set].begin(), sets[set].end(), mask));
+        if (set == All) return true;
+        if (set == None) return false;
+        const Slice s = slices[set];
+        return std::binary_search(pool.begin() + s.offset, pool.begin() + s.offset + s.count, mask);
     }
 
     [[nodiscard]] bool Same(MaskSet left, MaskSet right) const {
-        return left == right || (left > All && right > All && sets[left] == sets[right]);
+        if (left == right) return true;
+        if (left <= All || right <= All) return false;
+        const Slice ls = slices[left];
+        const Slice rs = slices[right];
+        return ls.count == rs.count && std::equal(pool.begin() + ls.offset, pool.begin() + ls.offset + ls.count, pool.begin() + rs.offset);
     }
 
 private:
+    struct Slice {
+        std::uint32_t offset = 0u;
+        std::uint32_t count = 0u;
+    };
+
     MaskSet keep(MaskSet left, MaskSet right) {
-        steps += sets[left].size() + sets[right].size();
+        const std::size_t lc = slices[left].count;
+        const std::size_t rc = slices[right].count;
+        steps += lc + rc;
         if (scratch.empty()) return None;
-        if (scratch.size() == sets[left].size()) return left;
-        if (scratch.size() == sets[right].size()) return right;
-        sets.push_back(scratch);
-        return static_cast<MaskSet>(sets.size() - 1u);
+        if (scratch.size() == lc) return left;
+        if (scratch.size() == rc) return right;
+        const auto offset = static_cast<std::uint32_t>(pool.size());
+        pool.insert(pool.end(), scratch.begin(), scratch.end());
+        slices.push_back(Slice{offset, static_cast<std::uint32_t>(scratch.size())});
+        return static_cast<MaskSet>(slices.size() - 1u);
     }
 
     std::uint64_t& steps;
-    std::vector<std::vector<std::uint32_t>> sets;
+    std::vector<std::uint32_t> pool;
+    std::vector<Slice> slices;
     std::vector<std::uint32_t> scratch;
 };
 
@@ -560,14 +628,14 @@ struct ImplicationKeyHash {
 
 class ImpliedMasks {
 public:
-    ImpliedMasks(const std::vector<Region>& regions, const BlockSet& uniform, std::uint32_t waveSize, MaskFamily family, MaskSets& sets, std::uint64_t& steps) : regions(regions), uniform(uniform), waveSize(waveSize), family(family), sets(sets), steps(steps) {}
+    ImpliedMasks(const std::vector<Region>& regions, const BlockBitSet& uniform, std::uint32_t waveSize, MaskFamily family, MaskSets& sets, std::uint64_t& steps) : regions(regions), uniform(uniform), waveSize(waveSize), family(family), sets(sets), steps(steps) {}
 
     void AddMask(const IrValue* mask) {
         if (!mark(masks, mask)) return;
         const auto bit = threadBit(mask, waveSize);
         if (bit) {
             mark(followed, bit->word);
-            sameWords[wordsKey(bit->low, bit->high)].masks.push_back(mask->Id());
+            getOrCreateSameWords(wordsKey(bit->low, bit->high)).masks.push_back(mask->Id());
         }
         if (!family.wholeQuads) return;
         mark(followed, mask);
@@ -628,10 +696,58 @@ private:
         return ImplicationKey{low, waveSize == 32u ? low : high, Implication::Words};
     }
 
+    struct WordEntry {
+        ImplicationKey key;
+        std::uint32_t node = 0u;
+    };
+
+    struct SameEntry {
+        ImplicationKey key;
+        SameWords value;
+    };
+
     std::uint32_t words(const IrValue* low, const IrValue* high) {
         const ImplicationKey key = wordsKey(low, high);
-        const auto known = wordNodes.find(key);
-        return known != wordNodes.end() ? known->second : wordNodes.emplace(key, add(key)).first->second;
+        for (std::size_t i = 0u; i < smallWordCount; ++i) {
+            if (smallWordNodes[i].key == key) return smallWordNodes[i].node;
+        }
+        if (!wordNodesOverflow.empty()) {
+            if (const auto known = wordNodesOverflow.find(key); known != wordNodesOverflow.end()) return known->second;
+        }
+        const std::uint32_t created = add(key);
+        if (smallWordCount < InlineMapLimit) {
+            smallWordNodes[smallWordCount++] = WordEntry{key, created};
+        } else {
+            wordNodesOverflow.emplace(key, created);
+        }
+        return created;
+    }
+
+    SameWords& getOrCreateSameWords(const ImplicationKey& key) {
+        for (std::size_t i = 0u; i < smallSameCount; ++i) {
+            if (smallSameWords[i].key == key) return smallSameWords[i].value;
+        }
+        if (!sameWordsOverflow.empty()) {
+            if (const auto known = sameWordsOverflow.find(key); known != sameWordsOverflow.end()) return known->second;
+        }
+        if (smallSameCount < InlineMapLimit) {
+            auto& slot = smallSameWords[smallSameCount++];
+            slot.key = key;
+            slot.value.masks.clear();
+            slot.value.set = MaskSets::None;
+            return slot.value;
+        }
+        return sameWordsOverflow[key];
+    }
+
+    SameWords* findSameWords(const ImplicationKey& key) {
+        for (std::size_t i = 0u; i < smallSameCount; ++i) {
+            if (smallSameWords[i].key == key) return &smallSameWords[i].value;
+        }
+        if (!sameWordsOverflow.empty()) {
+            if (const auto known = sameWordsOverflow.find(key); known != sameWordsOverflow.end()) return &known->second;
+        }
+        return nullptr;
     }
 
     std::uint32_t condition(const IrValue* value) {
@@ -713,9 +829,9 @@ private:
             shape.own = MaskSets::All;
             return;
         }
-        if (const auto same = sameWords.find(wordsKey(low, high)); same != sameWords.end()) {
-            if (same->second.set == MaskSets::None) same->second.set = sets.Of(std::move(same->second.masks));
-            shape.own = same->second.set;
+        if (SameWords* same = findSameWords(wordsKey(low, high)); same != nullptr) {
+            if (same->set == MaskSets::None) same->set = sets.Of(std::move(same->masks));
+            shape.own = same->set;
         }
         if (low->Opcode() == IrOpcode::CompositeExtractU32x4 && isImmediate(low->Argument(1)->Resolve(), 0u)) {
             const IrValue* ballot = low->Argument(0)->Resolve();
@@ -776,9 +892,10 @@ private:
     }
 
     static constexpr std::uint32_t Unknown = 0xffffffffu;
+    static constexpr std::size_t InlineMapLimit = 16u;
 
     const std::vector<Region>& regions;
-    const BlockSet& uniform;
+    const BlockBitSet& uniform;
     std::uint32_t waveSize;
     MaskFamily family;
     MaskSets& sets;
@@ -788,8 +905,12 @@ private:
     std::vector<Quads> quads;
     std::vector<Node> nodes;
     std::vector<std::uint32_t> conditionNodes;
-    std::unordered_map<ImplicationKey, std::uint32_t, ImplicationKeyHash> wordNodes;
-    std::unordered_map<ImplicationKey, SameWords, ImplicationKeyHash> sameWords;
+    std::array<WordEntry, InlineMapLimit> smallWordNodes;
+    std::size_t smallWordCount = 0u;
+    std::unordered_map<ImplicationKey, std::uint32_t, ImplicationKeyHash> wordNodesOverflow;
+    std::array<SameEntry, InlineMapLimit> smallSameWords;
+    std::size_t smallSameCount = 0u;
+    std::unordered_map<ImplicationKey, SameWords, ImplicationKeyHash> sameWordsOverflow;
     std::vector<std::uint32_t> queue;
     std::uint32_t groups = 0;
     Components components;
@@ -801,7 +922,7 @@ MaskFamily familyOf(const std::vector<Region>& regions, const IrValue* mask, std
 
 class GuardProof {
 public:
-    GuardProof(const IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, const IrValue* observation, std::span<const IrBlock* const> path = {}) : program(program), regions(regions), uniform(uniform), observation(observation), path(path), waveSize(program.WaveSize()) {}
+    GuardProof(const IrProgram& program, const std::vector<Region>& regions, const BlockBitSet& uniform, const IrValue* observation, std::span<const IrBlock* const> path = {}) : program(program), regions(regions), uniform(uniform), observation(observation), path(path), waveSize(program.WaveSize()) {}
 
     bool ImpliesMask(const IrValue* condition, const IrValue* low, const IrValue* high) {
         return within(condition, Words{low, high}, 0u);
@@ -872,25 +993,45 @@ private:
         return value;
     }
 
+    struct WordParts {
+        std::array<Words, 4> items{};
+        std::size_t count = 0u;
+
+        [[nodiscard]] bool empty() const { return count == 0u; }
+        [[nodiscard]] const Words* begin() const { return items.data(); }
+        [[nodiscard]] const Words* end() const { return items.data() + count; }
+    };
+
     bool capturedHere(const IrValue* value) const {
-        if (uniform.contains(value->Parent())) return true;
+        if (uniform.Contains(value->Parent())) return true;
         const IrBlock* observedBlock = path.empty() ? observation->Parent() : path.back();
         if (!truth(value->Argument(0)->Resolve(), true) || observedBlock == nullptr || value->Parent() == nullptr) return false;
         if (value->Parent() == observedBlock) {
             if (!path.empty() && observation->Parent() != observedBlock) return true;
-            const auto& instructions = value->Parent()->Instructions();
-            const auto captured = std::find(instructions.begin(), instructions.end(), value);
-            const auto observed = std::find(instructions.begin(), instructions.end(), observation);
-            return captured != instructions.end() && observed != instructions.end() && std::distance(instructions.begin(), captured) < std::distance(instructions.begin(), observed);
+            bool seenValue = false;
+            for (const IrValue* inst : value->Parent()->Instructions()) {
+                if (inst == observation) return seenValue;
+                if (inst == value) seenValue = true;
+            }
+            return false;
         }
-        BlockSet visited;
-        std::vector<const IrBlock*> pending{program.BlockOrder().front()};
-        while (!pending.empty()) {
-            const IrBlock* block = pending.back();
-            pending.pop_back();
-            if (block == value->Parent() || !visited.insert(block).second) continue;
+        if (visitedStamp.size() < regions.size()) visitedStamp.resize(regions.size(), 0u);
+        if (++visitStamp == 0u) {
+            std::fill(visitedStamp.begin(), visitedStamp.end(), 0u);
+            visitStamp = 1u;
+        }
+        visitPending.clear();
+        visitPending.push_back(program.BlockOrder().front());
+        while (!visitPending.empty()) {
+            const IrBlock* block = visitPending.back();
+            visitPending.pop_back();
+            if (block == nullptr || block == value->Parent()) continue;
+            const std::size_t id = block->Id();
+            if (id >= visitedStamp.size()) visitedStamp.resize(id + 1u, 0u);
+            if (visitedStamp[id] == visitStamp) continue;
+            visitedStamp[id] = visitStamp;
             if (block == observedBlock) return false;
-            pending.insert(pending.end(), block->Successors().begin(), block->Successors().end());
+            visitPending.insert(visitPending.end(), block->Successors().begin(), block->Successors().end());
         }
         return true;
     }
@@ -911,14 +1052,14 @@ private:
         return Words{source->Argument(0)->Resolve(), source->Argument(1)->Resolve()};
     }
 
-    std::vector<Words> parts(Words words) const {
+    WordParts parts(Words words) const {
         const bool lowAnd = words.low->Opcode() == IrOpcode::BitwiseAnd32;
         const bool highAnd = waveSize != 32u && words.high->Opcode() == IrOpcode::BitwiseAnd32;
-        std::vector<Words> result;
+        WordParts result;
         if (!lowAnd && !highAnd) return result;
         for (unsigned low = 0; low < (lowAnd ? 2u : 1u); ++low) {
             for (unsigned high = 0; high < (highAnd ? 2u : 1u); ++high) {
-                result.push_back(Words{lowAnd ? words.low->Argument(low)->Resolve() : words.low, highAnd ? words.high->Argument(high)->Resolve() : words.high});
+                result.items[result.count++] = Words{lowAnd ? words.low->Argument(low)->Resolve() : words.low, highAnd ? words.high->Argument(high)->Resolve() : words.high};
             }
         }
         return result;
@@ -994,11 +1135,14 @@ private:
 
     const IrProgram& program;
     const std::vector<Region>& regions;
-    const BlockSet& uniform;
+    const BlockBitSet& uniform;
     const IrValue* observation;
     std::span<const IrBlock* const> path;
     std::uint32_t waveSize;
     std::uint32_t remaining = 8192u;
+    mutable std::vector<std::uint32_t> visitedStamp;
+    mutable std::uint32_t visitStamp = 0u;
+    mutable std::vector<const IrBlock*> visitPending;
 };
 
 class UnreadLanes;
@@ -1007,7 +1151,7 @@ using FirstLaneReads = std::array<std::unique_ptr<UnreadLanes>, 4>;
 
 class UnreadLanes {
 public:
-    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockSet& uniform, MaskFamily family, std::uint64_t& steps, FirstLaneReads* shared = nullptr)
+    UnreadLanes(IrProgram& program, const std::vector<Region>& regions, const BlockBitSet& uniform, MaskFamily family, std::uint64_t& steps, FirstLaneReads* shared = nullptr)
         : program(program), regions(regions), uniform(uniform), family(family), sampledByQuad(family.wholeQuads && program.Resources().stage == IrShaderStage::Pixel), firstLane(shared != nullptr), sameBlock(firstLane && !family.acrossLoops), steps(steps), sets(steps), implied(regions, uniform, program.WaveSize(), family, sets, steps), firstLanes(firstLane ? *shared : owned) {
         if (!firstLane) return;
         for (const IrBlock* block : program.BlockOrder()) {
@@ -1180,7 +1324,7 @@ private:
 
     IrProgram& program;
     const std::vector<Region>& regions;
-    const BlockSet& uniform;
+    const BlockBitSet& uniform;
     MaskFamily family;
     bool sampledByQuad;
     bool firstLane;
@@ -1301,12 +1445,28 @@ std::uint32_t removeIntraBlockLoopSelects(IrProgram& program, const std::vector<
 
 MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& program) const {
     MaskedSelectEliminationStats stats;
+    bool hasSelect = false;
+    for (const IrBlock* block : program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (isSelect(inst->Opcode()) && inst->ArgumentCount() == 3u && inst->HasUses()) {
+                hasSelect = true;
+                break;
+            }
+        }
+        if (hasSelect) break;
+    }
+    if (!hasSelect) return stats;
     const auto regions = blockRegions(program);
-    const BlockSet uniform = uniformEntryBlocks(program);
     std::vector<IrValue*> selects;
     std::uint32_t removed = removeFullWaveSelects(program, regions, selects, stats.immediateSelects);
-    for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
-        if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps).Remove(stats.immediateSelects);
+    if (!selects.empty()) {
+        std::optional<BlockBitSet> uniform;
+        for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
+            if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) {
+                if (!uniform) uniform = uniformEntryBlocks(program);
+                removed += UnreadLanes(program, regions, *uniform, family, stats.steps).Remove(stats.immediateSelects);
+            }
+        }
     }
     removed += removeIntraBlockLoopSelects(program, regions, stats.immediateSelects);
     stats.removedSelects = removed;
@@ -1323,7 +1483,7 @@ bool GuardImplies(const IrProgram& program, const IrValue* condition, const IrVa
     const auto regions = blockRegions(program);
     if (std::ranges::find(regions, Region::Loop) != regions.end()) return false;
     if ((!condition->HasImmediate() && regionOf(regions, condition->Parent()) != Region::Once) || (!consequence->HasImmediate() && regionOf(regions, consequence->Parent()) != Region::Once)) return false;
-    const BlockSet uniform = uniformEntryBlocks(program);
+    const BlockBitSet uniform = uniformEntryBlocks(program);
     std::uint64_t steps = 0;
     MaskSets sets(steps);
     ImpliedMasks implied(regions, uniform, program.WaveSize(), familyOf(regions, consequence, program.WaveSize()), sets, steps);
@@ -1334,9 +1494,9 @@ bool GuardImplies(const IrProgram& program, const IrValue* condition, const IrVa
 bool GuardImpliesMaskOnPath(const IrProgram& program, const IrValue* condition, const IrValue* low, const IrValue* high, std::span<const IrBlock* const> path) {
     if (condition == nullptr || low == nullptr || high == nullptr || path.empty() || program.BlockOrder().empty() || path.front() != program.BlockOrder().front()) return false;
     if (condition->Resolve()->Type() != IrType::Bool || low->Resolve()->Type() != IrType::U32 || high->Resolve()->Type() != IrType::U32) return false;
-    BlockSet visited;
+    BlockBitSet visited(program.BlockOrder().size() + 8u);
     for (std::size_t index = 0; index < path.size(); ++index) {
-        if (path[index] == nullptr || !visited.insert(path[index]).second) return false;
+        if (path[index] == nullptr || !visited.Insert(path[index])) return false;
         if (index != 0u && std::ranges::find(path[index - 1u]->Successors(), path[index]) == path[index - 1u]->Successors().end()) return false;
     }
     if (!condition->Resolve()->HasImmediate() && std::ranges::find(path, condition->Resolve()->Parent()) == path.end()) return false;

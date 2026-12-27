@@ -21,7 +21,7 @@ EXPECTED = [
 ]
 
 
-def repository(root, fillers, exports=0):
+def repository(root, fillers, exports=0, fragment=None):
     def git(*args):
         subprocess.run(["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
                         "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
@@ -52,6 +52,8 @@ def repository(root, fillers, exports=0):
     write(UNLISTED, "int APS5_VABI sceUnlisted() { return 0; }\n")
     if exports:
         write("core/libs/prx/libSceMany/Export.cpp", "".join(f"int APS5_VABI {name}() {{ return now(); }}\n" for name in names))
+    if fragment:
+        write(fragment, f"# libSceExample\n## add Silent stubs\n- [sceUnlisted](../../../{UNLISTED}) (libSceExample) - returns 0\n")
     write("data.txt", b"\xff\xfe not utf-8\n")
     write("docs/user/Café.md", "# Café\n")
     (root / "removed.txt").unlink()
@@ -101,6 +103,24 @@ class BlobReadTests(unittest.TestCase):
         finally:
             os.chdir(previous)
         return sorted(check.findings), calls
+
+    def test_fragment_checks_use_git_blobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragment = "docs/dev/debt/changes/example.md"
+            repository(root, 2, fragment=fragment)
+            (root / fragment).unlink()
+            previous = os.getcwd()
+            try:
+                os.chdir(root)
+                with patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("unexpected temporary tree")):
+                    check = Check("base", "HEAD")
+                    check.debt_fragments()
+                    self.assertEqual(check.findings, [])
+                    check.code()
+                    self.assertNotIn("silent-stub", [rule for rule, *_ in check.findings])
+            finally:
+                os.chdir(previous)
 
     def test_findings_come_from_the_batched_contents(self):
         findings, _ = self.run_checks(self.roots[2])

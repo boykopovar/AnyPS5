@@ -894,7 +894,7 @@ LibreSsl3EvpPkey* DecodeSpki(std::span<const unsigned char>& input) {
         return key;
     }
     if (type == EcType) {
-        EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(curve);
+        EcKey* ec = LibreSslEcKeyNewByCurveName_nid_no_patch(curve);
         if (!ec) {
             PutError(ErrLibX509, X509RPublicKeyDecodeError);
             return nullptr;
@@ -980,7 +980,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
         return nullptr;
     }
 
-    EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(curve);
+    EcKey* ec = LibreSslEcKeyNewByCurveName_nid_no_patch(curve);
     if (!ec) return nullptr;
     EC_KEY_set_asn1_flag_nid_postfix(ec, EcNamedCurveFlag);
     if (!EC_KEY_generate_key_nid_postfix(ec)) {
