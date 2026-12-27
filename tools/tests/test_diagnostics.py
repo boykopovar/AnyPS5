@@ -1,3 +1,4 @@
+import errno
 import gzip
 import json
 import os
@@ -187,6 +188,63 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIsNone(trace_item(SUMMARY, SUMMARY, code=7)["metadata"]["summary"])
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         self.assertIsNone(trace_item(SUMMARY)["metadata"]["summary"])
+
+    def test_trace_summary_sibling_case(self):
+        plain = self.trace.with_suffix("")
+        compressed = self.trace.read_bytes()
+        self.trace.unlink()
+        plain.write_bytes(gzip.decompress(compressed))
+        self.trace.with_suffix(".GZ").write_bytes(compressed)
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+
+        single = self.cli("analyze", plain)["artifacts"][0]
+        directory = self.cli("analyze", self.folder)["artifacts"]
+        scanned = next(item for item in directory if item["artifact"] == plain.name)
+        self.assertEqual(scanned["metadata"]["summary"], single["metadata"]["summary"])
+        self.assertEqual(scanned["performance"]["frames"], single["performance"]["frames"])
+        if self.trace.exists():
+            self.assertIsNone(scanned["metadata"]["summary"])
+
+    def test_trace_summary_overlong_alternate(self):
+        import diagnostics
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+        (self.folder / "aps5-summary.jsonl").write_text(json.dumps(SUMMARY), encoding="utf8")
+        exists = Path.exists
+
+        def check(path):
+            if path == self.trace:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+            return exists(path)
+
+        for source in (plain, self.folder):
+            with self.subTest(source=source), mock.patch.object(Path, "exists", check):
+                result = engine.analyze_capture(source, diagnostics.arguments(["analyze", str(source)]))
+                self.assertEqual(result["status"], "complete", result["errors"])
+                trace = next(item for item in result["artifacts"] if item["kind"] == "trace")
+                self.assertEqual(trace["metadata"]["summary"], SUMMARY)
+                self.assertEqual(trace["performance"]["frames"], 3)
+
+    def test_case_insensitive_capture_extensions(self):
+        capture_dir = self.folder / "upper"
+        capture_dir.mkdir()
+        summary_row = dict(SUMMARY, trace="TRACE.JSON")
+        (capture_dir / "APS5-SUMMARY.JSONL").write_text(json.dumps(summary_row) + "\n", encoding="utf8")
+        (capture_dir / "TRACE.JSON.GZ").write_bytes(self.trace.read_bytes())
+        (capture_dir / "CAPTURE.JSON").write_text("{}", encoding="utf8")
+        report = self.cli("analyze", capture_dir)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([item["kind"] for item in report["artifacts"]], ["summary", "trace"])
+        self.assertEqual(report["artifacts"][1]["metadata"]["summary"], summary_row)
+
+        log_path = self.folder / "AUDIO.LOG"
+        log_path.write_text("[audioout] port 1 did not drain\n", encoding="utf8")
+        log_report = self.cli("analyze", log_path)
+        self.assertEqual(log_report["errors"], [])
+        self.assertEqual(log_report["artifacts"][0]["kind"], "log")
+        self.assertIn("did not drain", log_report["artifacts"][0]["audio"])
 
     def test_read_limit(self):
         import tracemalloc

@@ -25,6 +25,12 @@ struct TessellationCapture {
     std::shared_ptr<Buffer> items;
 };
 
+enum class DepthBiasUnits : std::uint8_t {
+    Target,
+    Unorm16,
+    Float
+};
+
 enum class ShaderPath {
     Vertex,
     Geometry,
@@ -57,6 +63,7 @@ struct ColorTarget {
     ColorTileMode tileMode = ColorTileMode::Linear;
     std::uint32_t elementBytes = 4;
     ShaderRecompiler::ColorExportPacking packing = ShaderRecompiler::ColorExportPacking::None;
+    ShaderRecompiler::ColorExportPacking truncation = ShaderRecompiler::ColorExportPacking::None;
     // DCC metadata of a compressed target (CB_COLOR_INFO DCC_ENABLE), or 0 (see DccMetadata.hpp).
     std::uint64_t dccAddress = 0;
     std::uint64_t chainDccAddress = 0;
@@ -103,7 +110,7 @@ struct ColorTarget {
     bool operator==(const ColorTarget& other) const {
         return address == other.address && extent.width == other.extent.width && extent.height == other.extent.height && format == other.format &&
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
-            packing == other.packing && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
+            packing == other.packing && truncation == other.truncation && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
             dccAlphaOnMsb == other.dccAlphaOnMsb && dccPipeAligned == other.dccPipeAligned && cmaskAddress == other.cmaskAddress &&
             cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && cmaskLinear == other.cmaskLinear && fmaskCompression == other.fmaskCompression && eqaaFragments == other.eqaaFragments &&
             surfaceAddress == other.surfaceAddress && surfaceExtent.width == other.surfaceExtent.width &&
@@ -178,6 +185,7 @@ struct State {
     float maxDepthBounds = 1.0f;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
+    DepthBiasUnits depthBiasUnits = DepthBiasUnits::Target;
     float depthBiasSlope = 0.0f;
     float depthBiasClamp = 0.0f;
     bool depthBiasPerFace = false;
@@ -187,6 +195,7 @@ struct State {
     VkStencilOpState stencilFront{};
     VkStencilOpState stencilBack{};
     std::optional<std::uint32_t> stencilReplayReference;
+    bool countsSamples = true;
     ColorTarget color;
     std::vector<ColorTarget> colors;
     std::vector<VkPipelineColorBlendAttachmentState> blends;
@@ -304,6 +313,8 @@ bool DepthStencilTests(const State& state);
 std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
+bool DrawsLinePrimitives(const State& state);
+State TessellationCapturePass(const State& state);
 bool PartialSampleMask(const State& state);
 bool UniformSampleMask(const State& state);
 VkSampleMask HostSampleMask(const State& state);
@@ -409,7 +420,7 @@ struct DrawKeyRange {
     std::uint32_t count;
 };
 inline constexpr std::array<DrawKeyRange, 54> DrawKeyRegisters{{
-    {RegisterBank::Context, 0x000, 1}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
+    {RegisterBank::Context, 0x000, 2}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
     {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 0x20}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
     // SPI_PS_INPUT_CNTL_0..31, SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL .. SPI_BARYC_CNTL, SPI_SHADER_POS/Z/COL_FORMAT,
     // CB_BLEND0..7_CONTROL, GE_MAX_OUTPUT_PER_SUBGROUP.

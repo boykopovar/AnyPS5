@@ -1971,6 +1971,85 @@ static void CheckPortZeroWithdrawn() {
     if (!wasOpen) Require(scePadClose_nid_postfix(handle) == PAD_OK);
 }
 
+static void CheckShortReadsReturnNewestInput(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    PadInputState moving;
+    moving.hasMotion = true;
+    const auto publish = [&moving](int reports) {
+        for (int report = 0; report < reports; ++report) {
+            moving.gyro[1] += 0.01f;
+            ++moving.sticks[0];
+            PadPublishInput_nid_postfix(moving);
+        }
+    };
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (int frame = 0; frame < 40; ++frame) {
+        publish(3);
+        Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+        Require(sample.left_stick_x == moving.sticks[0]);
+    }
+
+    moving.sticks[0] = 0;
+    publish(5);
+    PadData several[3]{};
+    Require(scePadRead_nid_postfix(handle, several, 3) == 3);
+    for (int index = 0; index < 3; ++index) Require(several[index].left_stick_x == index + 3);
+
+    const PadInputState released = moving;
+    std::array<PadInputState, 6> contacts{};
+    contacts.fill(released);
+    contacts[0].buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    contacts[1].touchLeft = true;
+    contacts[2].touchRight = true;
+    contacts[3].touch[0].active = true;
+    contacts[4].touch[1].active = true;
+    contacts[5].intercepted = true;
+    const auto touched = [](const PadData& data) { return data.buttons != 0 || data.touch_data_touch_num != 0; };
+    for (const auto& contact : contacts) {
+        for (const int held : {3, 70}) {
+            publish(4);
+            moving = contact;
+            publish(held);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample) && sample.left_stick_x == moving.sticks[0]);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+
+            moving = contact;
+            publish(held);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample));
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+        }
+    }
+    PadPublishInput_nid_postfix(PadInputState{});
+    scePadRead_nid_postfix(handle, drained, 64);
+}
+
+static void CheckShortReadsKeepTheRotation(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    Require(scePadSetMotionSensorState(handle, true) == PAD_OK);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (const float rate : {1.0f, 1.01f, 1.02f, 0.0f}) {
+        PadInputState turning;
+        turning.hasMotion = true;
+        turning.gyro = {0.0f, 0.0f, rate};
+        PadPublishInput_nid_postfix(turning);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+    Require(sample.angular_velocity_z == 0.0f && sample.orientation_z > 0.01f);
+    Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
+}
+
 static void CheckQueuedMotionSampleTimes(int handle) {
     PadData drained[64]{};
     PadData queued[4]{};
@@ -2205,6 +2284,8 @@ int main() {
     CheckExtControllerInformation(handle);
     CheckPartialTrigger();
     CheckReadQueue(handle);
+    CheckShortReadsReturnNewestInput(handle);
+    CheckShortReadsKeepTheRotation(handle);
     CheckQueuedMotionSampleTimes(handle);
     CheckTapBetweenReads();
     CheckCaptureHidesEarlierInput();
