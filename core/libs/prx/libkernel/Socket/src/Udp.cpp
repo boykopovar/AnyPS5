@@ -1825,8 +1825,33 @@ bool WaitsAgain(Socket& socket, int flags) {
     return socket.options.receiveTimeout != 0;
 #endif
 }
+#ifndef _WIN32
+void KeepReceiveError(Socket& socket) {
+    if (errno == EFAULT) return;
+    std::lock_guard lock(socket.modeMutex);
+    socket.options.keptError = errno;
+}
+bool FailsWithKeptError(Socket& socket, int flags) {
+    std::lock_guard lock(socket.modeMutex);
+    if (socket.options.keptError == 0) return false;
+    errno = socket.options.keptError;
+    if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
+    return true;
+}
+#endif
+bool AtUrgentMark(const Socket& socket) {
+#ifdef _WIN32
+    static_cast<void>(socket);
+    return false;
+#else
+    return ::sockatmark(socket.value) == 1;
+#endif
+}
 template <typename TReceive>
 std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive receive) {
+#ifndef _WIN32
+    if (FailsWithKeptError(socket, flags)) return -1;
+#endif
     std::int64_t received = CountReceive(socket, flags, receive);
     while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
         if (WaitForTransfer(socket, false, flags, receiver)) {
@@ -1855,15 +1880,21 @@ bool HungUp(const Socket& socket) {
 std::int64_t ReceiveRest(Socket& socket, char* buffer, std::int64_t received, std::uint64_t limit, int flags, int receiver) {
     if (received <= 0 || !ReceivesRest(socket, flags)) return received;
     const int hostFlags = NativeReceiveFlags((flags & ~GuestWaitAll) | GuestDontWait, socket.type);
-    while (static_cast<std::uint64_t>(received) < limit) {
+    while (static_cast<std::uint64_t>(received) < limit && !AtUrgentMark(socket)) {
         if (WaitForTransfer(socket, false, flags, receiver, true) || ReceiveEnded(socket)) break;
         int queued = 0;
         if (QueuedBytes(socket, queued) || (queued == 0 && HungUp(socket))) break;
         const std::int64_t more = CountReceive(socket, flags, [&] {
             return ::recv(socket.value, buffer + received, static_cast<int>(limit - static_cast<std::uint64_t>(received)), hostFlags);
         });
-        if (more == 0 || (more < 0 && NativeError() != 35)) break;
+        if (more == 0) break;
         if (more > 0) received += more;
+        else if (NativeError() != 35) {
+#ifndef _WIN32
+            KeepReceiveError(socket);
+#endif
+            break;
+        }
     }
     return received;
 }
@@ -2776,6 +2807,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     const bool retried = socket->type == 1 && socket->connectStarted;
 #endif
     socket->options.reportedError = 0;
+    socket->options.keptError = 0;
     socket->connectStarted = true;
 #ifdef __linux__
     if (socket->type == 1) {

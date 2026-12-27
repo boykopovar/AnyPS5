@@ -14,6 +14,11 @@
 #include <string>
 #include <thread>
 #include <utility>
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 constexpr int Inet = 2;
 constexpr int Unix = 1;
@@ -48,6 +53,8 @@ constexpr int SharedRounds = 3;
 constexpr std::chrono::milliseconds RaceTimeout{100};
 constexpr std::chrono::milliseconds RaceStart{20};
 constexpr int RaceRounds = 10;
+constexpr int ResetRounds = 400;
+constexpr std::size_t ResetReaders = 3;
 constexpr std::chrono::seconds Limit{45};
 
 using Clock = std::chrono::steady_clock;
@@ -240,6 +247,36 @@ static void PeerResets() {
     ExpectError(recv_nid_postfix(pair.receiver, buffer, RequestSize, WaitAll), ConnectionReset, "the receive after the reset");
 }
 
+#ifndef _WIN32
+static void UrgentDataArrives(Call call, const std::string& step) {
+    const int listener = socket_nid_postfix(Inet, Stream, 0);
+    std::array<std::uint8_t, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(listener >= 0 && bind_nid_postfix(listener, address.data(), size) == 0 && listen_nid_postfix(listener, 1) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    sockaddr_in native{};
+    native.sin_family = AF_INET;
+    native.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::memcpy(&native.sin_port, address.data() + 2, sizeof(native.sin_port));
+    const int sender = ::socket(AF_INET, SOCK_STREAM, 0);
+    Require(sender >= 0 && ::connect(sender, reinterpret_cast<const sockaddr*>(&native), sizeof(native)) == 0);
+    Pair pair;
+    pair.receiver = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(pair.receiver >= 0 && close_nid_postfix(listener) == 0);
+    SetTimeout(pair.receiver, AmpleTimeout);
+    Require(::send(sender, "ab", 2, 0) == 2 && ::send(sender, "!", 1, MSG_OOB) == 1 && ::send(sender, "cdefgh", 6, 0) == 6);
+    std::this_thread::sleep_for(SplitDelay);
+    char buffer[RequestSize]{};
+    Expect(Receive(call, pair.receiver, buffer, WaitAll), "ab", buffer, "urgent data after 2 bytes, " + step);
+    if (sockatmark_nid_postfix(pair.receiver) != 1) {
+        ++failures;
+        std::fprintf(stderr, "wait-all: the receive passed the urgent mark, %s\n", step.c_str());
+    }
+    Expect(Receive(call, pair.receiver, buffer, 0), "cdefgh", buffer, "the data after the urgent byte, " + step);
+    Require(::close(sender) == 0);
+}
+#endif
+
 static void ReceiverShuts(int family) {
     Pair pair;
     Connect(pair, family);
@@ -345,6 +382,38 @@ static int Queued(int descriptor) {
 
 static bool AllDone(const std::array<Reader, Readers>& readers) {
     return Await([&] { return std::ranges::all_of(readers, [](const Reader& reader) { return reader.done.load(); }); });
+}
+
+static void ResetWhileOthersReceive() {
+    int lost = 0;
+    for (int round = 0; round < ResetRounds; ++round) {
+        Pair pair;
+        Connect(pair, Inet);
+        std::array<Reader, ResetReaders> readers;
+        for (auto& reader : readers) {
+            reader.Start(pair.receiver, LargeRequest);
+            Send(pair.sender, "x", 1);
+        }
+        Require(Await([&] { return Queued(pair.receiver) == 0; }));
+        Send(pair.sender, "x", 1);
+        const std::int32_t resetOnClose[2]{1, 0};
+        Require(setsockopt_nid_postfix(pair.sender, SocketLevel, Linger, resetOnClose, sizeof(resetOnClose)) == 0);
+        Require(close_nid_postfix(std::exchange(pair.sender, -1)) == 0);
+        int resets = 0;
+        for (auto& reader : readers) {
+            reader.thread.join();
+            if (reader.result == -1 && reader.error == ConnectionReset) ++resets;
+        }
+        char buffer[RequestSize]{};
+        for (std::int64_t result = 1; result > 0;) {
+            result = recv_nid_postfix(pair.receiver, buffer, RequestSize, 0);
+            if (result == -1 && *__error_nid_postfix() == ConnectionReset) ++resets;
+        }
+        if (resets == 0) ++lost;
+    }
+    if (lost == 0) return;
+    ++failures;
+    std::fprintf(stderr, "wait-all: no receive reported the reset in %d of %d rounds\n", lost, ResetRounds);
 }
 
 static void ReadersShareTheData(int family) {
@@ -539,5 +608,10 @@ int main() {
     for (const auto& [call, function] : {std::pair{Call::Recv, "recv"}, std::pair{Call::Recvfrom, "recvfrom"}, std::pair{Call::Recvmsg, "recvmsg"}, std::pair{Call::RecvmsgControl, "recvmsg with a control buffer"}})
         NonblockingSocketIsPassed(call, std::string(function) + " on a nonblocking socket passed with SCM_RIGHTS");
     PeerResets();
+    ResetWhileOthersReceive();
+#ifndef _WIN32
+    for (const auto& [call, function] : {std::pair{Call::Recv, "recv"}, std::pair{Call::Recvfrom, "recvfrom"}, std::pair{Call::Recvmsg, "recvmsg"}})
+        UrgentDataArrives(call, function);
+#endif
     return failures == 0 ? 0 : 1;
 }
