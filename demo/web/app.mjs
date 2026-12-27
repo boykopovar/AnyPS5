@@ -556,7 +556,7 @@ async function onMessage({ data }, currentWorker) {
       $("status").hidden = true;
       const { apps, mode, size, release: tag, revision, outputName } = data;
       completedResult = {
-        apps, mode, size, tag, revision, outputName, zipName,
+        apps, mode, size, tag, revision, outputName, outputFolders: Array.isArray(data.outputFolders) ? data.outputFolders : [], zipName,
         folderName: mode === "disk" ? outputTransaction.name : null,
         target: document.querySelector('input[name="target"]:checked').value
       };
@@ -598,7 +598,7 @@ async function onMessage({ data }, currentWorker) {
 
 function renderResult() {
   if (!completedResult || $("done").hidden) return;
-  const { apps, mode, size, tag, revision, outputName, folderName, zipName, target } = completedResult;
+  const { apps, mode, size, tag, revision, outputName, outputFolders, folderName, zipName, target } = completedResult;
   const unit = mode === "disk" ? translate(locale, "resultUnitFiles") : "ZIP";
   const values = { apps, size: bytes(size), unit, release: revision ? tag + " (" + revision + ")" : tag, outputName };
   let info = translate(locale, apps > 1 ? "resultInfoBatch" : "resultInfoSingle", values);
@@ -611,6 +611,16 @@ function renderResult() {
     if (target === "linux") info += translate(locale, "resultLinuxChmod", { name: outputName });
   }
   $("result-info").textContent = (target === "windows" ? "Windows" : "Linux") + " · " + info;
+  const folders = Array.isArray(outputFolders) ? outputFolders : [];
+  const folderList = $("result-folders-list");
+  folderList.replaceChildren();
+  for (const folder of folders) {
+    const item = document.createElement("li");
+    item.textContent = `${folder.inputName} → ${folder.folderName}`;
+    folderList.append(item);
+  }
+  $("result-folders-summary").textContent = translate(locale, "resultOutputFolders", { apps: folders.length });
+  $("result-folders").hidden = folders.length === 0;
   let note = translate(locale, apps > 1 ? "resultNoteBatch" : "resultNoteSingle");
   if (apps > 1 && target === "linux") note += " " + translate(locale, "resultNoteBatchLinux");
   $("result-note").textContent = note;
@@ -688,6 +698,8 @@ $("change").onclick = () => {
   inspectionWarnings = [];
   inspectionComplete = false;
   completedResult = undefined;
+  $("result-folders").hidden = true;
+  $("result-folders-list").replaceChildren();
   errorState = null;
   releaseFailure = undefined;
   clearProgress();
