@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace Icu::CurrencyBackend {
@@ -141,10 +142,16 @@ bool IsAvailable(const char16_t* currency, double from, double to, std::int32_t*
 
 const void* Register(const char16_t* currency, const char* locale, std::int32_t* status) {
     const std::lock_guard lock(Icu::hostCurrencyRegistryMutex);
-    g_registrations.push_back(nullptr);
     const void* key = Call(status, [&](UErrorCode* local) { return ucurr_register(currency, locale, local); });
-    if (key) g_registrations.back() = key;
-    else g_registrations.pop_back();
+    if (!key) return nullptr;
+    try {
+        g_registrations.push_back(key);
+    } catch (const std::bad_alloc&) {
+        UErrorCode removal = U_ZERO_ERROR;
+        ucurr_unregister(key, &removal);
+        *status = U_MEMORY_ALLOCATION_ERROR;
+        return nullptr;
+    }
     return key;
 }
 

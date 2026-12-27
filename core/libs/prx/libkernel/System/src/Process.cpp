@@ -599,7 +599,21 @@ int APS5_VABI getpid_nid_postfix(void) {
 int APS5_VABI sceKernelGetProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
-    throw std::runtime_error("sceKernelGetProcessAbiType: unsupported process id " + std::to_string(pid));
+    if (pid > 0 && pid == getppid_nid_postfix()) return 1;
+    switch (pid) {
+        case 1:
+        case 50:
+            return 1;
+        case 2:
+        case 3:
+        case 4:
+        case 5:
+        case 10:
+            return 0;
+        default:
+            *__error_nid_postfix() = errnoNoSuchProcess;
+            return SCE_KERNEL_ERROR_ESRCH;
+    }
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {

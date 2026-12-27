@@ -421,6 +421,29 @@ void CleanupDropsRegistrations() {
     Require(status == 0 && ForLocale("en_GB") == u"GBP");
 }
 
+const void* cleanupKey = nullptr;
+bool cleanupValid = false;
+
+std::int8_t APS5_VABI ReplaceCurrencyDuringCleanup() {
+    std::int32_t status = 0;
+    std::array<char16_t, 4> code{};
+    const auto length = ucurr_forLocale_nid_postfix("en_GB", code.data(), 4, &status);
+    cleanupValid = length == 3 && std::u16string_view(code.data(), 3) == u"XTS" &&
+                   ucurr_unregister_nid_postfix(cleanupKey, &status) == 1 &&
+                   ucurr_register_nid_postfix(u"XTA", "en_GB", &status) && status == 0;
+    return 1;
+}
+
+void CleanupCallbacksSeeRegistrations() {
+    constexpr std::int32_t I18nLibrary = 7;
+    std::int32_t status = 0;
+    cleanupKey = ucurr_register_nid_postfix(u"XTS", "en_GB", &status);
+    Require(cleanupKey && ucurr_register_nid_postfix(u"XTB", "en_NZ", &status) && status == 0);
+    ucln_registerCleanup_nid_postfix(I18nLibrary, ReplaceCurrencyDuringCleanup);
+    u_cleanup_nid_postfix();
+    Require(cleanupValid && ForLocale("en_GB") == u"GBP" && ForLocale("en_NZ") == u"NZD");
+}
+
 void ConcurrentRegistration() {
     std::atomic<bool> failed = false;
     std::vector<std::thread> threads;
@@ -656,6 +679,7 @@ int main(int argc, char** argv) {
         KeywordValues();
         Registration();
         CleanupDropsRegistrations();
+        CleanupCallbacksSeeRegistrations();
         ConcurrentRegistration();
         MatchesIcu();
         InaccessibleMemoryFaults();
