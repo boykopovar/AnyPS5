@@ -32,9 +32,9 @@ def main(argv=None):
     parser.add_argument("cache", type=Path)
     parser.add_argument("seed", type=Path)
     parser.add_argument("--include", action="append", default=[], metavar="GLOB",
-                        help="select matching check names only; repeat to include several patterns")
+                        help="select matching check names only; repeat the patterns used to generate the seed")
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
-                        help="omit matching check names after inclusion; exclusions win")
+                        help="omit matching names after inclusion; repeat generator patterns; exclusions win")
     args = parser.parse_args(argv)
     try:
         found = selected(checks(args.cache), args.include, args.exclude)
