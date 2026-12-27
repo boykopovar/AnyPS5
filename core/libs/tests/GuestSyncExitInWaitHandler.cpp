@@ -168,7 +168,17 @@ static void SemaSignaled() {
     Check(sceKernelDeleteSema(sem) == 0, "delete semaphore");
 }
 
-static void EventFlagSignaled() {
+extern "C" int APS5_Test_GetEventFlagWaiterCount(KernelEventFlag handle);
+
+static void AwaitFlagWaiters(KernelEventFlag flag, int expected) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (APS5_Test_GetEventFlagWaiterCount(flag) != expected) {
+        Check(std::chrono::steady_clock::now() < deadline, "the thread did not wait for the event flag");
+        std::this_thread::yield();
+    }
+}
+
+static void CheckEventFlagHandoff(bool partialClear) {
     KernelEventFlag flag = nullptr;
     Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
     Worker exiting, waiting;
@@ -176,16 +186,22 @@ static void EventFlagSignaled() {
     exiting.flag = waiting.flag = flag;
     exiting.waitMode = waiting.waitMode = 0x22;
     Start(exiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 1);
     EnterHandler(exiting);
     Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    if (partialClear) Check(sceKernelClearEventFlag(flag, 1) == 0, "keep the granted bit");
     Start(waiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 2);
     ExitFromHandler(exiting);
     Await(waiting.woke, "the event flag bits taken by the exiting waiter were lost");
     Join(waiting);
     Join(exiting);
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagSignaled() {
+    CheckEventFlagHandoff(false);
+    CheckEventFlagHandoff(true);
 }
 
 static void SemaHeadExitWakesNext() {
@@ -265,23 +281,30 @@ static void EventFlagClearedBeforeGrant() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
-static void EventFlagCleared() {
+static void CheckEventFlagClear(std::uint32_t mode, std::uint64_t pattern, std::uint64_t mask, std::uint64_t expected) {
     KernelEventFlag flag = nullptr;
     Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
     Worker exiting;
     exiting.kind = WaitKind::EventFlag;
     exiting.flag = flag;
-    exiting.waitMode = 0x22;
+    exiting.waitMode = mode;
     Start(exiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitFlagWaiters(flag, 1);
     EnterHandler(exiting);
-    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
-    Check(sceKernelClearEventFlag(flag, 0) == 0, "clear event flag");
+    Check(sceKernelSetEventFlag(flag, pattern) == 0, "set event flag");
+    Check(sceKernelClearEventFlag(flag, mask) == 0, "clear event flag");
     ExitFromHandler(exiting);
     Join(exiting);
     std::uint64_t remaining = 0;
-    Check(sceKernelPollEventFlag(flag, 1, 2, &remaining) == SCE_KERNEL_ERROR_EBUSY, "a clear did not keep the cleared bits out");
+    const auto result = sceKernelPollEventFlag(flag, pattern, 2, &remaining);
+    Check(result == (expected ? 0 : SCE_KERNEL_ERROR_EBUSY) && remaining == expected, "unexpected bits after a clear");
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void EventFlagCleared() {
+    CheckEventFlagClear(0x22, 1, 0, 0);
+    CheckEventFlagClear(0x12, 3, 2, 2);
+    CheckEventFlagClear(0x22, 1, UINT64_MAX, 1);
 }
 
 static void SyncOnAddressWoken() {
