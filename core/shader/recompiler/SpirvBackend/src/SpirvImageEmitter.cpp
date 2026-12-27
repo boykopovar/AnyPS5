@@ -2686,6 +2686,10 @@ std::uint32_t PointSampleGlslFMax(SpirvEmitterState& state, std::uint32_t lhs, s
     return value;
 }
 
+bool EmulatesSample(const ImageEmitAccess& access) {
+    return HasFlag(access.mem, RdnaImageSampleFlagCompare) ? (access.image.emulatedCompare & EmulatedCompare::Enabled) != 0u : IsConvertedSampleTextureFormat(access.image.conversionFormat);
+}
+
 std::uint32_t PointSampleLevelU32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t image, std::uint32_t pointState, std::uint32_t coord) {
     auto& state = ctx.state;
     const auto& mem = access.mem;
@@ -2694,7 +2698,7 @@ std::uint32_t PointSampleLevelU32(SpirvValueEmitContext& ctx, const ImageEmitAcc
     const bool levelZero = HasFlag(mem, RdnaImageSampleFlagLevelZero);
     const bool explicitLod = HasFlag(mem, RdnaImageSampleFlagLod);
     const bool derivative = HasFlag(mem, RdnaImageSampleFlagDerivative);
-    const bool implicit = !levelZero && !explicitLod && !derivative && !SampleExplicitLod(state.program, mem);
+    const bool implicit = !levelZero && !explicitLod && !derivative && !SampleExplicitLod(state.program, mem) && !EmulatesSample(access);
     if (!levelZero && !explicitLod && !derivative && !implicit) return ConstantU32(state, 0u);
     state.module.EmitCapability(spv::CapabilityImageQuery);
     const auto levels = state.module.AllocateId();
@@ -2856,7 +2860,7 @@ std::uint32_t PointRoundSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitA
     const auto boolean = TypeBool(state);
     const auto pointState = state.module.SpecializationConstant(u32, PipelineSpecialization::PointRoundCoordBase + access.mem.sampler, 0u);
     auto snap = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordSnap)), ConstantU32(state, 0u));
-    const bool implicit = !HasFlag(access.mem, RdnaImageSampleFlagLevelZero) && !HasFlag(access.mem, RdnaImageSampleFlagLod) && !HasFlag(access.mem, RdnaImageSampleFlagDerivative) && !SampleExplicitLod(state.program, access.mem);
+    const bool implicit = !HasFlag(access.mem, RdnaImageSampleFlagLevelZero) && !HasFlag(access.mem, RdnaImageSampleFlagLod) && !HasFlag(access.mem, RdnaImageSampleFlagDerivative) && !SampleExplicitLod(state.program, access.mem) && !EmulatesSample(access);
     const bool derivative = HasFlag(access.mem, RdnaImageSampleFlagDerivative);
     const bool requireFixed = derivative || (implicit && setup.layout.bias != NoImageComponent);
     if (requireFixed || implicit) {
