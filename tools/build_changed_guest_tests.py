@@ -274,7 +274,8 @@ def library_oracle_patterns(source_root, targets, changed_paths=None):
         return []
     if changed_paths is not None:
         changed = {Path(path).as_posix() for path in changed_paths if path}
-        if (not broad_guest_change(changed) and not any(path.startswith(LIBRARY_ORACLE_INPUTS) for path in changed)
+        rebuilds_all_libraries, _ = library_build_plan(source_root, targets, changed_paths)
+        if (not rebuilds_all_libraries and not any(path.startswith(LIBRARY_ORACLE_INPUTS) for path in changed)
                 and not changed & host_only.target_reached_sources(replay, targets, source_root, include_product_libraries=True)):
             return []
     return [LIBRARY_ORACLE_TESTS]

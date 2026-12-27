@@ -668,6 +668,7 @@ class Main(unittest.TestCase):
             return run_result(listing if "--show-only=json-v1" in cmd else "")
 
         for path, runs in (("core/libs/prx/libc/src/Strings.cpp", True), ("core/libs/shared/src/Text.cpp", True), ("core/libs/prx/libc/CMakeLists.txt", True),
+                           ("core/libs/tests/test_public_headers.py", True), ("core/libs/nid/src/PeNidPatcher.cpp", True),
                            ("tools/library-oracle/replay.cpp", True), ("tools/library-oracle/known.tsv", True), ("core/libs/prx/libScePad/src/Pad.cpp", False), ("core/libs/tests/Guest.cpp", False)):
             with self.subTest(path=path), mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
                     mock.patch.object(build_changed_guest_tests, "script_test_patterns", return_value=[]):
