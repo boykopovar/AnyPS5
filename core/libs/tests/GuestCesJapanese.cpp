@@ -1,12 +1,14 @@
 #include "prx/libSceCesCs/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -305,9 +307,29 @@ static void CheckAsciiWithOtherEncodingProfile(ToUtf8 convert, const void* other
     Require(convert(other, Bytes("A"), 0, nullptr, out, sizeof(out), nullptr) == invalidParameter);
 }
 
+static void CheckChangingSourceWithOtherEncodingProfile(ToUtf8 convert, const void* other) {
+    std::uint8_t source[2] = {'A', 0xA2};
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (bool ascii = false; !stop; ascii = !ascii) std::atomic_ref(source[0]).store(ascii ? 'A' : 0xA4);
+    });
+    bool onlyAscii = true;
+    for (int call = 0; call < 100000 && onlyAscii; ++call) {
+        std::uint32_t size = 0;
+        std::uint32_t length = 0;
+        std::uint8_t out[16] = {};
+        if (convert(other, source, sizeof(source), &size, out, sizeof(out), &length) == 0) onlyAscii = size == 1 && length == 1 && out[0] == 'A';
+    }
+    stop = true;
+    writer.join();
+    Require(onlyAscii);
+}
+
 static void TestAsciiWithOtherEncodingProfile(const void* sjis, const void* euc) {
     CheckAsciiWithOtherEncodingProfile(sceCesSJisToUtf8, euc, "\x82\xA0");
     CheckAsciiWithOtherEncodingProfile(sceCesEucJpToUtf8, sjis, "\xA4\xA2");
+    CheckChangingSourceWithOtherEncodingProfile(sceCesSJisToUtf8, euc);
+    CheckChangingSourceWithOtherEncodingProfile(sceCesEucJpToUtf8, sjis);
     alignas(8) std::uint8_t sheet[64] = {};
     std::uint8_t out[4] = {};
     Require(sceCesSJisToUtf8(sceCesUcsProfileInitEucJpX0208(sheet), Bytes("A"), 1, nullptr, out, sizeof(out), nullptr) == invalidParameter);
