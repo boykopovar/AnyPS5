@@ -334,8 +334,8 @@ void Run() {
         rejectedPublication = true;
     }
     BIO_free_nid_postfix(emptyBio);
-    Require(rejectedPublication && *emptySlot == nullptr, "a read-only empty slot rejects publication");
-    Require(allocations == baseline, "a refused publication releases the decoded certificate");
+    Require(rejectedPublication && *emptySlot == nullptr, "a read-only empty slot is rejected before decoding");
+    Require(allocations == baseline, "a read-only empty slot allocates nothing");
 #ifdef _WIN32
     Require(VirtualFree(emptyPage, 0, MEM_RELEASE) != 0, "read-only empty slot page release");
 #else
@@ -377,6 +377,25 @@ void Run() {
         overlap->references = 1;
         FreeCertificate_nid_no_patch(overlapHeld);
         Require(allocations == baseline, "the overlapping slot certificate is released");
+    }
+
+    {
+        StraddlePages straddle;
+        auto* const straddleSlot = reinterpret_cast<LibreSsl3Certificate**>(straddle.SlotAddress());
+        LibreSsl::Bio* straddleBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+        Require(straddleBio != nullptr, "bio for the writable straddling slot");
+        bool rejectedStraddle = false;
+        try {
+            d2i_X509_bio_nid_postfix(straddleBio, straddleSlot);
+        } catch (const std::invalid_argument&) {
+            rejectedStraddle = true;
+        }
+        BIO_free_nid_postfix(straddleBio);
+        Require(rejectedStraddle, "a slot spanning two writable pages is rejected");
+        std::uintptr_t slotValue = 1;
+        std::memcpy(&slotValue, straddle.SlotAddress(), sizeof(slotValue));
+        Require(slotValue == 0, "a slot spanning two writable pages is not written");
+        Require(allocations == baseline, "a slot spanning two writable pages allocates nothing");
     }
 
     {
