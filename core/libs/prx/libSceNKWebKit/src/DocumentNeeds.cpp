@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <unordered_set>
 
 namespace NKWebKit {
 
@@ -118,7 +119,10 @@ private:
         case ElementName::HTML_frame:
             stopAt(element);
         case ElementName::HTML_img:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::srcsetAttr) || hasPictureSource(element)) stopAt(element);
+            if (has(element, NodeName::srcAttr) || has(element, NodeName::srcsetAttr) || picturesWithSource.contains(element.parentNode)) stopAt(element);
+            return;
+        case ElementName::HTML_source:
+            if (isInPicture(element) && has(element, NodeName::srcsetAttr)) picturesWithSource.insert(element.parentNode);
             return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
@@ -189,12 +193,8 @@ private:
         return false;
     }
 
-    static bool hasPictureSource(const Element& image) {
-        const auto* parent = Dom::ParentElement(image);
-        if (!parent || !Dom::HasElementName(*parent, ElementName::HTML_picture)) return false;
-        for (const Node* child = parent->firstChild; child != &image; child = child->next)
-            if (Dom::HasElementName(*child, ElementName::HTML_source) && has(static_cast<const Element&>(*child), NodeName::srcsetAttr)) return true;
-        return false;
+    static bool isInPicture(const Element& element) {
+        return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
     }
 
     static const WtfAbi::StringImpl* addressOf(const Element& element) {
@@ -270,6 +270,7 @@ private:
 
     const DocumentSettings& settings;
     const std::string& caller;
+    std::unordered_set<const Node*> picturesWithSource;
     bool hasForm = false;
     bool hasControl = false;
 };
