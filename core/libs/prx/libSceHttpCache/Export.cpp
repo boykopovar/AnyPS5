@@ -1143,9 +1143,12 @@ int APS5_VABI sceHttpCacheInit(std::size_t poolSize) {
     return cacheId;
 }
 
-static int ConvertRequest(const HttpCacheRequest& request, RequestData& data, const char* what) {
+static int ConvertRequest(const HttpCacheRequest& request, RequestData& data, const char* what, bool nullUrlFaults) {
     if (const int status = ConvertHeaders(request.headerCount, request.headers, data.headers); status != 0) return status;
-    if (request.url == nullptr) NotImplemented_nid_no_patch(what);
+    if (request.url == nullptr) {
+        if (nullUrlFaults) GuestFault_nid_no_patch(what);
+        NotImplemented_nid_no_patch(what);
+    }
     if (!CopyInUrl(request.url, data.url)) return ErrorInvalidValue;
     data.method = request.method;
     return 0;
@@ -1174,7 +1177,7 @@ int APS5_VABI sceHttpCacheRetrieve(std::int32_t requestId, const HttpCacheReques
     Request* state = FindRequest(requestId);
     if (state == nullptr) return ErrorNotFound;
     RequestData data;
-    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieve with a null URL"); status != 0) return status;
+    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieve", true); status != 0) return status;
     std::optional<StoreKey> storeKey;
     if (state->hasStore) storeKey.emplace(state->storeUser, data.url, FirstValue(data.headers, "User-Agent"));
     RollbackSnapshot snapshot(*state, std::move(storeKey));
@@ -1210,7 +1213,7 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
     HttpCacheRequest localRequest{};
     if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
     RequestData data;
-    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
+    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL", false); status != 0) return status;
     if (result == nullptr) return ErrorInvalidValue;
     std::optional<StoreKey> storeKey;
     if (state->hasStore) storeKey.emplace(state->storeUser, data.url, FirstValue(data.headers, "User-Agent"));

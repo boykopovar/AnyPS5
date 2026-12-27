@@ -1211,7 +1211,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         cache.sampledReclaimCharge = initialReserved;
     }
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
-    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
     const auto increasedGrant = granted - std::min(granted, initialBudget);
     const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
@@ -1242,6 +1242,11 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     cache.budgetRead = now;
     cache.budget = budget;
     return budget;
+}
+
+bool hostAdmissionApplies(const Context& context, const TextureCache& cache, std::uint64_t budget) {
+    return budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
+        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap;
 }
 
 // A snapshot over memory outside the write watch is compared with guest memory again only when this
@@ -1804,7 +1809,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     auto admissionBudget = budget;
-    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 &&
+    if (hostAdmissionApplies(context, cache, budget) &&
         (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
@@ -2500,6 +2505,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
+            if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
@@ -2509,7 +2515,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
-        if (recording && image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recording) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
     }
     if (recording) {
         for (auto& resource : evictedResources) {
@@ -2625,6 +2635,13 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     return sampledBudget(context, cache);
 }
 
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    const auto budget = sampledBudget(context, cache);
+    return hostAdmissionApplies(context, cache, budget) ? cache.hostAdmissionBudget : budget;
+}
+
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
     static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
     if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
@@ -2679,6 +2696,10 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
     if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
     return cachedTableTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D);
+}
+
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
@@ -2747,7 +2768,13 @@ void ClearCachedTextures(VkDevice device) {
     for (const auto& image : cleared) {
         std::vector<std::shared_ptr<ShaderResources>> resources;
         SharedResourceCache().RemoveImage(image.get(), &resources);
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+        auto* recorder = Recorder::Active();
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recorder->Recording()) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
+        if (recorder != nullptr && recorder->Recording()) {
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
                 recorder->Keep(std::move(resource));
@@ -2947,10 +2974,17 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         }
                         std::vector<std::shared_ptr<ShaderResources>> resources;
                         const bool removed = SharedResourceCache().TryRemoveImage(image.get(), &resources);
-                        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
-                            for (auto& resource : resources) recorder->Keep(std::move(resource));
+                        auto* recorder = Recorder::Active();
+                        if (recorder != nullptr && recorder->Recording()) {
+                            for (auto& resource : resources) {
+                                resource->KeepStorageImageBytes(*recorder);
+                                recorder->Keep(std::move(resource));
+                            }
                         }
                         resources.clear();
+                        if (recorder != nullptr && image.use_count() > 1) {
+                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+                        }
                         ++storageEntries;
                         image.reset();
                         freed = ImageMemoryReleasedBytes() - releasedBefore;
@@ -3125,7 +3159,9 @@ ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler:
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
-        if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (image == nullptr) return;
+        recorder.Retain(image);
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -5916,6 +5952,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
+        recorder->Retain(textures[i]->SharedStorageSource());
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);
@@ -9943,6 +9980,18 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
     }
     return result;
+}
+
+void ShaderResources::RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const {
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (bda != nullptr) bda->NoteUse(serial);
+    if (use != nullptr && use->record != nullptr) use->record->NoteUse(serial);
+    if (bindings == nullptr) return;
+    recorder.Keep(bindings);
+    for (const auto& snapshot : bindings->snapshots) {
+        if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
+        else if (snapshot.handle != VK_NULL_HANDLE) recorder.NotePendingRead(snapshot.address, snapshot.bytes, Recorder::ReadKind::DispatchElement);
+    }
 }
 
 namespace {
