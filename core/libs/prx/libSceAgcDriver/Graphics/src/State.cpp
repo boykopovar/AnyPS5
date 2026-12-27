@@ -2329,7 +2329,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             const bool replacesColor = (exportedMask & 7u) == 0u || replaces(blend, colorFactorWithOpaqueDestination);
             const bool replacesAlpha = (exportedMask & 8u) == 0u || replaces(alpha, alphaFactorWithOpaqueDestination);
             if (replacesColor && replacesAlpha) state.blendEnable = VK_FALSE;
-            Require(!state.blendEnable || nibbles, std::string("blending into a ") + PackedColorTargetName(color.packing) + " color target is unsupported");
+            if (state.blendEnable && !nibbles) Require(false, std::string("blending into a ") + PackedColorTargetName(color.packing) + " color target is unsupported");
         }
         const auto where = [&] {
             char detail[80];
