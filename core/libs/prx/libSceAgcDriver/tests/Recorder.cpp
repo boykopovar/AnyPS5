@@ -5961,6 +5961,9 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         const auto& snapshot = bindings->snapshots[0];
         Require(snapshot.buffer->Bytes().size() >= snapshot.offset + whole, "a draw snapshot ends inside the last DWORD of its buffer");
         Require(std::memcmp(snapshot.buffer->Bytes().data() + snapshot.offset, guest, whole) == 0, "a draw snapshot left the rest of its last DWORD without the guest's bytes");
+        snapshotRecorder.NotePendingWrite(odd + oddBytes, whole - oddBytes);
+        const auto besideWrite = resources.PrepareDrawBindings(snapshotRecorder);
+        Require(besideWrite == nullptr || besideWrite->snapshots.empty(), "a read-only input of " + std::to_string(oddBytes) + " bytes was snapshotted while a GPU write into the rest of its last DWORD was pending");
         snapshotRecorder.Sync();
         std::memset(guest, 0x11, whole);
         AgcDriver::GuestMemory::MarkWritten(odd, whole);

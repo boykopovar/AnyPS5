@@ -47,6 +47,7 @@ alignas(4096) std::array<float, Width * Height * 2> FirstDepth{};
 alignas(4096) std::array<float, Width * Height * 2> SecondDepth{};
 
 alignas(256) constexpr std::array<std::uint32_t, 4> CoverCode{0x7e0002f2, 0xf800180f, 0x00000000, 0xbf810000};
+alignas(256) constexpr std::array<std::uint32_t, 8> StoreTailCode{0x7e0a0280, 0x7e0c0284, 0xe0701000, 0x80010506, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreCode{0x7e0a0280, 0x7e0c0280, 0xe0702000, 0x80010506, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000};
 
 struct Block {
@@ -117,7 +118,7 @@ struct Program {
     std::uint32_t vertexPush = 0;
 };
 
-Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span<const std::uint32_t> pixelCode, const void* stored) {
+Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span<const std::uint32_t> pixelCode, const void* stored, std::uint32_t rawBytes = 0u) {
     const auto target = device.Target();
     Program program;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -143,7 +144,8 @@ Program Compile(AgcDriver::VulkanDevice& device, const void* vertices, std::span
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(8, 0u);
     if (stored != nullptr) {
-        const auto storeBuffer = BufferDescriptor(stored, 4u, 1u);
+        auto storeBuffer = BufferDescriptor(stored, rawBytes == 0u ? 4u : 0u, rawBytes == 0u ? 1u : rawBytes);
+        if (rawBytes != 0u) storeBuffer[3] = 0x21016facu;
         std::copy(storeBuffer.begin(), storeBuffer.end(), pixelUserData.begin() + 4);
     }
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(pixelCode)}}};
@@ -186,6 +188,14 @@ void Draw(AgcDriver::VulkanDevice& device, const Program& program, const Block& 
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{reinterpret_cast<std::uintptr_t>(indices), static_cast<std::uint32_t>(Triangles().size()), indices != nullptr ? 4u : 0u, 1, 0, indices != nullptr};
     device.Draw(state, draw, shaders);
+}
+
+bool ReaderFenced(std::uint64_t address, std::size_t bytes) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "pass input hazard: no active recorder");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> reads{{{address, address + bytes}}};
+    return recorder->StartDrawPass(0x5eed, false, false, AgcDriver::Graphics::PassAccess{reads, {}, {}, {}, false, false}).barrier;
 }
 
 bool WriterFenced(std::uint64_t address, std::size_t bytes) {
@@ -231,6 +241,17 @@ int main() {
             std::array<std::uint32_t, 3> stored{};
             AgcDriver::GuestMemory::Read(inputs.Address(), std::as_writable_bytes(std::span(stored)), 4);
             Require(stored == std::array<std::uint32_t, 3>{0u, 0u, 2u}, "pass input hazard " + variant + ": the storing draw's write did not reach the indices");
+        }
+        if (device->DrawInputsInPlace()) {
+            const auto tail = Compile(*device, Triangles().data(), StoreTailCode, inputs.data, 5u);
+            const Block written(TargetLayout.Bytes());
+            Draw(*device, tail, written, nullptr, nullptr);
+            Require(ReaderFenced(inputs.Address() + 4u, 1u), "pass input hazard: a read of the last byte of a buffer that an open pass stores to took no barrier");
+            Draw(*device, tail, written, nullptr, nullptr);
+            Require(ReaderFenced(inputs.Address() + 5u, 1u), "pass input hazard: a read of the byte behind a buffer whose last DWORD an open pass stores whole took no barrier");
+            Draw(*device, tail, written, nullptr, nullptr);
+            Require(!ReaderFenced(inputs.Address() + 8u, 4u), "pass input hazard: a read behind the last DWORD of a buffer that an open pass stores to took a barrier");
+            device->WaitIdle();
         }
         std::puts("pass input hazard tests passed");
         return 0;

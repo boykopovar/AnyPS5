@@ -9914,7 +9914,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             address = override->address;
             size = override->size;
         } else {
-            if (movedOnly || !item.guest || item.written || guestMemory.WritesOverlap(item.address, item.size)) continue;
+            const auto firstDword = item.address & ~std::uint64_t{3};
+            const auto dwordBytes = static_cast<std::size_t>(((item.address + item.size + 3) & ~std::uint64_t{3}) - firstDword);
+            if (movedOnly || !item.guest || item.written || guestMemory.WritesOverlap(firstDword, dwordBytes)) continue;
             const bool direct = [&] {
                 if (sharedOnly) {
                     const auto& ranges = *split->space;
@@ -9923,7 +9925,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 }
                 return std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return item.address >= range.first && item.address < range.second && item.size <= range.second - item.address; });
             }();
-            if (!direct || recorder.PendingWriteOverlaps(item.address, item.size)) continue;
+            if (!direct || recorder.PendingWriteOverlaps(firstDword, dwordBytes)) continue;
         }
         const auto begin = address - item.adjustment;
         const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, item.adjustment));
