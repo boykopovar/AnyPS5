@@ -917,6 +917,13 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
           [](const FormatEntry& a, const FormatEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.format, a.usage) < std::tie(b.format, b.usage); });
     clean(o.descriptors, o.truncated.descriptors, MaxListedFormats, [](const DescriptorEntry& entry) { return entry.type >= 0 && entry.type < 7; },
           [](const DescriptorEntry& a, const DescriptorEntry& b) { return a.count != b.count ? a.count > b.count : std::tie(a.type, a.usage, a.status) < std::tie(b.type, b.usage, b.status); });
+    if (o.graphicsWarnings) {
+        auto& list = *o.graphicsWarnings;
+        std::erase_if(list, [](const GraphicsWarning& entry) { return entry.count <= 0 || !Matches(entry.id, "[a-z0-9][a-z0-9-]{0,63}"); });
+        for (auto& entry : list) entry.firstSeconds = entry.firstSeconds >= 0.0 && entry.firstSeconds <= 1.0e9 ? entry.firstSeconds : 0.0;
+        std::ranges::sort(list, [](const GraphicsWarning& a, const GraphicsWarning& b) { return a.count != b.count ? a.count > b.count : a.id < b.id; });
+        if (list.size() > MaxListedWarnings) list.resize(MaxListedWarnings);
+    }
     if (!o.coverage.milestones) {
         o.loaded = o.started = o.firstDraw = o.firstPresent = std::nullopt;
         o.framesPresented = 0;
@@ -1083,6 +1090,19 @@ std::string RenderReport(const Report& report) {
     }
     json.EndArray();
     json.EndObject();
+    if (o.graphicsWarnings) {
+        json.BeginObject("graphics");
+        json.BeginArray("warnings");
+        for (const auto& entry : *o.graphicsWarnings) {
+            json.BeginObject();
+            json.String("id", std::string_view(entry.id));
+            json.Int("count", entry.count);
+            json.Number("firstSeconds", entry.firstSeconds);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
     json.BeginObject("stop");
     json.String("kind", std::string_view(KindName(report.stop.kind)));
     json.String("reason", std::string_view(ReasonName(report.stop.reason)));
@@ -1720,6 +1740,11 @@ void Collector::SetFormatCounters(const std::atomic<unsigned long long>* counter
     formatCounters = counters;
 }
 
+void Collector::SetGraphicsWarnings(const RunReportGraphicsWarning* warnings, unsigned count) {
+    graphicsWarningCount = count;
+    graphicsWarnings = warnings;
+}
+
 void Collector::NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -1834,6 +1859,14 @@ Observations Collector::Observe() const {
         for (unsigned format = 0; format < formatCounterCount.load(); ++format) {
             const auto count = counters[format].load(std::memory_order_relaxed);
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
+        }
+    }
+    if (const auto* warnings = graphicsWarnings.load()) {
+        auto& list = o.graphicsWarnings.emplace();
+        for (unsigned index = 0; index < graphicsWarningCount.load(); ++index) {
+            const auto count = warnings[index].count.load(std::memory_order_relaxed);
+            const std::chrono::steady_clock::time_point first{std::chrono::steady_clock::duration{warnings[index].first.load(std::memory_order_relaxed)}};
+            if (count != 0) list.push_back({warnings[index].id, static_cast<std::int64_t>(count), std::chrono::duration<double>(first - started).count()});
         }
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -2162,6 +2195,10 @@ extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int u
 
 extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomic<unsigned long long>* counters) noexcept {
     if (collector != nullptr) collector->SetDescriptorCounters(counters);
+}
+
+extern "C" void LibcRunReportSetGraphicsWarnings_nid_no_patch(const RunReportGraphicsWarning* warnings, unsigned count) noexcept {
+    if (collector != nullptr) collector->SetGraphicsWarnings(warnings, count);
 }
 
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept {

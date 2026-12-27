@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -3584,6 +3585,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     bool pendingResults = false;
     bool anyStored = false;
     bool dropped = false;
+    bool lost = false;
     // A unit is one 64 KiB block, which the CPU's bytes win whole once a store stamped it:
     // nothing of its results is stored, and the unit re-uploads from memory below. A keys change
     // alone (the title marking the surface uncompressed behind a pass) leaves unstamped units
@@ -3631,6 +3633,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
                 CaptureTrace::Log("drop-unit image=%llx unit=%u generation=%llu stamped=%d keys=%d", static_cast<unsigned long long>(descriptor.baseAddress), layer, static_cast<unsigned long long>(layerGeneration[layer]), layer < stampedBlocks.size() && stampedBlocks[layer] != 0, static_cast<int>(keys));
                 layerPending[layer] = false;
                 dropped = true;
+                lost = lost || !(keysChanged && IsDccClear(keys));
                 continue;
             }
         } else if (direct || selectedCpu) {
@@ -3644,6 +3647,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] storage image 0x%llx: guest memory changed while GPU results were pending; keeping the CPU's blocks\n", static_cast<unsigned long long>(descriptor.baseAddress));
     }
+    if (lost) NoteResultWarning(ResultWarning::ImageResultsDropped);
     if (anyStored) {
         const auto previous = std::exchange(flushReason, "refresh");
         writeBackLayers(stored);
@@ -9881,6 +9885,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         if (layers[layer]) forgetKeptAtUnwatch(layer);
     }
     for (const auto& [from, layer] : keptBlocks) keptAtUnwatch.emplace(from, layerGeneration[layer]);
+    if (skippedAny) NoteResultWarning(ResultWarning::ImageResultsDropped);
     // Debug aid: APS5_TRACE_FLUSH also names the blocks a write-back leaves to the CPU.
     static const bool traceKept = std::getenv("APS5_TRACE_FLUSH") != nullptr;
     if (traceKept && skippedAny) {
@@ -10327,8 +10332,7 @@ StorageTexture::~StorageTexture() {
             dirty = false;
             pending.textures.remove(this);
             BumpPendingSerial();
-            static std::atomic<int> reports{0};
-            if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx destroyed with GPU results pending\n", static_cast<unsigned long long>(descriptor.baseAddress));
+            if (NoteResultWarning(ResultWarning::ImageDestroyedWithResults) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx destroyed with GPU results pending\n", static_cast<unsigned long long>(descriptor.baseAddress));
         }
     }
     release();

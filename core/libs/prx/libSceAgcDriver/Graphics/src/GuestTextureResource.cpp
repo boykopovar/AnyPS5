@@ -1,6 +1,7 @@
 #include <atomic>
 #include <cstdio>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -305,8 +306,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // only the fast-clear keys in DCC metadata change what a read returns (see DccMetadata.hpp).
     static_cast<void>(writeCompress);
     if (dccColorTransf) {
-        static std::atomic_flag reported;
-        if (!reported.test_and_set(std::memory_order_relaxed)) {
+        if (NoteResultWarning(ResultWarning::DccColorTransformIgnored) == 0) {
             std::fprintf(stderr, "[gpu] texture DCC color transform is ignored (word6=0x%08x word7=0x%08x)\n", words[6], words[7]);
         }
     }

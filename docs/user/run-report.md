@@ -127,6 +127,24 @@ Values pass through the same text filter as the report, so a path or a user name
 - `truncated` counts entries (a function, an instruction, a format, a binding kind) that were dropped, once each however many calls they made. When a hook had to give up an observation because the collector was busy, the matching count is at least 1 and the report is marked `incomplete`.
 - Nothing in this list is collected, counted or scanned when the report is off.
 
+## Graphics warnings
+
+`graphics.warnings` counts events after which a picture can be wrong although the run goes on. Look here first when a title runs and shows something wrong. An entry is a sign, not a proof: some titles overwrite results on purpose and look right.
+
+| `id` | What happened |
+|---|---|
+| `image-results-dropped` | The CPU wrote into a block of an image that still held results of the GPU. The CPU's bytes were kept. |
+| `image-destroyed-with-results` | An image was released before its results reached the app's memory. This is normal at the very end of a run. |
+| `multisample-target-not-published` | A multisampled color target could not be stored to memory before the GPU read it there. |
+| `write-back-failed` | Storing results to the app's memory failed after the GPU had finished. |
+| `labels-dropped` | Labels that the app may wait for were not written, because recording them failed. |
+| `snapshot-changed` | The app changed constants or descriptors after the draw or dispatch that reads them had been prepared. |
+| `draw-skipped`, `dispatch-skipped` | `APS5_SKIP_REFUSED_DRAWS` or `APS5_SKIP_REFUSED_DISPATCHES` left out a draw or dispatch that the runtime cannot run. |
+| `viewport-index-ignored`, `layer-export-ignored` | A shader selected a viewport or layer and the draw went to the first one. |
+| `mip-dcc-keys-ignored`, `dcc-color-transform-ignored` | Compression settings of an image that the runtime does not follow. |
+
+`count` is how often it happened, `firstSeconds` the time since the start when it happened first. The list is empty when nothing was noted. `graphics` is missing when the app loaded no graphics library, and in reports of older builds.
+
 ## Lists, coverage and truncation
 
 - `missing.functions[]`: `library` can be null. `calls` counts calls that reached the missing function. The first one usually ends the run, so 1 is common; this is not a list of everything unimplemented.

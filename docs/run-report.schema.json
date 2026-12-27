@@ -216,6 +216,27 @@
         }
       }
     },
+    "graphics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["warnings"],
+      "properties": {
+        "warnings": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "count", "firstSeconds"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+              "count": { "$ref": "#/$defs/positiveCount" },
+              "firstSeconds": { "$ref": "#/$defs/seconds" }
+            }
+          }
+        }
+      }
+    },
     "stop": {
       "type": "object",
       "additionalProperties": false,

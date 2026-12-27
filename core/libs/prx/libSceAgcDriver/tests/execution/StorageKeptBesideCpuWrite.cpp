@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -197,14 +198,16 @@ bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool re
     return Report(std::string(image.name) + ", " + name, failure);
 }
 
-bool CpuBytesSurviveOverImage(const Image& image) {
+bool CpuBytesSurviveOverImage(const Image& image, bool requireWarning) {
     GuestSurface surface;
     auto* guest = surface.Data();
     Dispatch(guest, image.height);
     Require(std::all_of(guest, guest + SurfaceBytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the CPU's write, so none was pending");
     const auto bytes = image.Bytes() - image.readFrom;
     std::memset(guest + image.readFrom, CpuByte, bytes);
+    const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
     Read(guest + image.readFrom, bytes);
+    Require(!requireWarning || AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) != warned, "storage kept beside a CPU write: dropping an image's results was not counted as a warning");
     const std::vector<std::uint8_t> expected(bytes, CpuByte);
     return Report(std::string(image.name) + ", written over", FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
 }
@@ -223,6 +226,7 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         const bool requireWatch = argc > 1 && std::string_view(argv[1]) == "--require-write-watch";
+        const bool requireWarning = argc > 1 && std::string_view(argv[1]) == "--require-warning";
         if (requireWatch && !AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("skipped, the device lacks a write watch for guest memory");
             return VulkanTestSkipped;
@@ -236,7 +240,7 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Written, "written beside", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::NeighbourDispatched, "neighbour written and dispatched", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
-            passed = CpuBytesSurviveOverImage(image) && passed;
+            passed = CpuBytesSurviveOverImage(image, requireWarning) && passed;
         }
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
