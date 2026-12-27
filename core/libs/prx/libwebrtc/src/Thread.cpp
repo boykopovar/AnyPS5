@@ -553,6 +553,8 @@ void** APS5_VABI _ZN3rtc6Thread6CreateB8__sce_v2Ev_nid_postfix(void** result) {
 bool APS5_VABI _ZN3rtc6Thread7SetNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPKv_nid_postfix(void* thread, const char* name, std::size_t nameSize, const void* object) {
     constexpr const char* message = "rtc::Thread::SetName: unreadable or unwritable thread or name";
     StateOf(thread, "rtc::Thread::SetName");
+    if (nameSize != 0 && (!name || !GuestReadable_nid_no_patch(name, nameSize)))
+        throw std::invalid_argument(message);
     std::string text(nameSize, '\0');
     const int savedErrno = errno;
     const bool copied = nameSize == 0 || GuestCopyIn_nid_no_patch(text.data(), name, nameSize);

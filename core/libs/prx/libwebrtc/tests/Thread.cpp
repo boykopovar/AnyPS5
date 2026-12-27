@@ -976,6 +976,8 @@ void TestSetName() {
     Require(ThrowsInvalidArgument([&] { setName(nullptr, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(other, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(self, nullptr, 3, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), SIZE_MAX, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), 0x300000000000000ULL, nullptr); }));
     Require(TakeAllocations().empty() && heapFrees.load() == frees);
     Require(Text(NameOf(self)).empty());
     for (unsigned char byte : other) Require(byte == 0);
