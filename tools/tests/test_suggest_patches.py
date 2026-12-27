@@ -613,6 +613,35 @@ class PatchAdvisorTests(unittest.TestCase):
         self.assertIn("ID: shared", output.getvalue())
         run.assert_called_once()
 
+    def test_duplicate_id_filter_visits_each_report_record_once(self):
+        class CountingRecords(dict):
+            lookups = 0
+            iterations = 0
+
+            def __getitem__(self, key):
+                self.lookups += 1
+                return super().__getitem__(key)
+
+            def __iter__(self):
+                self.iterations += 1
+                return super().__iter__()
+
+        duplicate_count = 1000
+        records = CountingRecords({number: {"number": number, "status": "verified",
+                                             "conversion_options": ["--patches"]}
+                                   for number in range(1, duplicate_count + 2)})
+        duplicates = [(number, {"patch": "patch.toml"}, Path("patch.toml"), {}, {"id": "shared"})
+                      for number in range(1, duplicate_count + 1)]
+        unique = (duplicate_count + 1, {"patch": "other.toml"}, Path("other.toml"), {}, {"id": "unique"})
+        messages = []
+        result = suggest_patches.filter_duplicate_verified_ids(duplicates + [unique], records, messages.append)
+        self.assertEqual(result, [unique])
+        self.assertEqual(records.lookups, duplicate_count)
+        self.assertEqual(records.iterations, 0)
+        self.assertEqual(len(messages), duplicate_count)
+        self.assertEqual(records[1]["reason"], "duplicate verified id 'shared'")
+        self.assertNotIn("conversion_options", records[1])
+
     @patch.object(suggest_patches.subprocess, "run")
     def test_list_verified_skips_individual_errors(self, run):
         bad = dict(self.entry, patch="missing.toml")
