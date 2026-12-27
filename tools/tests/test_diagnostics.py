@@ -84,6 +84,23 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(pair["comparability"]["report"], "incomparable")
         self.cli("guide", "--input", self.trace, "--against", report, code=3)
 
+    def test_guide_comparison_reports_candidate_warnings(self):
+        complete = FIXTURES / "stop-none.json"
+        recovered = FIXTURES / "killed-recovered.json"
+        single = self.cli("guide", "compare", "--input", recovered, code=7)["coverage_advice"]
+        self.assertEqual(len(single), 1)
+        self.assertIn("recovered", single[0]["warning"])
+        self.assertNotIn("side", single[0])
+        for before, after, side in ((complete, recovered, "candidate"), (recovered, complete, "baseline")):
+            plan = self.cli("guide", "--input", before, "--against", after, code=7)
+            self.assertEqual(plan["coverage_advice"], [dict(single[0], side=side)])
+            self.assertEqual(plan["advice_omitted"], 0)
+            message = json.loads(recovered.read_text(encoding="utf8"))["stop"]["message"]
+            self.assertNotIn(message, str(plan["workflows"]["compare"]["steps"]))
+        limited = self.cli("guide", "--input", recovered, "--against", recovered, "--top", "1", code=7)
+        self.assertEqual(limited["coverage_advice"], [dict(single[0], side="baseline")])
+        self.assertEqual(limited["advice_omitted"], 1)
+
     def test_guide_limits(self):
         import diagnostics
         path = self.folder / "plan.json"
