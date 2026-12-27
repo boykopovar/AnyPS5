@@ -337,9 +337,15 @@ int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* val
         if (!CopyHeaderString(name, copiedName)) return ERROR_INVALID_VALUE;
         if (IsConnectionHeader(copiedName)) return ERROR_HTTP_INVALID_VALUE;
     }
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* handle = FindAnyHandle(id);
+        if (!handle || !HasSettings(*handle)) return ERROR_INVALID_ID;
+        if (handle->transport) NotImplemented_nid_no_patch(__func__);
+    }
+    std::string copiedValue;
+    if (name && value && !CopyHeaderString(value, copiedValue)) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
-        std::string copiedValue;
-        if (name && value && !CopyHeaderString(value, copiedValue)) return ERROR_INVALID_VALUE;
         return Http2::AddHeader(settings, name ? copiedName.c_str() : nullptr, (name && value) ? copiedValue.c_str() : nullptr, mode);
     }, true);
 }
