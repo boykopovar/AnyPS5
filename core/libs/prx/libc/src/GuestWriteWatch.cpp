@@ -309,8 +309,13 @@ public:
         timespec started{};
         static_cast<void>(clock_gettime(CLOCK_MONOTONIC, &started));
         unsigned spins = 0;
+        auto awaited = outside;
         for (;;) {
             const auto observed = _publicationRunsGeneration.load(std::memory_order_acquire);
+            if (observed != awaited) {
+                awaited = observed;
+                static_cast<void>(clock_gettime(CLOCK_MONOTONIC, &started));
+            }
             if (_publicationRecovery.load(std::memory_order_acquire)) {
                 if (publicationPageWritable(address)) return true;
                 if (!requestPublicationRecovery()) return false;
