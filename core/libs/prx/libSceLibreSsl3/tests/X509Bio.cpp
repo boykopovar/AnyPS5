@@ -393,7 +393,9 @@ void Run() {
             accepted = false;
         }
         BIO_free_nid_postfix(straddleBio);
-        Require(accepted && straddleResult != nullptr && *straddleSlot == straddleResult,
+        LibreSsl3Certificate* slotValue = nullptr;
+        std::memcpy(&slotValue, straddle.SlotAddress(), sizeof(slotValue));
+        Require(accepted && straddleResult != nullptr && slotValue == straddleResult,
                 "a slot spanning two writable pages receives the certificate");
         FreeCertificate_nid_no_patch(straddleResult);
         Require(allocations == baseline, "a slot spanning two writable pages releases the certificate");
