@@ -195,11 +195,18 @@ void CheckEventQueue(GuardedPage& guard) {
 
 void CheckAccessibilityAndPresets(GuardedPage& guard) {
     std::int32_t value = -1;
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null before user");
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null");
-    RequireThrows([&] {
-        sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, &value);
-    }, "Keyremap throws NotImplemented");
+    for (auto fn : {sceUserServiceGetAccessibilityKeyremapEnable, sceUserServiceGetAccessibilityZoom}) {
+        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting null before user");
+        Require(fn(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting null");
+        value = 99;
+        Require(fn(USER_SERVICE_INITIAL_USER_ID + 1, &value) == USER_SERVICE_ERROR_UNKNOWN_USER && value == 99, "standalone setting unlogged user");
+        Require(RequireErrno(0x1311, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "standalone setting unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting unmapped");
+        Require(RequireErrno(0x1314, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.StraddlingPtr<std::int32_t>(2)); }, "standalone setting straddling errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting straddling");
+        guard.SetFirstPageReadOnly(true);
+        Require(RequireErrno(0x1312, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<std::int32_t>()); }, "standalone setting ro errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting ro");
+        guard.SetFirstPageReadOnly(false);
+        Require(RequireErrno(0x1313, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, &value); }, "standalone setting valid errno") == USER_SERVICE_OK && value == 0, "standalone setting valid");
+    }
 
     for (auto fn : {sceUserServiceGetAccessibilityPressAndHoldDelay, sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetPlatformPrivacyWs1}) {
         Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == (fn == sceUserServiceGetPlatformPrivacyWs1 ? USER_SERVICE_ERROR_INVALID_ARGUMENT : USER_SERVICE_ERROR_NOT_LOGGED_IN), "setting invalid user before null");
