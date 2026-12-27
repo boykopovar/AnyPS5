@@ -257,7 +257,7 @@ Length BlendExpression(const Length& from, const Length& to, double progress) {
     std::unique_ptr<CalcExpressionNode> expression;
     if (ProgramWebKitVersion() == WebKitVersion::V616) expression = std::make_unique<CalcExpressionBlendLength<double>>(from, to, progress);
     else expression = std::make_unique<CalcExpressionBlendLength<float>>(from, to, static_cast<float>(progress));
-    return Length(*new CalculationValue(std::move(expression), ValueRange::All));
+    return Length(std::make_unique<CalculationValue>(std::move(expression), ValueRange::All));
 }
 
 Length BlendValues(const Length& from, const Length& to, const Transforms::BlendingContext& context) {
@@ -269,7 +269,7 @@ Length BlendValues(const Length& from, const Length& to, const Transforms::Blend
 Length BlendMixedTypes(const Length& from, const Length& to, const Transforms::BlendingContext& context) {
     if (context.compositeOperation != Transforms::CompositeOperation::Replace) {
         auto expression = std::make_unique<CalcExpressionSum>(from, to);
-        return Length(*new CalculationValue(std::move(expression), ValueRange::All));
+        return Length(std::make_unique<CalculationValue>(std::move(expression), ValueRange::All));
     }
     if (!to.IsCalculated() && !from.IsPercent() && (context.progress == 1 || from.IsZero())) return BlendLength(Length(0, to.LengthType()), to, context);
     if (!from.IsCalculated() && !to.IsPercent() && (!context.progress || to.IsZero())) return BlendLength(from, Length(0, from.LengthType()), context);

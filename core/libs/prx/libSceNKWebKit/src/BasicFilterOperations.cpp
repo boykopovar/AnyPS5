@@ -286,10 +286,10 @@ double ClampAmount(std::uint32_t type, double amount) {
     }
 }
 
-bool TransformColorMatrixColor(const WebCore::FilterOperation* self, WebCore::SRGBA<float>& color, bool isClamped, const char* caller) {
+bool TransformColorMatrixColor(const WebCore::FilterOperation* self, WebCore::SRGBA<float>* color, bool isClamped, const char* caller) {
     const auto state = ReadBasicFilterOperation(self, caller);
     WebCore::SRGBA<float> localColor{};
-    ReadGuest(&color, localColor, caller);
+    ReadGuest(color, localColor, caller);
     if (isClamped) localColor = Resolved(localColor);
 
     const float amount = static_cast<float>(state.amount);
@@ -310,18 +310,18 @@ bool TransformColorMatrixColor(const WebCore::FilterOperation* self, WebCore::SR
         return false;
     }
 
-    WriteGuest(&color, isClamped ? Clamped(localColor) : localColor, caller);
+    WriteGuest(color, isClamped ? Clamped(localColor) : localColor, caller);
     return true;
 }
 
 bool APS5_VABI TransformColorMatrixColor613(const WebCore::FilterOperation* self, WebCore::SRGBA<float>& color) {
-    return TransformColorMatrixColor(self, color, true, "WebCore::FilterOperation::transformColor(SRGBA<float>&) const");
+    return TransformColorMatrixColor(self, &color, true, "WebCore::FilterOperation::transformColor(SRGBA<float>&) const");
 }
 
-bool TransformComponentTransferColor(const WebCore::FilterOperation* self, WebCore::SRGBA<float>& color, bool isClamped, const char* caller) {
+bool TransformComponentTransferColor(const WebCore::FilterOperation* self, WebCore::SRGBA<float>* color, bool isClamped, const char* caller) {
     const auto state = ReadBasicFilterOperation(self, caller);
     WebCore::SRGBA<float> localColor{};
-    ReadGuest(&color, localColor, caller);
+    ReadGuest(color, localColor, caller);
     if (isClamped) localColor = state.type == kOpOpacity ? WebCore::SRGBA<float>{localColor.red, localColor.green, localColor.blue, Resolved(localColor.alpha)} : Resolved(localColor);
 
     const double amount = state.amount;
@@ -364,12 +364,12 @@ bool TransformComponentTransferColor(const WebCore::FilterOperation* self, WebCo
         return false;
     }
 
-    WriteGuest(&color, localColor, caller);
+    WriteGuest(color, localColor, caller);
     return true;
 }
 
 bool APS5_VABI TransformComponentTransferColor613(const WebCore::FilterOperation* self, WebCore::SRGBA<float>& color) {
-    return TransformComponentTransferColor(self, color, true, "WebCore::FilterOperation::transformColor(SRGBA<float>&) const");
+    return TransformComponentTransferColor(self, &color, true, "WebCore::FilterOperation::transformColor(SRGBA<float>&) const");
 }
 
 const void* ColorMatrixSlots();
@@ -488,7 +488,7 @@ _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13Opera
 
 bool APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperation14transformColorERNS_5SRGBAIfEE(
     const WebCore::BasicColorMatrixFilterOperation* self, WebCore::SRGBA<float>& color) {
-    return TransformColorMatrixColor(self, color, false, __func__);
+    return TransformColorMatrixColor(self, &color, false, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI
@@ -555,7 +555,7 @@ _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation1
 
 bool APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperation14transformColorERNS_5SRGBAIfEE(
     const WebCore::BasicComponentTransferFilterOperation* self, WebCore::SRGBA<float>& color) {
-    return TransformComponentTransferColor(self, color, false, __func__);
+    return TransformComponentTransferColor(self, &color, false, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI

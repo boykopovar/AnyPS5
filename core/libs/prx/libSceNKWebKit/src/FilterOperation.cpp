@@ -419,11 +419,11 @@ public:
     bool AffectsOpacity() const { return true; }
     bool MovesPixels() const { return true; }
 
-    static Length TakeArgument(WebCore::Length& argument, const char* function) {
-        NKWebKit::RequireWritableGuest(&argument, sizeof(argument), function);
-        WebCore::Length stored = LoadGuest(&argument, function);
+    static Length TakeArgument(WebCore::Length* argument, const char* function) {
+        NKWebKit::RequireWritableGuest(argument, sizeof(*argument), function);
+        WebCore::Length stored = LoadGuest(argument, function);
         Length taken = TakeProgramLength(stored);
-        StoreGuest(&argument, stored, function);
+        StoreGuest(argument, stored, function);
         return taken;
     }
 
@@ -509,8 +509,8 @@ FilterRef BlendFilter(TFilter& filter, const Filter* from, const BlendingContext
     return filter.Blend(&*LoadFilter<TFilter>(from, function), context, blendToPassthrough);
 }
 
-bool ReplaceColor(ColorValue& color, ColorValue (*transform)(const ColorValue&), const char* function) {
-    StoreGuest(&color, transform(LoadGuest(&color, function)), function);
+bool ReplaceColor(ColorValue* color, ColorValue (*transform)(const ColorValue&), const char* function) {
+    StoreGuest(color, transform(LoadGuest(color, function)), function);
     return true;
 }
 
@@ -545,19 +545,19 @@ struct Slots {
         }
     }
     static bool APS5_VABI TransformColor610(const TFilter*, ColorValue& color) {
-        if constexpr (IsInvertLightness) return ReplaceColor(color, &InvertLightness, TransformColorName);
+        if constexpr (IsInvertLightness) return ReplaceColor(&color, &InvertLightness, TransformColorName);
         else return false;
     }
     static bool APS5_VABI InverseTransformColor610(const TFilter*, ColorValue& color) {
-        if constexpr (IsInvertLightness) return ReplaceColor(color, &RestoreLightness, InverseTransformColorName);
+        if constexpr (IsInvertLightness) return ReplaceColor(&color, &RestoreLightness, InverseTransformColorName);
         else return false;
     }
     static bool APS5_VABI TransformColor(const TFilter*, ColorValue& color) {
-        if constexpr (IsInvertLightness) return ReplaceColor(color, &TFilter::TransformedColor, TransformColorName);
+        if constexpr (IsInvertLightness) return ReplaceColor(&color, &TFilter::TransformedColor, TransformColorName);
         else return false;
     }
     static bool APS5_VABI InverseTransformColor(const TFilter*, ColorValue& color) {
-        if constexpr (IsInvertLightness) return ReplaceColor(color, &TFilter::InverseTransformedColor, InverseTransformColorName);
+        if constexpr (IsInvertLightness) return ReplaceColor(&color, &TFilter::InverseTransformedColor, InverseTransformColorName);
         else return false;
     }
     static bool APS5_VABI IsIdentity(const TFilter* self) { return self->IsIdentity(); }
@@ -630,15 +630,15 @@ bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperationeqERKNS_15FilterOpera
 }
 
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore19BlurFilterOperation6createENS_6LengthE(WebCore::FilterOperation** result, WebCore::Length& stdDeviation) {
-    return Return(result, FilterRef(new BlurFilter(BlurFilter::TakeArgument(stdDeviation, __func__))), __func__);
+    return Return(result, FilterRef(new BlurFilter(BlurFilter::TakeArgument(&stdDeviation, __func__))), __func__);
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationC1ENS_6LengthE(WebCore::FilterOperation* self, WebCore::Length& stdDeviation) {
-    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(stdDeviation, __func__));
+    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(&stdDeviation, __func__));
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationC2ENS_6LengthE(WebCore::FilterOperation* self, WebCore::Length& stdDeviation) {
-    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(stdDeviation, __func__));
+    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(&stdDeviation, __func__));
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationD0Ev(WebCore::FilterOperation* self) {
@@ -733,12 +733,12 @@ WebCore::FilterOperation** APS5_VABI _ZN7WebCore30InvertLightnessFilterOperation
 
 bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperation14transformColorERNS_5SRGBAIfEE(const WebCore::InvertLightnessFilterOperation* self, WebCore::SRGBA<float>& color) {
     Checked(self);
-    return ReplaceColor(color, &InvertLightness, __func__);
+    return ReplaceColor(&color, &InvertLightness, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperation21inverseTransformColorERNS_5SRGBAIfEE(const WebCore::InvertLightnessFilterOperation* self, WebCore::SRGBA<float>& color) {
     Checked(self);
-    return ReplaceColor(color, &RestoreLightness, __func__);
+    return ReplaceColor(&color, &RestoreLightness, __func__);
 }
 
 }

@@ -128,7 +128,10 @@ public:
     explicit Length(Type type) : m_storage(type) {}
     Length(int value, Type type) : m_storage(value, type) {}
     Length(float value, Type type) : m_storage(value, type) {}
-    explicit Length(CalculationValue& value) : m_storage(Type::Calculated) { m_storage.m_calculationValueHandle = AddCalculation(value); }
+    explicit Length(std::unique_ptr<CalculationValue> value) : m_storage(Type::Calculated) {
+        m_storage.m_calculationValueHandle = AddCalculation(*value);
+        static_cast<void>(value.release());
+    }
     Length(const Length& other) : m_storage(other.Copied()) {
         if (IsCalculated()) RefCalculation(m_storage.m_calculationValueHandle, __func__);
     }

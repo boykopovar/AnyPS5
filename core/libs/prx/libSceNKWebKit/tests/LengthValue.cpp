@@ -42,16 +42,16 @@ private:
     float m_factor;
 };
 
-static CalculationValue* Create(float factor, ValueRange range) {
+static std::unique_ptr<CalculationValue> Create(float factor, ValueRange range) {
     std::unique_ptr<CalcExpressionNode> expression = std::make_unique<Expression>(factor);
     CalculationValue* result = nullptr;
     Require(_ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(&result, expression, range) == &result);
     Require(result && !expression);
-    return result;
+    return std::unique_ptr<CalculationValue>(result);
 }
 
 static WebCore::Length MakeCalculated(float factor, ValueRange range) {
-    Length length(*Create(factor, range));
+    Length length(Create(factor, range));
     const WebCore::Length storage = length.Storage();
     length.Release();
     return storage;

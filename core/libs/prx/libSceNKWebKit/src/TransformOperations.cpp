@@ -373,25 +373,25 @@ private:
 };
 
 template<typename TOperation>
-bool IsEqual(const TOperation& operation, const Operation& other, const char* function) {
-    return operation.IsSameType(*LoadedGuest<Operation>(&other, function)) && operation.HasSameValue(*LoadedGuest<TOperation>(&other, function));
+bool IsEqual(const TOperation& operation, const void* other, const char* function) {
+    return operation.IsSameType(*LoadedGuest<Operation>(other, function)) && operation.HasSameValue(*LoadedGuest<TOperation>(other, function));
 }
 
 template<typename TOperation>
-bool Apply(const TOperation& operation, TransformationMatrix& transform, const char* function) {
+bool Apply(const TOperation& operation, TransformationMatrix* transform, const char* function) {
     if constexpr (!std::is_same_v<TOperation, IdentityOperation>) {
-        TransformationMatrix matrix = LoadGuest(&transform, function);
+        TransformationMatrix matrix = LoadGuest(transform, function);
         operation.Apply(matrix);
-        StoreGuest(&transform, matrix, function);
+        StoreGuest(transform, matrix, function);
     }
     return false;
 }
 
 template<typename TOperation>
-void Dump(const TOperation& operation, TextStream& stream, const char* function) {
+void Dump(const TOperation& operation, TextStream* stream, const char* function) {
     RequireWebKit610(function);
-    RequireWritableGuest(&stream, sizeof(stream), function);
-    operation.Dump(stream);
+    RequireWritableGuest(stream, sizeof(*stream), function);
+    operation.Dump(*stream);
 }
 
 template<typename TOperation>
@@ -411,10 +411,10 @@ struct Slots {
     static Operation** APS5_VABI SelfOrCopyWithResolvedCalculatedValues(Operation** result, TOperation* self, const FloatSize&) {
         return Return(result, self->Self(), "WebCore::TransformOperation::selfOrCopyWithResolvedCalculatedValues(FloatSize const&)");
     }
-    static bool APS5_VABI IsEqual(const TOperation* self, const Operation& other) { return Transforms::IsEqual(*self, other, "WebCore::TransformOperation::operator== const"); }
+    static bool APS5_VABI IsEqual(const TOperation* self, const Operation& other) { return Transforms::IsEqual(*self, &other, "WebCore::TransformOperation::operator== const"); }
     static bool APS5_VABI IsIdentity(const TOperation* self) { return self->IsIdentity(); }
     static bool APS5_VABI Apply(const TOperation* self, TransformationMatrix& transform, const FloatSize&) {
-        return Transforms::Apply(*self, transform, "WebCore::TransformOperation::apply(TransformationMatrix&, FloatSize const&) const");
+        return Transforms::Apply(*self, &transform, "WebCore::TransformOperation::apply(TransformationMatrix&, FloatSize const&) const");
     }
     static Operation** APS5_VABI Blend610(Operation** result, TOperation* self, const Operation*, double, bool) {
         if constexpr (std::is_same_v<TOperation, IdentityOperation>) return Return(result, self->Self(), BlendName);
@@ -434,7 +434,7 @@ struct Slots {
     static std::uint8_t APS5_VABI PrimitiveType(const TOperation* self) { return static_cast<std::uint8_t>(self->ProgramType().number); }
     static bool APS5_VABI IsAffectedByTransformOrigin(const TOperation* self) { return self->IsAffectedByTransformOrigin(); }
     static bool APS5_VABI IsRepresentableIn2D(const TOperation* self) { return self->IsRepresentableIn2D(); }
-    static void APS5_VABI Dump(const TOperation* self, TextStream& stream) { Transforms::Dump(*self, stream, "WebCore::TransformOperation::dump(WTF::TextStream&) const"); }
+    static void APS5_VABI Dump(const TOperation* self, TextStream& stream) { Transforms::Dump(*self, &stream, "WebCore::TransformOperation::dump(WTF::TextStream&) const"); }
 };
 
 template<typename TOperation>
@@ -505,7 +505,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore26IdentityTransformOperation
 }
 
 bool APS5_VABI _ZNK7WebCore26IdentityTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<IdentityOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<IdentityOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -513,11 +513,11 @@ bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation10isIdentityEv(const WebC
 }
 
 bool APS5_VABI _ZNK7WebCore26IdentityTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<IdentityOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<IdentityOperation>(self, __func__), &transform, __func__);
 }
 
 void APS5_VABI _ZNK7WebCore26IdentityTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<IdentityOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<IdentityOperation>(self, __func__), &stream, __func__);
 }
 
 WebCore::TransformOperation** APS5_VABI _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE(WebCore::TransformOperation** result, const WebCore::TransformationMatrix& matrix) {
@@ -559,7 +559,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore24MatrixTransformOperation5c
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<MatrixOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<MatrixOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -567,7 +567,7 @@ bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation10isIdentityEv(const WebCor
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<MatrixOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<MatrixOperation>(self, __func__), &transform, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self) {
@@ -575,7 +575,7 @@ bool APS5_VABI _ZNK7WebCore24MatrixTransformOperation27isAffectedByTransformOrig
 }
 
 void APS5_VABI _ZNK7WebCore24MatrixTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<MatrixOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<MatrixOperation>(self, __func__), &stream, __func__);
 }
 
 WebCore::TransformOperation** APS5_VABI _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(WebCore::TransformOperation** result, const WebCore::TransformationMatrix& matrix) {
@@ -605,7 +605,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<Matrix3DOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<Matrix3DOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -613,7 +613,7 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation10isIdentityEv(const WebC
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<Matrix3DOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<Matrix3DOperation>(self, __func__), &transform, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self) {
@@ -625,7 +625,7 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation19isRepresentableIn2DEv(c
 }
 
 void APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<Matrix3DOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<Matrix3DOperation>(self, __func__), &stream, __func__);
 }
 
 WebCore::TransformationMatrix* APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(WebCore::TransformationMatrix* result, const WebCore::TransformOperation* self) {
@@ -664,7 +664,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore24RotateTransformOperation5c
 }
 
 bool APS5_VABI _ZNK7WebCore24RotateTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<RotateOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<RotateOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24RotateTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -672,7 +672,7 @@ bool APS5_VABI _ZNK7WebCore24RotateTransformOperation10isIdentityEv(const WebCor
 }
 
 bool APS5_VABI _ZNK7WebCore24RotateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<RotateOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<RotateOperation>(self, __func__), &transform, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore24RotateTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self) {
@@ -684,7 +684,7 @@ bool APS5_VABI _ZNK7WebCore24RotateTransformOperation19isRepresentableIn2DEv(con
 }
 
 void APS5_VABI _ZNK7WebCore24RotateTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<RotateOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<RotateOperation>(self, __func__), &stream, __func__);
 }
 
 double APS5_VABI _ZNK7WebCore24RotateTransformOperation1xEv(const WebCore::TransformOperation* self) {
@@ -734,7 +734,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore23ScaleTransformOperation5cl
 }
 
 bool APS5_VABI _ZNK7WebCore23ScaleTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<ScaleOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<ScaleOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -742,7 +742,7 @@ bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation10isIdentityEv(const WebCore
 }
 
 bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<ScaleOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<ScaleOperation>(self, __func__), &transform, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self) {
@@ -754,7 +754,7 @@ bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation19isRepresentableIn2DEv(cons
 }
 
 void APS5_VABI _ZNK7WebCore23ScaleTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<ScaleOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<ScaleOperation>(self, __func__), &stream, __func__);
 }
 
 double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1xEv(const WebCore::TransformOperation* self) {
@@ -796,7 +796,7 @@ WebCore::TransformOperation** APS5_VABI _ZNK7WebCore22SkewTransformOperation5clo
 }
 
 bool APS5_VABI _ZNK7WebCore22SkewTransformOperationeqERKNS_18TransformOperationE(const WebCore::TransformOperation* self, const WebCore::TransformOperation& other) {
-    return IsEqual(*LoadedGuest<SkewOperation>(self, __func__), *reinterpret_cast<const Operation*>(&other), __func__);
+    return IsEqual(*LoadedGuest<SkewOperation>(self, __func__), &other, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore22SkewTransformOperation10isIdentityEv(const WebCore::TransformOperation* self) {
@@ -804,7 +804,7 @@ bool APS5_VABI _ZNK7WebCore22SkewTransformOperation10isIdentityEv(const WebCore:
 }
 
 bool APS5_VABI _ZNK7WebCore22SkewTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize&) {
-    return Apply(*LoadedGuest<SkewOperation>(self, __func__), transform, __func__);
+    return Apply(*LoadedGuest<SkewOperation>(self, __func__), &transform, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore22SkewTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self) {
@@ -812,7 +812,7 @@ bool APS5_VABI _ZNK7WebCore22SkewTransformOperation27isAffectedByTransformOrigin
 }
 
 void APS5_VABI _ZNK7WebCore22SkewTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
-    Dump(*LoadedGuest<SkewOperation>(self, __func__), stream, __func__);
+    Dump(*LoadedGuest<SkewOperation>(self, __func__), &stream, __func__);
 }
 
 double APS5_VABI _ZNK7WebCore22SkewTransformOperation6angleXEv(const WebCore::TransformOperation* self) {
