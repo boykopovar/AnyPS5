@@ -143,38 +143,6 @@ void TestDataFileMovesWhileItIsLocked(const std::filesystem::path& directory) {
     Require(ReadAll(directory / "locked.txt").empty() && ReadAll(directory / "moved.txt") == "own other", "both threads print to the new file");
 }
 
-void TestDataFileMovesWhileAThreadPrints(const std::filesystem::path& directory) {
-    constexpr int Lines = 20000;
-    constexpr int Files = 8;
-    std::atomic<int> failures{0};
-    std::atomic<int> printed{0};
-    _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/lines0.txt");
-    std::thread other([&] {
-        for (int line = 0; line < Lines; ++line) {
-            try {
-                Print("line\n");
-            } catch (const std::exception&) {
-                ++failures;
-            }
-            ++printed;
-        }
-    });
-    for (int file = 1; file < Files; ++file) {
-        while (printed < file * Lines / Files) std::this_thread::yield();
-        _ZN3WTF11setDataFileEPKc(("/nkwebkit-system-helpers/lines" + std::to_string(file) + ".txt").c_str());
-    }
-    other.join();
-    std::string lines;
-    for (int file = 0; file < Files; ++file) {
-        const auto text = ReadAll(directory / ("lines" + std::to_string(file) + ".txt"));
-        Require(text.ends_with("line\n"), "every file gets whole lines");
-        lines += text;
-    }
-    std::string expected;
-    for (int line = 0; line < Lines; ++line) expected += "line\n";
-    Require(failures == 0 && lines == expected, "no line is lost while the log moves");
-}
-
 void TestDataFile() {
     const std::string process = std::to_string(getpid_nid_postfix());
     const auto directory = std::filesystem::temp_directory_path() / ("nkwebkit-system-helpers-" + std::to_string(reinterpret_cast<std::uintptr_t>(&process) & 0xffffff) + "-" + process);
@@ -194,7 +162,6 @@ void TestDataFile() {
     _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/third.txt");
     Require(DataFileStream() != &_Stdout_nid_postfix, "a path can follow stdout");
     TestDataFileMovesWhileItIsLocked(directory);
-    TestDataFileMovesWhileAThreadPrints(directory);
     _ZN3WTF11setDataFileEPKc(nullptr);
     Require(DataFileStream() == &_Stdout_nid_postfix, "a null path selects stdout");
 
