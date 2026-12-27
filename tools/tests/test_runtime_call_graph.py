@@ -86,6 +86,34 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertIsNone(unresolved["provider"]["module"])
         self.assertEqual(unresolved["provider"]["address"], "0xabc0")
 
+    def test_provider_breakdown_groups_calls_and_distinct_consumer_sites(self):
+        records = [
+            edge(calls=2, address="0x1100", provider="provider-a.prx"),
+            edge(calls=3, address="0x1200", provider="provider-a.prx"),
+            edge(calls=4, address="0x1300", provider="provider-b.prx"),
+            edge(calls=7, address="0x1400", name="sceOther", provider="provider-a.prx")]
+        graph = runtime_call_graph.validate_graph({**document(), "edges": records}, "graph")
+        result = runtime_call_graph.provider_breakdown(graph)
+        groups = {(item["import"]["name"], item["provider"]["module"]): item for item in result["providers"]}
+        self.assertEqual(groups[("sceAudioOutOutput", "provider-a.prx")]["calls"], 5)
+        self.assertEqual(groups[("sceAudioOutOutput", "provider-a.prx")]["consumer_sites"], 2)
+        self.assertEqual(groups[("sceAudioOutOutput", "provider-b.prx")]["calls"], 4)
+        self.assertEqual(groups[("sceAudioOutOutput", "provider-b.prx")]["consumer_sites"], 1)
+        self.assertEqual(groups[("sceOther", "provider-a.prx")]["calls"], 7)
+        limited = runtime_call_graph.provider_breakdown(graph, limit=1)
+        self.assertEqual(len(limited["providers"]), 1)
+        self.assertEqual(limited["providers"][0]["calls"], 7)
+
+    def test_provider_breakdown_keeps_unresolved_addresses_separate(self):
+        first = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None,
+                     provider_offset=None, provider_address="0xabc0")
+        second = {**first, "provider": {**first["provider"], "address": "0xabc1"}}
+        graph = runtime_call_graph.validate_graph({**document(), "edges": [first, second]}, "graph")
+        result = runtime_call_graph.provider_breakdown(graph)
+        self.assertEqual({group["provider"]["address"] for group in result["providers"]}, {"0xabc0", "0xabc1"})
+        self.assertTrue(all(group["consumer_sites"] == 1 for group in result["providers"]))
+        self.assertIn("&lt;unresolved&gt; (0xabc0)", runtime_call_graph.provider_breakdown_report(result))
+
     def test_report_filters_and_limits_edges(self):
         graph = runtime_call_graph.load_graph(self.write(document([edge(library="libSceNet")])))
         text = runtime_call_graph.report(graph, limit=1, library="libSceAudioOut")
@@ -183,6 +211,24 @@ class RuntimeCallGraphTests(unittest.TestCase):
         result = json.loads(run.stdout)
         self.assertEqual(result["total_calls"], 15)
         self.assertEqual([item["import"]["name"] for item in result["edges"]], ["sceAudioOutInit"])
+
+    def test_cli_provider_breakdown_applies_limit_after_grouping(self):
+        records = [edge(calls=2, address="0x1100", provider="provider-a.prx"),
+                   edge(calls=3, address="0x1200", provider="provider-a.prx"),
+                   edge(calls=4, address="0x1300", provider="provider-b.prx")]
+        self.write({**document(), "edges": records})
+        tool = Path(runtime_call_graph.__file__)
+        run = subprocess.run([sys.executable, str(tool), str(self.path), "--provider-breakdown", "--limit", "1",
+                              "--json"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(len(result["providers"]), 1)
+        self.assertEqual(result["providers"][0]["calls"], 5)
+        text = subprocess.run([sys.executable, str(tool), str(self.path), "--provider-breakdown"],
+                              capture_output=True, text=True)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("Consumer sites", text.stdout)
+        self.assertIn("provider-b.prx+0x80", text.stdout)
 
     def test_cli_writes_markdown_and_json_and_rejects_missing_files(self):
         self.write(document())
