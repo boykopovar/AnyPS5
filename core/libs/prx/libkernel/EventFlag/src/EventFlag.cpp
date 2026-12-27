@@ -128,7 +128,9 @@ std::shared_ptr<EventFlagHandle> ResolveEventFlag(KernelEventFlag handle) {
 }
 
 KernelEventFlag RegisterEventFlag(const std::shared_ptr<EventFlagHandle>& entry, KernelEventFlag* output) {
-    const auto handle = reinterpret_cast<KernelEventFlag>(entry.get());
+    static std::uintptr_t lastHandle{};
+    if (lastHandle == UINTPTR_MAX) throw std::bad_alloc();
+    const auto handle = reinterpret_cast<KernelEventFlag>(++lastHandle);
     eventFlagRegistry.emplace(handle, entry);
     if (!GuestCopyOut_nid_no_patch(output, &handle, sizeof(handle))) {
         eventFlagRegistry.erase(handle);
