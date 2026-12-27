@@ -793,6 +793,17 @@ class EnvReferenceTests(unittest.TestCase):
             "error: APS5_GONE has a row in %s but the code no longer reads it" % doc,
         ])
 
+    def test_check_ignores_environment_rows_inside_markdown_fences(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "APS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "ENVIRONMENT.md"
+            doc.write_text("~~~markdown\n| `APS5_A` | string |\n~~~~\n| `APS5_B` | string |\n", encoding="utf-8")
+            out = io.StringIO()
+            self.assertEqual(env_reference.check(found, doc, BOTH, out), 1)
+            self.assertIn("APS5_A is read at core/A.cpp:1 but has no row", out.getvalue())
+            self.assertIn("1 name(s) undocumented, 0 stale", out.getvalue())
+            self.assertNotIn("APS5_B is read", out.getvalue())
+
     def test_a_name_followed_by_a_line_break_is_not_a_row(self):
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
         self.assertEqual(pattern.findall("| `APS5_A` |\n|\t`APS5_B`\t| x |\n| `APS5_C`\n| x |\n|\n`APS5_D` |\n"),
