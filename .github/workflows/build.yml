@@ -150,7 +150,7 @@ jobs:
                   'core/libs/', 'cmake/', '3rdparty/', '.gitmodules', 'tools/build_mingw_host_only_tests.py',
                   'tools/build_changed_guest_tests.py', 'tools/configure_seed.py', 'tools/select_tests.py',
                   'tools/tests/test_build_changed_guest_tests.py', 'tools/tests/test_mingw_host_only_test_targets.py', 'CMakeLists.txt'
-                ),
+                ) || paths.some((path) => /^tools\/library-oracle\/(CMakeLists\.txt|[^/]+\.(cpp|tsv))$/.test(path)),
               };
             };
             const relinkerHosts = (full, linux, intelMac = true) => JSON.stringify([

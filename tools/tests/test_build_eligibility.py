@@ -195,6 +195,13 @@ class RelinkerEligibilityTests(unittest.TestCase):
                 result = self.run_gate([{"sha": "a"}], None, files=files)
                 self.assertIs(result["outputs"]["relinker"], expected)
 
+    def test_console_measurements_and_their_replay_start_the_windows_job(self):
+        for name, starts in (("known.tsv", True), ("agcargs.golden.tsv", True), ("new_family.golden.tsv", True), ("replay.cpp", True), ("CMakeLists.txt", True),
+                             ("library_oracle.py", False), ("test_library_oracle.py", False), ("notes/known.tsv", False)):
+            with self.subTest(name=name):
+                result = self.run_gate([{"sha": "c"}], {"total_count": 1, "incomplete_results": False}, files=(f"tools/library-oracle/{name}",))
+                self.assertEqual(result["outputs"]["mingw-host-tests"], starts)
+
     def test_write_watch_backing_test_runs_the_write_watch_job(self):
         for path in ("core/libs/tests/WriteWatchBacking.cpp", "core/libs/tests/WriteWatch.cpp"):
             with self.subTest(path=path):
