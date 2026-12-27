@@ -306,6 +306,7 @@ function(add_shader_recompiler target runtimeTarget)
             NanSpeculationStageCount
             NanSpeculationStats
             NativeCachePath_nid_no_patch
+            ImageTableAbi::OwnExtentCode
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
@@ -319,6 +320,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            BorderKeepingSamplerWord
             PointFilteredSamplerWord
             SamplerUsesBorderColorTable
             PixelInputBit
@@ -344,6 +346,7 @@ function(add_shader_recompiler target runtimeTarget)
             MaterializeShader
             RegistrationResult
             ResolveSource
+            RethrowWithText
             ResourceMaterializer::EvaluateNanoseconds
             ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
