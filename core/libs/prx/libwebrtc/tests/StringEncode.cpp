@@ -30,6 +30,14 @@
 #include <string_view>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
+#endif
+
 namespace {
 
 std::set<void*> live;
@@ -269,6 +277,48 @@ void TestFaultsAndMalformedVectors() {
     Require(live.empty());
 }
 
+#if defined(__linux__)
+void CheckTokenizeProbeFailure() {
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        const char source = 'x';
+        bool threw = false;
+        try {
+            GuestReadable_nid_no_patch(&source, sizeof(source));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) _exit(23);
+        WebRtcGuestStringVector fields{};
+        try {
+            _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEEcPNS0_6vectorINS0_12basic_stringIcS3_NS0_9allocatorIcEEEENS7_IS9_EEEE_nid_postfix(reinterpret_cast<const char*>(1), 1, ',', &fields);
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()).find("faults on") != std::string_view::npos) _exit(0);
+            std::fprintf(stderr, "rtc::tokenize reported a host mapping error: %s\n", error.what());
+            _exit(24);
+        }
+        _exit(25);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 }
 
 int main() {
@@ -281,5 +331,8 @@ int main() {
     TestSplitsLikeTheSource();
     TestClearsAndGrowsLikeTheConsoleVector();
     TestFaultsAndMalformedVectors();
+#if defined(__linux__)
+    CheckTokenizeProbeFailure();
+#endif
     return 0;
 }
