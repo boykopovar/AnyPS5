@@ -73,6 +73,8 @@ void APS5_VABI Free(void*, PartyMemoryType) {}
 void CheckMemoryCallbacksComeFirstAndOnce() {
     RequireThrows([] { PartySetMemoryCallbacks(nullptr, Free); });
     RequireThrows([] { PartySetMemoryCallbacks(Allocate, nullptr); });
+    const ReadOnlyPage page;
+    RequireThrows([&] { PartyInitialize("ABCDE", page.As<const PartyManagerState*>()); });
     Require(PartySetMemoryCallbacks(Allocate, Free) == 0);
     RequireThrows([] { PartySetMemoryCallbacks(Allocate, Free); });
 }
