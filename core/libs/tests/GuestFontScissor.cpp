@@ -218,6 +218,11 @@ static void CheckOffSurfacePositions(FontHandle font) {
             Require(std::all_of(rendered.pixels.begin(), rendered.pixels.end(), [](std::uint8_t pixel) { return pixel == 0; }));
         }
     }
+    RenderedGlyph below;
+    FontRenderSurface tall{};
+    sceFontRenderSurfaceInit(&tall, below.pixels.data(), 128, 1, 128, (1 << 30) + 128);
+    Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &tall, 10.0f, 1.5e9f, &below.metrics, &below.output) == SCE_FONT_OK);
+    Require(below.output.UpdateRect.h == 0);
 }
 
 static void CheckRenderedSlant(FontHandle font) {
