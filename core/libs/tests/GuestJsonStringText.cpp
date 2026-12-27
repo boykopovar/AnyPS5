@@ -17,6 +17,17 @@ static void Require(bool valid, const char* message) {
     if (!valid) { std::fprintf(stderr, "%s\n", message); std::abort(); }
 }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 int main() {
     JsonTest::Allocator allocator;
     Parameter parameter{&allocator, nullptr, 0, 0, {}};
@@ -70,6 +81,12 @@ int main() {
         threw = true;
     }
     Require(threw, "Append bounded unmapped must throw");
+
+    Require(Faults([&] { _ZN3sce4Json6String6appendEPKcm(&str, nullptr, 5); }, "_ZN3sce4Json6String6appendEPKcm"),
+            "Append bounded null text with a nonzero length must fault");
+    Require(std::strcmp(_ZNK3sce4Json6String5c_strEv(&str), "hello world! test") == 0, "A faulting append must leave the string");
+    Require(_ZN3sce4Json6String6appendEPKcm(&str, nullptr, 0) == &str, "Append bounded null text with zero length must return the string");
+    Require(std::strcmp(_ZNK3sce4Json6String5c_strEv(&str), "hello world! test") == 0, "Append bounded null text with zero length must leave the string");
 
     threw = false;
     try {

@@ -3443,7 +3443,7 @@ String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text)
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
     auto local = LoadGuestJsonString(self, __func__);
-    if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
+    if (!text && length) GuestFault_nid_no_patch(__func__);
     if (length && !GuestBufferReadable(text, length))
         throw std::invalid_argument("sce::Json::String::append: unreadable text");
     std::string characters(length, '\0');

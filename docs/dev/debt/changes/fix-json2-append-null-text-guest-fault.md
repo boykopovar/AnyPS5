@@ -1,0 +1,5 @@
+# libSceJson2
+
+## change [sce::Json::String size, capacity, resize, append(const char*, size_t), operator+=]
+
+- [sce::Json::String size, capacity, resize, append(const char*, size_t), operator+=](../../../core/libs/prx/libSceJson2/Export.cpp) (libSceJson2) - headers and characters use the supplied allocator, with the inspected 24-byte header and 32-bit capacity. Constructors, clear, reserve, resize, copy, assignment and append failure contracts follow `0xa100`–`0xb0a0`, `0xde50` and the instructions at `0xdf20`. Overlapping assignment, exact substring temporary allocations, allocator failure propagation through every value/parser operation and native assertion behavior for sizes above 32 bits remain incomplete. SDK-dependent growth reads process parameters; missing metadata uses the reference query-failure rule. Failed host metadata lookup is remembered to avoid repeated allocating exceptions; successful SDK queries remain live. Appending null text with a nonzero length calls `GuestFault_nid_no_patch`, since the module dereferences it there.
