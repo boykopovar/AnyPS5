@@ -413,6 +413,9 @@ constexpr int FieldMissing = 121;
 constexpr int RsaLibraryError = 4;
 constexpr int EcLibraryError = 16;
 constexpr int EcUnknownGroup = 129;
+constexpr int EcBufferTooSmall = 100;
+constexpr int EcInvalidEncoding = 102;
+constexpr int EcPointIsNotOnCurve = 107;
 constexpr int EcDecodeError = 142;
 constexpr int ExpectingAnRsaKey = 127;
 constexpr int ExpectingAnEcKey = 142;
@@ -751,9 +754,12 @@ void PubkeyErrors() {
     const Bytes explicitCurves = Tlv(0x30, Cat({Tlv(0x06, CurvePrime256), Tlv(0x02, {0x01, 0x01})}));
     const Bytes compressedPoint = Cat({Bytes{0x03}, Bytes(EcPoint.begin() + 1, EcPoint.begin() + 33)});
     const std::array<EcFailure, 6> ecFailures{{
-        {curve, Bytes{}, {Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
-        {curve, shortPoint, {Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
-        {curve, offCurve, {Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
+        {curve, Bytes{},
+            {Code(EcLibrary, EcBufferTooSmall), Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
+        {curve, shortPoint,
+            {Code(EcLibrary, EcInvalidEncoding), Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
+        {curve, offCurve,
+            {Code(EcLibrary, EcPointIsNotOnCurve), Code(EcLibrary, EcLibraryError), Code(EcLibrary, EcDecodeError), Code(X509Library, PublicKeyDecodeError)}},
         {Tlv(0x05, {}), EcPoint, {Code(EcLibrary, EcDecodeError), Code(EcLibrary, EcLibraryError), Code(X509Library, PublicKeyDecodeError)}},
         {Tlv(0x06, Bytes{0x2a}), EcPoint, {Code(EcLibrary, EcUnknownGroup), Code(EcLibrary, EcLibraryError), Code(X509Library, PublicKeyDecodeError)}},
         {explicitCurves, EcPoint, {}},
