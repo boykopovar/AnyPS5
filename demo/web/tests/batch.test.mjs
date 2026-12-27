@@ -43,6 +43,16 @@ test("charges retained ZIP directories alongside summaries with only a file coun
   }
 });
 
+test("prefers retained archive bytes and entries for memory estimates", () => {
+  const summary = {
+    totalBytes: 266, retainedBytes: 8, selectedBytes: 8, windowsSelectedBytes: 8,
+    files: 2, entryCount: 2, retainedEntryCount: 3
+  };
+  assert.equal(batchMemoryEstimate([summary], "linux", 1024), memoryEstimate(8, 8, 1024, 3));
+  const legacy = { ...summary, retainedBytes: undefined, retainedEntryCount: undefined };
+  assert.equal(batchMemoryEstimate([legacy], "linux", 1024), memoryEstimate(266, 8, 1024, 2));
+});
+
 test("creates safe and distinct ZIP folder names for duplicate app filenames", () => {
   assert.equal(batchOutputDirectory("First App.zip", 0), "01-First-App");
   assert.equal(batchOutputDirectory("First App.zip", 1), "02-First-App");
