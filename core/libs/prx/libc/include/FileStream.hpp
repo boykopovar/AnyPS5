@@ -24,6 +24,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/PipeSize.hpp"
 extern "C" void* HostStandardHandle_nid_no_patch(int descriptor);
 extern "C" void KeepStandardHandle_nid_no_patch(int descriptor, void* handle);
 extern "C" void PrepareStandardStreams_nid_no_patch();
@@ -39,6 +40,8 @@ struct UcrtStreamState {
 extern "C" void LibcRegisterDirectoryStreams_nid_no_patch(int (*open)(const wchar_t* path), void (*forget)(int descriptor), void (*duplicate)(int from, int to));
 extern "C" void ForgetDirectoryStream_nid_no_patch(int descriptor);
 extern "C" void DuplicateDirectoryStream_nid_no_patch(int from, int to);
+extern "C" void LibcRegisterPipes_nid_no_patch(bool (*isPipe)(int descriptor));
+extern "C" bool IsGuestPipe_nid_no_patch(int descriptor);
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -278,6 +281,12 @@ public:
         }
         return seekableCache == 1;
     }
+
+#ifdef _WIN32
+    std::size_t LargestRead(std::size_t bytes) {
+        return bytes > LargestPipeStreamRead && IsGuestPipe_nid_no_patch(::_fileno(GetHandle())) ? LargestPipeStreamRead : bytes;
+    }
+#endif
 
     std::int64_t TellSeekable() {
         if (!IsRegularFile()) return -1;

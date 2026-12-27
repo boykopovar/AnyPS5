@@ -139,7 +139,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto path = Io::NormalizePath(module.Path);
         if (path == normalizedInput) throw Domain::RelinkerException("Module path collides with the input executable: " + Io::Utf8Path(path));
         if (path == normalizedOutput) throw Domain::RelinkerException("Executable output would overwrite an input module: " + Io::Utf8Path(path));
-        const auto relative = path.lexically_relative(root);
+        const auto relative = Io::LexicallyRelative(path, root);
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..") throw Domain::RelinkerException("Module is outside module root: " + Io::Utf8Path(path));
         if (excludedModules.contains(Io::Utf8Path(path.filename()))) throw Domain::RelinkerException("Excluded module supplied to converter: " + Io::Utf8Path(path));
         if (discovered.contains(path)) throw Domain::RelinkerException("Duplicate module path: " + Io::Utf8Path(path));
@@ -521,7 +521,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         for (const auto dependency : dependedOn) deferredSweep.push_back(images[dependency].OutputName);
     }
     const auto appDirectory = [&](const GuestImage& image) {
-        const auto directory = image.SourcePath.parent_path().lexically_relative(root).generic_string();
+        const auto directory = Io::LexicallyRelative(image.SourcePath.parent_path(), root).generic_string();
         return directory == "." ? std::string("app0") : "app0/" + directory;
     };
     if (!windows) {
@@ -684,7 +684,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 std::string import;
                 for (std::size_t position = 0; position < image.Dynamic.RelaPltData.size(); position += 24)
                     if (Io::ReadU64(image.Dynamic.RelaPltData, position) == stub.GotEntry) import = image.Symbols[Io::ReadU64(image.Dynamic.RelaPltData, position + 8) >> 32].Name;
-                auto target = Io::Utf8Path(image.SourcePath.lexically_relative(root));
+                auto target = Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root));
                 std::replace(target.begin(), target.end(), '\\', '/');
                 progress.Message(DescribeReplacedPltStub(stub, target, import));
             }
@@ -797,7 +797,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         }
         if (redZoneCoverage != nullptr && windows) {
             const auto intelSites = image.Trampolines.size();
-            const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(image.SourcePath.lexically_relative(root)));
+            const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)));
             if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RedZoneSites = std::span<const Codegen::TrampolineSite>(image.Trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
         }
         const auto relativeDirectory = appDirectory(image);
@@ -823,7 +823,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
         else {
             std::string guestRunPath = runPath;
-            const auto relativeRoot = outputDirectory.lexically_relative(Io::NormalizePath(destination)).generic_string();
+            const auto relativeRoot = Io::LexicallyRelative(outputDirectory, Io::NormalizePath(destination)).generic_string();
             for (std::size_t position = 0; (position = guestRunPath.find("$ORIGIN", position)) != std::string::npos;) {
                 position += 7;
                 if (position != guestRunPath.size() && guestRunPath[position] != '/' && guestRunPath[position] != ':') continue;
@@ -835,7 +835,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             std::vector<std::string> deferredNeeded;
             for (const auto dependency : dependencies[index]) {
                 const auto dependencyPath = images[dependency].SourcePath.parent_path() / images[dependency].OutputName;
-                const auto relative = dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string();
+                const auto relative = Io::LexicallyRelative(dependencyPath, image.SourcePath.parent_path()).generic_string();
                 needed.push_back("$ORIGIN/" + relative);
                 if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
