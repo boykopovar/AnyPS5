@@ -7207,6 +7207,7 @@ void CheckPs4SharedBlockClear(Context context, Ps4SharedWrite write) {
     std::memset(shared.Data(), 0x5a, stencilBytes);
     std::memset(shared.Data() + stencilBytes, 0, metadataBytes);
     const auto target = Ps4Target(memory.Address(), shared.Address(), shared.Address() + stencilBytes, extent, samples, planes);
+    std::optional<DepthRaster> raster;
     Recorder recorder(context);
     recorder.Activate();
     struct Cleanup {
@@ -7216,8 +7217,8 @@ void CheckPs4SharedBlockClear(Context context, Ps4SharedWrite write) {
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     NoteDepthSurfaceWrite(context, target);
-    DepthRaster raster(context, target, view, StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0u}, true);
-    raster.RunPixels(recorder.Commands(), Ps4Depth, Ps4Stencil);
+    raster.emplace(context, target, view, StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0u}, true);
+    raster->RunPixels(recorder.Commands(), Ps4Depth, Ps4Stencil);
     NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0u);
     AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::memset(shared.Data() + stencilBytes, 0, metadataBytes); });
     auto* const byte = reinterpret_cast<volatile std::byte*>(target.stencilAddress);
