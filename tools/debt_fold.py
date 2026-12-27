@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -396,6 +396,20 @@ def _ancestry(root, revision, commits):
     return lambda ancestor, commit: bool(reached[commit] & bits[ancestor])
 
 
+def _at_head(root, head, findings):
+    texts = _blobs(root, head)
+    known = {path: True for path in texts}
+    lines = {}
+    for path in {operation.fragment for operation, *_ in findings} & texts.keys():
+        try:
+            for operation in _parse_text(texts[path], path, root, known):
+                lines[path, operation.library, operation.kind, operation.target] = operation.line
+        except FoldError:
+            continue
+    return [(replace(operation, line=lines.get((operation.fragment, operation.library, operation.kind, operation.target), operation.line)), *rest)
+            for operation, *rest in findings]
+
+
 def stale_detail(operation, file, fragment, commit):
     effect = "deletes the newer text" if operation.kind == "remove" else "restores the older text"
     return f"the entry in {file} changed in {commit[:12]}, after this fragment ({fragment[:12]}); folding {effect}"
@@ -466,7 +480,7 @@ def stale(root, base=None, head="HEAD"):
             commits = commits & own
         newest = next((commit for commit in histories[operation.fragment] if commit in written), min(written))
         findings += [(operation, file, newest, commit) for commit in sorted(commits) if not any(before(commit, line) for line in written)]
-    return findings
+    return _at_head(root, head, findings) if base is not None and findings else findings
 
 
 def main(argv=None):

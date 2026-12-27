@@ -708,6 +708,15 @@ class StaleTests(unittest.TestCase):
         self.git("checkout", "-q", "branch")
         self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--check", "--base", "main"))
 
+    def test_names_the_line_of_the_branch_when_the_base_inserted_lines_above(self):
+        self.git("checkout", "-qb", "branch")
+        self.change_entry()
+        self.git("checkout", "-q", "main")
+        text = (self.root / self.FRAGMENT).read_text(encoding="utf-8")
+        self.commit(self.FRAGMENT, text.replace("\n", "\n\n\n", 1))
+        self.git("checkout", "-q", "branch")
+        self.assertIn(f"{self.FRAGMENT}:3: warning", self.run_fold("--check", "--base", "main"))
+
     def test_check_leaves_out_entries_the_branch_does_not_concern(self):
         self.change_entry()
         self.git("checkout", "-qb", "branch")
