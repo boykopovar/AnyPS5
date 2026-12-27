@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool runtimeGraphicsImageState) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask, bool runtimeGraphicsImageState) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -118,6 +118,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         }
     }
     if (registrationModules && program.Resources().stage == IrShaderStage::Pixel) next.runtimeStateDwords = RuntimeAbi::StateDwords;
+    if (quadPixelMask) {
+        if (program.Resources().stage != IrShaderStage::Pixel) fail("shader binding layout failed: only a pixel shader takes a quad pixel mask");
+        next.runtimeStateDwords += RuntimeAbi::StateQuadPixelMaskDwords;
+    }
     if (registrationModules && program.Resources().stage != IrShaderStage::Pixel) {
         std::uint32_t attributes = 0u;
         for (const auto& block : program.Blocks()) {
@@ -129,6 +133,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     }
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
+    next.liftedOffsetCount = static_cast<std::uint32_t>(program.Metadata().liftedOffsets.size());
+    if (next.liftedOffsetCount != 0u && next.ShaderDataDwords() > dataSize && next.ShaderDataDwords() - next.liftedOffsetCount <= dataSize) {
+        throw LiftedOffsetError("lifted load offsets do not fit the push constant block");
+    }
     if (!compute && next.ShaderDataDwords() > dataSize) next.sampledImageStateCount = 0u;
     next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
     if (stencilReplay) {

@@ -110,6 +110,7 @@ VkComponentSwizzle ComponentSwizzleFor(std::uint8_t dstSel) {
 
 VkComponentMapping ViewComponents(const GuestTextureResource& resource) {
     if (IsConvertedTextureFormat(resource.format) && !IsRepackedTextureFormat(resource.format) && resource.format != static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (resource.dimension == TextureDimension::k2DMsaa && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     const auto channel = [&](std::uint8_t dstSel) { return TextureComponentChannel(resource.format, ComponentSwizzleFor(dstSel)); };
     return {channel(resource.dstSelX), channel(resource.dstSelY), channel(resource.dstSelZ), channel(resource.dstSelW)};
 }
@@ -740,7 +741,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         const auto& digests = entry.digestMemo.Digests();
         const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
         if (!digested && entry.bytes.empty()) continue;
-        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
+        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes)) || AnyShadowedOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
         if (pending) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + candidate.bytes}}};
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
@@ -2506,6 +2507,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
+            if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
@@ -2515,7 +2517,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
-        if (recording && image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recording) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
     }
     if (recording) {
         for (auto& resource : evictedResources) {
@@ -2629,6 +2635,10 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     return sampledBudget(context, cache);
+}
+
+void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+    if (texture != nullptr) noteReleased(texture, address);
 }
 
 std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
@@ -2764,7 +2774,13 @@ void ClearCachedTextures(VkDevice device) {
     for (const auto& image : cleared) {
         std::vector<std::shared_ptr<ShaderResources>> resources;
         SharedResourceCache().RemoveImage(image.get(), &resources);
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+        auto* recorder = Recorder::Active();
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recorder->Recording()) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
+        if (recorder != nullptr && recorder->Recording()) {
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
                 recorder->Keep(std::move(resource));
@@ -2934,7 +2950,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             if (stalled.submissions != 0u) noteStalledStretch(cache, present);
                             for (auto it = cache.entries.end(); it != cache.entries.begin();) {
                                 --it;
-                                if (it->texture->Dirty()) {
+                                if (it->texture->HasUnstoredResults()) {
                                     ++storagePending;
                                     continue;
                                 }
@@ -2964,10 +2980,17 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         }
                         std::vector<std::shared_ptr<ShaderResources>> resources;
                         const bool removed = SharedResourceCache().TryRemoveImage(image.get(), &resources);
-                        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
-                            for (auto& resource : resources) recorder->Keep(std::move(resource));
+                        auto* recorder = Recorder::Active();
+                        if (recorder != nullptr && recorder->Recording()) {
+                            for (auto& resource : resources) {
+                                resource->KeepStorageImageBytes(*recorder);
+                                recorder->Keep(std::move(resource));
+                            }
                         }
                         resources.clear();
+                        if (recorder != nullptr && image.use_count() > 1) {
+                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+                        }
                         ++storageEntries;
                         image.reset();
                         freed = ImageMemoryReleasedBytes() - releasedBefore;
@@ -3142,7 +3165,9 @@ ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler:
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
-        if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (image == nullptr) return;
+        recorder.Retain(image);
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -5319,12 +5344,12 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         auto& surface = validatedTextures[i];
         if (!surface.valid) return fail(FastFail::NoRecord);
         surface.committedProved = false;
+        if (textures[i]->Released()) return fail(FastFail::Replaced);
         if (surface.depth) {
             if (textures[i]->RefreshedPerUse() && PerUsePartialWalk()) continue;
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return fail(FastFail::Depth);
             continue;
         }
-        if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
@@ -5478,11 +5503,11 @@ bool ShaderResources::fastRevalidateEach() {
     for (std::size_t i = 0; i < textures.size(); ++i) {
         auto& surface = validatedTextures[i];
         if (!surface.valid) return false;
+        if (textures[i]->Released()) return false;
         if (surface.depth) {
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return false;
             continue;
         }
-        if (textures[i]->Released()) return false;
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceAt(address)) return false;
@@ -6061,6 +6086,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
+        recorder->Retain(textures[i]->SharedStorageSource());
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);
@@ -7191,6 +7217,11 @@ void ResourceCache::Remove(const Key& key, const ShaderResources* object) {
         if (found == index.end() || found->second->second.get() != object) return;
     }
     erase(key);
+}
+
+void ResourceCache::DropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    std::lock_guard lock(mutex);
+    dropReleasedTextures(evicted);
 }
 
 bool ResourceCache::TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
@@ -8904,16 +8935,18 @@ void ShaderResources::resolveImageTables() {
             return {};
         };
         const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
             const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
             const auto index = table.elementTextures[representative];
             const auto source = representativeSources.find(representative);
             const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
             if (!message.empty()) {
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 table.map[faults + element] = rejectTableElement(table, words, message);
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            const auto own = DecodeTextureResource(words);
+            table.map[faults + element] = ShaderRecompiler::ImageTableAbi::OwnExtentCode(std::max(own.width >> own.baseLevel, 1u), std::max(own.height >> own.baseLevel, 1u));
             if (forcesSrgb(element, source->second) != textureSrgb[index]) {
                 place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
             } else {
@@ -9415,7 +9448,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
-    if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
+    if (!LevelsLieAsInChain(sampled, from)) return TableVramMiss::Levels;
     return TableVramMiss::Fits;
 }
 
@@ -10376,26 +10409,8 @@ std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const 
 }
 
 void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
-    const auto hits = StorageTexture::DccKeyWriterHits(writes);
-    if (hits.empty()) return;
     const auto source = describeDccKeyWriter(compute, drawShaders);
-    const auto packet = GuestMemory::CurrentPacket();
-    for (const auto& hit : hits) {
-        std::fprintf(stderr,
-            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
-            source.c_str(),
-            static_cast<unsigned long long>(hit.surfaceAddress),
-            static_cast<unsigned long long>(hit.surfaceBytes),
-            DccKeysName(hit.uploadedKeys),
-            static_cast<unsigned long long>(hit.keysAddress),
-            static_cast<unsigned long long>(hit.keysBytes),
-            static_cast<unsigned long long>(hit.writeBegin),
-            static_cast<unsigned long long>(hit.writeEnd),
-            static_cast<unsigned long long>(hit.hitBegin),
-            static_cast<unsigned long long>(hit.hitEnd),
-            packet.opcode,
-            packet.queue);
-    }
+    StorageTexture::TraceDccKeyWriters(source.c_str(), writes);
 }
 
 }
@@ -10441,7 +10456,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
@@ -10459,8 +10475,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
-    guestMemory.MarkDirectWrites(recorder);
-    guestMemory.NoteCarriedShadows(recorder, reachable);
+    guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
+    guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
     guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
@@ -10545,7 +10561,7 @@ bool ShaderResources::DescriptorRangesOverlap(std::uint64_t address, std::size_t
 void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten, bool unknownImageReads) const {
     out.clear();
     guestMemory.RunAccesses(out);
-    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (usesBda) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), bdaReadOnly ? 0u : Recorder::RunAccessWritten});
     if (unknownImageReads) out.push_back(Recorder::RunAccessAnyImageRead);
     for (const auto& [image, written] : StorageImages()) {
         const auto handle = reinterpret_cast<std::uint64_t>(image);

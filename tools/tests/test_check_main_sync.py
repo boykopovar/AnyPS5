@@ -242,10 +242,16 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
         self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
         self.repo.commit("fix(test): mention (#13) but merge (#4242)")
-        revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
+        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
         self.repo.write("other.txt", "unrelated\n")
         self.repo.commit("fix(test): an unrelated pull request (#9000)")
-        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {4242: revision})
+        self.assertEqual(
+            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
+            {4242: squash_revision, 4243: quoted_revision},
+        )
 
 
 
@@ -451,6 +457,31 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("merge: clean", result.stdout)
+
+
+    def test_explicit_fetch_uses_its_destination_when_a_local_branch_shadows_it(self):
+        with tempfile.TemporaryDirectory() as other:
+            subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)
+            (Path(other) / "upstream.txt").write_text("new upstream commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", other, "add", "upstream.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", other, "commit", "-qm", "upstream change"], check=True,
+                           capture_output=True, env={**os.environ, **IDENTITY})
+            self.repo.git("remote", "add", "upstream", other)
+            self.repo.git("branch", "upstream/main", "main")
+
+            fetched = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
+            self.assertIn("0 ahead and 1 behind upstream/main", fetched.stdout)
+
+            local = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "refs/heads/upstream/main", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
+            self.assertIn("0 ahead and 0 behind refs/heads/upstream/main", local.stdout)
 
 
     def test_default_base_is_fetched_before_it_is_resolved(self):

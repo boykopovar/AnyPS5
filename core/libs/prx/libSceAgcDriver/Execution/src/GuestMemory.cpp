@@ -1666,6 +1666,23 @@ struct WriteTracker {
     };
     std::array<ExactObservation, 16> exactObservations{};
     std::size_t nextExactObservation = 0;
+    struct RefusedObservation {
+        std::uint64_t first = 0;
+        std::uint64_t stop = 0;
+        std::uint64_t tick = 0;
+        std::uint64_t time = 0;
+        std::uint64_t untrapped = 0;
+    };
+    std::array<RefusedObservation, 1024> refusedObservations{};
+
+    static std::size_t refusedSlot(std::uint64_t first, std::uint64_t stop) {
+        return static_cast<std::size_t>(((first >> 12) * 0x9e3779b97f4a7c15ull ^ (stop >> 12) * 0xc2b2ae3d27d4eb4full) >> 54);
+    }
+
+    bool refusedObservation(std::uint64_t first, std::uint64_t stop, std::uint64_t need, std::uint64_t timeNeed) const {
+        const auto& entry = refusedObservations[refusedSlot(first, stop)];
+        return entry.first == first && entry.stop == stop && (entry.tick >= need || (timeNeed != 0 && entry.time > timeNeed)) && entry.untrapped == GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+    }
 
     bool exactlyObserved(std::uint64_t first, std::uint64_t stop, std::uint64_t need, std::uint64_t timeNeed, bool& hitByTime) const {
         for (const auto& entry : exactObservations) {
@@ -2612,6 +2629,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         }
         if (open) addRun(from, lastBlock);
     }
+    if (!runs.empty() && shared && tracker.refusedObservation(first, stop, std::max(epoch, tracker.observationFloor.load(std::memory_order_relaxed)), since != 0 ? std::max(since, tracker.observationTimeFloor.load(std::memory_order_relaxed)) : 0)) {
+        collectMemoHits.fetch_add(1, std::memory_order_relaxed);
+        return {Status::Refused, 0};
+    }
     if (runs.empty()) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
         if (hitByTime) sharedWalkHits.fetch_add(1, std::memory_order_relaxed);
@@ -2619,6 +2640,8 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::optional<TimedAccess> timed;
     if (!runs.empty()) timed.emplace(CounterCollect, bytes);
     const auto walkStarted = !runs.empty() ? SteadyNanoseconds() : 0;
+    const auto untrapped = !runs.empty() && shared ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
+    const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
@@ -2638,6 +2661,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (shared && run.exact) tracker.exactObservations[tracker.nextExactObservation++ % tracker.exactObservations.size()] = {run.first, run.stop, tick, walkStarted};
         ++done;
     }
+    if (shared && status == Status::Refused && !tracker.refusedSince(first, stop, beforeWalk)) tracker.refusedObservations[WriteTracker::refusedSlot(first, stop)] = {first, stop, tick, walkStarted, untrapped};
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
@@ -3710,6 +3734,15 @@ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
     return true;
 }
 
+bool StoreUnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || generation == 0 || !tracker.covers(address, bytes)) return false;
+    return tracker.rangeUnchanged(address, bytes, generation, true, true);
+}
+
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
     ranges.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address || !WriteWatched()) return 0;
@@ -4209,7 +4242,7 @@ bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std:
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
-    return tracker.cpuUnchanged(address, bytes, generation);
+    return !tracker.refusedSince(address, address + bytes, generation) && tracker.cpuUnchanged(address, bytes, generation);
 }
 
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
