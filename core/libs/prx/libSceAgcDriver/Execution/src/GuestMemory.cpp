@@ -2633,21 +2633,17 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
+    if (done != 0 && collectPrefetchThread) notePrefetchWalkedKey(first, stop);
+    else if (done != 0 && collectPrefetchEnabled()) static_cast<void>(takePrefetchedKey(first, stop));
     for (std::size_t index = 0; index < done; ++index) {
         auto from = tracker.blockOf(runs[index].first);
         if (tracker.blockBegin(from) < runs[index].first) ++from;
         const auto end = tracker.blockOf(runs[index].stop);
         if (end > from) tracker.publishObserved(from, end - 1, tick, walkStarted);
     }
-    if (collectPrefetchThread) {
-        if (done != 0) {
-            prefetchWalks.fetch_add(1, std::memory_order_relaxed);
-            notePrefetchWalkedKey(first, stop);
-        }
-    } else if (done != 0 && collectPrefetchEnabled()) {
-        static_cast<void>(takePrefetchedKey(first, stop));
-        if (shared && status == Status::Complete) notePrefetchRange(first, stop);
-    }
+    observationPoint(3);
+    if (done != 0 && collectPrefetchThread) prefetchWalks.fetch_add(1, std::memory_order_relaxed);
+    else if (shared && status == Status::Complete && done != 0 && collectPrefetchEnabled()) notePrefetchRange(first, stop);
     if (status != Status::Complete) return {status, 0};
     return {Status::Complete, generation};
 }
@@ -2985,6 +2981,10 @@ void SetCollectPrefetch(bool enabled) {
 
 std::uint64_t CollectPrefetchWalks() {
     return prefetchWalks.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CollectPrefetchReuses() {
+    return collectPrefetch().windowHits.load(std::memory_order_relaxed);
 }
 
 std::uint64_t CollectPrefetchContentions() {

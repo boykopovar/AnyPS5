@@ -246,6 +246,7 @@ std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
 void SetCollectPrefetch(bool enabled);
 std::uint64_t CollectPrefetchWalks();
+std::uint64_t CollectPrefetchReuses();
 std::uint64_t CollectPrefetchContentions();
 std::uint64_t CollectPrefetchBackoff();
 std::uint64_t ThreadCollectEpoch();

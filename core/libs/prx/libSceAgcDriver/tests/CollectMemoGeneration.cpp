@@ -861,6 +861,37 @@ void CheckForegroundWalkIsNotPrefetchReuse() {
     SetCollectPrefetch(false);
 }
 
+void CheckReuseWhileTheForegroundPublishes() {
+    const auto address = PrefetchBlocks();
+    StartIdlePrefetch();
+    Require(PrefetchedNextPeriod(address, 1), "the prefetch did not walk the block");
+    BumpCollectEpoch();
+    PausedWalk walker(3, [&] { CollectWritesUncached(address, Block); });
+    const auto reuses = CollectPrefetchReuses();
+    const auto walks = OsWalks();
+    Require(CollectWrites(address, Block) != 0 && OsWalks() == walks, "the published foreground walk was not reused");
+    const auto credited = CollectPrefetchReuses() - reuses;
+    walker.Release();
+    Require(credited == 0, "a foreground walk was credited to the prefetch while it was published");
+    SetCollectPrefetch(false);
+}
+
+void CheckReuseWhileThePrefetchPublishes() {
+    const auto address = PrefetchBlocks();
+    StartIdlePrefetch();
+    BumpCollectEpoch();
+    CollectBlocks(address, 1);
+    BumpCollectEpoch();
+    PausedWalk prefetch(3, [] { BumpCollectEpoch(); }, true);
+    const auto reuses = CollectPrefetchReuses();
+    const auto walks = OsWalks();
+    Require(CollectWrites(address, Block) != 0 && OsWalks() == walks, "the published prefetch walk was not reused");
+    const auto credited = CollectPrefetchReuses() - reuses;
+    prefetch.Release();
+    Require(credited == 1, "the reuse of a prefetched block was not credited while it was published");
+    SetCollectPrefetch(false);
+}
+
 void CheckPrefetchYieldsUnderContention() {
     const auto busy = Base + 116 * Block;
     WalkTwoRangePeriods(Base + 112 * Block, Base + 114 * Block);
@@ -979,6 +1010,8 @@ int main(int argc, char** argv) {
         CheckReusedPrefetchDoesNotBackOff(2048);
         CheckUnusedPrefetchBacksOff();
         CheckForegroundWalkIsNotPrefetchReuse();
+        CheckReuseWhileTheForegroundPublishes();
+        CheckReuseWhileThePrefetchPublishes();
         CheckPrefetchYieldsUnderContention();
         CheckPrefetchYieldsToResumedLock();
     } catch (const std::exception& error) {
