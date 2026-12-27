@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -790,14 +791,14 @@ int APS5_VABI sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(Apr::Command
     return RecordWriteAddressFromTimeCounter(buffer, address, atStart == 0u);
 }
 
-int APS5_VABI sceAmprCommandBufferWriteAddress_04_00(Apr::CommandBufferObject* buffer, uint64_t* address, uint64_t value, uint32_t flags) {
+int APS5_VABI sceAmprCommandBufferWriteAddress_04_00(Apr::CommandBufferObject* buffer, uint64_t* address, uint64_t value, uint32_t atStart) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
     if ((reinterpret_cast<std::uintptr_t>(address) & 7u) != 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (atStart == 0u && InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     Apr::WriteAddressCommand command{};
     command.header = {Apr::Opcode::WriteAddress, sizeof(command)};
     command.address = reinterpret_cast<uint64_t>(address);
     command.value = value;
-    command.flags = flags;
     return Append(buffer, &command, sizeof(command));
 }
 
@@ -1127,8 +1128,7 @@ int APS5_VABI sceAmprAmmGetVirtualAddressRanges(std::uint64_t* start, std::uint6
 }
 
 int APS5_VABI sceAmprAmmSetPageTablePoolOccupancyNotificationThreshold(int threshold) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(threshold);
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, std::uint32_t priority) {
