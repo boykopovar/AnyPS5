@@ -2318,21 +2318,27 @@ class PadTests(unittest.TestCase):
         self.assertFalse(title_run.pad_paths_match(external, saved, work))
         self.assertTrue(title_run.pad_paths_match(external, saved))
 
-    @unittest.skipIf(os.name == "nt", "POSIX parent traversal through a directory symlink")
-    def test_replay_follows_surviving_links_before_parent_traversal(self):
+    def test_replay_parent_traversal_follows_the_host(self):
         work = self.work.resolve()
         sibling = work.parent / "sibling"
         external = work.parent / "external"
         sibling.mkdir()
         (external / "sub").mkdir(parents=True)
-        (sibling / "link").symlink_to(external / "sub", target_is_directory=True)
-        recording = external / "record.txt"
-        recording.write_bytes(b"previous")
+        try:
+            (sibling / "link").symlink_to(external / "sub", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
         replay = work / "../sibling/link/../record.txt"
-        self.assertTrue(replay.samefile(recording))
-        self.assertTrue(title_run.pad_paths_match(replay, recording, work))
-        self.assertFalse(title_run.pad_paths_match(replay, sibling / "record.txt", work))
-        self.assertTrue(title_run.pad_paths_match(work / "app0/../../sibling/link/../record.txt", recording, work))
+        recordings = [directory / "record.txt" for directory in (external, sibling)]
+        for recording in recordings:
+            recording.write_bytes(b"previous")
+        for recording in recordings:
+            matches = replay.samefile(recording)
+            self.assertEqual(matches, recording.parent == (sibling if os.name == "nt" else external))
+            for reset in (work, None):
+                self.assertEqual(title_run.pad_paths_match(replay, recording, reset), matches)
+                self.assertEqual(title_run.pad_paths_match(recording, replay, reset), matches)
+            self.assertEqual(title_run.pad_paths_match(work / "app0/../../sibling/link/../record.txt", recording, work), matches)
 
     def test_replay_reset_distinguishes_windows_directory_identities(self):
         from pathlib import PureWindowsPath

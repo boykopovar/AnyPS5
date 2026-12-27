@@ -4,6 +4,7 @@ import datetime
 import errno
 import json
 import math
+import ntpath
 import os
 import re
 import shutil
@@ -113,8 +114,14 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
+def pad_comparison_path(path, resetting):
+    if isinstance(path, PureWindowsPath) and not path.drive.startswith(("\\\\?\\", "\\\\.\\")):
+        path = type(path)(ntpath.normpath(path))
+    return comparison_path(path, missing=resetting)
+
+
 def pad_paths_match(source, target, resetting=None):
-    first, second = comparison_path(source, missing=resetting), comparison_path(target, missing=resetting)
+    first, second = pad_comparison_path(source, resetting), pad_comparison_path(target, resetting)
     if first.parts == second.parts:
         return True
     if resetting is None or not (first.is_relative_to(resetting) or second.is_relative_to(resetting)):
@@ -134,10 +141,10 @@ def pad_directories(work, executable, resetting):
     pending = [work]
     while pending:
         image = pending.pop() / executable
-        resolved = comparison_path(image, missing=resetting)
+        resolved = pad_comparison_path(image, resetting)
         if (resetting is not None and resolved.is_relative_to(resetting)) or not resolved.is_file():
             continue
-        for directory in (comparison_path(image.parent, missing=resetting), resolved.parent):
+        for directory in (pad_comparison_path(image.parent, resetting), resolved.parent):
             if directory not in directories:
                 directories.add(directory)
                 if not executable.is_absolute():
