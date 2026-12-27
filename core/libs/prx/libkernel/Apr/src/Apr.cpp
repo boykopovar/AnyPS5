@@ -2070,8 +2070,10 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
                 return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(command.address)).load(std::memory_order_acquire);
             };
             const std::uint64_t reference = (command.reference & command.mask) << unused;
-            if (defer && !_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) return Deferred{cursor, read, status};
-            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
+            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) {
+                if (defer) return Deferred{cursor, read, status};
+                PreciseSleepUs(50);
+            }
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {

@@ -17,6 +17,8 @@ static constexpr int Raises = 3;
 static constexpr int RaisesBesideTheLock = 1000;
 static constexpr int InlineSubmissions = 20;
 static constexpr std::size_t InlineCommands = 20000;
+static constexpr int Flips = 20000;
+static constexpr int LongestFlip = 1000;
 static constexpr auto Limit = std::chrono::seconds(5);
 static constexpr auto LifetimeLimit = std::chrono::seconds(20);
 static constexpr auto Settle = std::chrono::milliseconds(100);
@@ -29,6 +31,11 @@ static std::uint32_t submission = 0;
 static std::uint32_t finishedSubmission = 0;
 static std::uint32_t inlineSubmission = 0;
 static std::uint64_t inlineLabel = 0;
+static std::uint64_t flippedLabel = 0;
+static std::uint64_t reachedFlip = 0;
+static std::uint32_t flippedSubmission = 0;
+static std::atomic<int> flipsStarted{0};
+static std::atomic<int> flipsSubmitted{0};
 static std::atomic<int> deliveries{0};
 static std::atomic<bool> stop{false};
 static std::atomic<bool> started{false};
@@ -175,8 +182,43 @@ static void RaiseWhileASubmissionCompletes() {
     }
 }
 
+static void* APS5_VABI FlippedSubmitter(void*) {
+    for (int flip = 1; flip <= Flips; ++flip) {
+        Await([&] { return flipsStarted.load() == flip; }, "the label did not flip");
+        struct {
+            Apr::WriteAddressCommand reached{};
+            Apr::WaitCommand wait = WaitOn(flippedLabel);
+        } commands;
+        commands.reached.header = {Apr::Opcode::WriteAddress, sizeof(commands.reached)};
+        commands.reached.address = reinterpret_cast<std::uint64_t>(&reachedFlip);
+        commands.reached.value = static_cast<std::uint64_t>(flip);
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Apr, Apr::HostEncoded, sizeof(commands), 2, sizeof(commands), reinterpret_cast<std::uint8_t*>(&commands)};
+        Check(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &flippedSubmission) == 0, "submit the command buffer of the flipped label");
+        flipsSubmitted.store(flip);
+    }
+    return nullptr;
+}
+
+static void ChangeTheLabelBackDuringASubmission() {
+    std::atomic_ref<std::uint64_t> value(flippedLabel);
+    Pthread submitter = nullptr;
+    Check(scePthreadCreate(&submitter, nullptr, FlippedSubmitter, nullptr, "flipped-submitter") == 0, "create the submitter");
+    for (int flip = 1; flip <= Flips; ++flip) {
+        value.store(Written);
+        flipsStarted.store(flip);
+        while (std::atomic_ref<std::uint64_t>(reachedFlip).load() != static_cast<std::uint64_t>(flip)) {}
+        for (int read = flip % LongestFlip; read > 0; --read) Check(value.load() == Written, "the label changed by itself");
+        value.store(0);
+        Await([&] { return flipsSubmitted.load() == flip; }, "a submission waited for a label that had changed back");
+        value.store(Written);
+        Check(sceKernelAprWaitCommandBuffer(flippedSubmission) == 0, "wait for the command buffer of the flipped label");
+    }
+    Check(scePthreadJoin(submitter, nullptr) == 0, "join the submitter");
+}
+
 int main() {
     ExitAfterLifetimeLimit();
+    ChangeTheLabelBackDuringASubmission();
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "install the handler");
     finishedSubmission = SubmitWaitOn(writtenLabel);
     submission = SubmitWaitOn(label);
