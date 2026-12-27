@@ -17,6 +17,7 @@
 namespace {
 
 constexpr std::size_t WideChunk = 256;
+constexpr std::size_t NarrowChunk = 512;
 constexpr std::size_t NumericCategory = 4;
 
 struct ErrnoGuard {
@@ -192,6 +193,32 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
                 GuestFault_nid_no_patch(__func__);
             }
             address += bytes;
+        }
+    }
+    return out;
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_RepES3_cm_nid_postfix(
+    const GuestLocale::Facet*, GuestLocale::OutputIterator out, char element, std::size_t count) {
+    return LibcRepeatCharacter_nid_no_patch(out, element, count);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix(
+    const GuestLocale::Facet*, GuestLocale::OutputIterator out, const char* elements, std::size_t count) {
+    std::array<char, NarrowChunk> chunk{};
+    std::uintptr_t address = reinterpret_cast<std::uintptr_t>(elements);
+    while (count != 0) {
+        const std::size_t size = std::min(count, NarrowChunk);
+        if (elements == nullptr || !CopyInBytes(chunk.data(), reinterpret_cast<const void*>(address), size)) {
+            GuestFault_nid_no_patch(__func__);
+        }
+        out = LibcPutCharacters_nid_no_patch(out, chunk.data(), size);
+        count -= size;
+        if (count != 0) {
+            if (size > std::numeric_limits<std::uintptr_t>::max() - address) {
+                GuestFault_nid_no_patch(__func__);
+            }
+            address += size;
         }
     }
     return out;
