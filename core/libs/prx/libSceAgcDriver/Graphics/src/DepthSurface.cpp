@@ -1408,6 +1408,7 @@ public:
         pendingClear = 0;
         if (aspects == 0) return;
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) stencilReload = false;
+        if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) unitReload.clear();
         RecordClear(aspects);
     }
 
@@ -1623,6 +1624,7 @@ public:
         if (guestSnapshot != source.guestSnapshot) DropMirror();
         guestSnapshot = source.guestSnapshot;
         unitGeneration = source.unitGeneration;
+        unitReload = source.unitReload;
     }
 
     void CopyAspectFrom(const DepthSurface& source, VkImageAspectFlagBits aspect) {
@@ -2116,6 +2118,7 @@ public:
         staleUnits.assign(count, false);
         staleCount = 0;
         unitGeneration.assign(count, 0);
+        unitReload.clear();
         unitDrawn.assign(count, 0);
         guestSnapshot = std::make_shared<GuestSnapshot>();
         unitBacking.assign(count, 0);
@@ -2234,8 +2237,18 @@ public:
         const bool sameUnits = stored.size() == units.size();
         const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit] && (sameUnits ? stored[unit] : whole)) unitGeneration[unit] = generation;
+            if (units[unit] && ((sameUnits ? stored[unit] : whole) || LeaveUnitToGuest(unit))) unitGeneration[unit] = generation;
         }
+    }
+
+    bool LeaveUnitToGuest(std::size_t unit) {
+        if (guestSnapshot->bytes.size() != MirrorBytes() || !awaitGuestSnapshot()) return false;
+        unitReload.resize(unitGeneration.size());
+        unitReload[unit] = true;
+        const auto offset = static_cast<std::size_t>(unit * unitBytes);
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, guestSnapshot->bytes.size() - offset));
+        GuestMemory::ReadCommittedCheckedUnsynced(target.address + offset, std::span(guestSnapshot->bytes).subspan(offset, length));
+        return true;
     }
 
     std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation, std::vector<std::byte>* observed = nullptr) {
@@ -2291,6 +2304,9 @@ public:
                 }
             }
         }
+        for (std::size_t unit = 0; unit < unitReload.size(); ++unit) {
+            if (unitReload[unit] && (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) mark(unit);
+        }
         if (collected == 0u) {
             GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
             Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
@@ -2345,12 +2361,14 @@ public:
         if (depthCleared || (clearing && !storing) || !anyUnit(changed)) {
             if (!observed.empty()) commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
+            if (depthCleared) unitReload.clear();
             return;
         }
         StorageTexture::NoteRefreshWork();
         if (clearing) {
             ClearStale();
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
+            for (std::size_t unit = 0; unit < unitReload.size(); ++unit) changed[unit] = changed[unit] || unitReload[unit];
         } else {
             ClearStale(changed);
         }
@@ -2360,6 +2378,7 @@ public:
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
         unitGeneration.assign(unitGeneration.size(), generation);
+        unitReload.clear();
         const auto mirror = mirrorPlane.storage;
         static const bool fromAlias = std::getenv("APS5_NO_DEPTH_FROM_ALIAS") == nullptr;
         if (fromAlias && StoresUnits(*mirror)) {
@@ -2472,6 +2491,7 @@ public:
     std::vector<std::uint64_t> unitBacking;
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
+    std::vector<bool> unitReload;
     std::vector<std::uint64_t> unitDrawn;
     std::uint64_t unitBytes = 0;
     std::uint64_t planeBytes = 0;
