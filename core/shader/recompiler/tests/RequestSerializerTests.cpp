@@ -942,7 +942,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 91u, 93u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u, 71u, 72u, 73u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 84u, 91u, 93u, 94u, 97u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1827,7 +1827,41 @@ void VerifyDescriptorLimits() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifyMeshLayerLocation() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const auto [heap, gcn] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        for (const auto [atomics, coupled] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            for (const auto [barycentrics, split] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+                RecompileRequest request{};
+                static constexpr std::array<std::uint32_t, 6> state{1u, 2u, 3u, 4u, 5u, 6u};
+                if (split) request.context.splitState = state;
+                request.target.bindlessImages = heap;
+                request.target.sharedInt64Atomics = atomics;
+                request.target.coupledF16F64Denorms = coupled;
+                request.graphics.emplace();
+                request.graphics->meshLayerLocation = 5u;
+                request.graphics->emulateBarycentrics = barycentrics;
+                if (gcn) request.gcnGuestShaders = true;
+                const auto encoded = serializer.Serialize(request);
+                Require(DecodeBase64(encoded)[4] == MeshLayerRequestVersion);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.graphics.has_value() && replay.request.graphics->meshLayerLocation == 5u && replay.request.graphics->emulateBarycentrics == barycentrics);
+                Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.sharedInt64Atomics == atomics && replay.request.target.coupledF16F64Denorms == coupled);
+                Require(std::ranges::equal(replay.splitState, request.context.splitState));
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+    RecompileRequest unset{};
+    unset.graphics.emplace();
+    const auto replay = serializer.Deserialize(serializer.Serialize(unset));
+    Require(DecodeBase64(serializer.Serialize(unset))[4] == 68u && replay.request.graphics->meshLayerLocation == 0xffffffffu);
+}
+
 int main() {
+    VerifyMeshLayerLocation();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();

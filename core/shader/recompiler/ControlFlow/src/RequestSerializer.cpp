@@ -941,8 +941,9 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool gcnOption = request.gcnGuestShaders.has_value();
     const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
     const bool coupledDenorms = request.target.coupledF16F64Denorms;
-    const bool numberedForm = extended || sharedInt64Atomics || coupledDenorms;
-    writer.WriteU32(extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool meshLayer = request.graphics.has_value() && request.graphics->meshLayerLocation != 0xffffffffu;
+    const bool numberedForm = meshLayer || extended || sharedInt64Atomics || coupledDenorms;
+    writer.WriteU32(meshLayer ? MeshLayerRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1022,7 +1023,8 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
     if (numberedForm) writer.WriteBool(sharedInt64Atomics);
-    if (extended || coupledDenorms) writer.WriteBool(coupledDenorms);
+    if (meshLayer || extended || coupledDenorms) writer.WriteBool(coupledDenorms);
+    if (meshLayer) writer.WriteU32(request.graphics->meshLayerLocation);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1041,7 +1043,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    const bool numberedForm = version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u;
+    const bool numberedForm = version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == MeshLayerRequestVersion;
     if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
@@ -1120,7 +1122,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
-        if (version != 95u && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
+        if (version != 95u && version != MeshLayerRequestVersion && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
@@ -1154,7 +1156,11 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.descriptorLimits = limits;
     }
     if (numberedForm) result.request.target.sharedInt64Atomics = reader.ReadBool();
-    if (version == 95u) result.request.target.coupledF16F64Denorms = reader.ReadBool();
+    if (version == 95u || version == MeshLayerRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
+    if (version == MeshLayerRequestVersion) {
+        if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: a mesh layer location without a graphics context");
+        result.request.graphics->meshLayerLocation = reader.ReadU32();
+    }
     if (version == CoupledDenormsRequestVersion) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written coupled denormals flag is clear");
         result.request.target.coupledF16F64Denorms = true;
