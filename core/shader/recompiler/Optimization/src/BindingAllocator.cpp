@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -116,6 +116,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         }
     }
     if (registrationModules && program.Resources().stage == IrShaderStage::Pixel) next.runtimeStateDwords = RuntimeAbi::StateDwords;
+    if (quadPixelMask) {
+        if (program.Resources().stage != IrShaderStage::Pixel) fail("shader binding layout failed: only a pixel shader takes a quad pixel mask");
+        next.runtimeStateDwords += RuntimeAbi::StateQuadPixelMaskDwords;
+    }
     if (registrationModules && program.Resources().stage != IrShaderStage::Pixel) {
         std::uint32_t attributes = 0u;
         for (const auto& block : program.Blocks()) {

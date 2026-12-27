@@ -26,6 +26,7 @@ FAMILIES = {
     "rtc": "fd525ed88202eb4634d5608b031e72592a7f1fde0da1b0ceba2df65090ebf67d",
     "userservice": "c9f1b88cd1d113bc129dfdd62f3301f5a59ac820a8601ea64a74dfc89b39f21e",
 }
+LOCAL = {"agcargs": HERE / "agcargs.golden.tsv"}
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
@@ -71,6 +72,8 @@ def store(family, path, data):
 
 
 def fetch(family, cache, opener=urllib.request.urlopen):
+    if family in LOCAL:
+        return LOCAL[family]
     path = cache / f"{family}-{FAMILIES[family][:12]}.golden.tsv"
     if cached(family, path):
         return path
@@ -256,8 +259,8 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="replay prosper's PS5 console measurements against the built AnyPS5 modules")
-    parser.add_argument("families", nargs="*", metavar="FAMILY", help=f"measurement families to replay (default: all of {', '.join(sorted(FAMILIES))})")
+    parser = argparse.ArgumentParser(description="replay PS5 console measurements against the built AnyPS5 modules")
+    parser.add_argument("families", nargs="*", metavar="FAMILY", help=f"measurement families to replay (default: all of {', '.join(sorted({*FAMILIES, *LOCAL}))})")
     parser.add_argument("--build", type=Path, default=ROOT / "build")
     parser.add_argument("--modules", type=Path, help="directory of the unpatched modules (default: BUILD/core/libs/libs/unpatched)")
     parser.add_argument("--replay", type=Path, help="the library_oracle_replay executable (default: found under BUILD)")
@@ -266,10 +269,10 @@ def main(argv=None):
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
-    unknown = sorted(set(args.families) - set(FAMILIES))
+    unknown = sorted(set(args.families) - {*FAMILIES, *LOCAL})
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
-    families = args.families or sorted(FAMILIES)
+    families = args.families or sorted({*FAMILIES, *LOCAL})
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
     if not binary.is_file():

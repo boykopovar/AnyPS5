@@ -1,0 +1,9 @@
+# libSceNgs2.native
+
+## change [NGS2 custom parameter positions]
+
+- [NGS2 custom parameter positions](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) - on custom submixers and samplers the position (0 to 31) is the module's own index. Past the module list or on another module it returns `0x804A835A` before deferral and later linked parameters, for every family, per the [12.70 dispatch read](https://github.com/boykopovar/AnyPS5/issues/8039#issuecomment-6391072574) at `0x250b0` and [13.60 console readings](https://github.com/boykopovar/AnyPS5/issues/8039#issuecomment-8081049369) of Gain and Convolution on both racks; the other families were not measured on `0x4001`. The PS4 library keeps Gain, ChannelMixer and UserFx one higher on `0x4001`, unmeasured there. A field past the module's schema and positions with bits 5 to 7 set keep the per-family rules below. PitchShift decodes the low five position bits: 0x20 aliases position zero, matching 13.60 dispatch and host-adapted reference execution.
+
+## change [NGS2 custom Gain]
+
+- [NGS2 custom Gain](../../../core/libs/prx/libSceNgs2.native/src/Custom.cpp) - PS5 rounding and first-parameter processor state are unverified. The initial previous gain retains main's zero convention; the schema default does not verify processor initialization. Processing before a parameter, after re-setup or after stopping a configured voice throws. The unclamped levels, i/N ramp and equal-gain paths follow [the PS5 12.70 reading](https://github.com/boykopovar/AnyPS5/issues/8039#issuecomment-6391072574) (0x33ce0, 0x5310); invalid parameter positions return 0x804A835A (0x250b0). A Gain module with an option throws because its error is unknown. On a custom sampler rack its initialization and lifecycle are unverified: processing after a setup or stop throws.
