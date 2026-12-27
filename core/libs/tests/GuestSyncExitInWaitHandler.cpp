@@ -34,14 +34,14 @@ struct Worker {
     int need = 1;
     KernelEventFlag flag = nullptr;
     std::uint32_t waitMode = 2;
-    std::uint32_t* address = nullptr;
+    std::uint64_t* address = nullptr;
     std::atomic<bool> started{false};
     std::atomic<bool> woke{false};
 };
 
 static std::atomic<bool> handlerEntered{false};
 static std::atomic<bool> handlerMayExit{false};
-static std::uint32_t syncWord = 0;
+static std::uint64_t syncWord = 0;
 
 static void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -142,7 +142,7 @@ static void SyncOnAddressQueued() {
     std::this_thread::sleep_for(Settle);
     EnterHandler(exiting);
     ExitFromHandler(exiting);
-    std::atomic_ref<std::uint32_t>(syncWord).store(1);
+    std::atomic_ref<std::uint64_t>(syncWord).store(1);
     Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "wake sync-on-address");
     Await(waiting.woke, "the sync-on-address wake did not reach the live waiter");
     Join(waiting);
