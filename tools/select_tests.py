@@ -400,7 +400,8 @@ def select(graph, changed, reasons=None, details=None):
     full = [f for f in changed if FULL.search(f)]
     if full:
         if details is not None:
-            details.update({"by_input": {}, "direct_tests": None, "transitive_tests": None})
+            details.update({"by_input": {}, "direct_tests": None, "transitive_tests": None,
+                            "unresolved_dependencies": []})
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
     files = set(changed)
@@ -458,6 +459,7 @@ def select(graph, changed, reasons=None, details=None):
         for fixture in test["requires"]:
             consumers[fixture].add(name)
     todo = list(picked)
+    unresolved = set()
     while todo:
         name = todo.pop()
         test = tests[name]
@@ -465,6 +467,8 @@ def select(graph, changed, reasons=None, details=None):
                                                *(consumers[f] for f in test["sets"]),
                                                *(consumers[f] for f in test.get("cleanups", []))):
             if extra not in tests:
+                if details is not None and extra in test["depends"]:
+                    unresolved.add((extra, name))
                 continue
             if reasons is not None:
                 if set(test.get("cleanups", [])) & set(tests[extra]["requires"]):
@@ -481,6 +485,8 @@ def select(graph, changed, reasons=None, details=None):
                 todo.append(extra)
     if details is not None:
         details["transitive_tests"] = sorted(picked - direct)
+        details["unresolved_dependencies"] = [
+            {"dependency": dependency, "required_by": name} for dependency, name in sorted(unresolved)]
     return picked, []
 
 
