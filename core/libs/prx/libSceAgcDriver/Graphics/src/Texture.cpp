@@ -3675,7 +3675,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] storage image 0x%llx: guest memory changed while GPU results were pending; keeping the CPU's blocks\n", static_cast<unsigned long long>(descriptor.baseAddress));
     }
     static const bool composeOwn = std::getenv("APS5_NO_GPU_CONVERTED_SAMPLING") == nullptr;
-    if (auto* composing = Recorder::Active(); anyStored && composeOwn && !keysChanged && descriptor.dccAddress == 0 && keys == DccKeys::Uncompressed && composing != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() && !(composing->HasQueuedStores() && composing->QueuedStoreOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)))) {
+    if (auto* composing = Recorder::Active(); anyStored && composeOwn && !keysChanged && descriptor.dccAddress == 0 && keys == DccKeys::Uncompressed && composing != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !(composing->HasQueuedStores() && composing->QueuedStoreOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)))) {
         bool merges = !blockUnits;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) merges = merges && (!stored[layer] || (changed[layer] && layerPending[layer]));
         if (merges) {
@@ -5721,6 +5721,7 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
         }
     }
     for (const auto& texture : images) {
+        if (!GuestMemory::Watched(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) return std::nullopt;
         std::vector<bool> layers(texture->trackedLayers, false);
         for (std::uint32_t layer = 0; layer < texture->trackedLayers; ++layer) layers[layer] = texture->layerPending[layer] && texture->layerBegin(layer) < address + bytes && address < texture->layerBegin(layer) + texture->layerBytes(layer);
         const auto decision = texture->decideStores(layers, true, [] {});

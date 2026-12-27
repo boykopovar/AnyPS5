@@ -2341,11 +2341,11 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
-void gpuConvertedSamplingTests(const Device& device) {
+void gpuConvertedSamplingTests(const Device& device, bool arena) {
     auto context = device.GetContext();
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
-    GuestBlock block(true);
+    GuestBlock block(arena);
     struct ClearTextures {
         VkDevice device;
         ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
@@ -2384,6 +2384,22 @@ void gpuConvertedSamplingTests(const Device& device) {
         const auto sampledDescriptor = GuestDescriptor(address, item.sampledSide, item.sampledFormat);
         const bool watchedMemory = AgcDriver::GuestMemory::Watched(address, item.sampledBytes);
         const auto composableImages = AgcDriver::Graphics::StorageTexture::PendingImagesOver(context, address, item.sampledBytes);
+        if (!watchedMemory) {
+            Require(!composableImages.has_value(), std::string(item.name) + ": pending results over unwatched memory are left pending by a sampled read");
+            const auto sampled = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+            recorder.Sync();
+            Require(sampled != nullptr && !storage->AnyLayerPending(), std::string(item.name) + ": a sampled read over unwatched memory left the results pending");
+            Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) != 0, std::string(item.name) + ": a sampled read over unwatched memory did not store the results back");
+            std::memcpy(reinterpret_cast<void*>(address), before.data(), before.size());
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto restored = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, item.sampledBytes, nullptr, "unwatched sampling test"));
+            recorder.Sync();
+            Require(restored != nullptr && (restored->ViewsStorageImage() || restored != sampled), std::string(item.name) + ": the title restored the bytes of unwatched memory and the old texture was sampled");
+            Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the bytes the title restored to unwatched memory were lost");
+            std::cout << "GPU-converted sampling: " << item.name << " over unwatched memory stores the results back\n";
+            continue;
+        }
         const bool composable = composableImages.has_value() && !composableImages->empty();
         Require(composable, std::string(item.name) + ": the pending storage image cannot be composed over " + (watchedMemory ? "watched" : "unwatched") + " memory");
         const auto converted = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
@@ -2545,10 +2561,12 @@ void composedRefreshTests(const Device& device) {
     static_cast<void>(image->Refresh());
     const bool composed = StorageTexture::ComposedRefreshes() == composedBefore + 1u;
     const bool watched = AgcDriver::GuestMemory::Watched(address, Bytes);
-    Require(composed, std::string("composed refresh: a refresh over the image's own pending results and a title write did not merge them on the GPU (") + (watched ? "watched" : "unwatched") + " memory)");
-    Require(image->AnyLayerPending(), "composed refresh: the merged results are no longer pending");
-    Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), Bytes) == 0, "composed refresh: the refresh wrote guest memory");
-    Require(StorageTexture::FlushPending(address, Bytes, nullptr, "composed refresh test"), "composed refresh: the merged results were not pending at the store-back");
+    Require(composed == watched, std::string("composed refresh: a refresh over the image's own pending results and a title write ") + (watched ? "did not merge them on the GPU (watched memory)" : "left them pending on the GPU (unwatched memory)"));
+    Require(image->AnyLayerPending() == watched, watched ? "composed refresh: the merged results are no longer pending" : "composed refresh: the results over unwatched memory are still pending");
+    if (watched) {
+        Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), Bytes) == 0, "composed refresh: the refresh wrote guest memory");
+        Require(StorageTexture::FlushPending(address, Bytes, nullptr, "composed refresh test"), "composed refresh: the merged results were not pending at the store-back");
+    }
     recorder.Sync();
     const auto twinAddress = block.Surface(5u);
     auto twinDescriptor = GuestDescriptor(twinAddress, Side, Format32Uint);
@@ -2572,7 +2590,7 @@ void composedRefreshTests(const Device& device) {
         if (mergedStored != directStored || (mergedStored && merged[at] != direct[at])) ++differing;
     }
     Require(differing == 0u, "composed refresh: the merged refresh and a direct store-back leave different bytes: " + std::to_string(differing));
-    std::cout << "composed refresh: own pending results and a title write over " << (watched ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << " memory were merged on the GPU without a store-back or a wait\n";
+    std::cout << "composed refresh: own pending results and a title write over " << (watched ? "watched" : "unwatched") << (context.hostImportAlignment != 0u ? ", host-imported" : "") << (watched ? " memory were merged on the GPU without a store-back or a wait\n" : " memory were stored back\n");
     gpu.unlock();
 }
 
@@ -2904,7 +2922,24 @@ void driverComposedProducerTests(const Device& device, bool lateBinding, bool vi
     const auto first = owner("when it was created");
     const bool composed = storage->AnyLayerPending();
     const bool sourced = std::static_pointer_cast<AgcDriver::Graphics::Texture>(first)->StorageSource() != nullptr;
+    const bool watched = AgcDriver::GuestMemory::Watched(block.Surface(0u), std::size_t{64u} * 1024u);
     Require(viewed || !sourced, mode + ": the block-compressed entry is served from a view");
+    Require(sourced || composed == watched, mode + (watched ? ": the results over watched memory were stored back" : ": the results over unwatched memory were left pending"));
+    if (!watched) {
+        recorder.Sync();
+        const auto settled = owner("by the serve that settles the stored results");
+        Require(owner("by a quiet serve after the store") == settled, mode + ": a quiet serve over unwatched memory replaced the texture of an entry whose results were stored");
+        fill(0x55667788u);
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        const auto unsettled = service.Find(key);
+        Require(unsettled.has_value() && (unsettled->fault != 0u || (!sourced && service.Owner(key) != settled)), mode + ": a GPU write over unwatched memory left the entry on the texture built before it");
+        storage->Flush();
+        recorder.Sync();
+        const auto stored = owner("after the second write was stored");
+        Require(sourced || stored != settled, mode + ": the entry over unwatched memory kept the texture built before the second write");
+        std::cout << "composed producer, " << mode << ": over unwatched memory the results were stored back and the entry was " << (unsettled->fault != 0u ? "withheld until the store\n" : "rebuilt\n");
+        return;
+    }
     static_cast<void>(owner("by the serve that settles it"));
     auto before = rebuilt();
     Require(owner("by a quiet serve") == first, mode + ": a quiet serve replaced the texture of an entry that already holds the pending results");
@@ -4588,7 +4623,8 @@ int main(int argc, char** argv) {
                 driverComposedProducerTests(*device, true, false);
                 driverComposedProducerTests(*device, true, true);
             }
-            gpuConvertedSamplingTests(*device);
+            gpuConvertedSamplingTests(*device, true);
+            gpuConvertedSamplingTests(*device, false);
             orderedRefreshTests(*device);
             composedRefreshTests(*device);
             r128Tests(*device);
