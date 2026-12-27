@@ -223,6 +223,19 @@ class MeasurementStabilityTests(unittest.TestCase):
         self.assertTrue(performance_bisect.is_regression(43.7, 46.0, 5.0))
         self.assertFalse(performance_bisect.is_regression(43.7000000001, 46.0, 5.0))
 
+    def test_even_sample_median_counts_at_regression_threshold(self):
+        runs = {"good": [57.0] * 4, "middle": [54.0, 54.1, 54.2, 54.3], "bad": [53.0] * 4}
+        measurements = {}
+        for commit, values in runs.items():
+            samples = [{"fps": value, "identity": IDENTITY} for value in values]
+            measurements[commit] = performance_bisect.summarize(samples, 3.0)
+
+        self.assertEqual(measurements["middle"]["median_fps"], 54.15)
+        performance_bisect.validate_regression_endpoints(measurements["good"], measurements["middle"], 5.0)
+        bracket = performance_bisect.find_first_bad_commit(
+            "good", measurements["good"]["median_fps"], ["middle", "bad"], 5.0, measurements.__getitem__)
+        self.assertEqual(bracket, ("middle", "good"))
+
     def test_candidate_identity_must_match_baseline(self):
         with self.assertRaisesRegex(ValueError, "identity changed"):
             performance_bisect.require_same_identity({"identity": IDENTITY}, {"identity": dict(IDENTITY, driver="Other")})
