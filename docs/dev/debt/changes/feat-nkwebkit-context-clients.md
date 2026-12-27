@@ -12,11 +12,11 @@
 
 ## change [Connection message posting and client configuration]
 
-- [Connection message posting and client configuration](../../../core/libs/prx/libSceNKWebKit/src/Connection.cpp) (libSceNKWebKit) - `WKConnectionPostMessage` keeps the last message on the connection and delivers it to nobody, because no injected bundle runs. Of the connection client only `didClose` is called, when the web process of the connection is terminated; `didReceiveMessage` never is.
+- [Connection message posting and client configuration](../../../core/libs/prx/libSceNKWebKit/src/Connection.cpp) (libSceNKWebKit) - no message is delivered, because no injected bundle runs: `WKConnectionPostMessage` only keeps the last one on the connection, and `didReceiveMessage` of the connection client is never called.
 
 ## change [WKPage visited links controls]
 
-- [WKPage visited links controls](../../../core/libs/prx/libSceNKWebKit/src/PageVisitedLinks.cpp) (libSceNKWebKit) - `WKPageGetAddsVisitedLinks` and `WKPageSetAddsVisitedLinks` read and set the visited links state on the host `Page` object, and `WKContextSetHistoryClient` sets it for the pages of the context's processes, as upstream does. No link is added to a visited link store by a load.
+- [WKPage visited links controls](../../../core/libs/prx/libSceNKWebKit/src/PageVisitedLinks.cpp) (libSceNKWebKit) - no link is added to a visited link store by a load. The state that `WKPageGetAddsVisitedLinks`, `WKPageSetAddsVisitedLinks` and `WKContextSetHistoryClient` read or set therefore changes nothing on a page.
 
 ## add Functional
 
