@@ -108,7 +108,7 @@ static_assert(sizeof(DescriptorBinding) == 1240, "DescriptorBinding changed: upd
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
-static_assert(sizeof(CompiledShaderInfo) == 360, "CompiledShaderInfo changed: update the info encoder");
+static_assert(sizeof(CompiledShaderInfo) == 368, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 240, "ShaderInfo changed: update the info encoder");
 static_assert(sizeof(BufferResource) == 64, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 252, "ImageResource changed: update the info encoder");
