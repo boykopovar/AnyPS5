@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -553,7 +556,7 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
 void UnsupportedPicture() {
     Decoder decoder(1);
     auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
-    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 200, 1, 0x42, 0x80};
+    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 168, 1, 0x42, 0x80};
     units[0].insert(units[0].begin() + 7, unknownSei.begin(), unknownSei.end());
     decoder.Decode(units[0], 0);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "unsupported metadata retains decoded output");
@@ -1033,6 +1036,73 @@ void InvalidNalOrder() {
 
 }
 
+std::vector<std::uint8_t> SeiUnit(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> unit{0, 0, 1, nalHeader, 1};
+    unsigned zeros = 0;
+    for (const auto value : messages) {
+        if (zeros == 2 && value <= 3) {
+            unit.push_back(3);
+            zeros = 0;
+        }
+        unit.push_back(value);
+        zeros = value == 0 ? zeros + 1 : 0;
+    }
+    unit.push_back(0x80);
+    return unit;
+}
+
+std::vector<std::uint8_t> SeiMessage(unsigned type, std::initializer_list<std::uint8_t> payload) {
+    std::vector<std::uint8_t> message;
+    for (; type >= 255; type -= 255) message.push_back(255);
+    message.push_back(static_cast<std::uint8_t>(type));
+    message.push_back(static_cast<std::uint8_t>(payload.size()));
+    message.insert(message.end(), payload);
+    return message;
+}
+
+Videodec2Hevc::Metadata ParseRichWithSei(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+    const std::array<std::uint8_t, 3> startCode{0, 0, 1};
+    const auto slice = std::find_end(bytes.begin(), bytes.end(), startCode.begin(), startCode.end());
+    Require(slice != bytes.end(), "rich fixture slice start code");
+    const auto unit = SeiUnit(nalHeader, messages);
+    bytes.insert(nalHeader == 0x4e ? slice : bytes.end(), unit.begin(), unit.end());
+    Videodec2Hevc::State state;
+    return Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+}
+
+void IgnoredSei() {
+    const auto checkIgnored = [](std::uint8_t nalHeader, unsigned type) {
+        const auto metadata = ParseRichWithSei(nalHeader, SeiMessage(type, {0x42}));
+        const auto& info = metadata.info;
+        Require(metadata.unsupported.empty(), "SEI message without a reported field was rejected");
+        Require(info.pictureTimingPresent == 0 && info.bufferingPeriodPresent == 0 && info.framePackingPresent == 0 && info.alternativeTransferPresent == 0 && info.fillerPresent == 0 && info.picStruct == 0 && info.duplicate == 0, "ignored SEI message changed a reported field");
+    };
+    for (const unsigned type : {2, 3, 9, 15, 16, 17, 19, 22, 23, 47, 56, 128, 130, 131, 134, 135, 139, 140, 141, 142, 143, 145, 146, 148, 149, 150, 157, 200, 201, 202, 205, 300})
+        checkIgnored(0x4e, type);
+    for (const unsigned type : {3, 17, 19, 22, 146, 210})
+        checkIgnored(0x50, type);
+    auto messages = SeiMessage(19, {0, 0, 0, 1});
+    const auto transfer = SeiMessage(147, {16});
+    messages.insert(messages.end(), transfer.begin(), transfer.end());
+    const auto escaped = SeiUnit(0x4e, messages);
+    const std::array<std::uint8_t, 3> prevention{0, 0, 3};
+    Require(std::search(escaped.begin() + 3, escaped.end(), prevention.begin(), prevention.end()) != escaped.end(), "split payload has no emulation prevention byte");
+    const auto split = ParseRichWithSei(0x4e, messages);
+    Require(split.unsupported.empty() && split.info.alternativeTransferPresent == 1 && split.info.preferredTransfer == 16, "message after an ignored payload split by emulation prevention");
+    const std::array<std::uint8_t, 3> truncated{19, 5, 0x42};
+    Require(ParseRichWithSei(0x4e, truncated).unsupported == "truncated HEVC SEI payload", "truncated ignored payload was accepted");
+    for (const unsigned type : {133, 138, 168})
+        Require(ParseRichWithSei(0x4e, SeiMessage(type, {0x42})).unsupported == "HEVC SEI metadata payload type " + std::to_string(type) + " is unsupported", "SEI message that may feed a reported field was ignored");
+    Decoder decoder(1);
+    auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
+    const auto unit = SeiUnit(0x4e, SeiMessage(200, {0x42}));
+    units[0].insert(units[0].begin() + 7, unit.begin(), unit.end());
+    decoder.Decode(units[0], 90);
+    Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "decode with ignored SEI");
+    Require(decoder.Query().ptsData == 1090, "picture info with ignored SEI");
+}
+
 int main(int argc, char** argv) {
     ArgumentErrors();
     ArgumentSizes();
@@ -1053,4 +1123,5 @@ int main(int argc, char** argv) {
     TransferAssociation();
     InvalidSeiAndSliceSyntax();
     InvalidNalOrder();
+    IgnoredSei();
 }

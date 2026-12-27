@@ -16,8 +16,10 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -133,9 +135,17 @@ struct GuestDeadlineWatch {
     GuestDeadlineWatch* next = nullptr;
 };
 
+struct EndedPause {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t pausedBefore = 0;
+};
+
 struct GuestClockPause {
     std::mutex mutex;
     unsigned depth = 0;
+    std::array<EndedPause, 64> ended{};
+    std::size_t endedCount = 0;
     unsigned immediateDepth = 0;
     std::uint64_t pipelineStopNanos = 0;
     std::uint64_t pipelineStopTicks = 0;
@@ -280,6 +290,23 @@ static std::uint64_t PausedRawMonotonicNanos() {
     }
 }
 
+template <class TOuter, class TInner>
+static auto ReadTogether(TOuter outer, TInner inner) {
+    constexpr std::uint64_t closeReadNanos = 2000;
+    constexpr int readAttempts = 16;
+    std::pair<std::uint64_t, decltype(inner())> closest{};
+    auto closestNanos = std::numeric_limits<std::uint64_t>::max();
+    for (int attempt = 0; attempt < readAttempts && closestNanos > closeReadNanos; ++attempt) {
+        const std::uint64_t before = outer();
+        const auto value = inner();
+        const std::uint64_t taken = outer() - before;
+        if (taken >= closestNanos) continue;
+        closestNanos = taken;
+        closest = {before, value};
+    }
+    return closest;
+}
+
 static std::uint64_t PausedSoFar(std::uint64_t raw, std::uint64_t pausedAt, std::uint64_t before) {
     return raw - before > pausedAt ? raw - pausedAt : before;
 }
@@ -304,12 +331,15 @@ static std::uint64_t PausedTsc() {
     }
 }
 
-static std::uint64_t GetMonotonicNanos() {
-    if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
+static std::uint64_t ScaledMonotonicNanos(std::uint64_t raw) {
+    if (TimeScale() == 1.0) return raw;
     const auto origin = ClockOrigin();
-    const auto raw = PausedRawMonotonicNanos();
     if (raw < origin) return origin - static_cast<std::uint64_t>(static_cast<double>(origin - raw) * TimeScale());
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
+}
+
+static std::uint64_t GetMonotonicNanos() {
+    return ScaledMonotonicNanos(PausedRawMonotonicNanos());
 }
 
 extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
@@ -346,9 +376,17 @@ static void StopGuestClockNow(GuestClockPause& pause) {
     }
 }
 
+static void NoteEndedPause(GuestClockPause& pause, std::uint64_t now) {
+    const auto before = pause.pausedNanos.load();
+    const auto begin = pause.pausedAt.load() + before;
+    if (now > begin) pause.ended[pause.endedCount++ % pause.ended.size()] = {begin, now, before};
+}
+
 static void EndGuestClockPause(GuestClockPause& pause) {
+    const auto now = RawMonotonicNanos();
+    NoteEndedPause(pause, now);
     pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(PausedSoFar(RawMonotonicNanos(), pause.pausedAt.load(), pause.pausedNanos.load()));
+    pause.pausedNanos.store(PausedSoFar(now, pause.pausedAt.load(), pause.pausedNanos.load()));
     pause.pausedTicks.store(PausedSoFar(OrderedTsc(), pause.pausedAtTicks.load(), pause.pausedTicks.load()));
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
@@ -361,6 +399,7 @@ static void RunGuestClockUntilPipelineStop(GuestClockPause& pause) {
     const auto ticks = OrderedTsc();
     const bool runs = nanos < pause.pipelineStopNanos && ticks < pause.pipelineStopTicks;
     if (runs) {
+        NoteEndedPause(pause, nanos);
         pause.generation.fetch_add(1);
         pause.pausedNanos.store(PausedSoFar(nanos, pause.pausedAt.load(), pause.pausedNanos.load()));
         pause.pausedTicks.store(PausedSoFar(ticks, pause.pausedAtTicks.load(), pause.pausedTicks.load()));
@@ -443,6 +482,27 @@ extern "C" void KernelResumeGuestClockForPipeline_nid_no_patch() {
 
 extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
     return PausedRawMonotonicNanos();
+}
+
+extern "C" std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos) {
+    const auto [rawNow, steadyNow] = ReadTogether(RawMonotonicNanos, [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    const auto at = rawNow - static_cast<std::uint64_t>(std::max<std::int64_t>(steadyNow - steadyNanos, 0));
+    if (!PauseEnabled()) return at;
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    auto paused = pause.pausedNanos.load();
+    if (pause.depth != 0 && at >= pause.pausedAt.load() + paused) return pause.pausedAt.load();
+    for (std::size_t newest = 0; newest < std::min(pause.endedCount, pause.ended.size()); ++newest) {
+        const auto& ended = pause.ended[(pause.endedCount - 1 - newest) % pause.ended.size()];
+        if (at >= ended.end) break;
+        paused = ended.pausedBefore;
+        if (at < ended.begin) continue;
+        paused += at - ended.begin;
+        break;
+    }
+    return at - paused;
 }
 
 extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {
@@ -796,6 +856,17 @@ std::uint64_t APS5_VABI sceKernelGetProcessTimeCounter() {
 
 std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {
     return sceKernelGetTscFrequency();
+}
+
+void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant) {
+    const auto start = GetStartNanos();
+    const auto scaled = ScaledMonotonicNanos(guestClockNanos);
+    const auto elapsed = scaled > start ? scaled - start : 0;
+    instant->processTime = elapsed / 1000ULL;
+    instant->processTimeCounter = TicksFromNanos(elapsed, sceKernelGetTscFrequency());
+    const auto frequency = HostTscFrequency_nid_no_patch();
+    const auto [now, ticks] = ReadTogether(PausedRawMonotonicNanos, [] { return sceKernelReadTsc(); });
+    instant->tsc = now >= guestClockNanos ? ticks - TicksFromNanos(now - guestClockNanos, frequency) : ticks + TicksFromNanos(guestClockNanos - now, frequency);
 }
 
 static std::string DescribeCallSite(const void* caller) {

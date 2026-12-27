@@ -81,6 +81,36 @@ static void PausedTimeIsNotCounted() {
     Require(sceKernelGetProcessTime() > unbalanced);
 }
 
+static void AnEarlierInstantLeavesOutOnlyThePausesBeforeIt() {
+    constexpr std::uint64_t Tolerance = 5 * Millisecond;
+    constexpr std::chrono::milliseconds Running(20), Paused(60);
+    struct Instant {
+        Clock::time_point host;
+        std::uint64_t guest;
+    };
+    const auto mark = [] { return Instant{Clock::now(), GuestNanos()}; };
+    const auto holds = [&](const Instant& instant) {
+        const auto found = KernelGuestClockNanosAt_nid_no_patch(static_cast<std::int64_t>(RealNanos(instant.host.time_since_epoch())));
+        return found + Tolerance >= instant.guest && found <= instant.guest + Tolerance;
+    };
+    const auto beforeBoth = mark();
+    std::this_thread::sleep_for(Running);
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(Paused);
+    const auto insideFirst = mark();
+    std::this_thread::sleep_for(Paused);
+    Require(holds(beforeBoth) && holds(insideFirst));
+    KernelResumeGuestClock_nid_no_patch();
+    Require(holds(beforeBoth) && holds(insideFirst));
+    std::this_thread::sleep_for(Running);
+    const auto between = mark();
+    std::this_thread::sleep_for(Running);
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(Paused);
+    KernelResumeGuestClock_nid_no_patch();
+    Require(holds(beforeBoth) && holds(insideFirst) && holds(between) && holds(mark()));
+}
+
 static void ClockStaysMonotonicWhileToggled() {
     std::atomic<bool> stop{false};
     std::atomic<bool> backwards{false};
@@ -663,6 +693,63 @@ static void ImmediateHoldOutlivesADelayedOne() {
     Require(GuestNanos() > held);
 }
 
+static void AnEarlierInstantLeavesOutOnlyTheHeldPartOfADelayedHold() {
+    RetryLateAttempts([] {
+        constexpr std::uint64_t Tolerance = 5 * Millisecond;
+        const auto now = [] { return static_cast<std::int64_t>(RealNanos(Clock::now().time_since_epoch())); };
+        const auto near = [](std::int64_t host, std::uint64_t guest) {
+            const auto found = KernelGuestClockNanosAt_nid_no_patch(host);
+            return found + Tolerance >= guest && found <= guest + Tolerance;
+        };
+        const auto before = now();
+        const auto beforeGuest = GuestNanos();
+        const auto start = Clock::now();
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto running = now();
+        const auto runningGuest = GuestNanos();
+        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
+        const bool whileRunning = near(running, runningGuest);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto held = now();
+        const auto heldGuest = GuestNanos();
+        const bool whileHeld = near(before, beforeGuest) && near(running, runningGuest) && near(held, heldGuest);
+        KernelResumeGuestClockForPipeline_nid_no_patch();
+        if (!inTime) return false;
+        Require(whileRunning && whileHeld);
+        Require(near(before, beforeGuest) && near(running, runningGuest) && near(held, heldGuest));
+        Require(near(now(), GuestNanos()));
+        return true;
+    });
+}
+
+static void AnEarlierInstantLeavesOutAnImmediateHoldInsideADelayedOne() {
+    RetryLateAttempts([] {
+        constexpr std::uint64_t Tolerance = 5 * Millisecond;
+        const auto now = [] { return static_cast<std::int64_t>(RealNanos(Clock::now().time_since_epoch())); };
+        const auto near = [](std::int64_t host, std::uint64_t guest) {
+            const auto found = KernelGuestClockNanosAt_nid_no_patch(host);
+            return found + Tolerance >= guest && found <= guest + Tolerance;
+        };
+        const auto start = Clock::now();
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        KernelPauseGuestClock_nid_no_patch();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto held = now();
+        const auto heldGuest = GuestNanos();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        KernelResumeGuestClock_nid_no_patch();
+        const auto running = now();
+        const auto runningGuest = GuestNanos();
+        const bool inTime = RealNanos(Clock::now() - start) < PauseDelay;
+        const bool whileRunning = near(held, heldGuest) && near(running, runningGuest);
+        KernelResumeGuestClockForPipeline_nid_no_patch();
+        if (!inTime) return false;
+        Require(whileRunning && near(held, heldGuest) && near(running, runningGuest));
+        return true;
+    });
+}
+
 static void ImmediateHoldNeedsNoDelay() {
     KernelPauseGuestClock_nid_no_patch();
     const auto held = GuestNanos();
@@ -687,6 +774,8 @@ int main(int argc, char** argv) {
         DelayedHoldRunsOnAfterAnImmediateOneEnds();
         ImmediateHoldOutlivesADelayedOne();
         ImmediateHoldNeedsNoDelay();
+        AnEarlierInstantLeavesOutOnlyTheHeldPartOfADelayedHold();
+        AnEarlierInstantLeavesOutAnImmediateHoldInsideADelayedOne();
         SleepWithoutPauseTakesRealTime();
         SleepEndingBeforeTheDelayIsNotHeld();
         SleepReachingPastTheDelayWaitsOutTheHold();
@@ -698,6 +787,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     PausedTimeIsNotCounted();
+    AnEarlierInstantLeavesOutOnlyThePausesBeforeIt();
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();

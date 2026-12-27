@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <algorithm>
@@ -36,7 +37,6 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -72,7 +72,13 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_UINT:
         case VK_FORMAT_R32_SINT:
         case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32A32_SINT: return true;
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: return true;
         default: return false;
     }
 }
@@ -222,8 +228,8 @@ bool BarycentricPatches(const State& state, std::span<const CompiledShader> shad
     return !state.rectList && state.stages.path == ShaderPath::Vertex && std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::TessellationControl; });
 }
 
-bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders) {
-    return state.rectList || BarycentricPatches(state, shaders);
+bool GeneratedAfterVertex(const State& state, std::span<const CompiledShader> shaders) {
+    return state.rectList || BarycentricPatches(state, shaders) || (state.stages.path == ShaderPath::Vertex && std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; }));
 }
 
 bool FragmentInterlock(std::span<const CompiledShader> shaders) {
@@ -465,6 +471,12 @@ bool ShadersWriteMemory(std::span<const CompiledShader> shaders) {
     return false;
 }
 
+bool ShadersObserveVertexIndex(std::span<const CompiledShader> shaders) {
+    return std::ranges::any_of(shaders, [](const CompiledShader& shader) {
+        return shader.program != nullptr && shader.program->observesVertexIndex;
+    });
+}
+
 bool SampleMaskAfterEarlyTests(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
     if (!state.pixelEarlyZ || !PartialSampleMask(state) || !DepthStencilTests(state)) return false;
     if (UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading)) return false;
@@ -527,6 +539,7 @@ VkShaderStageFlags pushStagesOf(const Context& context) {
 constexpr std::size_t MaxColorWriteMasks = 8;
 
 constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
+constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT MeshWave32Subgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
@@ -549,7 +562,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!merged.UnclampedBlend()) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -917,6 +930,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, KeyedPushOffset(shader));
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
+        if (shader.stage == Stage::Fragment) appendKey(key, !state.countsSamples && ShadersCountSamples(std::span<const CompiledShader>(&shader, 1u)));
         if (resources.split) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
             for (const auto& binding : shader.program->bindings) {
@@ -1034,6 +1048,29 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
 
 }
 
+GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    GraphicsStageCreateInfos infos;
+    infos.specializations.reserve(shaders.size());
+    for (const auto& shader : shaders) {
+        Require(shader.program != nullptr, "a graphics stage has no compiled program");
+        const bool counts = context.shaderSampleCounter != nullptr && (state.countsSamples || shader.stage != ShaderRecompiler::ShaderStage::Fragment);
+        infos.specializations.emplace_back(*shader.program, context.atomicLockTable, counts ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount);
+    }
+    for (std::size_t i = 0; i < shaders.size(); ++i) {
+        if (state.rasterizerDiscard && shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment) continue;
+        const auto& shader = *shaders[i].program;
+        VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stage.stage = VulkanStage(shaders[i].stage);
+        stage.pName = "main";
+        if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stage.pNext = &MeshWave32Subgroup;
+        if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stage.pNext = &PixelWave32Subgroup;
+        stage.pSpecializationInfo = infos.specializations[i].Info();
+        infos.stages.push_back(stage);
+        infos.shaders.push_back(i);
+    }
+    return infos;
+}
+
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : Pipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout) {}
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
@@ -1072,7 +1109,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     ValidateProvokingVertex(context, state, shaders);
     if (state.rectList) Require(context.tessellationShader && context.limits.maxTessellationPatchSize >= 4, "rect-list requires tessellation with four output control points");
     const bool barycentricPatches = BarycentricPatches(state, shaders);
-    const bool forwardsLayer = ForwardsVertexLayer(state, shaders);
+    const bool generatedAfterVertex = GeneratedAfterVertex(state, shaders);
     if (barycentricPatches) Require(context.tessellationShader && ((state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !context.primitiveListRestart)) || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP), "emulated barycentrics through tessellation require a triangle list or strip, with primitive restart in a list only on a device without VK_EXT_primitive_topology_list_restart");
     if (std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; })) Require(context.geometryShader, "device does not support geometry shaders");
     if (state.stages.tessellation) {
@@ -1091,36 +1128,28 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || (shader.pushConstantOffset >= PipelinePushSlotBytes) == (shader.stage == ShaderRecompiler::ShaderStage::Fragment), "a stage's push constants lie outside its push constant slot");
     }
     try {
-        std::vector<VkPipelineShaderStageCreateInfo> stages(shaders.size());
         PipelineLibraryShaderBytes shaderBytes;
-        std::vector<PipelineSpecialization> specializations;
-        specializations.reserve(shaders.size());
-        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT meshSubgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
+        std::vector<ShaderRecompiler::SharedSpirv::Lease> leases;
+        leases.reserve(shaders.size());
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto leased = shader.spirv.Words();
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const auto& leased = leases.emplace_back(shader.spirv.Words());
+            const auto patched = generatedAfterVertex && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexOutputs(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
             const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
-            const auto stage = VulkanStage(shaders[i].stage);
-            stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[i].stage = stage;
-            stages[i].module = _modules[i];
-            stages[i].pName = "main";
-            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
-            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
-            stages[i].pSpecializationInfo = specializations.back().Info();
         }
+        auto stageInfos = GraphicsStageInfos(context, state, shaders);
+        auto& stages = stageInfos.stages;
+        for (std::size_t index = 0; index < stages.size(); ++index) stages[index].module = _modules[stageInfos.shaders[index]];
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
-            for (std::size_t i = 0; i < shaders.size(); ++i) {
-                if (shaders[i].stage != ShaderRecompiler::ShaderStage::Vertex) continue;
-                Require(stages[i].flags == 0u && stages[i].pNext == nullptr, "stencil replay vertex stage allows varying subgroup size");
+            for (std::size_t index = 0; index < stages.size(); ++index) {
+                if (shaders[stageInfos.shaders[index]].stage != ShaderRecompiler::ShaderStage::Vertex) continue;
+                Require(stages[index].flags == 0u && stages[index].pNext == nullptr, "stencil replay vertex stage allows varying subgroup size");
             }
         }
         // A descriptor set layout with the same bindings as this one is compatible with the pipeline
@@ -1322,7 +1351,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!merged.UnclampedBlend()) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1351,7 +1380,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::copy(state.blendConstants.begin(), state.blendConstants.end(), blend.blendConstants);
         VkGraphicsPipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pipelineInfo.flags = context.pipelineExecutableInfo ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0;
-        if (staticDiscard) std::erase_if(stages, [](const VkPipelineShaderStageCreateInfo& stage) { return stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT; });
         pipelineInfo.stageCount = static_cast<std::uint32_t>(stages.size());
         pipelineInfo.pStages = stages.data();
         VkPipelineTessellationStateCreateInfo tessellation{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
@@ -1761,6 +1789,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, state.meshLayerBase);
     append(key, state.meshLayerCount);
+    append(key, !state.countsSamples && ShadersCountSamples(shaders));
     append(key, DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh));
     append(key, BindlessHeapStages(shaders));
     append(key, input.bindings.size());
@@ -2023,6 +2052,52 @@ void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) noexcep
     }
 }
 
+const char* tracedStageName(ShaderRecompiler::ShaderStage stage) noexcept {
+    switch (stage) {
+        case ShaderRecompiler::ShaderStage::Vertex: return "vs";
+        case ShaderRecompiler::ShaderStage::Local: return "ls";
+        case ShaderRecompiler::ShaderStage::TessellationControl: return "tcs";
+        case ShaderRecompiler::ShaderStage::TessellationEvaluation: return "tes";
+        case ShaderRecompiler::ShaderStage::Geometry: return "gs";
+        case ShaderRecompiler::ShaderStage::Mesh: return "ms";
+        case ShaderRecompiler::ShaderStage::Fragment: return "ps";
+        case ShaderRecompiler::ShaderStage::Compute: return "cs";
+    }
+    return "unknown";
+}
+
+std::uint64_t tracedSpecialization(const VkSpecializationInfo* info) {
+    if (info == nullptr) return 0;
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto* data = static_cast<const std::byte*>(info->pData);
+    bool counts = false;
+    for (std::uint32_t index = 0; index < info->mapEntryCount; ++index) {
+        const auto& entry = info->pMapEntries[index];
+        std::uint32_t value = 0;
+        if (!ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(entry.constantID)) std::memcpy(&value, data + entry.offset, std::min<std::size_t>(entry.size, sizeof(value)));
+        if (ShaderRecompiler::PipelineSpecialization::IsSampleCounter(entry.constantID)) {
+            counts |= value != 0u;
+            continue;
+        }
+        for (const std::uint64_t word : {std::uint64_t{entry.constantID}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
+    }
+    if (counts) hash = (hash ^ ShaderRecompiler::PipelineSpecialization::SampleCounterBase) * 0x100000001b3ull;
+    return hash;
+}
+
+}
+
+std::string TracedGraphicsStages(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    std::string text;
+    const auto infos = GraphicsStageInfos(context, state, shaders);
+    for (std::size_t index = 0; index < infos.stages.size(); ++index) {
+        const auto& shader = shaders[infos.shaders[index]];
+        const auto module = shader.program->spirv.ContentHash();
+        char stage[64];
+        std::snprintf(stage, sizeof(stage), " %s=m%016llx/s%016llx", tracedStageName(shader.stage), static_cast<unsigned long long>(module.low), static_cast<unsigned long long>(tracedSpecialization(infos.stages[index].pSpecializationInfo)));
+        text += stage;
+    }
+    return text.empty() ? text : " stages" + text;
 }
 
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -2056,7 +2131,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (how == nullptr) return;
             char detail[96];
             std::snprintf(detail, sizeof(detail), "(in game, %s%s, %.0f ms)", deferredBuildWorker ? "deferred worker, " : "", how, milliseconds);
-            TracePipelineId("create", id.data(), "built", detail);
+            TracePipelineId("create", id.data(), "built", (detail + TracedGraphicsStages(context, state, shaders)).c_str());
         } catch (...) {
         }
     };
@@ -2300,7 +2375,6 @@ struct DeferredPipelineBuild {
     std::vector<CompiledShader> shaders;
     VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     std::uint64_t hash = 0;
-    std::stop_source stop;
 };
 
 struct DeferredPipelineBuilds {
@@ -2310,7 +2384,6 @@ struct DeferredPipelineBuilds {
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
     std::unordered_map<std::uint64_t, PipelineIdText> pending;
     std::unordered_set<std::uint64_t> failed;
-    std::vector<DeferredPipelineBuild*> active;
     unsigned running = 0;
     bool started = false;
 };
@@ -2348,20 +2421,13 @@ void runDeferredBuilds() {
             builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
-            builds.active.push_back(job.get());
             ++builds.running;
         }
         bool failed = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            std::uint64_t spirvBytes = 0;
-            for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
-            const CompileMemory::Background admission(PipelineCompileMemory(job->context.compileMemory), spirvBytes, job->stop.get_token());
-            failed = !admission.Admitted();
-            if (!failed) {
-                const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
-                static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
-            }
+            const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+            static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());
@@ -2372,7 +2438,6 @@ void runDeferredBuilds() {
             std::lock_guard lock(builds.mutex);
             builds.pending.erase(job->hash);
             if (failed) builds.failed.insert(job->hash);
-            std::erase(builds.active, job.get());
             job.reset();
             --builds.running;
         }
@@ -2390,9 +2455,6 @@ void awaitDeferredBuilds(VkDevice device) {
         }
         builds.pending.erase((*it)->hash);
         it = builds.queue.erase(it);
-    }
-    for (auto* job : builds.active) {
-        if (job->context.device == device) job->stop.request_stop();
     }
     builds.idle.wait(lock, [&] { return builds.running == 0; });
     builds.failed.clear();
@@ -2484,7 +2546,6 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
-            builds.active.reserve(workers);
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }
