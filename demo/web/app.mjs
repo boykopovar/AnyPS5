@@ -25,6 +25,7 @@ let outputTransaction;
 let downloadUrl;
 let completedResult;
 let patchRead;
+let conversionSettings;
 const failureDownloadUrls = new Map();
 let logs = [];
 let omittedLogLines = 0;
@@ -321,6 +322,7 @@ function renderError() {
     ...context,
     phase,
     input,
+    ...context.settings,
     message,
     release: context.verifiedRelease ?? context.release,
     releaseVerified: Boolean(context.verifiedRelease),
@@ -377,6 +379,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
       phase: $("phase").textContent,
       input: input ?? $("current-file").textContent,
       target: document.querySelector('input[name="target"]:checked').value,
+      settings: conversionSettings,
       release,
       verifiedRelease,
       log: logs.slice(),
@@ -552,6 +555,7 @@ async function onMessage({ data }, currentWorker) {
         sinkErrorName = null;
       }
       working = false;
+      conversionSettings = undefined;
       $("done").hidden = false;
       $("status").hidden = true;
       const { apps, mode, size, release: tag, revision, outputName } = data;
@@ -629,6 +633,7 @@ function renderResult() {
 
 async function selectInputs(inputs) {
   if (working || !supported || !inputs.length) return;
+  conversionSettings = undefined;
   const isFolder = input => Boolean(input.files || input.folder);
   const unsupported = inputs.filter(input => !isFolder(input) && !input.name.toLowerCase().endsWith(".zip"));
   if (unsupported.length) {
@@ -698,6 +703,7 @@ $("change").onclick = () => {
   inspectionWarnings = [];
   inspectionComplete = false;
   completedResult = undefined;
+  conversionSettings = undefined;
   $("result-folders").hidden = true;
   $("result-folders-list").replaceChildren();
   errorState = null;
@@ -925,7 +931,9 @@ $("convert").onclick = async () => {
     preparingOutput = false;
     $("cancel").hidden = false;
     $("error").hidden = true;
-    currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
+    const settings = { mode: $("save").value, toIntel: $("intel").checked };
+    currentWorker.postMessage({ type: "convert", target, ...settings, patchFile, locale });
+    conversionSettings = settings;
   } catch (error) {
     if (currentWorker !== worker) return;
     if (preparingOutput) await fail(error, { keepInspection: true });
