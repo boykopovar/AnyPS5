@@ -9159,7 +9159,7 @@ void WriteBetweenTablePages(std::uintptr_t, std::uintptr_t) {
     if (tableRace.record != nullptr) *std::exchange(tableRace.record, nullptr) = tableRace.words;
 }
 
-void verifyBindlessTablePushRace() {
+void verifyBindlessTablePushRace(bool partlyWatched = false) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Entries = 256u;
     static TableTexture textures[2];
@@ -9190,6 +9190,11 @@ void verifyBindlessTablePushRace() {
         require(false, "bindless table push race: the second page of the table was not read-trapped");
 #endif
         return;
+    }
+    if (partlyWatched) {
+        const auto block = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
+        AgcDriver::GuestMemory::Unwatch(block + 0x8000u, 4096u);
+        require(AgcDriver::GuestMemory::CollectWritesUncached(block, 65536u) == 0u, "bindless table push race: a page outside the write watch did not leave the table's 64 KiB block uncollectable");
     }
     tableRace = {&heap[1], second};
     static_cast<void>(capture());
@@ -18256,6 +18261,7 @@ int main(int argc, char** argv) {
             verifyBindlessHeapLowering();
             verifyBindlessTablePushReuse();
             verifyBindlessTablePushRace();
+            verifyBindlessTablePushRace(true);
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18399,6 +18405,7 @@ int main(int argc, char** argv) {
         verifyBindlessHeapLowering();
         verifyBindlessTablePushReuse();
         verifyBindlessTablePushRace();
+        verifyBindlessTablePushRace(true);
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

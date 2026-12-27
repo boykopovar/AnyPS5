@@ -2030,8 +2030,14 @@ void TextureService::drainNotices() {
     const auto blocks = notices->TakeDirtyPages();
     totals.dirtyBlocks += blocks.size();
     for (const auto& [block, pages] : blocks) {
+        bool attempted = false;
         bool collected = false;
         const auto blockBegin = block * PushSubscription::BlockBytes;
+        const auto observed = [&](std::uint64_t begin, std::uint64_t bytes) {
+            const auto from = std::max(begin, blockBegin);
+            const auto to = std::min(begin + bytes, blockBegin + PushSubscription::BlockBytes);
+            return collected || from >= to || memory->CollectNow(from, static_cast<std::size_t>(to - from)) != 0u;
+        };
         const auto written = [&](std::uint64_t begin, std::uint64_t bytes) {
             if (bytes == 0u) return false;
             const auto end = begin + bytes;
@@ -2055,14 +2061,12 @@ void TextureService::drainNotices() {
             if (!memory->Armed(resolution.address, bytes) || (inputBytes != 0u && !memory->Armed(resolution.inputAddress, inputBytes))) {
                 static_cast<void>(memory->Arm(resolution.address, bytes));
                 if (inputBytes != 0u) static_cast<void>(memory->Arm(resolution.inputAddress, inputBytes));
-                collected = false;
+                attempted = false;
             }
-            if (!collected) {
-                memory->CollectNow(blockBegin, static_cast<std::size_t>(PushSubscription::BlockBytes));
-                collected = true;
-            }
+            if (!std::exchange(attempted, true)) collected = memory->CollectNow(blockBegin, static_cast<std::size_t>(PushSubscription::BlockBytes)) != 0u;
+            const bool seen = observed(resolution.address, resolution.bytes) && observed(resolution.inputAddress, resolution.inputBytes);
             const bool inputQuiet = inputBytes == 0u || (memory->Armed(resolution.inputAddress, inputBytes) && memory->Unchanged(resolution.inputAddress, inputBytes, resolution.inputGeneration));
-            if (inputQuiet && memory->Armed(resolution.address, bytes) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
+            if (seen && inputQuiet && memory->Armed(resolution.address, bytes) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
                 ++totals.noticesFiltered;
                 return;
             }
