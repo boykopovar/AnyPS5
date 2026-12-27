@@ -332,6 +332,11 @@ std::uint64_t SkippedBetweenDispatches(bool afterFlush, bool queue0) {
     return Overlapped() - before;
 }
 
+std::uint64_t MovedDispatches() {
+    const auto counts = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    return counts.moved + counts.recipeMoved;
+}
+
 std::pair<std::uint64_t, std::uint64_t> MovedDispatchInRun(bool movedFirst, bool conflict, bool queue0) {
     Clear();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Spare[lane] = lane + 7u;
@@ -353,11 +358,11 @@ std::pair<std::uint64_t, std::uint64_t> MovedDispatchInRun(bool movedFirst, bool
         AddBuffer(words, 0x244u, Copied);
         AddDispatch(words, CopyCode.data());
     }
-    const auto moveBefore = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    const auto moveBefore = MovedDispatches();
     const auto before = Overlapped();
     Submit(words, queue0);
     const auto joined = Overlapped() - before;
-    const auto moved = AgcDriver::VulkanDevice::DispatchMoveCounts().moved - moveBefore.moved;
+    const auto moved = MovedDispatches() - moveBefore;
     Expect(Copied, 7, "moved dispatch read result");
     Expect(conflict ? Spare : Targets[2], 1, "dispatch paired with moved dispatch");
     return {joined, moved};
@@ -452,7 +457,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (AgcDriver::VulkanDevice::DispatchMoveCounts().checked != 0) check(movedChecked != 0, "moved dispatch overlap test did not exercise a moved dispatch");
+        check(movedChecked != 0, "moved dispatch overlap test did not exercise a moved dispatch");
         std::printf("dispatch overlap: %s\n", off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
 
         LibcRunShutdown_nid_postfix();
