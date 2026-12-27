@@ -23,6 +23,7 @@ constexpr VkExtent2D Extent{256u, 256u};
 constexpr std::size_t Block = 65536u;
 constexpr std::size_t DepthBytes = 4u * Block;
 constexpr std::size_t Texels = 256u * 256u;
+constexpr std::size_t FixtureBytes = 3u * DepthBytes + 4u * Block;
 alignas(256) std::array<std::byte, Texels * 4u> Colors{};
 
 struct Fixture {
@@ -32,12 +33,11 @@ struct Fixture {
     VkFormat format;
 
     Fixture(AgcDriver::VulkanDevice& device, VkFormat format) : device(device), shaders(DepthFastClearHarness::Compile(device)), format(format) {
-        constexpr std::size_t bytes = 3u * DepthBytes + 4u * Block;
-        auto* memory = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
+        auto* memory = GuestArena::GuestArenaAllocate_nid_postfix(FixtureBytes, Block);
         Require(memory != nullptr, "cannot allocate stencil ownership fixture");
-        GuestArena::GuestArenaCommit_nid_postfix(memory, bytes, 0x04, bytes);
-        GuestAllocations::Mutation().Add(memory, bytes, true, true, true);
-        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(memory, bytes);
+        GuestArena::GuestArenaCommit_nid_postfix(memory, FixtureBytes, 0x04, FixtureBytes);
+        GuestAllocations::Mutation().Add(memory, FixtureBytes, true, true, true);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(memory, FixtureBytes);
         base = reinterpret_cast<std::uintptr_t>(memory);
         std::fill_n(static_cast<float*>(memory), 3u * DepthBytes / sizeof(float), 1.0f);
         std::memset(reinterpret_cast<void*>(Stencil()), 0, 4u * Block);
@@ -293,6 +293,16 @@ void MixedPlanes(Fixture& fixture) {
     fixture.CheckDepth(1u, 0.125f);
 }
 
+void RegisteredAgain(Fixture& fixture) {
+    fixture.WriteDepth(2u, 2u, 0.5f);
+    fixture.CheckDepth(2u);
+    fixture.WriteDepth(2u, 2u, 0.25f);
+    auto* memory = reinterpret_cast<void*>(fixture.base);
+    GuestAllocations::Mutation().Protect(memory, FixtureBytes, true, true, true, [] {});
+    static_cast<void>(fixture.DepthTexelsEqual(2u, 3u, 0.25f));
+    fixture.CheckDepth(2u);
+}
+
 void Independent(Fixture& fixture) {
     constexpr std::array<std::uint8_t, 3> values{37u, 203u, 91u};
     for (unsigned index = 0; index != values.size(); ++index) fixture.Write(index, values[index], index);
@@ -324,6 +334,7 @@ int main(int argc, char** argv) {
         } else if (mode == "clear") PendingClear(fixture);
         else if (mode == "independent") {
             Independent(fixture);
+            RegisteredAgain(fixture);
             MixedPlanes(fixture);
         } else if (mode == "copy_failure") CopyFailure(fixture);
         else throw std::runtime_error("unknown stencil ownership test arguments");
