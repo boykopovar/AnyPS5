@@ -73,7 +73,7 @@ struct AprFile {
     bool cacheHandle = false;
     AppArchiveNode node{};
     mutable std::mutex eligibilityLock;
-    mutable std::atomic<std::uint64_t> checkedGeneration{0};
+    mutable std::atomic<std::uint64_t> checkedGeneration{std::numeric_limits<std::uint64_t>::max()};
     mutable std::atomic<bool> checkedEligible{false};
 };
 
@@ -286,7 +286,7 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             return false;
         }
     }
-    const bool cacheHandle = !archived && _isReadOnlyAppContent(guestPath, hostPath);
+    const bool cacheHandle = !archived && listed;
     std::lock_guard lock(g_filesLock);
     const auto key = hostPath.string();
     auto found = g_idsByPath.find(key);
@@ -300,8 +300,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
         entry->archived = archived;
         entry->cacheHandle = cacheHandle;
         entry->node = node;
-        entry->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-        entry->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
         found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
         g_files.push_back(std::move(entry));
     } else {
@@ -318,8 +316,6 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             updated->archived = archived;
             updated->cacheHandle = cacheHandle;
             updated->node = node;
-            updated->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
-            updated->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
             current = std::move(updated);
         }
     }
@@ -1741,7 +1737,7 @@ void _reserve(std::uint64_t address, std::uint64_t size) {
 void _mapRun(std::uint64_t address, std::uint64_t physical, std::uint64_t size, std::int32_t protection) {
     void* target = reinterpret_cast<void*>(address);
     const GuestArena::MapperAccess access;
-    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0) != 0) throw std::runtime_error("AMM: map failed");
+    if (DoMapDirect(&target, size, _ammHostProtection(protection), GuestMapFixed, static_cast<std::int64_t>(physical), 0, KeepMemoryType, false) != 0) throw std::runtime_error("AMM: map failed");
 }
 
 void _mapPages(AmmState& state, std::uint64_t address, const std::vector<AmmPage>& pages) {
@@ -1992,6 +1988,21 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
             if (offset >= 0x10000000000ull) reject("APR: malformed compact gather offset");
             _queueRead(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, pendingReads, status);
             cursor += sizeof(command);
+            continue;
+        }
+        const auto compact = static_cast<Apr::Opcode>(first & 0xffu);
+        if (compact == Apr::Opcode::CompactReadFileScatter || compact == Apr::Opcode::CompactReadFileGatherScatter) {
+            const bool gather = compact == Apr::Opcode::CompactReadFileGatherScatter;
+            const std::uint32_t bytes = !gather ? Apr::ReadFileScatterBytes : (first & Apr::CompactWideOffset) != 0u ? 20u : 16u;
+            if (bytes > buffer.offset - cursor) reject("APR: truncated compact scatter command");
+            Apr::CompactReadFileScatterCommand command{};
+            std::memcpy(&command, buffer.base + cursor, bytes);
+            const auto destination = static_cast<std::uint64_t>(first >> 8u & 0xffffu) << 32u | command.destinationLow;
+            const auto offset = static_cast<std::uint64_t>(command.offsetHigh) << 32u | command.offsetLow;
+            if (offset >= 0x10000000000ull) reject("APR: malformed compact scatter offset");
+            _queueRead(gather ? Apr::Opcode::ReadFileGatherScatter : Apr::Opcode::ReadFileScatter,
+                Apr::ReadFileCommand{{}, 0, 0, destination, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, pendingReads, status);
+            cursor += bytes;
             continue;
         }
         if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) reject("APR: malformed command");

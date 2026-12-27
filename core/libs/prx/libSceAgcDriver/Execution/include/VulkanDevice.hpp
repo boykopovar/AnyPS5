@@ -118,8 +118,10 @@ public:
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
-    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    enum class AheadDemand { Dispatch, Speculative };
+    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand = AheadDemand::Dispatch);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    void ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
@@ -205,6 +207,8 @@ public:
     // Pending-label table lookup and open-batch overlap test for WAIT_REG_MEM (see Recorder).
     std::optional<Graphics::Recorder::LabelHit> PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, Graphics::Recorder::LabelRefusal* refusal = nullptr) const;
     bool OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
+    bool PendingLabelIn(std::uint64_t address, std::size_t bytes) const;
+    bool OpenCompletionPending() const;
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;

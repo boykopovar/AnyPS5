@@ -317,7 +317,7 @@ int APS5_VABI iswxdigit_nid_postfix(std::uint32_t c) { return GuestRune::Is(c, G
 int APS5_VABI iswascii_nid_postfix(std::uint32_t c) { return (c & ~0x7Fu) == 0; }
 int APS5_VABI iswctype_nid_postfix(std::uint32_t c, std::uint64_t mask) { return GuestRune::Is(c, mask); }
 
-int APS5_VABI _Iswctype_nid_postfix(std::uint32_t c, std::uint64_t type) {
+int APS5_VABI _Iswctype_nid_no_patch(std::uint32_t c, std::uint64_t type) {
     static constexpr std::uint64_t masks[] = {
         GuestRune::Alpha | GuestRune::Number, GuestRune::Alpha, GuestRune::Control, GuestRune::Digit,
         GuestRune::Graph, GuestRune::Lower, GuestRune::Print, GuestRune::Punct,
@@ -326,6 +326,10 @@ int APS5_VABI _Iswctype_nid_postfix(std::uint32_t c, std::uint64_t type) {
     if (type == 0 || type == std::size(masks) + 1) return 0;
     if (type > std::size(masks)) throw std::invalid_argument("_Iswctype: unknown class " + std::to_string(type));
     return GuestRune::Is(c, masks[type - 1]);
+}
+
+int APS5_VABI _Iswctype_nid_postfix(std::uint32_t c, std::uint64_t type) {
+    return _Iswctype_nid_no_patch(c, type);
 }
 
 std::uint64_t APS5_VABI wctype_nid_postfix(const char* property) {
