@@ -265,7 +265,7 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
     if (!result) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null result");
     if (!databaseIdentifier) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String");
     bool* const engagedFlag = WithResultLayout([result]<typename TOptional>(std::type_identity<TOptional>) {
-        return &reinterpret_cast<TOptional*>(result)->engaged;
+        return reinterpret_cast<bool*>(reinterpret_cast<std::uintptr_t>(result) + offsetof(TOptional, engaged));
     });
     if (!GuestWritable_nid_no_patch(engagedFlag, sizeof(bool)))
         throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
