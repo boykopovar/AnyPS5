@@ -826,7 +826,7 @@ $("convert").onclick = async () => {
       const output = await createZipSink(name, () => currentWorker === worker);
       if (output === null) {
         if (currentWorker !== worker) return;
-        progressState = null;
+        clearProgress();
         $("status").hidden = true;
         $("cancel").hidden = true;
         working = false;
@@ -847,7 +847,7 @@ $("convert").onclick = async () => {
       } catch (error) {
         if (currentWorker !== worker) return;
         if (error.name !== "AbortError") throw error;
-        progressState = null;
+        clearProgress();
         $("status").hidden = true;
         $("cancel").hidden = true;
         working = false;
