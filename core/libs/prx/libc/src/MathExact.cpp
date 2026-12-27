@@ -955,17 +955,9 @@ long long APS5_VABI llrintl_nid_postfix(long double x) {
 }
 
 long double APS5_VABI sqrtl_nid_postfix(long double x) {
-    const auto bits = Bits(x);
-    const int field = bits.signExponent & 0x7fff;
-    const bool negative = (bits.signExponent & 0x8000u) != 0 && (field != 0x7fff ? field != 0 || bits.mantissa != 0 : bits.mantissa == 0x8000000000000000ull);
-    if (negative) {
-        std::fenv_t environment;
-        std::fegetenv(&environment);
-        const long double result = std::sqrt(x);
-        std::fesetenv(&environment);
-        std::feraiseexcept(FE_INVALID);
-        errno = EDOM;
-        return result;
+    if (!ExtendedNan(Bits(x)) && x < 0.0L) {
+        _Feraise_nid_postfix(0x01);
+        return -std::numeric_limits<long double>::quiet_NaN();
     }
     return std::sqrt(x);
 }

@@ -4747,6 +4747,25 @@ static void CheckLongDoubleHyperbolic() {
     Require(std::isinf(_LSinh_nid_postfix(-11360.0L, 1.0L)) && std::signbit(_LSinh_nid_postfix(-11360.0L, 1.0L)));
 }
 
+static void CheckExtendedSquareRootStatus() {
+    const RestoreFloatingPointState saved;
+    for (long double x : {-1.0L, -std::numeric_limits<long double>::infinity(), MakeExtended(1, 0x8000)}) {
+        const unsigned expected = ExtendedBits(x, 1, 0x8000) ? 3u : 1u;
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = sqrtl_nid_postfix(x);
+        Require((X87StatusWord() & 0x3fu) == expected);
+        Require(_mm_getcsr() == 0x1f85 && errno == EDOM);
+        Require(ExtendedBits(result, 0xc000000000000000ull, 0xffff));
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(0x1f80);
+    errno = 37;
+    Require(ExtendedBits(sqrtl_nid_postfix(-0.0L), 0, 0x8000));
+    Require((X87StatusWord() & 0x3fu) == 0 && _mm_getcsr() == 0x1f80 && errno == 37);
+}
+
 static void CheckLongDoubleFunctions() {
     const long double infinity = std::numeric_limits<long double>::infinity();
     const long double nan = std::numeric_limits<long double>::quiet_NaN();
@@ -6634,6 +6653,7 @@ int main() {
     CheckIntegerAbsAndDivision();
     CheckFrexpEnvironment();
     CheckScaling();
+    CheckExtendedSquareRootStatus();
     CheckLongDoubleFunctions();
     CheckLongDoubleHyperbolic();
     CheckLongDoubleTrigonometry();
