@@ -231,6 +231,8 @@ class Minimizer:
         self.replay = Path(args.replay).resolve()
         self.capture = Path(args.capture).resolve()
         self.output = Path(os.path.abspath(args.output))
+        plan_output = getattr(args, "plan_output", None)
+        self.plan_output = Path(os.path.abspath(plan_output)) if plan_output is not None else None
         self.output_created = False
         self.cleanup_failed = False
 
@@ -296,11 +298,27 @@ class Minimizer:
         return description
 
     @staticmethod
-    def write_plan(path, calls, chunks):
+    def plan_text(calls, chunks):
         lines = ["aps5-frame-filter 1"]
         lines.extend(f"call {index}" for index in sorted(calls))
         lines.extend(f"chunk {index}" for index in sorted(chunks))
-        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def write_plan(path, calls, chunks):
+        path.write_text(Minimizer.plan_text(calls, chunks), encoding="ascii")
+
+    def publish_plan(self, calls, chunks):
+        self.plan_output.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with self.plan_output.open("x", encoding="ascii", newline="\n") as handle:
+                created = True
+                handle.write(self.plan_text(calls, chunks))
+        except BaseException:
+            if created:
+                self.plan_output.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def reducible_chunks(description, removed_calls):
@@ -444,6 +462,7 @@ def parse_args(argv=None):
     parser.add_argument("--replay", required=True, type=Path)
     parser.add_argument("--filter", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--plan-output", type=Path, help="write the confirmed removal plan; apply it with the filter's apply command to the original capture")
     parser.add_argument("--match-regex", required=True, help="regular expression that identifies the failure in replay stdout or stderr")
     parser.add_argument("--expect-exit-code", required=True, type=int)
     parser.add_argument("--confirm-runs", type=int, default=2)
@@ -497,6 +516,19 @@ def main(argv=None):
     if args.output.exists() or args.output.is_symlink():
         print(f"output already exists: {args.output}", file=sys.stderr)
         return 2
+    plan_output = args.plan_output.resolve() if args.plan_output is not None else None
+    if plan_output is not None:
+        if plan_output.exists() or plan_output.is_symlink():
+            print(f"plan output already exists: {args.plan_output}", file=sys.stderr)
+            return 2
+        output_path = args.output.resolve()
+        try:
+            common = Path(os.path.commonpath((output_path, plan_output)))
+        except ValueError:
+            common = None
+        if common in (output_path, plan_output):
+            print("plan output and capture output must be separate paths", file=sys.stderr)
+            return 2
     try:
         pattern = re.compile(args.match_regex)
     except (re.error, RecursionError, OverflowError) as error:
@@ -522,8 +554,9 @@ def main(argv=None):
         _, removed_calls, removed_chunks, calls_complete = minimizer.minimize(call_units, removed_calls, removed_chunks, True)
         chunk_units, removed_groups = minimizer.reducible_chunks(description, removed_calls)
         _, removed_calls, removed_chunks, chunks_complete = minimizer.minimize(chunk_units, removed_calls, removed_chunks, False)
-        minimizer.materialize(removed_calls, removed_chunks, minimizer.output)
         auto_removed_chunks = {entry["index"] for entry in description["chunks"] if entry["kind"] == "delta" and entry["group"] in removed_groups}
+        effective_removed_chunks = removed_chunks | auto_removed_chunks
+        minimizer.materialize(removed_calls, effective_removed_chunks, minimizer.output)
         for run in range(args.confirm_runs):
             workdir = Path(tempfile.mkdtemp(prefix="aps5-frame-final-", dir=args.temp_dir))
             try:
@@ -535,8 +568,11 @@ def main(argv=None):
                 shutil.rmtree(minimizer.output, ignore_errors=True)
                 minimizer.output_created = False
                 return 1
+        if minimizer.plan_output is not None:
+            minimizer.publish_plan(removed_calls, removed_chunks | auto_removed_chunks)
         completeness = "minimality search completed" if calls_complete and chunks_complete else "trial limit reached; result is reduced but may not be minimal"
-        write_stdout(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
+        plan_summary = f"; wrote removal plan {minimizer.plan_output}" if minimizer.plan_output is not None else ""
+        write_stdout(f"wrote {minimizer.output}{plan_summary}; removed {len(removed_calls)} calls; explicit chunk removals: {len(removed_chunks)}; dependent delta removals (automatic): {len(auto_removed_chunks)}; {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
         return 0
     except KeyboardInterrupt:
         print("frame capture minimization interrupted", file=sys.stderr)
