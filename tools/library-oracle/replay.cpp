@@ -107,7 +107,7 @@ std::string Unescape(const std::string& text) {
 std::filesystem::path moduleDirectory;
 #endif
 
-void* OpenModule(const std::string& name) {
+void* OpenModule(const std::string& name, [[maybe_unused]] std::string* failure = nullptr) {
     static std::map<std::string, void*> modules;
     auto found = modules.find(name);
     if (found != modules.end()) return found->second;
@@ -117,7 +117,7 @@ void* OpenModule(const std::string& name) {
     const auto path = moduleDirectory / name;
     std::error_code error;
     if (name.find('/') != std::string::npos || !std::filesystem::is_regular_file(path, error)) {
-        dlerror();
+        if (failure) *failure = error && error != std::errc::no_such_file_or_directory ? error.message() : "not found";
         return nullptr;
     }
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL | RTLD_FIRST);
@@ -148,7 +148,9 @@ void* Symbol(void* module, const std::string& name, [[maybe_unused]] const std::
 }
 
 std::string LoadFailure(const std::string& name) {
-    if (OpenModule(name)) return {};
+    std::string failure;
+    if (OpenModule(name, &failure)) return {};
+    if (!failure.empty()) return failure;
 #if defined(_WIN32)
     HMODULE image = LoadLibraryExA(name.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     if (!image) return "not found";
