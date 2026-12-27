@@ -2302,7 +2302,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (!tables.poison.empty()) {
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
-        result.imageTableRanges = snapshot.tables.ranges;
+        auto ranges = snapshot.tables.ranges;
+        ResourceMaterializer::MergeRanges(ranges);
+        result.imageTableRanges = {ranges.begin(), ranges.end()};
         result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
         for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
         result.imageTableRecords.reserve(snapshot.tables.tables.size());
