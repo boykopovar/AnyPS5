@@ -2232,6 +2232,156 @@ void keepsJumpsFromAnotherExecutableSegmentToANestedFdeOutOfPatches() {
     for (const auto& site : sites) require(site.Address >= Base + Nested || site.Address + site.Length <= Base + Nested, "a patch covers a nested function that code in another executable segment jumps to");
 }
 
+void guardsStoresWithAdjacentPackedJumpTablesAndHoistedLea() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x85, 0xf6, 0x74, 0x09, 0x45, 0x31, 0xc9, 0xb8, 0x63, 0x00, 0x00, 0x00, 0xc3,
+        0x4c, 0x8d, 0x0d, 0x2b, 0x00, 0x00, 0x00, 0xeb, 0x05, 0x49, 0x83, 0xc1, 0x08, 0xc3,
+        0x89, 0xf8, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x0f,
+        0x49, 0x63, 0x0c, 0x81, 0x4c, 0x01, 0xc9, 0xff, 0xe1,
+        0x89, 0x3a, 0xeb, 0x02, 0x89, 0x1a,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0a, 0x48, 0x01, 0xc8, 0xc3,
+        0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xe7, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 68}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.Skipped.empty() && !sites.empty(),
+            "a switch with adjacent packed jump tables and a hoisted lea past a separate clobber block was not guarded");
+}
+
+void guardsSwitchSavingBaseRegisterAcrossDispatch() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x89, 0xf8, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x1f,
+        0x4d, 0x89, 0xd7, 0x4c, 0x8d, 0x15, 0x20, 0x00, 0x00, 0x00,
+        0x49, 0x63, 0x1c, 0x82, 0x4c, 0x01, 0xd3,
+        0x4d, 0x89, 0xfa, 0x49, 0x89, 0xef, 0xff, 0xe3,
+        0x89, 0x3a, 0xeb, 0x02, 0x89, 0x1a,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0a, 0x48, 0x01, 0xc8, 0xc3,
+        0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 57}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.Skipped.empty() && !sites.empty(),
+            "a switch that restores its base register between add and jmp was not guarded");
+}
+
+void refusesSwitchWithNonLeaWriteReachingBase() {
+    std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x85, 0xf6, 0x74, 0x05, 0x49, 0x89, 0xd1, 0xeb, 0x0a,
+        0x4c, 0x8d, 0x0d, 0x22, 0x00, 0x00, 0x00, 0xeb, 0x01, 0x90,
+        0x89, 0xf8, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x0f,
+        0x49, 0x63, 0x0c, 0x81, 0x4c, 0x01, 0xc9, 0xff, 0xe1,
+        0x89, 0x3a, 0xeb, 0x02, 0x89, 0x1a,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xf4, 0xff, 0xff, 0xff, 0xf8, 0xff, 0xff, 0xff,
+    };
+    const auto storeAt = 43;
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 55}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    for (const auto& site : sites)
+        require(site.Address > begin + storeAt || site.Address + site.Length <= begin + storeAt,
+                "a switch reachable from a non-lea write to its base register had its store widened in place");
+}
+
+void guardsSwitchWhoseIndexSpillsToTheRedZoneAcrossCompare() {
+    const std::vector<std::uint8_t> code{
+        0x4c, 0x89, 0x44, 0x24, 0xe0,
+        0x41, 0x83, 0xf8, 0x01, 0x77, 0x1a,
+        0x8b, 0x44, 0x24, 0xe0,
+        0x48, 0x8d, 0x0d, 0x15, 0x00, 0x00, 0x00,
+        0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xf4, 0xff, 0xff, 0xff, 0xf8, 0xff, 0xff, 0xff,
+        0xec, 0xff, 0xff, 0xff, 0xf0, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 43}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.Skipped.empty() && !sites.empty(),
+            "a switch whose index spilled to the red zone before its compare was not guarded");
+}
+
+void guardsShortStoreWhenOnlyADirectForeignBranchEntersElsewhere() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x89, 0x37, 0x89, 0xf0, 0x01, 0xd0,
+        0x48, 0x8b, 0x4c, 0x24, 0xe0,
+        0xc3,
+        0xe9, 0xfa, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 17}, {begin + 17, begin + 22}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.IslandStubs == 0 && report.Skipped.empty(),
+            "a short store in a leaf with only a direct foreign branch elsewhere was not widened in place");
+    const auto foreignTarget = begin + 16;
+    for (const auto& site : sites)
+        require(site.Address > foreignTarget || site.Address + site.Length <= foreignTarget,
+                "a widened guard overwrote a direct foreign branch target");
+}
+
+void keepsBoundAcrossVexSimdBetweenCompareAndTableLoad() {
+    const std::vector<std::uint8_t> code{
+        0x83, 0xfa, 0x01,
+        0x77, 0x18,
+        0xc5, 0xf4, 0x59, 0xc0,
+        0x48, 0x8d, 0x0d, 0x24, 0x00, 0x00, 0x00,
+        0x48, 0x63, 0x04, 0x91,
+        0x48, 0x01, 0xc8,
+        0xff, 0xe0,
+        0xc3,
+        0x31, 0xc0,
+        0xc3,
+        0xc3,
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x89, 0x37, 0x89, 0xf0, 0x01, 0xd0,
+        0x48, 0x8b, 0x4c, 0x24, 0xe0,
+        0xc3,
+        0xe9, 0xfa, 0xff, 0xff, 0xff,
+        0xe5, 0xff, 0xff, 0xff,
+        0xe6, 0xff, 0xff, 0xff,
+        0xfa, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 30}, {begin + 30, begin + 47}, {begin + 47, begin + 52}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(report.Guarded == 1 && report.IslandStubs == 0 && report.Skipped.empty(),
+            "a VEX SIMD instruction between a switch compare and its table load dropped the bound");
+    const auto foreignTarget = begin + 46;
+    for (const auto& site : sites)
+        require(site.Address > foreignTarget || site.Address + site.Length <= foreignTarget,
+                "a widened guard overwrote a direct foreign branch target");
+}
+
 int main() {
     try {
         framesRedZoneLeaf();
@@ -2348,6 +2498,12 @@ int main() {
         readsAWholeJumpTableWhenTheBoundComparesAnotherRegister();
         readsPastAJumpTableEntryIntoAPartThatJumpsBack();
         readsAWholeJumpTableWhenTheComparedIndexIsOverwritten();
+        guardsStoresWithAdjacentPackedJumpTablesAndHoistedLea();
+        guardsSwitchSavingBaseRegisterAcrossDispatch();
+        refusesSwitchWithNonLeaWriteReachingBase();
+        guardsSwitchWhoseIndexSpillsToTheRedZoneAcrossCompare();
+        guardsShortStoreWhenOnlyADirectForeignBranchEntersElsewhere();
+        keepsBoundAcrossVexSimdBetweenCompareAndTableLoad();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {
