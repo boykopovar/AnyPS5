@@ -1371,6 +1371,44 @@ class ChunkTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
 class CTestIndexFileTests(unittest.TestCase):
+    def run_saved_listing(self, listing, selection):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "select.tests").write_text(json.dumps(selection) + "\n", encoding="utf-8")
+            with mock.patch.object(select_tests, "read_cmake_cache", return_value={}), \
+                    mock.patch.object(select_tests, "ctest_program", return_value="ctest"), \
+                    mock.patch.object(select_tests.shutil, "which", return_value="ctest"), \
+                    mock.patch.object(select_tests, "ctest_listing", return_value=listing), \
+                    mock.patch.object(select_tests.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                try:
+                    result = select_tests.main(["ctest", directory])
+                except SystemExit as error:
+                    result = error.code
+                return result, stderr.getvalue(), run
+
+    def test_ctest_rejects_malformed_saved_registration_listings_without_running_tests(self):
+        invalid = [
+            ({}, "expected an object with a tests array"),
+            ({"tests": None}, "expected an object with a tests array"),
+            ({"tests": [None]}, "test entry 0 must be an object"),
+            ({"tests": [{}]}, "test entry 0 must have a nonblank string name"),
+            ({"tests": [{"name": "  "}]}, "test entry 0 must have a nonblank string name"),
+        ]
+        for listing, diagnostic in invalid:
+            with self.subTest(listing=listing):
+                result, stderr, run = self.run_saved_listing(listing, {"1": "alpha"})
+                self.assertEqual(result, 2)
+                self.assertIn("could not read the CTest test listing", stderr)
+                self.assertIn(diagnostic, stderr)
+                run.assert_not_called()
+
+    def test_ctest_keeps_duplicate_display_names_in_valid_saved_listings(self):
+        result, stderr, run = self.run_saved_listing(
+            {"tests": [{"name": "shared"}, {"name": "shared"}]}, {"1": "shared", "2": "shared"})
+        self.assertEqual(result, 0, stderr)
+        run.assert_called_once()
+
     def test_full_ctest_fails_without_registered_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "CTestTestfile.cmake").touch()
