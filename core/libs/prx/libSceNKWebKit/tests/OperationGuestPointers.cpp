@@ -42,6 +42,7 @@ constexpr std::uint32_t Version5 = 0x05000000;
 constexpr std::uint32_t Version6 = 0x06000000;
 constexpr std::uint32_t Version8 = 0x08000000;
 constexpr std::uint32_t Version9 = 0x09000000;
+constexpr std::size_t StreamSizeBefore6 = 56;
 constexpr std::size_t StreamSizeFrom6 = 40;
 
 static std::uint32_t g_version = Version8;
@@ -571,12 +572,13 @@ static void TestBasicFilters() {
 template<typename TDump>
 static void LeavesStreamAlone(const char* name, TDump dump) {
     GuestPages pages;
-    unsigned char* const last = pages.LastBytes(StreamSizeFrom6);
+    const std::size_t lastSize = IsFrom6() ? StreamSizeFrom6 : StreamSizeBefore6 - alignof(TextStream);
+    unsigned char* const last = pages.LastBytes(lastSize);
     Require(StopsAs(name, [&] { dump(*reinterpret_cast<TextStream*>(last)); }));
     alignas(TextStream) unsigned char stream[sizeof(TextStream)];
     std::memset(stream, 0xAA, sizeof(stream));
     if (IsFrom6()) Require(StopsAs(name, [&] { dump(*reinterpret_cast<TextStream*>(stream)); }));
-    for (const auto& [bytes, size] : {std::pair{last, StreamSizeFrom6}, std::pair{stream, sizeof(stream)}}) Require(std::all_of(bytes, bytes + size, [](unsigned char byte) { return byte == 0xAA; }));
+    for (const auto& [bytes, size] : {std::pair{last, lastSize}, std::pair{stream, sizeof(stream)}}) Require(std::all_of(bytes, bytes + size, [](unsigned char byte) { return byte == 0xAA; }));
 }
 
 static void TestDumps() {
