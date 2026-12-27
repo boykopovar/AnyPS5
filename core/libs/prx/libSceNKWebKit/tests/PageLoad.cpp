@@ -3682,8 +3682,9 @@ void TestCallbacksThatThrow() {
                 continue;
             }
             scene.Turn();
+            scene.stateHooks[ProcessesSwapped] = Throwing("swap");
             Require(ErrorOf([&] { scene.Load("<title>y</title>"); }) == "one");
-            RequireEvents(scene, answers);
+            RequireEvents(scene, answers + "\n. " + kStateNames[ProcessesSwapped]);
             open(scene);
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
         }

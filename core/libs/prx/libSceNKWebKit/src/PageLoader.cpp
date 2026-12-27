@@ -860,9 +860,11 @@ void PageLoader::launchProcess(const char* function) {
     isAttachedToProcess = true;
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
-    if (previous.use_count() == 1) previous->AnswerOpenQuestions();
+    FirstError error;
+    if (previous.use_count() == 1) error.Keep([&previous] { previous->AnswerOpenQuestions(); });
     previous = nullptr;
-    pageLoadState.DidSwapWebProcesses();
+    error.Keep([this] { pageLoadState.DidSwapWebProcesses(); });
+    error.Throw();
 }
 
 void PageLoader::leaveProcess() {
