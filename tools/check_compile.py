@@ -655,7 +655,7 @@ def compilation_output(entry):
 
 
 def prepare_objects(build, tasks):
-    program = ninja_for_build(build)
+    program, manifests = ninja_build(build)
     if program is None:
         raise ValueError("--prepare needs Ninja and a configured Ninja project")
     outputs = []
@@ -670,12 +670,13 @@ def prepare_objects(build, tasks):
                 outputs.append(output)
     if not outputs:
         return True
-    result = subprocess.run([program, "-C", str(build), *outputs], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace")
-    if result.returncode == 0:
-        return True
-    sys.stderr.write((result.stdout or "") + (result.stderr or ""))
-    return False
+    for options in manifests:
+        result = subprocess.run([program, "-C", str(build), *options, *outputs], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace")
+        if result.returncode != 0:
+            sys.stderr.write((result.stdout or "") + (result.stderr or ""))
+            return False
+    return True
 
 
 def ninja_header_owners(build, outputs, headers, normalize):

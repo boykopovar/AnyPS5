@@ -91,7 +91,7 @@ class CheckCompilePrepareTests(CheckCompileFixture):
     def test_prepare_builds_every_object_output_once(self):
         source = self.source("unit.cpp")
         entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
-        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+        with patch.object(check_compile, "ninja_build", return_value=("ninja", [()])), \
                 patch.object(check_compile.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, "", "")
             self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry, entry])]))
@@ -100,7 +100,7 @@ class CheckCompilePrepareTests(CheckCompileFixture):
     def test_prepare_reports_a_failed_ninja_run(self):
         source = self.source("unit.cpp")
         entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
-        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+        with patch.object(check_compile, "ninja_build", return_value=("ninja", [()])), \
                 patch.object(check_compile.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 1, "", "ninja: error\n")
             self.assertFalse(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
@@ -108,9 +108,22 @@ class CheckCompilePrepareTests(CheckCompileFixture):
     def test_prepare_requires_an_object_output(self):
         source = self.source("unit.cpp")
         entry = {"directory": str(self.build), "file": str(source), "arguments": ["cc", "-c", str(source)]}
-        with patch.object(check_compile, "ninja_for_build", return_value="ninja"):
+        with patch.object(check_compile, "ninja_build", return_value=("ninja", [()])):
             with self.assertRaises(ValueError):
                 check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])])
+
+    def test_prepare_uses_every_ninja_manifest(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        manifests = [("-f", "build-Release.ninja"), ("-f", "build-Debug.ninja")]
+        with patch.object(check_compile, "ninja_build", return_value=("ninja", manifests)), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["ninja", "-C", str(self.build), "-f", "build-Release.ninja", "unit.o"],
+            ["ninja", "-C", str(self.build), "-f", "build-Debug.ninja", "unit.o"],
+        ])
 
     @unittest.skipIf(os.name == "nt", "the fake Ninja launcher is a POSIX script")
     def test_prepare_builds_the_generated_headers_before_checking(self):
