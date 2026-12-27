@@ -2487,6 +2487,50 @@ static void CheckHypotfConsoleBits() {
         Require(std::bit_cast<std::uint32_t>(hypotf_nid_postfix(std::bit_cast<float>(item.y), std::bit_cast<float>(item.x))) == item.expected || std::isnan(std::bit_cast<float>(item.expected)));
     }
 }
+static void CheckTrigDomainFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto input, auto expected, bool domain, unsigned invalid) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(input);
+        const auto mxcsr = _mm_getcsr() & 0x3f;
+        const auto status = X87StatusWord() & 0x3f;
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == (domain ? EDOM : 37));
+        Require(mxcsr == (4u | invalid));
+        Require(status == (domain ? 1 : 0));
+    };
+    const auto checkPair = [](auto function, auto input, auto expected) {
+        decltype(input) sine, cosine;
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        function(input, &sine, &cosine);
+        Require(std::bit_cast<decltype(expected)>(sine) == expected);
+        Require(std::bit_cast<decltype(expected)>(cosine) == expected);
+        Require(errno == EDOM);
+        Require((_mm_getcsr() & 0x3f) == 5);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    checkPair(sincos_nid_postfix, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull);
+    checkPair(sincos_nid_postfix, std::bit_cast<double>(0x7ff0000000000042ull), 0x7ff8000000000042ull);
+    checkPair(sincosf_nid_postfix, -std::numeric_limits<float>::infinity(), 0xffc00000u);
+    for (auto function : {sin_nid_postfix, cos_nid_postfix, tan_nid_postfix}) {
+        check(function, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, -std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000000000001ull), 0x7ff8000000000001ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000100000000ull), 0x7ff8000100000000ull, false, 1);
+        check(function, std::bit_cast<double>(0x7ff8000000000001ull), 0x7ff8000000000001ull, false, 0);
+    }
+    for (auto function : {sinf_nid_postfix, cosf_nid_postfix, tanf_nid_postfix}) {
+        check(function, std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, -std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, std::bit_cast<float>(0x7f800001u), 0x7fc00001u, false, 1);
+        check(function, std::bit_cast<float>(0x7fc00001u), 0x7fc00001u, false, 0);
+    }
+}
+
 static void CheckTrigConsoleBits() {
     constexpr struct {
         std::uint64_t input;
@@ -6056,6 +6100,7 @@ int main() {
     CheckFmodConsoleBits();
     CheckFmodEdgeFlags();
     CheckHypotfConsoleBits();
+    CheckTrigDomainFlags();
     CheckTrigConsoleBits();
     CheckAtanhConsoleBits();
     CheckAtanhDomainEnvironment();
