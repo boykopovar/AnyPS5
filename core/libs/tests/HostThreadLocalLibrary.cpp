@@ -2,14 +2,25 @@
 #include <atomic>
 #include <cstdlib>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 std::atomic<unsigned> destroyed{0};
+std::atomic<unsigned>* externalDestroyed = nullptr;
+#ifdef _WIN32
+unsigned destroyedExitCode = 0;
+#endif
 struct Value {
     std::vector<unsigned> data = std::vector<unsigned>(256, 42);
     ~Value() {
         for (auto item : data) if (item != 42) std::abort();
         ++destroyed;
+        if (externalDestroyed) ++*externalDestroyed;
+#ifdef _WIN32
+        if (destroyedExitCode) TerminateProcess(GetCurrentProcess(), destroyedExitCode);
+#endif
     }
 };
 struct First {};
@@ -29,3 +40,9 @@ extern "C" TEST_EXPORT void TouchHostThreadLocal() {
 }
 
 extern "C" TEST_EXPORT unsigned DestroyedHostThreadLocals() { return destroyed.load(); }
+
+extern "C" TEST_EXPORT void TrackDestroyedHostThreadLocals(std::atomic<unsigned>* counter) { externalDestroyed = counter; }
+
+#ifdef _WIN32
+extern "C" TEST_EXPORT void TerminateOnDestroyedHostThreadLocal(unsigned exitCode) { destroyedExitCode = exitCode; }
+#endif

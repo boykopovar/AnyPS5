@@ -6,6 +6,29 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+class HostThreadLocalUnloadGuard {
+public:
+    explicit HostThreadLocalUnloadGuard(std::atomic<DWORD>& target) : slot(target), shutdownInProgress(ShutdownQuery()) {}
+    HostThreadLocalUnloadGuard(const HostThreadLocalUnloadGuard&) = delete;
+    HostThreadLocalUnloadGuard& operator=(const HostThreadLocalUnloadGuard&) = delete;
+    ~HostThreadLocalUnloadGuard() {
+        if (shutdownInProgress != nullptr && !shutdownInProgress()) FlsFree(slot.exchange(FLS_OUT_OF_INDEXES, std::memory_order_acq_rel));
+    }
+
+private:
+    using Query = BOOLEAN(NTAPI*)();
+
+    static Query ShutdownQuery() {
+        if (reinterpret_cast<HMODULE>(&__ImageBase) == GetModuleHandleW(nullptr)) return nullptr;
+        return reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
+    }
+
+    std::atomic<DWORD>& slot;
+    const Query shutdownInProgress;
+};
 #endif
 
 template<typename TValue, typename TTag>
@@ -18,6 +41,7 @@ TValue& HostThreadLocal() {
         if (allocated == FLS_OUT_OF_INDEXES) throw std::runtime_error("host thread-local slot allocation failed");
         if (slot.compare_exchange_strong(current, allocated, std::memory_order_acq_rel, std::memory_order_acquire)) current = allocated;
         else FlsFree(allocated);
+        static const HostThreadLocalUnloadGuard guard(slot);
     }
     auto* value = static_cast<TValue*>(FlsGetValue(current));
     if (value == nullptr) {
