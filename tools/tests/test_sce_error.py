@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,6 +102,39 @@ class SceErrorScanAndCliTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 sce_error.main(["--root", str(root), "--conflicts"])
             self.assertEqual(error.exception.code, 2)
+
+    def test_strict_scan_reports_unreadable_files_and_walk_errors(self):
+        complete = sce_error.scan_definitions(self.root)
+        self.assertEqual(sce_error.scan_definitions(self.root, strict=True), complete)
+        unreadable = self.root / "libSceAlpha" / "Export.cpp"
+        blocked_directory = self.root / "libSceAlpha" / "blocked"
+        original_read_text = Path.read_text
+        original_walk = os.walk
+
+        def read_text(path, *args, **kwargs):
+            if path == unreadable:
+                raise PermissionError(13, "permission denied", str(path))
+            return original_read_text(path, *args, **kwargs)
+
+        def walk(path, onerror=None):
+            yield from original_walk(path, onerror=onerror)
+            if onerror is not None:
+                onerror(PermissionError(13, "permission denied", str(blocked_directory)))
+
+        with patch.object(Path, "read_text", read_text), patch.object(sce_error.os, "walk", walk):
+            with self.assertRaises(sce_error.IncompleteScanError) as raised:
+                sce_error.scan_definitions(self.root, strict=True)
+        message = str(raised.exception)
+        self.assertIn(f"cannot read {unreadable}", message)
+        self.assertIn(f"cannot scan {blocked_directory}", message)
+
+        with patch.object(Path, "read_text", read_text), patch.object(sce_error.os, "walk", walk):
+            errors = io.StringIO()
+            with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                sce_error.main(["--root", str(self.root), "--strict-scan", "--conflicts"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(f"cannot read {unreadable}", errors.getvalue())
+        self.assertIn(f"cannot scan {blocked_directory}", errors.getvalue())
 
     def test_missing_root_error_names_the_root(self):
         from contextlib import redirect_stderr
