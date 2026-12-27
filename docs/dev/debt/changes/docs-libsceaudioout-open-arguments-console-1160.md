@@ -1,0 +1,9 @@
+# libSceAudioOut
+
+## change format error `0x80260007`
+
+- [sceAudioOutOpen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - the format is the low byte of the last argument: 0 to 7 pass the format check, any other low byte returns `SCE_AUDIO_OUT_ERROR_INVALID_FORMAT` (`0x80260007`), and higher bits are ignored. A vibration port (type 10) then throws for the eight-channel formats 2, 5, 6 and 7. A PS5 (firmware 11.60, payload process, two runs, port type 0) opened 0, 1, 4, 5 and 7 and returned that code for 8 and 0xff, but also for 0x101, 0x1000001 and 0x80000001, which pass here ([measured](https://github.com/boykopovar/AnyPS5/pull/16542#issuecomment-6700985288)). Formats 2, 3 and 6, other higher bits, a refused format on other port types and a title process were not measured. Output buffer checks validate total byte count against `INT32_MAX` on virtual ports, and an oversized vibration pad buffer throws.
+
+## change a length of 0 returns
+
+- [sceAudioOutOpen](../../../core/libs/prx/libSceAudioOut/src/AudioOut.cpp) (libSceAudioOut) - a length of 0 returns `SCE_AUDIO_OUT_ERROR_INVALID_SIZE` (0x80260006) and a frequency of 0 returns `SCE_AUDIO_OUT_ERROR_INVALID_SAMPLE_FREQ` (0x80260008); every other length and frequency is accepted. A PS5 (firmware 11.60, payload process, port type 0, one or two runs per value) accepts fewer ([measured](https://github.com/boykopovar/AnyPS5/pull/16542#issuecomment-6700985288)): it opened every multiple of 256 from 256 to 2048 and returned 0x80260006 for 0, 1, 255, 257, 384, 2304 and 4096; it opened 48000 and returned 0x80260008 for 0, 1, 24000, 32000, 44100, 47999, 48001 and 96000. shadPS4 and fpPS4 (PS4) refuse every length outside 256 to 2048 in steps of 256 and every frequency but 48000. Other values, a refused value on other port types and a title process were not measured, nor whether a title passes a value the console refuses.

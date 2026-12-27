@@ -168,6 +168,8 @@ void CheckFields() {
 #endif
     Require(reinterpret_cast<const std::ptrdiff_t*>(vtable)[-2] == 0);
     Require(Build(builder) == "");
+    using ClassId = const void* (APS5_VABI*)(const void*);
+    Require(reinterpret_cast<ClassId>(const_cast<void*>(vtable[2]))(&builder) == nullptr);
     CheckDestructorSlots(vtable);
 
     Require(_ZN6icu_6813LocaleBuilder11setLanguageENS_11StringPieceE_nid_postfix(&builder, "sr", 2) == &builder);
