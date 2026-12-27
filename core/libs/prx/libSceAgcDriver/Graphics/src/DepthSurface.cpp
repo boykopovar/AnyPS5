@@ -4702,6 +4702,7 @@ struct CopyDestination {
     std::uint64_t first = 0u;
     std::uint64_t second = 0u;
     std::uint64_t serial = 0u;
+    bool endedByBind = false;
 };
 
 std::vector<CopyDestination>& copyDestinations() {
@@ -4818,7 +4819,7 @@ void keepEvictedCopy(const CopyDestination& evicted) {
 
 bool copiedOver(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(copyDestinationsMutex());
-    return std::any_of(copyDestinations().begin(), copyDestinations().end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
+    return std::any_of(copyDestinations().begin(), copyDestinations().end(), [&](const auto& range) { return !range.endedByBind && address < range.second && range.first < address + bytes; });
 }
 
 bool copiedOverOrEvicted(std::uint64_t address, std::size_t bytes) {
@@ -4880,8 +4881,8 @@ std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& range
             continue;
         }
         if (markHoles) addCopyHole(std::max(range.first, address), std::min(range.second, end));
-        if (range.first < address) kept.push_back({range.first, address, range.serial});
-        if (end < range.second) kept.push_back({end, range.second, range.serial});
+        if (range.first < address) kept.push_back({range.first, address, range.serial, range.endedByBind});
+        if (end < range.second) kept.push_back({end, range.second, range.serial, range.endedByBind});
     }
     return kept;
 }
@@ -4896,11 +4897,19 @@ void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
     evictedCopyDestinations() = std::move(evicted);
 }
 
-void evictLockedCopies(std::uint64_t address, std::uint64_t end, std::uint64_t notAfter) {
+void endLockedCopies(std::uint64_t address, std::uint64_t end, std::uint64_t notAfter) {
+    std::vector<CopyDestination> kept;
+    kept.reserve(copyDestinations().size() + 2u);
     for (const auto& range : copyDestinations()) {
-        if (range.serial <= notAfter && address < range.second && range.first < end) keepEvictedCopy({std::max(range.first, address), std::min(range.second, end), range.serial});
+        if (range.endedByBind || range.serial > notAfter || range.second <= address || end <= range.first) {
+            kept.push_back(range);
+            continue;
+        }
+        if (range.first < address) kept.push_back({range.first, address, range.serial});
+        kept.push_back({std::max(range.first, address), std::min(range.second, end), range.serial, true});
+        if (end < range.second) kept.push_back({end, range.second, range.serial});
     }
-    copyDestinations() = cutCopies(copyDestinations(), address, end, notAfter, false);
+    copyDestinations() = std::move(kept);
 }
 
 bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool depthOnly, std::uint64_t notAfter) {
@@ -4909,7 +4918,7 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
     {
         std::lock_guard lock(copyDestinationsMutex());
         for (const auto& range : copyDestinations()) {
-            if (range.serial <= notAfter && address < range.second && range.first < end) replaced.emplace_back(std::max(range.first, address), std::min(range.second, end));
+            if (!range.endedByBind && range.serial <= notAfter && address < range.second && range.first < end) replaced.emplace_back(std::max(range.first, address), std::min(range.second, end));
         }
     }
     std::array<std::uint32_t, 4096> block;
@@ -4928,7 +4937,7 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
     }
     if (expanded) replaced = {{address, end}};
     std::lock_guard lock(copyDestinationsMutex());
-    for (const auto& [first, last] : replaced) evictLockedCopies(first, last, notAfter);
+    for (const auto& [first, last] : replaced) endLockedCopies(first, last, notAfter);
     return expanded;
 }
 

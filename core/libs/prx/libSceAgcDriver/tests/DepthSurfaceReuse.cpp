@@ -671,6 +671,36 @@ void TestSamplerKeepsCopyNoteAfterBind(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestEndedCopyNotesStayApart(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t copies = 65u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataWords = bytes / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> words(2u * copies * metadataWords, 0u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    auto sampled = DecodeTextureResource(tsharp({0xc1000000, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccPipeAligned = true;
+    const auto keysBehind = [&](std::size_t copy) {
+        sampled.dccAddress = htile + (2u * copy + 1u) * bytes;
+        return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u);
+    };
+    const auto clear = keysBehind(0u);
+    Require(clear != DccKeys::Uncompressed, "the fixture needs clear HTILE words that the sampler takes");
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(2u * copy * metadataWords), metadataWords, 0xfffffff3u);
+        target.htileAddress = htile + 2u * copy * bytes;
+        NoteCopyDestination(target.htileAddress, bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        DepthSurfaceView(context, target);
+    }
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        Require(keysBehind(copy) == clear, "a clear HTILE that no copy wrote, between copies that a bind had read, was sampled as copied (gap " + std::to_string(copy) + ")");
+    }
+    ClearDepthSurfaces(context.device);
+}
+
 void TestCopiedStencilClearWords(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -2016,6 +2046,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestReplacedCopyWordsClear(context);
     TestSplitCopyNoteEvictsNoOther(context);
     TestSamplerKeepsCopyNoteAfterBind(context);
+    TestEndedCopyNotesStayApart(context);
     TestCopiedStencilClearWords(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
