@@ -945,6 +945,46 @@ for (const [mode, moveFocus] of [["disk", false], ["zip", false], ["zip", true]]
   });
 }
 
+test("ZIP completion reports the chosen basename and retains it after a language change", async t => {
+  let suggestedName;
+  const { get, workers } = await setup(t, "chosen-zip-basename", {
+    showSaveFilePicker: async options => {
+      suggestedName = options.suggestedName;
+      return { name: "revised.zip", async createWritable() { return { async close() {} }; } };
+    }
+  });
+  const worker = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+  assert.equal(suggestedName, "first-linux.zip");
+  await worker.onmessage({ data: {
+    type: "complete", mode: "zip", outputName: "main.elf", size: 12, release: "v1-test", apps: 1
+  } });
+
+  assert.match(get("result-info").textContent, /main\.elf/u);
+  assert.match(get("result-info").textContent, /revised\.zip/u);
+  assert.match(get("result-announcement").textContent, /revised\.zip/u);
+  selectLanguage(get, "de");
+  assert.match(get("result-info").textContent, /main\.elf/u);
+  assert.match(get("result-info").textContent, /revised\.zip/u);
+});
+
+test("a failed ZIP close never announces the picker-chosen name as saved", async t => {
+  const { get, workers } = await setup(t, "failed-chosen-zip-close", {
+    showSaveFilePicker: async () => ({
+      name: "revised.zip", async createWritable() { return { async close() { throw new Error("commit denied"); }, async abort() {} }; }
+    })
+  });
+  const worker = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+  await worker.onmessage({ data: {
+    type: "complete", mode: "zip", outputName: "main.elf", size: 12, release: "v1-test", apps: 1
+  } });
+  assert.equal(get("done").hidden, true);
+  assert.equal(get("error").children[0].textContent,
+    translate("en", "cannotWriteFile", { name: "revised.zip", message: "commit denied" }));
+  assert.doesNotMatch(get("error").children[0].textContent, /saved as/u);
+});
+
 test("changing the input returns keyboard focus to the ZIP picker", async t => {
   const { get, workers } = await setup(t, "change-focus");
   await selected(get, workers, "first.zip");
