@@ -81,13 +81,14 @@ def encodings(output):
     for line_number, line in enumerate(output.splitlines(), 1):
         match = re.match(r"\s*(.*?)\s*(?:;|//) encoding: \[(.*)\]", line)
         if match:
+            instruction = " ".join(match.group(1).split())
             try:
                 code = bytes(int(byte, 16) for byte in match.group(2).split(","))
             except ValueError as error:
-                raise TableError(f"invalid LLVM encoding on output line {line_number}") from error
-            if not code or len(code) % 4:
-                raise TableError(f"LLVM encoding on output line {line_number} has {len(code)} bytes; expected a positive multiple of four")
-            found.append((" ".join(match.group(1).split()), tuple(int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code), 4))))
+                raise TableError(f"invalid LLVM encoding for '{instruction}' on output line {line_number}") from error
+            if not code or len(code) % 4 or len(code) > 20:
+                raise TableError(f"LLVM encoding for '{instruction}' on output line {line_number} has {len(code)} bytes; expected one to five complete 32-bit words")
+            found.append((instruction, tuple(int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code), 4))))
     return found
 
 
