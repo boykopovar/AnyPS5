@@ -304,6 +304,11 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 32> sampleLocations{};
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
+
+    [[nodiscard]] std::optional<std::uint8_t> RuntimeQuadPixelMask() const {
+        if (quadPixelMask == 0xfu || quadSampleMask != std::array<std::uint16_t, 4>{0xffffu, 0xffffu, 0xffffu, 0xffffu}) return std::nullopt;
+        return quadPixelMask;
+    }
 };
 
 struct ShaderVertexBufferResource {
@@ -361,6 +366,7 @@ struct GuestContext {
     std::optional<ShaderFloatMode> floatMode;
     std::span<const std::uint32_t> linkedCallFallbacks;
     std::span<const std::uint32_t> splitState;
+    std::span<const std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;
 };
@@ -1174,6 +1180,7 @@ struct CompiledShaderArtifact {
     std::uint32_t stencilReferenceDword = 0xffffffffu;
     bool bindlessHeap = false;
     std::uint64_t variantId = 0;
+    std::vector<std::uint32_t> liftedOffsetValues;
 };
 
 struct ImageTableRecordLayout {

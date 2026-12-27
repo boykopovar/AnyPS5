@@ -158,7 +158,7 @@ target_sources(libSceIcu PRIVATE CollatorAvailability.cpp)
 target_sources(libSceIcu PRIVATE UnicodeStringHash.cpp)
 target_sources(libSceIcu PRIVATE UnicodeSetObject.cpp)
 target_sources(libSceIcu PRIVATE DataSwap.cpp)
-target_sources(libSceIcu PRIVATE ResourceTracer.cpp UprvFree.cpp)
+target_sources(libSceIcu PRIVATE ResourceTracer.cpp UprvFree.cpp UObject.cpp)
 target_sources(libSceIcu PRIVATE Locale.cpp LocaleMap.cpp DefaultLocale.cpp)
 target_sources(libSceIcu PRIVATE KnownCanonicalized.cpp)
 target_sources(libSceIcu PRIVATE LocaleDisplay.cpp)
@@ -1205,6 +1205,7 @@ if(BUILD_TESTING)
         tests/Collator.cpp
         tests/DataMemoryClose.cpp
         tests/DateFormat.cpp
+        tests/DateFormatBehavior.cpp
         tests/DateIntervalFormat.cpp
         tests/DateTimePatternGenerator.cpp
         tests/FieldPositionIterator.cpp
@@ -1224,7 +1225,7 @@ if(BUILD_TESTING)
     list(TRANSFORM ICU_RECOVERED_TESTS PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
     add_test_executable(guest_icu_recovered_signatures_tests ${ICU_RECOVERED_TESTS})
     target_include_directories(guest_icu_recovered_signatures_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_recovered_signatures_tests PRIVATE libSceIcu icu_common)
+    target_link_libraries(guest_icu_recovered_signatures_tests PRIVATE libSceIcu icu_i18n)
     configure_windows_unwind(guest_icu_recovered_signatures_tests)
     add_test(NAME guest_icu_recovered_signatures COMMAND guest_icu_recovered_signatures_tests)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)

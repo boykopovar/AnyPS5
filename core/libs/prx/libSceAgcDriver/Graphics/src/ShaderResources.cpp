@@ -109,6 +109,7 @@ VkComponentSwizzle ComponentSwizzleFor(std::uint8_t dstSel) {
 
 VkComponentMapping ViewComponents(const GuestTextureResource& resource) {
     if (IsConvertedTextureFormat(resource.format) && !IsRepackedTextureFormat(resource.format) && resource.format != static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (resource.dimension == TextureDimension::k2DMsaa && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     const auto channel = [&](std::uint8_t dstSel) { return TextureComponentChannel(resource.format, ComponentSwizzleFor(dstSel)); };
     return {channel(resource.dstSelX), channel(resource.dstSelY), channel(resource.dstSelZ), channel(resource.dstSelW)};
 }
@@ -739,7 +740,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         const auto& digests = entry.digestMemo.Digests();
         const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
         if (!digested && entry.bytes.empty()) continue;
-        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
+        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes)) || AnyShadowedOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
         if (pending) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + candidate.bytes}}};
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
@@ -2633,6 +2634,10 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     return sampledBudget(context, cache);
+}
+
+void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+    if (texture != nullptr) noteReleased(texture, address);
 }
 
 std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
@@ -5210,12 +5215,12 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         auto& surface = validatedTextures[i];
         if (!surface.valid) return fail(FastFail::NoRecord);
         surface.committedProved = false;
+        if (textures[i]->Released()) return fail(FastFail::Replaced);
         if (surface.depth) {
             if (textures[i]->RefreshedPerUse() && PerUsePartialWalk()) continue;
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return fail(FastFail::Depth);
             continue;
         }
-        if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
@@ -5369,11 +5374,11 @@ bool ShaderResources::fastRevalidateEach() {
     for (std::size_t i = 0; i < textures.size(); ++i) {
         auto& surface = validatedTextures[i];
         if (!surface.valid) return false;
+        if (textures[i]->Released()) return false;
         if (surface.depth) {
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return false;
             continue;
         }
-        if (textures[i]->Released()) return false;
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceAt(address)) return false;
@@ -7083,6 +7088,11 @@ void ResourceCache::Remove(const Key& key, const ShaderResources* object) {
         if (found == index.end() || found->second->second.get() != object) return;
     }
     erase(key);
+}
+
+void ResourceCache::DropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    std::lock_guard lock(mutex);
+    dropReleasedTextures(evicted);
 }
 
 bool ResourceCache::TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
@@ -8795,16 +8805,18 @@ void ShaderResources::resolveImageTables() {
             return {};
         };
         const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
             const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
             const auto index = table.elementTextures[representative];
             const auto source = representativeSources.find(representative);
             const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
             if (!message.empty()) {
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 table.map[faults + element] = rejectTableElement(table, words, message);
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            const auto own = DecodeTextureResource(words);
+            table.map[faults + element] = ShaderRecompiler::ImageTableAbi::OwnExtentCode(std::max(own.width >> own.baseLevel, 1u), std::max(own.height >> own.baseLevel, 1u));
             if (forcesSrgb(element, source->second) != textureSrgb[index]) {
                 place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
             } else {
@@ -10268,26 +10280,8 @@ std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const 
 }
 
 void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
-    const auto hits = StorageTexture::DccKeyWriterHits(writes);
-    if (hits.empty()) return;
     const auto source = describeDccKeyWriter(compute, drawShaders);
-    const auto packet = GuestMemory::CurrentPacket();
-    for (const auto& hit : hits) {
-        std::fprintf(stderr,
-            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
-            source.c_str(),
-            static_cast<unsigned long long>(hit.surfaceAddress),
-            static_cast<unsigned long long>(hit.surfaceBytes),
-            DccKeysName(hit.uploadedKeys),
-            static_cast<unsigned long long>(hit.keysAddress),
-            static_cast<unsigned long long>(hit.keysBytes),
-            static_cast<unsigned long long>(hit.writeBegin),
-            static_cast<unsigned long long>(hit.writeEnd),
-            static_cast<unsigned long long>(hit.hitBegin),
-            static_cast<unsigned long long>(hit.hitEnd),
-            packet.opcode,
-            packet.queue);
-    }
+    StorageTexture::TraceDccKeyWriters(source.c_str(), writes);
 }
 
 }
@@ -10333,7 +10327,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
@@ -10351,8 +10346,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
-    guestMemory.MarkDirectWrites(recorder);
-    guestMemory.NoteCarriedShadows(recorder, reachable);
+    guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
+    guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
     guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
