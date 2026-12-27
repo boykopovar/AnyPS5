@@ -26,7 +26,7 @@ class Repo:
     def __init__(self, path, template=None):
         self.path = path
         if template is not None:
-            shutil.copytree(template, path, dirs_exist_ok=True)
+            shutil.copytree(template, path, symlinks=True, dirs_exist_ok=True)
             return
         self.git("init", "-q", "-b", "main")
         self.write("shared.txt", "one\ntwo\nthree\n")
