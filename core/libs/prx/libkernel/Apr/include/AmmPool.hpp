@@ -93,7 +93,8 @@ void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, 
     std::uint64_t remainderOffset = 0;
     std::uint64_t remainderBytes = 0;
     std::uint64_t remaining = bytes;
-    for (auto it = records.pool.begin(); remaining != 0; ++it) {
+    const auto whole = std::find_if(records.pool.begin(), records.pool.end(), [bytes](const auto& run) { return run.second >= bytes; });
+    for (auto it = whole != records.pool.end() ? whole : records.pool.begin(); remaining != 0; ++it) {
         const auto take = std::min(it->second, remaining);
         for (std::uint64_t page = 0; page < take; page += PageBytes) pages.push_back({it->first + page, type, protection, true});
         runs.push_back(it);

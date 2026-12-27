@@ -4461,6 +4461,18 @@ struct ResolverConnectionState {
     std::int32_t activeSocket{-1};
 };
 
+void CancelResolverConnectionState(ResolverConnectionState& state, bool markDestroyed) {
+    std::int32_t activeSock = -1;
+    {
+        std::lock_guard lk(state.mutex);
+        if (markDestroyed) state.destroyed = true;
+        state.aborted.store(true);
+        activeSock = std::exchange(state.activeSocket, -1);
+    }
+    state.cv.notify_all();
+    if (activeSock >= 0) sceNetSocketClose(activeSock);
+}
+
 std::mutex g_resolverConnMutex;
 std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>> g_resolverConnections;
 
@@ -4469,26 +4481,19 @@ std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnect
 int APS5_VABI sceNetResolverConnectAbort(NetResolverConnection* connection, std::uint32_t flags) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr || flags > 1) return fail(NET_EINVAL);
-    std::uint8_t createdFlags = 0;
-    if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((createdFlags & 1) == 0) return fail(NET_EBADF);
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t createdFlags = 0;
+        if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((createdFlags & 1) == 0) return fail(NET_EBADF);
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) state = it->second;
     }
     if (!state) return fail(NET_EBADF);
-    std::int32_t activeSock = -1;
-    {
-        std::lock_guard lk(state->mutex);
-        state->aborted.store(true);
-        activeSock = std::exchange(state->activeSocket, -1);
-    }
-    state->cv.notify_all();
-    if (activeSock >= 0) sceNetSocketClose(activeSock);
+    CancelResolverConnectionState(*state, false);
     return 0;
 }
 
@@ -4501,27 +4506,51 @@ int APS5_VABI sceNetResolverConnectCreate(const char* name, std::int32_t socketT
     }
     std::array<std::uint8_t, NET_RESOLVER_CONNECTION_SIZE> zeroBuf{};
     zeroBuf[NET_RESOLVER_CONNECTION_FLAGS] = 1;
-    if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) return fail(NET_EFAULT);
+    if (!GuestWritable_nid_no_patch(connection, zeroBuf.size())) return fail(NET_EFAULT);
     auto state = std::make_shared<ResolverConnectionState>();
     state->socketType = socketType;
+    std::shared_ptr<ResolverConnectionState> previous;
     {
         std::lock_guard lk(g_resolverConnMutex);
-        g_resolverConnections[connection] = std::move(state);
+        auto [it, inserted] = g_resolverConnections.emplace(connection, state);
+        if (!inserted) {
+            previous = std::move(it->second);
+            it->second = state;
+        }
+        bool committed = false;
+        struct CreateRollback {
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>& map;
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>::iterator it;
+            bool inserted;
+            std::shared_ptr<ResolverConnectionState>& previous;
+            bool& committed;
+            ~CreateRollback() {
+                if (committed) return;
+                if (inserted) {
+                    map.erase(it);
+                } else {
+                    it->second = std::move(previous);
+                }
+            }
+        } rollback{g_resolverConnections, it, inserted, previous, committed};
+        if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) return fail(NET_EFAULT);
+        committed = true;
     }
+    if (previous) CancelResolverConnectionState(*previous, true);
     return 0;
 }
 
 int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const char* hostname, std::uint16_t port, const NetResolverConnectOption* option) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr || hostname == nullptr) return fail(NET_EINVAL);
-    std::uint8_t createdFlags = 0;
-    if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((createdFlags & 1) == 0) return fail(NET_EBADF);
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t createdFlags = 0;
+        if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((createdFlags & 1) == 0) return fail(NET_EBADF);
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) state = it->second;
     }
@@ -4687,35 +4716,26 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
 int APS5_VABI sceNetResolverConnectDestroy(NetResolverConnection* connection) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr) return fail(NET_EINVAL);
-    std::uint8_t flags = 0;
-    if (!GuestCopyIn_nid_no_patch(&flags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(flags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((flags & 1) == 0) return fail(NET_EBADF);
-    flags &= ~std::uint8_t{1};
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, &flags, sizeof(flags))) {
-        return fail(NET_EFAULT);
-    }
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t flags = 0;
+        auto* flagsPtr = reinterpret_cast<std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS;
+        if (!GuestCopyIn_nid_no_patch(&flags, flagsPtr, sizeof(flags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((flags & 1) == 0) return fail(NET_EBADF);
+        flags &= ~std::uint8_t{1};
+        if (!GuestCopyOut_nid_no_patch(flagsPtr, &flags, sizeof(flags))) {
+            return fail(NET_EFAULT);
+        }
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) {
             state = std::move(it->second);
             g_resolverConnections.erase(it);
         }
     }
-    if (state) {
-        std::int32_t activeSock = -1;
-        {
-            std::lock_guard lk(state->mutex);
-            state->destroyed = true;
-            state->aborted.store(true);
-            activeSock = std::exchange(state->activeSocket, -1);
-        }
-        state->cv.notify_all();
-        if (activeSock >= 0) sceNetSocketClose(activeSock);
-    }
+    if (state) CancelResolverConnectionState(*state, true);
     return 0;
 }
 
