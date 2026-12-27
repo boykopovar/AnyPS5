@@ -80,7 +80,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 41, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(fieldCount<ShaderRecompiler::CompiledShaderArtifact>() == 42, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::ShaderInvocation>() == 15, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(fieldCount<ShaderRecompiler::DescriptorBinding>() == 32, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 
