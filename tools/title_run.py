@@ -579,7 +579,30 @@ def missing_function_call_changes(diff, truncated):
     return {"partial": partial, "changes": changes}
 
 
-def compare_runs(summary, previous):
+def fps_distribution(runs):
+    groups = {"cold": [], "warm": [], "unknown": []}
+    for run in runs:
+        cache = run.get("cache")
+        groups[cache if cache in ("cold", "warm") else "unknown"].append(run)
+    result = {}
+    for cache, entries in groups.items():
+        if not entries:
+            continue
+        samples = sorted(float(run["fps"]) for run in entries
+                         if run.get("outcome") == "rendering" and type(run.get("fps")) in (int, float)
+                         and 0 <= run["fps"] <= sys.float_info.max)
+        count = len(samples)
+        median = None
+        if samples:
+            lower, upper = samples[(count - 1) // 2], samples[count // 2]
+            median = lower + (upper - lower) / 2
+        result[cache] = {"count": count, "median": median,
+                         "range": {"min": samples[0] if samples else None,
+                                   "max": samples[-1] if samples else None}}
+    return result
+
+
+def compare_runs(summary, previous, include_fps_distribution=False):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
         before, now = last_run(previous["titles"][title_id]), last_run(summary["titles"][title_id])
@@ -602,6 +625,9 @@ def compare_runs(summary, previous):
                               "unsupportedInstructionsCount": pair(distinct(unsupported_instructions(before), UNSUPPORTED_KEYS),
                                                                    distinct(unsupported_instructions(now), UNSUPPORTED_KEYS)),
                               "unsupportedInstructionsTruncated": pair(truncated_unsupported(before), truncated_unsupported(now))}
+        if include_fps_distribution:
+            compared[title_id]["fpsDistribution"] = pair(fps_distribution(previous["titles"][title_id]["runs"]),
+                                                          fps_distribution(summary["titles"][title_id]["runs"]))
     return compared
 
 
@@ -633,6 +659,14 @@ def markdown_cell(value):
     return " ".join(escaped.splitlines())
 
 
+def display_fps_distribution(value):
+    if value is None:
+        return "not recorded"
+    bounds = value["range"]
+    span = f"{display(bounds['min'])} to {display(bounds['max'])}" if value["count"] else "not recorded"
+    return f"{value['count']} samples; median {display(value['median'])}; range {span}"
+
+
 def render_compare(compared):
     columns = ["Title", "ID", "Measure", "Before", "Now"]
     lines = ["| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
@@ -648,6 +682,14 @@ def render_compare(compared):
             ("Shaders failed", title["shaders"]["failed"]),
             ("Shader cache hits", title["shaders"]["cacheHits"]),
         ]
+        if "fpsDistribution" in title:
+            distributions = title["fpsDistribution"]
+            caches = [cache for cache in ("cold", "warm", "unknown")
+                      if cache in distributions["before"] or cache in distributions["now"]]
+            measures.extend((f"FPS distribution ({cache})",
+                             {"before": display_fps_distribution(distributions["before"].get(cache)),
+                              "now": display_fps_distribution(distributions["now"].get(cache))})
+                            for cache in caches)
         for label, key in (("Missing functions", "missingFunctions"), ("Unsupported instructions", "unsupportedInstructions")):
             diff = title[key]
             omitted = title[key + "Truncated"]
@@ -693,11 +735,12 @@ def render_compare(compared):
     return lines + [""] + details
 
 
-def compare_json(summary, previous):
-    return json.dumps({"format": "title-run-compare", "version": 1, "titles": compare_runs(summary, previous)}, indent=2)
+def compare_json(summary, previous, include_fps_distribution=False):
+    return json.dumps({"format": "title-run-compare", "version": 1,
+                       "titles": compare_runs(summary, previous, include_fps_distribution)}, indent=2)
 
 
-def render_markdown(summary, previous=None):
+def render_markdown(summary, previous=None, include_fps_distribution=False):
     build, machine = summary["build"], summary["machine"]
     header = f"AnyPS5 `{build['commit']}`" + (" (dirty)" if build["dirty"] else "") + (f", {build['note']}" if build["note"] else "")
     parts = [machine["os"], machine["gpu"], machine["driver"] and f"driver {machine['driver']}", machine["cpu"] and f"CPU {machine['cpu']}"]
@@ -735,7 +778,7 @@ def render_markdown(summary, previous=None):
             old = previous["titles"].get(title_id)
             row.append(worst(old["runs"]) if old else "new")
         lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
-    if previous and (compared := compare_runs(summary, previous)):
+    if previous and (compared := compare_runs(summary, previous, include_fps_distribution)):
         lines += ["", *render_compare(compared)]
     return "\n".join(lines + [""])
 
@@ -1687,8 +1730,8 @@ def validate_performance_args(parser, args):
         parser.error("--profile performance requires exactly one title ID")
     if not args.scene or not args.scene.strip() or len(args.scene) > 1024:
         parser.error("--profile performance requires a nonempty --scene of at most 1024 characters")
-    if args.compare or args.json or args.smoke:
-        parser.error("--profile performance cannot be combined with --compare, --json or --smoke")
+    if args.compare or args.json or args.smoke or args.fps_distribution:
+        parser.error("--profile performance cannot be combined with --compare, --json, --smoke or --fps-distribution")
     try:
         args.capture_window = performance_capture.parse_window(window)
     except ValueError as error:
@@ -1850,6 +1893,7 @@ def run_cli(argv, capture_resources):
     parser.add_argument("--note", default="", help="free text for the report, e.g. 'main + #6814'")
     parser.add_argument("--compare", type=Path, help="summary.json of an earlier smoke run; the comparison uses the last run of each title in both")
     parser.add_argument("--json", action="store_true", help="with --compare, print the comparison as JSON instead of the table")
+    parser.add_argument("--fps-distribution", action="store_true", help="with --compare, include per-cache FPS sample counts, medians and ranges")
     parser.add_argument("--titles", type=Path, default=ROOT / "tools/titles.json")
     parser.add_argument("--content", type=Path, help="directory holding the files that titles.json names with \"content\"")
     parser.add_argument("--smoke", action="store_true", help="run the titles marked \"smoke\" in titles.json")
@@ -1868,6 +1912,8 @@ def run_cli(argv, capture_resources):
     args.out = args.out or args.build / ("performance-runs" if args.profile == "performance" else "title-runs")
     if args.json and not args.compare:
         parser.error("--json needs --compare")
+    if args.fps_distribution and not args.compare:
+        parser.error("--fps-distribution needs --compare")
     try:
         previous = load_json(args.compare.read_text(encoding="utf-8-sig"), args.compare) if args.compare else None
         if isinstance(previous, dict) and previous.get("format") == "anyps5-performance-capture/1":
@@ -2010,10 +2056,10 @@ def run_cli(argv, capture_resources):
         print(f"written to {output}", file=progress)
         return 0 if all(run.get("state") == "complete" for title in summary["titles"].values()
                         for run in title["runs"]) else 1
-    report = render_markdown(summary, previous)
+    report = render_markdown(summary, previous, args.fps_distribution)
     (output / "summary.md").write_text(report, encoding="utf-8")
     if args.json:
-        print(compare_json(summary, previous))
+        print(compare_json(summary, previous, args.fps_distribution))
     else:
         print(report)
     print(f"written to {output}", file=progress)
