@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask, bool objectPrimitiveId) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -129,15 +129,20 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         }
         next.runtimeStateDwords = (attributes + RuntimeAbi::VertexSelectorsPerDword - 1u) / RuntimeAbi::VertexSelectorsPerDword;
     }
+    if (objectPrimitiveId && program.Resources().stage != IrShaderStage::Pixel) fail("shader binding layout failed: object and primitive ID output is only for a pixel shader");
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
-    const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
+    const auto stencilReserve = stencilReplay && pushSize != 0u ? 1u : 0u;
+    if (objectPrimitiveId && pushSize < stencilReserve + 1u) fail("shader binding layout failed: object and primitive ID output needs an unused push constant dword");
+    const auto dataSize = pushSize - stencilReserve - (objectPrimitiveId ? 1u : 0u);
     next.liftedOffsetCount = static_cast<std::uint32_t>(program.Metadata().liftedOffsets.size());
     if (next.liftedOffsetCount != 0u && next.ShaderDataDwords() > dataSize && next.ShaderDataDwords() - next.liftedOffsetCount <= dataSize) {
         throw LiftedOffsetError("lifted load offsets do not fit the push constant block");
     }
-    next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
+    if (objectPrimitiveId && next.ShaderDataDwords() > dataSize) fail("shader binding layout failed: object and primitive ID output needs an unused push constant dword");
+    next.pushDataStartDword = (next.ShaderDataDwords() != 0u || objectPrimitiveId) && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
+    if (objectPrimitiveId) next.objectPrimitiveIdDword = next.ShaderDataDwords();
     if (stencilReplay) {
-        const auto offset = next.UsesPushData() ? next.ShaderDataDwords() : 0u;
+        const auto offset = (next.UsesPushData() ? next.ShaderDataDwords() : 0u) + (objectPrimitiveId ? 1u : 0u);
         if (offset >= pushSize) fail("stencil replay requires an unused push constant dword");
         next.stencilReferenceDword = offset;
     }
@@ -224,7 +229,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     result.layout = metadata.bindings;
     if (result.layout.UsesPushData()) {
         result.pushConstantOffsetBytes = result.layout.pushDataStartDword * static_cast<std::uint32_t>(sizeof(std::uint32_t));
-        result.pushConstantSizeBytes = result.layout.ShaderDataDwords() * static_cast<std::uint32_t>(sizeof(std::uint32_t));
+        result.pushConstantSizeBytes = (result.layout.ShaderDataDwords() + (objectPrimitiveId ? 1u : 0u)) * static_cast<std::uint32_t>(sizeof(std::uint32_t));
     }
     if (stencilReplay) {
         result.pushConstantOffsetBytes = layout.pushConstantOffsetBytes;

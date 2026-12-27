@@ -19855,6 +19855,100 @@ void deferredRelinkAfterClearTests() {
     Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
 }
 
+void ObjectPrimitiveIdTests() {
+    auto queue = makeState();
+    queue.context[0x2a6] = 9u;
+    queue.context[0x20d] = 2u;
+    queue.context[0x8e] = 0xf000000fu;
+    queue.context[0x1b3] = 0u;
+    queue.context[0x1b4] = 0u;
+    queue.userConfig[0x248] = 0x12345678u;
+    queue.context[0x385] = 0x410u;
+    queue.context[0x386] = 0u;
+    queue.context[0x384] = 0u;
+    queue.context[0x381] = queue.context[0x318];
+    queue.context[0x397] = queue.context[0x390];
+    queue.context[0x3b7] = queue.context[0x3b0];
+    queue.context[0x3bf] = queue.context[0x3b8];
+    queue.context[0x1e7] = 0u;
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.objectPrimitiveId && state.objectPrimitiveIdOutput == 1u, "the object and primitive ID output was not decoded after the existing color export");
+    Require(state.objectId == 0x12345678u, "the object ID did not come from user config 0x248");
+    Require(state.colors.size() == 2u && state.colors.back().slot == 7u && state.colors.back().format == VK_FORMAT_R32_UINT && state.colors.back().exportIndex == 1u && state.colors.back().uintExport, "the object and primitive ID target was not added as an R32_UINT color target");
+    Require(state.blends.size() == 2u && state.blends.back().colorWriteMask == 1u, "the object and primitive ID target did not write its red channel");
+    const auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(queue.context, AgcDriver::Graphics::ExportMappings(state));
+    Require(pixel.objectPrimitiveId && pixel.objectPrimitiveIdOutput == 1u, "the pixel stage did not receive the object and primitive ID output");
+
+    auto wrongFormat = queue;
+    wrongFormat.context[0x385] = 0x28028u;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(wrongFormat)); }, "R32_UINT");
+    auto wrongControl = queue;
+    wrongControl.context[0x20d] = 0u;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(wrongControl)); }, "PA_CL_OBJPRIM_ID_CNTL = 2");
+    auto explicitTarget = queue;
+    explicitTarget.context[0x8f] = 0xf000000fu;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(explicitTarget)); }, "overlaps an explicit color target 7 export");
+
+    const std::array<std::uint32_t, 1> code{0xbf810000u};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Fragment, 0x30000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.pixel = pixel;
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 64;
+    request.target.fragmentShaderBarycentricEnabled = true;
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    Require(result.pushConstants.size() == 4u && result.shaderDataDwords == 0u, "the object and primitive ID did not reserve one push constant word");
+    const auto& words = result.spirv.Words();
+    std::map<std::uint32_t, std::vector<std::uint32_t>> declarations;
+    std::map<std::uint32_t, std::uint32_t> pointers;
+    std::map<std::uint32_t, std::uint32_t> locations;
+    std::set<std::uint32_t> flatVariables;
+    std::set<std::uint32_t> builtinVariables;
+    bool primitiveInput = false;
+    bool objectOutput = false;
+    for (std::size_t at = 5; at < words.size();) {
+        const auto count = words[at] >> 16u;
+        Require(count != 0 && count <= words.size() - at, "truncated object/primitive ID shader module");
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpFunction) break;
+        if (op == spv::OpTypeInt || op == spv::OpTypePointer) {
+            declarations[words[at + 1]].assign(words.begin() + at, words.begin() + at + count);
+        }
+        if (op == spv::OpDecorate && words[at + 2] == spv::DecorationLocation) {
+            locations[words[at + 1]] = words[at + 3];
+        } else if (op == spv::OpDecorate && words[at + 2] == spv::DecorationFlat) {
+            flatVariables.insert(words[at + 1]);
+        } else if (op == spv::OpDecorate && words[at + 2] == spv::DecorationBuiltIn) {
+            if (words[at + 3] == spv::BuiltInPrimitiveId) builtinVariables.insert(words[at + 1]);
+        } else if (op == spv::OpVariable && words[at + 3] == spv::StorageClassOutput) {
+            const auto pointer = declarations.find(words[at + 1]);
+            Require(pointer != declarations.end() && pointer->second.size() == 4u, "the object and primitive ID output has an invalid pointer type");
+            const auto type = declarations.find(pointer->second[3]);
+            if (type != declarations.end() && type->second.size() == 4u && type->second[0] == ((4u << 16u) | static_cast<std::uint32_t>(spv::OpTypeInt)) &&
+                type->second[2] == 32u && type->second[3] == 0u && locations[words[at + 2]] == pixel.objectPrimitiveIdOutput) {
+                objectOutput = true;
+            }
+        }
+        at += count;
+    }
+    Require(objectOutput, "the fragment shader did not export a scalar unsigned integer object and primitive ID");
+    Require(builtinVariables.size() == 1u && !flatVariables.empty() && flatVariables.contains(*builtinVariables.begin()), "the fragment shader did not read a flat gl_PrimitiveID");
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = makeModule({});
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &result, 0}}};
+    AgcDriver::Graphics::ValidateShaders(shaders, state, VkPhysicalDeviceSubgroupProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES}, false);
+
+    const ShaderRecompiler::RequestSerializer serializer;
+    const auto serialized = serializer.Serialize(request);
+    Require(ShaderRecompiler::RequestSerializer::Version(serialized) == ShaderRecompiler::ObjectPrimitiveIdRequestVersion, "an object and primitive ID request did not use its serialization version");
+    const auto back = serializer.Deserialize(serialized);
+    Require(back.request.context.pixel && back.request.context.pixel->objectPrimitiveId && back.request.context.pixel->objectPrimitiveIdOutput == 1u, "the object and primitive ID request did not survive serialization");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -19864,6 +19958,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--object-primitive-id") {
+            ObjectPrimitiveIdTests();
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--depth-surface-refresh") {
             RunDepthSurfaceReuseTests(argv[2]);
             return 0;
@@ -20580,6 +20678,7 @@ int main(int argc, char** argv) {
         vertexPointListTests();
         TuningFieldTests();
         ShaderDeclaredPixelInputTests();
+        ObjectPrimitiveIdTests();
         PixelInputLayoutTests();
         UnexportedPixelInputTests();
         ColorPipeBankXorTests();

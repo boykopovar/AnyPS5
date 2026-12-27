@@ -429,6 +429,7 @@ struct SpirvEmitterState {
     std::uint32_t layerVariable = 0;
     std::uint32_t viewportIndexVariable = 0;
     std::uint32_t depthVariable = 0;
+    std::uint32_t objectPrimitiveIdVariable = 0;
     std::uint32_t sampleMaskVariable = 0;
     std::uint32_t stencilRefVariable = 0;
     bool stencilReplay = false;

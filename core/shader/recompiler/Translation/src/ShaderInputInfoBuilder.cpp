@@ -143,6 +143,8 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             pixelStorage.targetOutputMode[i] = pixel.targetOutputMode[i];
             pixelStorage.targetExportPacking[i] = pixel.targetExportPacking[i];
         }
+        pixelStorage.objectPrimitiveId = pixel.objectPrimitiveId;
+        pixelStorage.objectPrimitiveIdOutput = pixel.objectPrimitiveIdOutput;
         pixelStorage.psPosX = pixel.posX;
         pixelStorage.psPosY = pixel.posY;
         pixelStorage.psPosZ = pixel.posZ;

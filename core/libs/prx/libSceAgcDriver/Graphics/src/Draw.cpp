@@ -3710,6 +3710,17 @@ void patchDepthRemapPush(std::array<std::byte, PipelinePushConstantBytes>& block
     std::memcpy(block.data() + ShaderRecompiler::DepthRemapPushOffsetBytes, words.data(), sizeof(words));
 }
 
+void patchObjectPrimitiveIdPush(std::array<std::byte, PipelinePushConstantBytes>& block, const State& state, std::span<const CompiledShader> shaders) {
+    if (!state.objectPrimitiveId) return;
+    const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Fragment; });
+    Require(fragment != shaders.end() && fragment->program != nullptr, "object and primitive ID output has no fragment shader");
+    const auto dword = fragment->program->shaderDataDwords;
+    Require(fragment->program->pushConstants.size() > dword * sizeof(std::uint32_t), "fragment shader has no reserved push constant word for the object and primitive ID");
+    const auto offset = fragment->pushConstantOffset + dword * sizeof(std::uint32_t);
+    Require(offset + sizeof(std::uint32_t) <= block.size(), "object and primitive ID lies outside the push constant block");
+    std::memcpy(block.data() + offset, &state.objectId, sizeof(state.objectId));
+}
+
 VkFrontFace FlippedFrontFace(VkFrontFace face) {
     return face == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
 }
@@ -3772,6 +3783,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
         stages = PushConstantStages(shaders);
     }
     patchDepthRemapPush(block, state);
+    patchObjectPrimitiveIdPush(block, state, shaders);
     const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Fragment && !shader.program->stencilReferences.empty(); });
     Require(fragment != shaders.end(), "stencil replay fragment stage is missing");
     const auto referenceOffset = fragment->pushConstantOffset + fragment->program->stencilReferenceDword * sizeof(std::uint32_t);
@@ -3856,6 +3868,7 @@ void pushDrawConstants(const Pipeline& pipeline, VkCommandBuffer commands, const
         stages = PushConstantStages(shaders);
     }
     patchDepthRemapPush(block, state);
+    patchObjectPrimitiveIdPush(block, state, shaders);
     if (state.stages.tessellation) {
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || shader.pushConstantOffset >= PipelinePushSlotBytes || shader.pushConstantOffset + shader.program->pushConstants.size() <= ShaderRecompiler::TessellationLevelPushOffsetBytes, "a stage's push constants overlap the tessellation levels");
         const std::array<float, ShaderRecompiler::TessellationLevelPushBytes / 4> levels{state.stages.minTessellationLevel, state.stages.maxTessellationLevel};

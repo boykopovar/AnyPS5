@@ -80,6 +80,7 @@ enum class StageOutputKind {
     Position,
     Parameter,
     Mrt,
+    ObjectPrimitiveId,
     Depth,
     SampleMask,
     StencilRef,

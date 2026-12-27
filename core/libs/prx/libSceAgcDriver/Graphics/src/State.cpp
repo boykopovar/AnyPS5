@@ -1639,6 +1639,8 @@ bool DepthResummarizeDrawsNothing(const QueueState& queue) {
     if (control == cx.end() || control->second != 0x10u || depthControl == cx.end() || zInfo == cx.end() || stencilInfo == cx.end() || targetMask == cx.end() || shaderMask == cx.end()) return false;
     const auto depth = depthControl->second;
     const auto format = zInfo->second & 3u;
+    std::uint32_t objectOutput = 0;
+    if (ObjectPrimitiveIdTarget(cx, objectOutput)) return false;
     return (depth & 2u) != 0 && (depth & 0xc000000cu) == 0 && depthPassThrough(depth) && (format == 1u || format == 3u) && (stencilInfo->second & 1u) == 0 && ColorWriteMask(cx) == 0 && PixelProgramSkipped(queue);
 }
 
@@ -2097,8 +2099,13 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto exportFormat = exportFormatEntry == cx.end() ? 0u : exportFormatEntry->second;
     const auto exportStorage = ColorExportSlots(shaderMask);
     const auto exportSlots = exportStorage.Span();
-    const auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
-    result.hasColorTarget = exportCount != 0;
+    auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
+    result.objectPrimitiveId = ObjectPrimitiveIdTarget(cx, result.objectPrimitiveIdOutput);
+    if (result.objectPrimitiveId) {
+        const auto objectId = find(queue.userConfig, 0x248, RegisterBank::UserConfig);
+        result.objectId = objectId == queue.userConfig.end() ? 0u : objectId->second;
+    }
+    result.hasColorTarget = exportCount != 0 || result.objectPrimitiveId;
     APS5_LOG_OUT_DEBUG("hasColorTarget=%u exports=%u", result.hasColorTarget ? 1u : 0u, exportCount);
 
     // CB_COLOR_CONTROL mode 0 disables color writes, which only matters when a target is written.
@@ -2161,6 +2168,21 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             result.renderExtent = {std::min(result.renderExtent.width, color.extent.width), std::min(result.renderExtent.height, color.extent.height)};
         }
         result.colors.push_back(color);
+    }
+    if (result.objectPrimitiveId) {
+        auto color = DecodeColorBuffer(cx, 7);
+        Require(color.format == VK_FORMAT_R32_UINT, "AGC graphics: object and primitive ID output requires an R32_UINT color target 7");
+        color.exportIndex = exportCount;
+        color.uintExport = true;
+        color.packing = ShaderRecompiler::ColorExportPacking::None;
+        color.componentMapping = 0xe4u;
+        if (result.colors.empty()) {
+            result.renderExtent = color.extent;
+        } else {
+            result.renderExtent = {std::min(result.renderExtent.width, color.extent.width), std::min(result.renderExtent.height, color.extent.height)};
+        }
+        result.colors.push_back(color);
+        ++exportCount;
     }
     if (result.hasColorTarget) {
         result.color = result.colors.front();
@@ -2295,12 +2317,13 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     std::uint32_t requiredBlendMask = 0;
     for (auto& color : result.colors) {
         const auto slot = color.slot;
-        const auto blend = read(cx, 0x1e0 + slot);
+        const bool objectTarget = result.objectPrimitiveId && color.exportIndex == result.objectPrimitiveIdOutput;
+        const auto blend = objectTarget ? 0u : read(cx, 0x1e0 + slot);
         APS5_LOG_OUT_DEBUG("Blend %u control=0x%x", slot, blend);
         Require((blend & 0x0000e000u) == 0, "reserved blend control bits");
         VkPipelineColorBlendAttachmentState state{};
         const auto mapping = color.componentMapping;
-        const auto exportedMask = (targetMask >> (4u * slot)) & 0xfu;
+        const auto exportedMask = objectTarget ? 1u : (targetMask >> (4u * slot)) & 0xfu;
         for (std::uint32_t component = 0; component < 4; ++component) {
             if (((exportedMask >> ((mapping >> (2u * component)) & 3u)) & 1u) != 0) state.colorWriteMask |= 1u << component;
         }
@@ -2749,6 +2772,24 @@ std::uint32_t ColorWriteMask(const Registers& context) {
         if (info != context.end() && ((info->second >> 2u) & 0x1fu) == 0) mask &= ~channels;
     }
     return mask;
+}
+
+bool ObjectPrimitiveIdTarget(const Registers& context, std::uint32_t& outputIndex) {
+    const auto payload = find(context, 0x2a6);
+    if (payload == context.end() || (payload->second & 1u) == 0u) return false;
+    const auto targetMask = find(context, 0x8e);
+    if (targetMask == context.end() || (targetMask->second & 0xf0000000u) == 0u) return false;
+    const auto control = find(context, 0x20d);
+    if (control == context.end() || control->second != 2u || (payload->second & 8u) == 0u) {
+        throw std::runtime_error("AGC graphics: object and primitive ID output requires VGT_DRAW_PAYLOAD_CNTL bit 3, bit 0 and PA_CL_OBJPRIM_ID_CNTL = 2");
+    }
+    const auto shaderMask = read(context, 0x8f);
+    if ((shaderMask & 0xf0000000u) != 0u) {
+        throw std::runtime_error("AGC graphics: object and primitive ID output overlaps an explicit color target 7 export");
+    }
+    const auto slots = ColorExportSlots(shaderMask);
+    outputIndex = ColorExportCount(context, ColorWriteMask(context), slots.Span());
+    return true;
 }
 
 namespace {

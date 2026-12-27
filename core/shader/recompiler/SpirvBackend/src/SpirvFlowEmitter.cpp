@@ -107,6 +107,19 @@ void EmitReturnTerminator(SpirvValueEmitContext& ctx) {
     }
     EmitKillIfPixelValidMaskInactive(state);
     if (state.quadPixelUncovered != 0u) EmitKillIfBoolFalse(state, Unary(state, spv::OpLogicalNot, TypeBool(state), state.quadPixelUncovered));
+    if (state.objectPrimitiveIdVariable != 0u) {
+        const auto input = std::ranges::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& value) {
+            return value.kind == StageInputKind::PrimitiveId && value.variableId != 0u;
+        });
+        std::uint32_t primitive = ConstantU32(state, 0u);
+        if (input != state.inputs.end()) {
+            const auto loaded = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeI32(state), loaded, input->variableId);
+            primitive = Unary(state, spv::OpBitcast, TypeU32(state), loaded);
+        }
+        const auto object = EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.objectPrimitiveIdDword);
+        state.module.AddFunction(spv::OpStore, state.objectPrimitiveIdVariable, EmitAddU32(state, object, primitive));
+    }
     if (state.stencilReplay) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, TypeI32(state), value, state.stencilRefVariable);

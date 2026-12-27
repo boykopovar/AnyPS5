@@ -658,6 +658,15 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     }
     CollectBuiltinInputs(program, next);
     CollectOutputs(program, inputInfo, next);
+    if (program.Resources().stage == IrShaderStage::Pixel && inputInfo.pixel != nullptr && inputInfo.pixel->objectPrimitiveId) {
+        if (std::ranges::any_of(next.outputs, [&](const StageOutput& output) {
+                return output.kind == StageOutputKind::Mrt && output.location == inputInfo.pixel->objectPrimitiveIdOutput;
+            })) {
+            return Fail("explicit MRT export overlaps automatic object/primitive ID");
+        }
+        AddInput(next, StageInputKind::PrimitiveId, 0, 1, "gl_PrimitiveID");
+        AddOutput(next, StageOutputKind::ObjectPrimitiveId, 0, inputInfo.pixel->objectPrimitiveIdOutput, "out_object_primitive_id");
+    }
     if (program.Resources().stage == IrShaderStage::Pixel && !inputInfo.pixel->merges.empty()) AddTargetMerge(*inputInfo.pixel, next);
     if ((program.Resources().stage == IrShaderStage::Vertex || program.Resources().stage == IrShaderStage::Mesh) && inputInfo.vertex != nullptr && inputInfo.vertex->pointList) AddOutput(next, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
     CollectSamplerUses(program, next);
