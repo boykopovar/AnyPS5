@@ -1816,10 +1816,19 @@ bool LastWouldBlock() {
     return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
+bool WaitsAgain(Socket& socket, int flags) {
+    if (NeverWaits(socket, flags)) return false;
+#ifdef _WIN32
+    return true;
+#else
+    std::lock_guard lock(socket.modeMutex);
+    return socket.options.receiveTimeout != 0;
+#endif
+}
 template <typename TReceive>
 std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive receive) {
     std::int64_t received = CountReceive(socket, flags, receive);
-    while (received < 0 && LastWouldBlock() && !NeverWaits(socket, flags)) {
+    while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
         if (WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
             WSASetLastError(WSAEWOULDBLOCK);

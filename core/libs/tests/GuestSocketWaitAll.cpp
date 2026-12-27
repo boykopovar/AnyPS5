@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@ constexpr int Inet = 2;
 constexpr int Unix = 1;
 constexpr int Stream = 1;
 constexpr int SocketLevel = 0xffff;
+constexpr int Rights = 1;
 constexpr int ReceiveTimeout = 0x1006;
 constexpr int Linger = 0x80;
 constexpr int WaitAll = 0x40;
@@ -422,6 +424,45 @@ static void OthersTakeTheOnlyByte(int family, Call call, const std::string& step
     }
 }
 
+static int Passed(int descriptor) {
+    int carrier[2];
+    Require(socketpair_nid_postfix(Unix, Stream, 0, carrier) == 0);
+    alignas(16) std::array<unsigned char, 24> control{};
+    const std::uint32_t length = 20;
+    std::memcpy(control.data(), &length, sizeof(length));
+    std::memcpy(control.data() + 4, &SocketLevel, sizeof(SocketLevel));
+    std::memcpy(control.data() + 8, &Rights, sizeof(Rights));
+    std::memcpy(control.data() + 16, &descriptor, sizeof(descriptor));
+    char byte = 'x';
+    KernelIovec vector{&byte, 1};
+    GuestMsghdr message{};
+    message.iov = &vector;
+    message.iovLength = 1;
+    message.control = control.data();
+    message.controlLength = control.size();
+    Require(sendmsg_nid_postfix(carrier[0], &message, 0) == 1);
+    control.fill(0);
+    message.controlLength = control.size();
+    Require(recvmsg_nid_postfix(carrier[1], &message, 0) == 1 && message.controlLength == control.size());
+    int received = -1;
+    std::memcpy(&received, control.data() + 16, sizeof(received));
+    Require(received >= 0 && close_nid_postfix(carrier[0]) == 0 && close_nid_postfix(carrier[1]) == 0);
+    return received;
+}
+
+static void NonblockingSocketIsPassed(Call call, const std::string& step) {
+    Pair pair;
+    Connect(pair, Inet);
+    Require(fcntl_nid_postfix(pair.receiver, SetStatusFlags, NonBlocking) == 0);
+    const int passed = Passed(pair.receiver);
+    char buffer[RequestSize]{};
+    {
+        const Rescue rescue(pair.sender);
+        ExpectError(Receive(call, passed, buffer, 0), WouldBlock, "nothing queued, " + step);
+    }
+    Require(close_nid_postfix(passed) == 0);
+}
+
 static std::atomic<int> handled{0};
 
 static void APS5_VABI Handle(int, void*) {
@@ -495,6 +536,8 @@ int main() {
             OthersTakeTheOnlyByte(family, call, name + function);
     }
     OthersTakeTheOnlyByte(Unix, Call::RecvmsgControl, "socketpair recvmsg with a control buffer");
+    for (const auto& [call, function] : {std::pair{Call::Recv, "recv"}, std::pair{Call::Recvfrom, "recvfrom"}, std::pair{Call::Recvmsg, "recvmsg"}, std::pair{Call::RecvmsgControl, "recvmsg with a control buffer"}})
+        NonblockingSocketIsPassed(call, std::string(function) + " on a nonblocking socket passed with SCM_RIGHTS");
     PeerResets();
     return failures == 0 ? 0 : 1;
 }
