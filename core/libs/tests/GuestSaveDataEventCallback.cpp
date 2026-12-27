@@ -317,6 +317,28 @@ void CheckMemorySyncDelivery(int* firstTag) {
     sync.option = 1;
     Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the blocking sync succeeds");
     Check(sceSaveDataGetEventResult(nullptr, &none) == SaveDataErrorNotFound, "a blocking sync posts no event");
+    sync.option = 0;
+    sync.slot_id = 0;
+    Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "the sync after the blocking one succeeds");
+    Check(WaitForCalls(before + 3), "the sync after the blocking one reaches the callback within 5 s");
+    if (CallCount() > before + 2) CheckDelivered(before + 2, 1, firstTag, 3, "sce_sdmemory", "the first event after a blocking sync of the other slot");
+}
+
+void CheckUnpolledEvents() {
+    constexpr std::size_t Kept = 1024;
+    constexpr std::size_t Older = 10;
+    const auto before = CallCount();
+    SaveDataMemorySync sync{User, 0, 0, {}};
+    for (std::size_t index = 0; index < Older; ++index) Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "an older sync succeeds");
+    sync.slot_id = 1;
+    for (std::size_t index = 0; index < Kept; ++index) Check(sceSaveDataSyncSaveDataMemory(&sync) == 0, "a newer sync succeeds");
+    Check(WaitForCalls(before + Older + Kept), "every unpolled sync reaches the callback within 5 s");
+    std::size_t polled = 0;
+    std::size_t newer = 0;
+    for (SaveDataEvent event{}; sceSaveDataGetEventResult(nullptr, &event) == 0; ++polled) {
+        newer += std::strncmp(event.dir_name.data, "sce_sdmemory1", sizeof(event.dir_name.data)) == 0 ? 1u : 0u;
+    }
+    Check(polled == Kept && newer == Kept, "the newest " + std::to_string(Kept) + " events wait for a poll, got " + std::to_string(polled) + " of which " + std::to_string(newer) + " are the newer ones");
 }
 
 void CheckUnregister(int* firstTag, int* secondTag) {
@@ -503,6 +525,7 @@ int main() {
     CheckUmountWithBackupDelivery(&firstTag);
     CheckUmount2WithBackupDelivery(&firstTag);
     CheckMemorySyncDelivery(&firstTag);
+    CheckUnpolledEvents();
     CheckUnregister(&firstTag, &secondTag);
     CheckTerminateFromCallback();
     CheckIdleTerminateAndRestart(&firstTag);

@@ -124,12 +124,6 @@ int main() {
         ("anyps5-metadata-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
     std::filesystem::current_path(root);
-    std::filesystem::create_directories("app0/sce_sys");
-    {
-        std::ofstream metadata("app0/sce_sys/param.json", std::ios::binary);
-        metadata << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
-        Require(static_cast<bool>(metadata));
-    }
     const auto path = std::filesystem::path("_sd_mem/u7531/slot0.param");
     const auto memoryPath = std::filesystem::path("_sd_mem/u7531/slot0.bin");
     std::filesystem::create_directories(path.parent_path());
@@ -281,6 +275,9 @@ int main() {
     Require(Read(memoryPath) == memoryExpected);
     const SaveDataMemorySync syncWritten{7531, 0, 0, {}};
     Require(sceSaveDataSyncSaveDataMemory(&syncWritten) == 0);
+    SaveDataEvent synced{};
+    Require(sceSaveDataGetEventResult(nullptr, &synced) == 0);
+    Require(synced.type == 3 && synced.error_code == 0 && synced.user_id == 7531 && synced.title_id.data[0] == '\0' && std::strcmp(synced.dir_name.data, "sce_sdmemory") == 0);
     Require(Read(memoryPath) == memoryExpected);
     const auto setupParamPath = std::filesystem::path("_sd_mem/u42/slot0.param");
     const auto setupBinPath = std::filesystem::path("_sd_mem/u42/slot0.bin");

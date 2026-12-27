@@ -75,6 +75,7 @@ constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP = 1;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_BACKUP = 2;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_MEMORY_SYNC = 3;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_CONVERT = 5;
+constexpr std::size_t KEPT_EVENTS_MAX = 1024;
 
 namespace {
 
@@ -174,12 +175,25 @@ void DeliverEvent(const SaveDataEvent& event) {
     callbacks.wake.notify_all();
 }
 
+void KeepEvent(const SaveDataEvent& event) {
+    std::lock_guard lock(g_state_mutex);
+    if (g_events.size() == KEPT_EVENTS_MAX) g_events.pop_front();
+    g_events.push_back(event);
+}
+
 void PostEvent(const SaveDataEvent& event) {
-    {
-        std::lock_guard lock(g_state_mutex);
-        g_events.push_back(event);
-    }
+    KeepEvent(event);
     DeliverEvent(event);
+}
+
+void NameTitle(SaveDataEvent& event) {
+    AppTitleId title{};
+    try {
+        title = GetAppTitleId_nid_postfix();
+    } catch (const std::exception&) {
+        return;
+    }
+    std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
 }
 
 }
@@ -2227,8 +2241,7 @@ int APS5_VABI sceSaveDataSyncSaveDataMemory(const void* sync_param) {
     event.type = SAVE_DATA_EVENT_TYPE_MEMORY_SYNC;
     event.error_code = SAVE_DATA_OK;
     event.user_id = sync.user_id;
-    const AppTitleId title = GetAppTitleId_nid_postfix();
-    std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
+    NameTitle(event);
     const std::string dirName = memory_dir_name(sync.slot_id);
     std::memcpy(event.dir_name.data, dirName.data(), dirName.size());
     PostEvent(event);
@@ -2313,10 +2326,9 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         RemovePathAlias_nid_no_patch(mounted.mount_point.c_str());
         g_slots[slot] = MountSlot{};
         if (backup) {
-            const AppTitleId title = GetAppTitleId_nid_postfix();
             const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
             event.user_id = mounted.user_id;
-            std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
+            NameTitle(event);
             std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
             try {
                 backupSave(dirName);
@@ -2403,8 +2415,7 @@ static int convert(const SaveDataConvert* param, std::string* traceDir, int* tra
     event.error_code = SAVE_DATA_OK;
     event.user_id = localConvert.user_id;
     event.dir_name = localDirName;
-    std::lock_guard lock(g_state_mutex);
-    g_events.push_back(event);
+    KeepEvent(event);
     return SAVE_DATA_OK;
 }
 
