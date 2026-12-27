@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -27,6 +28,17 @@ void Require(bool value, const char* what) {
     if (value) return;
     std::fprintf(stderr, "msg dialog: %s\n", what);
     std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct UserMessage {
@@ -67,7 +79,7 @@ void Results() {
     Require(sceMsgDialogGetResult(&result) == 0, "the result of a finished dialog");
     Require(result.mode == 0 && result.result == 0 && result.button_id == 2, "a YES_NO_FOCUS_NO dialog without UI did not answer NO with result 0");
     Require(std::all_of(std::begin(result.reserved), std::end(result.reserved), [](char byte) { return byte == 0; }), "the reserved bytes of the result were not cleared");
-    Require(sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)) == ErrArgNull, "an unwritable result pointer");
+    Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult"), "an unwritable result pointer faults");
 
     ModalDialogSetPresenter_nid_postfix(true);
     UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};

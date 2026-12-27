@@ -41,6 +41,7 @@ namespace {
     struct QueuedInput {
         PadInputState input;
         std::uint64_t timestamp = 0;
+        bool passed = false;
     };
     constexpr std::size_t kQueueCapacity = 64;
 
@@ -52,6 +53,7 @@ namespace {
         bool liveTriggerStatusValid = false;
         std::deque<QueuedInput> queue;
         PadInputState queueBase;
+        bool queueBaseRead = true;
         Quat orientation;
         std::uint64_t lastFuseTime = 0;
         float biasIntegral[3] = {0.0f, 0.0f, 0.0f};
@@ -215,22 +217,12 @@ void InjectSticks(std::array<std::uint8_t, 4>& sticks, const Pad::InputCommandFi
     }
 }
 
-void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uint64_t changeTime, std::uint64_t fuseTime, const Pad::InputCommandFile::Input& injected, int port) {
-    std::memset(&data, 0, sizeof(data));
-    const bool intercepted = state.intercepted;
-    data.buttons = intercepted ? kInterceptedButton : state.buttons | injected.buttons;
-    auto sticks = state.sticks;
-    if (!intercepted) InjectSticks(sticks, injected);
-    data.left_stick_x = sticks[0];
-    data.left_stick_y = sticks[1];
-    data.right_stick_x = sticks[2];
-    data.right_stick_y = sticks[3];
-    const auto trigger = [&](std::uint8_t analog, std::uint32_t bit) -> std::uint8_t {
-        return !intercepted && ((injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0)) ? 255 : analog;
-    };
-    data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
-    data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
+struct FusedMotion {
+    std::array<float, 3> accel;
+    std::array<float, 3> gyro;
+};
 
+FusedMotion FuseMotion(PadSlot& slot, const PadInputState& state, std::uint64_t fuseTime) {
     const bool live = state.hasMotion && slot.output.motionEnabled;
     const std::array<float, 3> rest{0.0f, 9.80665f, 0.0f};
     const std::array<float, 3>& accel = live ? state.accel : rest;
@@ -249,6 +241,26 @@ void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uin
         slot.biasIntegral[0] = slot.biasIntegral[1] = slot.biasIntegral[2] = 0.0f;
     }
     slot.lastFuseTime = std::max(slot.lastFuseTime, fuseTime);
+    return {accel, gyro};
+}
+
+void FillData(PadData& data, PadSlot& slot, const PadInputState& state, std::uint64_t changeTime, std::uint64_t fuseTime, const Pad::InputCommandFile::Input& injected, int port) {
+    std::memset(&data, 0, sizeof(data));
+    const bool intercepted = state.intercepted;
+    data.buttons = intercepted ? kInterceptedButton : state.buttons | injected.buttons;
+    auto sticks = state.sticks;
+    if (!intercepted) InjectSticks(sticks, injected);
+    data.left_stick_x = sticks[0];
+    data.left_stick_y = sticks[1];
+    data.right_stick_x = sticks[2];
+    data.right_stick_y = sticks[3];
+    const auto trigger = [&](std::uint8_t analog, std::uint32_t bit) -> std::uint8_t {
+        return !intercepted && ((injected.buttons & bit) != 0 || (analog == 0 && (state.buttons & bit) != 0)) ? 255 : analog;
+    };
+    data.analog_buttons_l2 = trigger(state.analogButtonsL2, 0x100);
+    data.analog_buttons_r2 = trigger(state.analogButtonsR2, 0x200);
+
+    const auto [accel, gyro] = FuseMotion(slot, state, fuseTime);
     data.orientation_x = slot.orientation.x;
     data.orientation_y = slot.orientation.y;
     data.orientation_z = slot.orientation.z;
@@ -508,6 +520,26 @@ void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state
 }
 }
 
+static bool SameContacts(const PadInputState& left, const PadInputState& right) {
+    return left.buttons == right.buttons && left.touchLeft == right.touchLeft && left.touchRight == right.touchRight &&
+        left.touch[0].active == right.touch[0].active && left.touch[1].active == right.touch[1].active && left.intercepted == right.intercepted;
+}
+
+static void MarkPassedSamples(PadSlot& slot, const std::vector<std::pair<std::uint64_t, Pad::InputCommandFile::Input>>& changes, std::size_t wanted) {
+    auto& queue = slot.queue;
+    std::size_t waiting = static_cast<std::size_t>(std::ranges::count(queue, false, &QueuedInput::passed)) + changes.size();
+    std::size_t change = 0;
+    bool known = slot.queueBaseRead;
+    for (std::size_t index = 0; index + 1 < queue.size() && waiting > wanted; ++index) {
+        while (change < changes.size() && changes[change].first < queue[index].timestamp) ++change;
+        known = known && SameContacts(slot.queueBase, queue[index].input);
+        const bool followed = change == changes.size() || changes[change].first >= queue[index + 1].timestamp;
+        if (queue[index].passed || !followed || (!known && !SameContacts(queue[index].input, queue[index + 1].input))) continue;
+        queue[index].passed = true;
+        --waiting;
+    }
+}
+
 void Pad::ReadState(int port, PadData& data) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
@@ -595,6 +627,7 @@ int Pad::Read(PadData* data, int num, int port) {
     }
     const auto changes = hasCommands ? InjectedCommands().PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1) : std::vector<std::pair<std::uint64_t, Pad::InputCommandFile::Input>>{};
     auto current = hasCommands ? InjectedCommands().Reported() : Pad::InputCommandFile::Input{};
+    MarkPassedSamples(slot, changes, static_cast<std::size_t>(num));
     std::size_t taken = 0;
     int count = 0;
     while (count < num && (!slot.queue.empty() || taken < changes.size())) {
@@ -605,7 +638,13 @@ int Pad::Read(PadData* data, int num, int port) {
         } else {
             at = slot.queue.front().timestamp;
             slot.queueBase = slot.queue.front().input;
+            slot.queueBaseRead = true;
+            const bool passed = slot.queue.front().passed;
             slot.queue.pop_front();
+            if (passed) {
+                FuseMotion(slot, slot.queueBase, at);
+                continue;
+            }
         }
         if (port == 0) {
             FillBufferedSample(data[count], slot, slot.queueBase, at, current, port);
@@ -866,10 +905,14 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
             }
         }
     }
-    if (slot.queue.empty()) slot.queueBase = input.intercepted ? input : slot.state;
+    if (slot.queue.empty()) {
+        slot.queueBase = input.intercepted ? input : slot.state;
+        slot.queueBaseRead = !input.intercepted;
+    }
     slot.state = input;
     if (slot.queue.size() == kQueueCapacity) {
         slot.queueBase = slot.queue.front().input;
+        slot.queueBaseRead = false;
         slot.queue.pop_front();
     }
     slot.queue.push_back({input, slot.timestamp});

@@ -1,6 +1,7 @@
 import ast
 import collections
 import copy
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -477,24 +478,32 @@ def read_document(path):
     return capture.strict_json(raw, path.name)
 
 
+def alternate_trace_exists(file, alternate):
+    try:
+        return file.with_name(alternate).exists()
+    except OSError as error:
+        if error.errno != errno.ENAMETOOLONG:
+            raise
+        return False
+
+
 def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
-                       (p.name.endswith((".json.gz", ".jsonl", ".json")) and p.name not in
+                       (p.name.lower().endswith((".json.gz", ".jsonl", ".json")) and p.name.lower() not in
                         ("capture.json", "diagnostics-launch.json")))
     else:
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
-    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
-    for file in sorted(files, key=lambda p: p.suffix != ".jsonl"):
+    for file in sorted(files, key=lambda p: p.suffix.lower() != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
                 "quality": {"warnings": [], "unavailable": []}}
         try:
             if not file.is_file():
                 raise ValueError("expected a regular file")
-            if file.suffix == ".jsonl":
+            if file.suffix.lower() == ".jsonl":
                 records = []
                 for record in digest.load_summary_lines(file, max_bytes=capture.MAX_TRACE_JSON_BYTES):
                     performance.check_finite_json(record)
@@ -520,11 +529,11 @@ def analyze_capture(path, options):
                     if row.get("trace") and "window" in row:
                         key = row["trace"]
                         summaries[key] = None if key in summaries else row
-            elif file.suffix in (".txt", ".log"):
+            elif file.suffix.lower() in (".txt", ".log"):
                 mapping_data(item, file, options)
             else:
-                alternate = file.name[:-3] if file.name.endswith(".gz") else file.name + ".gz"
-                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                alternate = file.name[:-3] if file.name.lower().endswith(".gz") else file.name + ".gz"
+                if file.name not in summaries and alternate in summaries and not alternate_trace_exists(file, alternate):
                     summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
@@ -541,8 +550,10 @@ def analyze_capture(path, options):
                         try:
                             if companion.stat().st_size > 4194304:
                                 raise ValueError("oversized companion")
-                            matches = [r for r in digest.load_summary_lines(companion, max_bytes=4194304)
-                                       if r.get("trace") == file.name and "window" in r]
+                            records = [r for r in digest.load_summary_lines(companion, max_bytes=4194304) if "window" in r]
+                            matches = [r for r in records if r.get("trace") == file.name]
+                            if not matches and alternate and not alternate_trace_exists(file, alternate):
+                                matches = [r for r in records if r.get("trace") == alternate]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])
                                 performance.validate(matches[0])
@@ -561,6 +572,7 @@ def analyze_capture(path, options):
                             digest.submits_per_present(summary)
                             digest.gpu_write_waits_per_present(summary)
                             digest.validate_cpu(summary)
+                            digest.validate_transfer_bytes(summary)
                             if not math.isfinite(summary["window"]["ms"] * 1000.0):
                                 raise ValueError("invalid window duration")
                         except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
