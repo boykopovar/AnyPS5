@@ -9,6 +9,8 @@ struct Converter;
 extern "C" {
 Icu::Converter* APS5_VABI ucnv_open_nid_postfix(const char* name, std::int32_t* error);
 Icu::Converter* APS5_VABI ucnv_openU_nid_postfix(const char16_t* name, std::int32_t* error);
+Icu::Converter* APS5_VABI ucnv_safeClone_nid_postfix(const Icu::Converter* converter, void* buffer,
+                                                     std::int32_t* capacity, std::int32_t* error);
 void APS5_VABI ucnv_close_nid_postfix(Icu::Converter* converter);
 const char* APS5_VABI ucnv_getName_nid_postfix(const Icu::Converter* converter, std::int32_t* error);
 void APS5_VABI ucnv_reset_nid_postfix(Icu::Converter* converter);
