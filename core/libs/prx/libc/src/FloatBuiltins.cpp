@@ -500,7 +500,11 @@ std::int64_t APS5_VABI __fixsfdi_nid_postfix(float a) { return FixSigned<std::in
 Int128 APS5_VABI __fixsfti_nid_postfix(float a) { return FixSigned<Int128, Uint128>(a); }
 std::int32_t APS5_VABI __fixdfsi_nid_postfix(double a) { return FixSigned<std::int32_t, std::uint64_t>(a); }
 std::int64_t APS5_VABI __fixdfdi_nid_postfix(double a) { return FixSigned<std::int64_t, std::uint64_t>(a); }
-Int128 APS5_VABI __fixdfti_nid_postfix(double a) { return FixSigned<Int128, Uint128>(a); }
+Int128 APS5_VABI __fixdfti_nid_no_patch(double a) { return FixSigned<Int128, Uint128>(a); }
+
+Int128 APS5_VABI __fixdfti_nid_postfix(double a) {
+    return __fixdfti_nid_no_patch(a);
+}
 std::uint32_t APS5_VABI __fixunssfsi_nid_postfix(float a) { return FixUnsigned<std::uint32_t>(a); }
 std::uint64_t APS5_VABI __fixunssfdi_nid_postfix(float a) { return FixUnsigned<std::uint64_t>(a); }
 Uint128 APS5_VABI __fixunssfti_nid_postfix(float a) { return FixUnsigned<Uint128>(a); }
@@ -633,26 +637,6 @@ __complex__ double APS5_VABI cpow_nid_postfix(__complex__ double x, __complex__ 
     return MakeComplex(result.real(), result.imag());
 }
 
-__complex__ float APS5_VABI cacosf_nid_postfix(__complex__ float z) {
-    const auto result = std::acos(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI cacoshf_nid_postfix(__complex__ float z) {
-    const auto result = std::acosh(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI casinf_nid_postfix(__complex__ float z) {
-    const auto result = std::asin(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI casinhf_nid_postfix(__complex__ float z) {
-    const auto result = std::asinh(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
 __complex__ float APS5_VABI catanf_nid_postfix(__complex__ float z) {
     const auto rotated = catanhf_nid_postfix(MakeComplex(__imag__ z, __real__ z));
     return MakeComplex(__imag__ rotated, __real__ rotated);
@@ -678,21 +662,6 @@ __complex__ float APS5_VABI catanhf_nid_postfix(__complex__ float z) {
     return MakeComplex(static_cast<float>(std::copysign(magnitude, real)), static_cast<float>(angle));
 }
 
-__complex__ float APS5_VABI ccosf_nid_postfix(__complex__ float z) {
-    const auto result = std::cos(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI ccoshf_nid_postfix(__complex__ float z) {
-    const auto result = std::cosh(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI cexpf_nid_postfix(__complex__ float z) {
-    const auto result = std::exp(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
 __complex__ float APS5_VABI clogf_nid_postfix(__complex__ float z) {
     const double x = __real__ z;
     const double y = __imag__ z;
@@ -712,16 +681,6 @@ __complex__ float APS5_VABI clogf_nid_postfix(__complex__ float z) {
         logMagnitude = std::log(std::hypot(x, y));
     }
     return MakeComplex(static_cast<float>(logMagnitude), static_cast<float>(std::atan2(y, x)));
-}
-
-__complex__ float APS5_VABI csinf_nid_postfix(__complex__ float z) {
-    const auto result = std::sin(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ float APS5_VABI csinhf_nid_postfix(__complex__ float z) {
-    const auto result = std::sinh(std::complex<float>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
 }
 
 __complex__ float APS5_VABI csqrtf_nid_postfix(__complex__ float z) {

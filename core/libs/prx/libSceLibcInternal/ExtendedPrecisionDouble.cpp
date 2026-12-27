@@ -249,7 +249,7 @@ double* Subx(double* p, int n, const double* q, int m) {
 
 double* Ldexpx(double* p, int n, int m) {
     for (int k = 0; k < n; ++k) {
-        p[k] = ldexp_nid_postfix(p[k], m);
+        p[k] = ldexp_nid_no_patch(p[k], m);
         if (p[k] == 0.0) break;
     }
     return p;

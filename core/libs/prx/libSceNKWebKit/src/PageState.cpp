@@ -1,5 +1,8 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
+
+#include <utility>
 
 namespace {
 
@@ -64,7 +67,9 @@ const void* APS5_VABI WKPageCopyCustomTextEncodingName(const void* pageRef) {
 
 void APS5_VABI WKPageSetCustomTextEncodingName(const void* pageRef, const void* encodingNameRef) {
     auto* page = NKWebKit::MutablePage(pageRef, __func__);
-    page->customTextEncodingName = NullableString(encodingNameRef, __func__);
+    auto encodingName = NullableString(encodingNameRef, __func__);
+    if (page->loader && page->customTextEncodingName != encodingName) page->loader->RequireNoWebPage(__func__);
+    page->customTextEncodingName = std::move(encodingName);
 }
 
 void APS5_VABI WKPageSetBackgroundExtendsBeyondPage(const void* pageRef, bool backgroundExtendsBeyondPage) {

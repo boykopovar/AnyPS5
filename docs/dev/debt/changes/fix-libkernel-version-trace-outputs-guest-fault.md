@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelGetSystemExVersion, sysKernelGetLowerLimitSysexVersion, sysKernelGetLowerLimitUpdVersion]
+
+- [sceKernelGetSystemExVersion, sysKernelGetLowerLimitSysexVersion, sysKernelGetLowerLimitUpdVersion](../../../core/libs/prx/libkernel/System/src/SystemConfiguration.cpp) (libkernel) and [sceKernelGetTraceMemoryStats](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - follow firmware 13.42 disassembly and match a payload process on PS5 firmware 13.60, where libkernel, libkernel_sys and libkernel_web export each at the same address. None asks the kernel: the first writes an empty string to both outputs and returns a plain 22, not `SCE_KERNEL_ERROR_EINVAL`, when either is null; lower limits write an empty string and a 32-bit 0; trace memory statistics write 0 to each output that is not null. A non-null output that cannot be written calls `GuestFault_nid_no_patch` with `errno` preserved, because the disassembled code stores to it in user mode without a check; that fault was not measured on a console. Output meaning is unknown.
