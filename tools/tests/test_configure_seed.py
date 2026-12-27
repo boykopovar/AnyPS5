@@ -435,6 +435,11 @@ class ConfigureSeedTests(ConfigureSeedProject):
         original = configure_seed.checks(cache)
         self.assertIn("MINI_SIZEOF_INT", original)
         self.assertIn("HAVE_MINI_SIZEOF_INT", original)
+        unrestricted = self.root / "unrestricted.cmake"
+        subprocess.run([sys.executable, str(TOOL), str(cache), str(unrestricted)],
+                       check=True, capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("MINI_SIZEOF_INT", unrestricted.read_text(encoding="utf-8"))
+        self.assertIn("HAVE_MINI_SIZEOF_INT", unrestricted.read_text(encoding="utf-8"))
 
         cases = (
             ("exclude-size", ("--exclude", "MINI_SIZEOF_INT")),
@@ -446,6 +451,9 @@ class ConfigureSeedTests(ConfigureSeedProject):
                 subprocess.run([sys.executable, str(TOOL), str(cache), str(seed), *options],
                                check=True, capture_output=True, text=True, encoding="utf-8")
                 self.assertNotIn("HAVE_MINI_SIZEOF_INT", seed.read_text(encoding="utf-8"))
+                stdout = subprocess.run([sys.executable, str(TOOL), str(cache), "--stdout", *options],
+                                        check=True, capture_output=True, text=True, encoding="utf-8")
+                self.assertNotIn("HAVE_MINI_SIZEOF_INT", stdout.stdout)
                 self.configure(f"{name}-configured", "-C", str(seed))
                 configured = configure_seed.checks(self.root / f"{name}-configured" / "CMakeCache.txt")
                 self.assertEqual(configured["MINI_SIZEOF_INT"], original["MINI_SIZEOF_INT"])
