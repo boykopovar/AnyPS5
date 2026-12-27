@@ -68,6 +68,7 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
     bool sharedInt64Atomics = false;

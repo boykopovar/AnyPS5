@@ -136,6 +136,55 @@ class GeneratorTests(unittest.TestCase):
                 generator.main()
         self.assertEqual(refused.exception.code, 2)
 
+    def test_partial_staged_write_preserves_the_previous_header_and_cleans_up(self):
+        import contextlib
+        import io
+
+        header = header_text(range(SCRIPT_COUNT))
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        source.write_bytes(header)
+        original = b"previous generated header"
+        output.write_bytes(original)
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+        named_temporary_file = generator.tempfile.NamedTemporaryFile
+
+        def partial_writer(*args, **kwargs):
+            handle = named_temporary_file(*args, **kwargs)
+
+            class Writer:
+                name = handle.name
+
+                def __enter__(self):
+                    handle.__enter__()
+                    return self
+
+                def write(self, data):
+                    handle.write(data[:16])
+                    raise OSError("injected staged write failure")
+
+                def __exit__(self, *exc_info):
+                    return handle.__exit__(*exc_info)
+
+            return Writer()
+
+        errors = io.StringIO()
+        with mock.patch.object(generator, "ICU_68_2_SHA256", hashlib.sha256(header).hexdigest()), \
+                mock.patch.object(generator.tempfile, "NamedTemporaryFile", side_effect=partial_writer), \
+                mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as refused:
+            generator.main()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("injected staged write failure", errors.getvalue())
+        self.assertEqual(output.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".IcuScriptNames.hpp.*.tmp")), [])
+
+        with mock.patch.object(generator, "ICU_68_2_SHA256", hashlib.sha256(header).hexdigest()), \
+                mock.patch.object(sys, "argv", argv):
+            generator.main()
+        self.assertTrue(output.read_text(encoding="ascii").startswith("#pragma once\n"))
+        self.assertEqual(list(self.root.glob(".IcuScriptNames.hpp.*.tmp")), [])
+
     def test_missing_header_is_reported_without_traceback(self):
         source = self.root / "missing-uscript.h"
         output = self.root / "IcuScriptNames.hpp"

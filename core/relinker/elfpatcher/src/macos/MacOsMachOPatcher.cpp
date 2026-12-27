@@ -81,6 +81,7 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     input.Headers = &recordedHeaders;
     input.Image = &image;
     input.Message = message;
+    input.TailEntries = dynamicSection.TailEntries;
     for (std::size_t offset = 24; offset < dynamicSection.DynSymData.size(); offset += 24) {
         const auto& symbols = dynamicSection.DynSymData;
         const auto section = Io::ReadU16(symbols, offset + 6);

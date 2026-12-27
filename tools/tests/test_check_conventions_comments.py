@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,79 @@ import check_conventions
 from check_conventions import STUB_BODY, SYSTEM_DEPENDENCY, Check, function_body, is_debt, links, output, python_comments, cmake_comments, silent_stub_debt
 
 CONVENTIONS_TEST_SHARDS = 12
+
+
+def git_test_env(root):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "GIT_CONFIG_PARAMETERS")}
+    env.update(
+        GIT_AUTHOR_NAME="Conventions Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Conventions Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_KEY_0="commit.gpgsign",
+        GIT_CONFIG_VALUE_0="false",
+        GIT_CONFIG_KEY_1="safe.directory",
+        GIT_CONFIG_VALUE_1=str(root),
+    )
+    return env
+
+
+def run_git(root, *args):
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+        env=git_test_env(root),
+    ).stdout
+
+
+def create_template_repo(files=None, message="test: add convention fixture"):
+    directory = tempfile.TemporaryDirectory()
+    root = Path(directory.name) / "repo"
+    root.mkdir()
+    run_git(root, "init", "-q")
+    if files:
+        for relative, content in files.items():
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        run_git(root, "add", ".")
+        run_git(root, "commit", "-qm", message)
+    return directory, root
+
+
+def run_checker_in_process(root, base="HEAD~1", head="HEAD"):
+    previous_cwd = Path.cwd()
+    previous_env = os.environ.copy()
+    env = git_test_env(root)
+    captured = io.StringIO()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(root)
+        with contextlib.redirect_stdout(captured):
+            check = Check(base, head)
+            check.code()
+            check.build()
+            check.shaders()
+            check.assembly()
+            check.repository()
+            check.docs()
+            check.debt_entries()
+            check.debt_fragments()
+            check.workflows()
+            check.commits()
+            check.env_reference()
+            code = output(check, "boykopovar/AnyPS5")
+    finally:
+        os.chdir(previous_cwd)
+        os.environ.clear()
+        os.environ.update(previous_env)
+    return subprocess.CompletedProcess([], code, captured.getvalue(), "")
 
 
 def iter_test_cases(suite):
@@ -403,41 +477,27 @@ class SilentStubSectionTests(unittest.TestCase):
     entry = f"- [Existing limitation](../../../{path}) - console layout is unknown.\n"
     library_debt = "docs/dev/debt/libSceExample.md"
 
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            "docs/dev/TechnicalDebt.md": "# Project technical debt\n",
+            "core/libs/prx/libSceExample/Reference.hpp": "",
+            "core/libs/prx/libSceOther/Reference.hpp": "",
+        }
+        cls._template_dir, cls._template_root = create_template_repo(files, "docs: record technical debt")
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check_stub(self, debt_text, debt_path=library_debt):
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
-            debt = root / "docs/dev/TechnicalDebt.md"
-            debt.parent.mkdir(parents=True)
-            debt.write_text("# Project technical debt\n", encoding="utf-8")
-            for library in ("libSceExample", "libSceOther"):
-                reference = root / "core/libs/prx" / library / "Reference.hpp"
-                reference.parent.mkdir(parents=True)
-                reference.write_text("", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "docs: record technical debt")
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
             source = root / self.path
             source.write_text("int APS5_VABI sceExample() { return 0; }\n", encoding="utf-8")
             (root / debt_path).parent.mkdir(parents=True, exist_ok=True)
             (root / debt_path).write_text(debt_text, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "feat: add example export")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=120,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add example export")
+            return run_checker_in_process(root)
 
     def require_rejected(self, debt, debt_path=library_debt):
         result = self.check_stub(debt, debt_path)
@@ -545,40 +605,30 @@ class SilentStubBodyEditTests(unittest.TestCase):
     working = "int APS5_VABI sceExampleClose(int handle) {\n    return handle < 0 ? -1 : 0;\n}\n"
     stub = "int APS5_VABI sceExampleStub(void) {\n    return 0;\n}\n"
 
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir, cls._template_root = create_template_repo()
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check_edit(self, before, after, debt=unlisted, fragment=None):
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
             (root / "docs/dev/debt").mkdir(parents=True)
             (root / "docs/dev/TechnicalDebt.md").write_text("# Project technical debt\n", encoding="utf-8")
             (root / "docs/dev/debt/libSceExample.md").write_text(debt, encoding="utf-8")
             source = root / self.path
             source.parent.mkdir(parents=True)
             source.write_text(before, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "feat: add example exports")
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add example exports")
             source.write_text(after, encoding="utf-8")
             if fragment is not None:
                 (root / "docs/dev/debt/changes").mkdir()
                 (root / "docs/dev/debt/changes/example.md").write_text(fragment, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "fix: change example exports")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=120,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "fix: change example exports")
+            return run_checker_in_process(root)
 
     def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted, fragment=None):
         result = self.check_edit(before, after, debt, fragment)
@@ -643,42 +693,36 @@ class SilentStubBodyEditTests(unittest.TestCase):
 
 
 class TestFixtureExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            "core/libs/prx/libkernel/src/Time.cpp": "std::uint64_t APS5_VABI sceKernelGetProcessTime() { return now(); }\n",
+            "core/libs/prx/libSceNgs2/tests/Render.cpp": "static int APS5_VABI Process(int value) { return value; }\n",
+        }
+        cls._template_dir, cls._template_root = create_template_repo(files, "feat: add libraries")
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check(self, path, text=None, base=None):
         files = path if text is None else {path: text}
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
 
             def write(relative, content):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
 
-            git("init", "-q")
-            write("core/libs/prx/libkernel/src/Time.cpp", "std::uint64_t APS5_VABI sceKernelGetProcessTime() { return now(); }\n")
-            write("core/libs/prx/libSceNgs2/tests/Render.cpp", "static int APS5_VABI Process(int value) { return value; }\n")
-            for relative, content in (base or {}).items():
-                write(relative, content)
-            git("add", ".")
-            git("commit", "-qm", "feat: add libraries")
+            if base:
+                for relative, content in base.items():
+                    write(relative, content)
+                run_git(root, "add", ".")
+                run_git(root, "commit", "--amend", "-qm", "feat: add libraries")
             for relative, content in files.items():
                 write(relative, content)
-            git("add", ".")
-            git("commit", "-qm", "feat: add source")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, "-I", str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=20,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add source")
+            return run_checker_in_process(root)
 
     def test_pragma_once_is_allowed_whatever_its_spacing(self):
         allowed = ("#pragma once", "#pragma  once", "#pragma\t once", "#  pragma   once")
@@ -912,23 +956,24 @@ class SystemDependencyTests(unittest.TestCase):
 
 
 class RepositoryChecksTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir, cls._template_root = create_template_repo({"README.md": "Project\n"})
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name) / "repo"
+        shutil.copytree(self._template_root, self.root)
         self.original = Path.cwd()
         os.chdir(self.root)
-        self.git("init", "-q")
-        (self.root / "README.md").write_text("Project\n", encoding="utf-8")
-        self.commit()
 
     def tearDown(self):
         os.chdir(self.original)
         self.directory.cleanup()
 
     def git(self, *args):
-        return subprocess.run(["git", "-c", "user.name=Conventions Test", "-c",
-                               "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        return run_git(self.root, *args).strip()
 
     def commit(self):
         self.git("add", ".")
