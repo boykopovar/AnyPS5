@@ -249,6 +249,8 @@ Persistent missing-function call changes are ranked by absolute delta, with sign
 
 `--compare` keeps comparing the last run by default. Add `--fps-distribution` to include rendering-run sample counts, medians and ranges grouped separately by cold, warm and unknown cache labels; the last-run fields remain present.
 
+Title comparisons also show shader cache hits and compiled shader counts separately, plus their hits-per-compile ratio when both counts are available and the compile count is nonzero. The raw counts remain visible when the ratio is unavailable.
+
 Keep `--out` outside extracted packages and inputs, including configured `--content` source files, outside `<out>/work/`; the runner checks for overlapping paths and aliases before clearing work. Title selection does not exclude other discovered packages from these checks. Module directories must be relative paths inside the package (`.` is allowed). On Linux, `/proc/self/fdinfo/` must be readable, and work directories cannot cross mount boundaries.
 
 If a title reads its packaged assets through `/hostapp`, set `"hostapp_from_app0": true` in its `--titles` entry. The runner links `hostapp` to the staged `app0` directory. Both paths see the same file overrides and writes. The extracted package stays unchanged. By default the runner leaves `hostapp` absent. On Windows, creating the directory symlink requires Developer Mode or permission to create symbolic links.
