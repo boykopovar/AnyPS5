@@ -597,6 +597,7 @@ struct HostImports {
     VkPhysicalDevice reportedDevice = VK_NULL_HANDLE;
     std::chrono::steady_clock::time_point reportedAt{};
     std::uint64_t reportedBudget = 0;
+    std::uint64_t grownBudget = 0;
     std::uint32_t reportedHeap = 0;
     std::uint64_t reportedHeapBudget = 0;
     std::uint64_t reportedHeapUsage = 0;
@@ -844,7 +845,25 @@ void forgetWaitingJoins(HostImports& state) {
 }
 
 void forgetTrapRefusalsBefore(HostImports& state, std::uint64_t generation) {
-    forgetTrapRefusals(state, [&](const auto& refusal) { return refusal.second.generation < generation; });
+    if (state.trapRefusals.empty()) return;
+    for (auto it = state.trapRefusals.begin(); it != state.trapRefusals.end();) {
+        auto& refusal = it->second;
+        if (refusal.generation >= generation) {
+            ++it;
+            continue;
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        std::uint64_t current = 0;
+        const auto begin = it->first.first;
+        const auto end = begin + it->first.second;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(refusal.generation, spans, current) || std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return span.first < end && begin < span.second; })) {
+            it = state.trapRefusals.erase(it);
+            continue;
+        }
+        refusal.generation = std::max(generation, current);
+        ++it;
+    }
+    state.trapRefusalCount.store(state.trapRefusals.size(), std::memory_order_release);
 }
 
 void rememberTrapRefusal(HostImports& state, std::uint64_t base, std::uint64_t bytes, std::uint64_t generation) {
@@ -2542,20 +2561,22 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
             state.reportedHeap = heap.value_or(0);
             state.reportedHeapBudget = heap ? report.heapBudget[*heap] : 0;
             state.reportedHeapUsage = heap ? report.heapUsage[*heap] : 0;
+            state.grownBudget = GrownHostImportBudget(HostImportBudget(context.memory, physicalMemoryBytes()), state.reportedHeapBudget, state.reportedHeapUsage, importedTotal(state));
             state.reportedDevice = context.physical;
             state.reportedAt = now;
         }
         reported = state.reportedBudget;
     }
     noteReportedBudget(state, configured, set, reported);
-    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    const bool grows = !set && !state.allocationFailed && reported != std::numeric_limits<std::uint64_t>::max();
+    const auto budget = HostImportBudgetWith(grows ? state.grownBudget : configured, set, reported, state.allocationFailed, state.ceiling);
     if (budget > state.growthFloor) state.growthDue = true;
     return budget;
 }
 
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
     const auto configured = importBudget(context);
-    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : budget > configured ? "the default, raised into the host heap's free memory" : "the default";
     if (state.reportedHeapBudget == 0) return source;
     char text[192];
     std::snprintf(text, sizeof(text), "%s; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", source, state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
@@ -2872,39 +2893,54 @@ bool SplitsMixedImports() {
     return splits;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> kinds;
-    bool mapped = false;
-    void* view = nullptr;
+struct ImportKind {
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool shared;
+};
+
+std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::uint64_t alignment) {
+    std::vector<ImportKind> kinds;
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
-        if (!kinds.empty() && shared == mapped && (!shared || info.AllocationBase == view)) {
-            kinds.back().second = next;
+        if (!kinds.empty() && kinds.back().shared == shared) {
+            kinds.back().end = next;
         } else {
             if (cursor % alignment != 0) return {};
-            kinds.emplace_back(cursor, next);
+            kinds.push_back({cursor, next, shared});
         }
-        mapped = shared;
-        view = info.AllocationBase;
         cursor = next;
     }
     return kinds;
+}
+
+std::uint64_t mappedPieceEnd(const HostImports& state, std::uint64_t cursor, std::uint64_t end) {
+    for (auto it = state.imports.lower_bound(cursor); it != state.imports.end() && it->first < end; ++it) {
+        const auto importEnd = it->second.base + it->second.bytes;
+        if (it->second.label || importEnd > end) continue;
+        return it->first == cursor ? importEnd : it->first;
+    }
+    return end;
 }
 
 std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
     const auto alignment = context.hostImportAlignment;
     if (!SplitsMixedImports() || alignment == 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
     const auto kinds = importKinds(*range, alignment);
-    if (kinds.size() < 2) return {};
+    if (kinds.empty() || (kinds.size() == 1 && !kinds.front().shared)) return {};
     std::vector<ImportPiece> pieces;
-    for (const auto& [begin, end] : kinds) {
-        const auto* entry = importRunAt(context, state, ImportRun{begin, end - begin, {range}}, false, begin, lease, end, false, ImportRequester::Build);
-        if (entry == nullptr || entry->base > begin || entry->base + entry->bytes < end) return {};
-        pieces.push_back({begin, end, entry});
+    for (const auto& [begin, end, shared] : kinds) {
+        for (auto cursor = begin; cursor < end;) {
+            const auto stop = shared ? mappedPieceEnd(state, cursor, end) : end;
+            const auto* entry = importRunAt(context, state, ImportRun{cursor, stop - cursor, {range}}, false, cursor, lease, stop, false, ImportRequester::Build);
+            if (entry == nullptr || entry->base > cursor || entry->base + entry->bytes < stop) return {};
+            pieces.push_back({cursor, stop, entry});
+            cursor = stop;
+        }
     }
     return pieces;
 }
@@ -6057,6 +6093,22 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysic
     return reported;
 }
 
+std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t granted, std::uint64_t usage, std::uint64_t liveBytes) {
+#ifdef _WIN32
+    constexpr std::uint64_t largest = 6144ull << 20u;
+    constexpr std::uint64_t reserve = 2048ull << 20u;
+    constexpr std::uint64_t step = 256ull << 20u;
+    if (granted == 0 || usage < liveBytes) return configured;
+    const auto held = usage - liveBytes + reserve;
+    return std::max(configured, std::min(largest, granted > held ? (granted - held) / step * step : 0u));
+#else
+    static_cast<void>(granted);
+    static_cast<void>(usage);
+    static_cast<void>(liveBytes);
+    return configured;
+#endif
+}
+
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
     const auto budget = set || !allocationFailed ? configured : std::max<std::uint64_t>(std::min(configured, reported), 1);
     return ceiling != 0 ? std::min(budget, ceiling) : budget;
@@ -8367,7 +8419,14 @@ bool residentCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_p
     if (found == residents.ranges.end() || found->second.buffer != buffer) return false;
     const auto bytes = static_cast<std::size_t>(end - begin);
     auto& range = found->second;
-    if (range.forgetStamp != GuestMemory::ForgetStamp(begin, bytes)) return false;
+    if (const auto forget = GuestMemory::ForgetStamp(begin, bytes); range.forgetStamp != forget) {
+        ++residents.invalidated;
+        range.forgetStamp = forget;
+        range.syncGeneration = 0;
+        range.shadow.clear();
+        range.ownNote = 0;
+        return false;
+    }
     if (const auto topology = guestTopology(begin, end); topology.stamp != range.aliasStamp || !singleGuestView(topology, begin, end)) {
         ++residents.invalidated;
         residents.ranges.erase(found);
