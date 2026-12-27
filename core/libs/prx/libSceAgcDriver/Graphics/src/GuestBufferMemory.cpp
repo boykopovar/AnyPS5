@@ -7475,7 +7475,7 @@ bool partialBaseOverlayable(const Context& context, const Regions& base, std::ui
 void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly) {
     validate(address, bytes);
     const auto begin = address & ~std::uint64_t{3};
-    const auto end = begin == address ? address + bytes : (address + bytes + 3) & ~std::uint64_t{3};
+    const auto end = (address + bytes + 3) & ~std::uint64_t{3};
     const Region* inside = nullptr;
     bool overlay = false;
     bool partialOverlay = false;
@@ -10631,7 +10631,6 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
 }
 
 std::uint64_t GuestBufferMemory::ViewBytes(std::uint64_t bytes, std::uint32_t adjustment) {
-    if (adjustment % 4 == 0) return bytes + adjustment;
     const auto dwords = adjustment / 4 + bytes / 4 + (adjustment % 4 + bytes % 4 + 3) / 4;
     Require(dwords <= std::numeric_limits<std::uint64_t>::max() / 4, "guest buffer view range overflow");
     return 4 * dwords;

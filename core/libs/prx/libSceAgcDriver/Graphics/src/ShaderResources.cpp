@@ -9943,15 +9943,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         if (buffer == nullptr) {
             const bool uploaded = bytes != 0 && bytes <= uploadLimit;
-            const auto whole = (bytes + 3) & ~std::size_t{3};
-            const auto readable = whole == bytes || GuestMemory::Accessible(reinterpret_cast<const void*>(begin), whole) ? whole : bytes;
-            const auto fill = [&](std::byte* target) {
-                std::memcpy(target, reinterpret_cast<const void*>(begin), readable);
-                std::memset(target + readable, 0, whole - readable);
-            };
             if (uploaded) {
-                auto slice = recorder.DrawUpload(whole);
-                fill(slice.bytes);
+                auto slice = recorder.DrawUpload(bytes);
+                std::memcpy(slice.bytes, reinterpret_cast<const void*>(begin), bytes);
                 buffer = std::move(slice.buffer);
                 offset = slice.offset;
             } else {
@@ -9959,8 +9953,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
                     const auto proof = owned && generation == 0 ? recorder.ArmOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage) : Recorder::OwnedDrawInputProof{};
-                    buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    fill(buffer->Bytes().data());
+                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
                     if (owned && generation == 0) recorder.KeepOwnedDrawInput(begin, bytes, proof, buffer, Recorder::SnapshotUse::Storage, 0);
                     else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
                 }

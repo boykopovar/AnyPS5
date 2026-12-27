@@ -6675,7 +6675,26 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         GuestBufferMemory tail(aligned);
         tail.AddWritable(address, 62);
         tail.Upload(true);
-        reject([&] { tail.Descriptor(address + 58, 4, adjustment); }, "exceeds its GPU owner");
+        const auto last = tail.Descriptor(address + 58, 4, adjustment);
+        Require(adjustment == 10 && last.offset == 48 && last.range == 16, "a view that ends inside a DWORD does not bind the whole DWORD");
+        reject([&] { tail.Descriptor(address + 60, 8, adjustment); }, "exceeds its GPU owner");
+        for (const bool neighbour : {false, true}) {
+            alignas(16) std::array<std::uint8_t, 16> odd{};
+            odd.fill(0x11);
+            const auto first = reinterpret_cast<std::uint64_t>(odd.data());
+            const std::size_t end = neighbour ? 9 : 5;
+            GuestBufferMemory copied(aligned);
+            copied.AddWritable(first, 5);
+            if (neighbour) copied.AddWritable(first + 5, 4);
+            copied.Upload(true);
+            const auto view = copied.Descriptor(first, 5, adjustment);
+            Require(adjustment == 0 && view.range == 8, "a copied buffer of 5 bytes does not bind its last DWORD whole");
+            if (neighbour) Require(copied.Descriptor(first + 5, 4, adjustment).buffer == view.buffer && adjustment == 5, "two written buffers that meet inside a DWORD do not share a copy");
+            std::ranges::fill(access.bytes(view.buffer).subspan(static_cast<std::size_t>(view.offset), neighbour ? 12 : 8), std::byte{0x22});
+            std::fill(odd.begin() + static_cast<std::ptrdiff_t>(end) + 1, odd.end(), std::uint8_t{0x33});
+            copied.WriteBack();
+            for (std::size_t index = 0; index < odd.size(); ++index) Require(odd[index] == (index < end ? 0x22u : index == end ? 0x11u : 0x33u), "the write-back of a buffer that ends inside a DWORD stored bytes past its end or lost some of its own");
+        }
     }
     {
         void* plain = GuestHeap::GuestHeapAllocate_nid_postfix(64);
