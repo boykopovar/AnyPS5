@@ -2134,6 +2134,43 @@ class PadTests(unittest.TestCase):
         self.assertEqual(lines[1:], [f"0 200 {0x20 | 0x4000}", f"400 200 {0x20 | 0x4000}"])
         self.assertIsNotNone(result["pad_queued_s"])
 
+    def test_timeline_preserves_inherited_replay_before_launch(self):
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        original = b"APS5_PAD_RECORDING 1\n0 10 128 128 128 128 0 0\n"
+        command = self.work / "pad-input.txt"
+        replay = self.work / "pad-record.txt"
+        replay.write_bytes(original)
+        self.environment["APS5_PAD_RECORD"] = replay.name
+        for source, settings in ((replay, {}), (replay, {"APS5_PAD_RECORD": "", "APS5_TRACE_DIR": "."}),
+                                 (command, {"APS5_PAD_RECORD": "other.txt"})):
+            with self.subTest(source=source, settings=settings):
+                self.environment["APS5_PAD_REPLAY"] = source.name
+                command.write_bytes(original)
+                with patch.object(title_run, "running", side_effect=AssertionError("unexpected launch")), \
+                        self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY"):
+                    self.run_with(pad, extra_env=settings)
+                self.assertEqual(command.read_bytes(), original)
+                self.assertEqual(replay.read_bytes(), original)
+        self.environment["APS5_PAD_REPLAY"] = str(replay)
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_RECORD": "other.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertNotIn("APS5_PAD_REPLAY", env)
+        self.assertEqual(replay.read_bytes(), original)
+
+    def test_timeline_rejects_recording_alias_of_inherited_replay(self):
+        replay = self.work / "saved.txt"
+        original = b"APS5_PAD_RECORDING 1\n0 10 128 128 128 128 0 0\n"
+        replay.write_bytes(original)
+        try:
+            os.link(replay, self.work / "alias.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        self.environment["APS5_PAD_REPLAY"] = str(replay)
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_PAD_RECORD": "alias.txt"})
+        self.assertEqual(replay.read_bytes(), original)
+
     def test_ambient_replay_does_not_override_catalog_pad(self):
         self.environment["APS5_PAD_REPLAY"] = "ambient.txt"
         pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}

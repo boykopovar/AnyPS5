@@ -113,14 +113,31 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
-def check_pad_replay(pad, extra_env, child=None):
+def check_pad_replay(pad, extra_env, child=None, work=None):
     if not pad:
         return
     if any(isinstance(value, str) and value and (key.upper() if os.name == "nt" else key) == "APS5_PAD_REPLAY"
            for key, value in extra_env.items()):
         raise ValueError("APS5_PAD_REPLAY conflicts with the pad timeline")
-    if child is not None:
-        child.pop("APS5_PAD_REPLAY", None)
+    if child is None:
+        return
+    child.pop("APS5_PAD_REPLAY", None)
+    replay = os.environ.get("APS5_PAD_REPLAY")
+    if not replay:
+        return
+    source = work / replay
+    targets = [("pad-input.txt", work / "pad-input.txt"), ("APS5_PAD_RECORD", pad_record_path(work, child))]
+    if os.name == "nt":
+        targets.extend(("APS5_PAD_RECORD", work / value) for key, value in child.items()
+                       if key != "APS5_PAD_RECORD" and key.upper() == "APS5_PAD_RECORD" and value)
+    for name, path in targets:
+        try:
+            if source.samefile(path):
+                raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
 
 
 def pad_record_signature(path):
@@ -128,16 +145,17 @@ def pad_record_signature(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def prepare_pad_recording(work, env):
+def pad_record_path(work, env):
     work = work.resolve()
+    if env.get("APS5_PAD_RECORD"):
+        return work / env["APS5_PAD_RECORD"]
+    return work / (env.get("APS5_TRACE_DIR") or work) / "pad-record.txt"
+
+
+def prepare_pad_recording(work, env):
+    path = pad_record_path(work, env)
     if not env.get("APS5_PAD_RECORD"):
-        directory = Path(env.get("APS5_TRACE_DIR") or work)
-        if not directory.is_absolute():
-            directory = work / directory
-        env["APS5_PAD_RECORD"] = str(directory / "pad-record.txt")
-    path = Path(env["APS5_PAD_RECORD"])
-    if not path.is_absolute():
-        path = work / path
+        env["APS5_PAD_RECORD"] = str(path)
     try:
         previous = pad_record_signature(path)
     except FileNotFoundError:
@@ -1455,7 +1473,7 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
            "MESA_SHADER_CACHE_DIR": str(work / "driver-cache"), "__GL_SHADER_DISK_CACHE_PATH": str(work / "driver-cache"), **extra_env}
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
-    check_pad_replay(pad, extra_env, env)
+    check_pad_replay(pad, extra_env, env, work)
     if pad:
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
@@ -1575,7 +1593,7 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
     cache = work / "driver-cache"
     settings = {"MESA_SHADER_CACHE_DIR": str(cache), "__GL_SHADER_DISK_CACHE_PATH": str(cache), **extra_env}
     env, removed = performance_capture.clean_environment(os.environ, settings, run_dir, window_kind, window)
-    check_pad_replay(pad, extra_env, env)
+    check_pad_replay(pad, extra_env, env, work)
     cache_settings = {name.upper(): value for name, value in env.items()}
     if (cache_settings.get("ANYPS5_NO_SHADER_CACHE", "") not in ("", "0") or
             cache_settings.get("MESA_SHADER_CACHE_DISABLE", "").lower() in ("1", "true") or
