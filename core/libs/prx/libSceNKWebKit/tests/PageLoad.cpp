@@ -3018,6 +3018,26 @@ void TestProgramOfWebKit610() {
         Require(PageText(scene.page).starts_with("active 'H/2'"));
     }
     {
+        const auto longText = std::string(1024, 'z');
+        const std::pair<std::string, bool> documents[] = {
+            {"<title>x</title><p>y", true},
+            {"<title>x</title><p>" + longText, false},
+            {"<title>x</title><p>" + longText.substr(20), true},
+            {"<title>x</title><p>" + longText.substr(19), false},
+            {"<title>x</title><!--" + longText + "-->", true},
+            {"<title>x</title><meta charset=utf-8>", false},
+            {"<?xml encoding='utf-8'?><title>x</title>", true},
+            {"\xef\xbb\xbf<title>x</title>", false},
+        };
+        for (const auto& [document, isReadAtEnd] : documents) {
+            Scene scene("title of data without an encoding in a program of WebKit 610");
+            LoadBytes(scene, document, "text/html", nullptr);
+            scene.Turn();
+            const std::string order = isReadAtEnd ? "wNet dNet wTitle dTitle" : "wTitle dTitle wNet dNet";
+            RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. " + order + "\nparsed\n. wProg dProg wLoad dLoad\nfinish");
+        }
+    }
+    {
         EndedPages pages("the process of the last page ends at once");
         auto& [first, second, third] = pages;
         first.stateHooks[ProcessesSwapped] = [](Scene& at) { WKPageClose(at.page); };

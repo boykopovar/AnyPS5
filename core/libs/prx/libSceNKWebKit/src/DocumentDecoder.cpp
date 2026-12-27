@@ -327,7 +327,7 @@ void EnterElement(Html::Tokenizer& tokenizer, std::u16string_view name) {
     else if (std::ranges::find(kRawTextElements, name) != std::end(kRawTextElements)) tokenizer.SetRawtextState();
 }
 
-std::u16string FindMetaEncoding(std::u16string_view text) {
+std::optional<std::u16string> FindMetaEncoding(std::u16string_view text) {
     Html::InputStream input;
     Html::Tokenizer tokenizer;
     input.Append(text);
@@ -345,9 +345,9 @@ std::u16string FindMetaEncoding(std::u16string_view text) {
             if (std::ranges::find(kHeadElements, name) == std::end(kHeadElements) && !(isStart && (name == u"html" || name == u"head"))) isInHead = false;
         }
         token->Clear();
-        if (!isInHead && text.size() - input.Length() >= kUnconditionallyCheckedLength) break;
+        if (!isInHead && text.size() - input.Length() >= kUnconditionallyCheckedLength) return u"";
     }
-    return {};
+    return std::nullopt;
 }
 
 DecodedDocument DecodeWith(std::span<const std::uint8_t> bytes, std::u16string name, Encoding encoding) {
@@ -375,18 +375,25 @@ DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u
     if (startsWith("\xfe\xff")) return DecodeAfterMark(bytes.subspan(2), u"UTF-16BE", Encoding::Utf16BigEndian);
     if (!encoding.empty()) return DecodeWith(bytes, encoding, EncodingOf(encoding));
 
+    bool isReadAtEnd = isMarkup;
     if (isMarkup && bytes.size() >= kShortestDeclaration) {
         if (startsWith("<\0?\0x\0"sv)) return DecodeWith(bytes, u"UTF-16LE", Encoding::Utf16LittleEndian);
         if (startsWith("\0<\0?\0x"sv)) return DecodeWith(bytes, u"UTF-16BE", Encoding::Utf16BigEndian);
         const auto text = DecodeWindows1252(bytes);
-        auto declared = FindMetaEncoding(text);
+        const auto found = FindMetaEncoding(text);
+        isReadAtEnd = !found;
+        auto declared = found.value_or(u"");
         if (declared.empty()) declared = ReadXmlEncoding(text);
-        if (!declared.empty()) return DecodeDeclared(bytes, std::move(declared));
+        if (!declared.empty()) {
+            auto document = DecodeDeclared(bytes, std::move(declared));
+            document.isReadAtEnd = isReadAtEnd;
+            return document;
+        }
     }
 
     const auto known = defaultEncoding.empty() ? Encoding::Windows1252 : EncodingOf(defaultEncoding);
     const bool isSupported = known == Encoding::Windows1252 || known == Encoding::Utf8;
-    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt};
+    return {defaultEncoding, true, false, isSupported ? Decode(bytes, known) : std::nullopt, isReadAtEnd};
 }
 
 }  // namespace NKWebKit
