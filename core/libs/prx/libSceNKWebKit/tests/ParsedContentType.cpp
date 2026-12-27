@@ -489,6 +489,11 @@ void TestWidthOfQuotedValues() {
     Require(hasValue("f", "g", false));
     Require(hasValue("h", "\\", true));
     Destroy(result);
+    String latin1 = Make16(u"text/plain;a=\"\u00e9\";b=\"\u00ff\"");
+    result = Create(latin1, Mode::MimeSniff);
+    Require(result.has_value());
+    Require(Is8Bit(Lookup(*result, "a")) && Is8Bit(Lookup(*result, "b")));
+    Destroy(result);
     String narrow = Make("text/plain;a=\"xyz\"");
     result = Create(narrow, Mode::MimeSniff);
     Require(result.has_value());
