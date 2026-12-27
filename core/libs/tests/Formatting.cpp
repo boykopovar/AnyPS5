@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -41,6 +42,16 @@ static int APS5_VABI FormatList(char* buffer, size_t size, const char* format, .
     const VaList original = list;
     const int result = vsnprintf_nid_postfix(buffer, size, format, &list);
     Require(std::memcmp(&list, &original, sizeof(list)) == 0);
+    __builtin_sysv_va_end(args);
+    return result;
+}
+
+static int APS5_VABI FormatUnboundedList(char* buffer, const char* format, ...) {
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, format);
+    VaList list;
+    std::memcpy(&list, args, sizeof(list));
+    const int result = vsprintf_nid_postfix(buffer, format, &list);
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -496,6 +507,15 @@ static bool CheckWidePrecision() {
     const char16_t bounded[] = {u'A', u'B'};
     Require(snprintf_nid_postfix(output, sizeof(output), "%.2ls", bounded) == 2 && std::strcmp(output, "AB") == 0);
     Require(snprintf_nid_postfix(nullptr, 0, "%.1ls", u"\u00e9") == 0);
+    {
+        bool faulted = false;
+        try {
+            snprintf_nid_postfix(nullptr, 32, "%.1ls", u"\u00e9");
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        Require(faulted);
+    }
     Require(snprintf_nid_postfix(output, sizeof(output), "%.1s", "\xc3\xa9") == 1 && static_cast<unsigned char>(output[0]) == 0xc3 && output[1] == 0);
     Require(FormatList(output, sizeof(output), "%S:%lc:%C:%d", u"\u00e9", 0x20ac, 0x41, 7) == 12 && std::strcmp(output, "\xc3\xa9:\xe2\x82\xac:%C:65") == 0);
     Require(snprintf_nid_postfix(output, sizeof(output), "%.*S", 3, u"\u00e9\u20ac") == 2 && std::strcmp(output, "\xc3\xa9") == 0);
@@ -1321,6 +1341,33 @@ static void CheckHexFloat() {
 #endif
 }
 
+static void CheckOwnBuffer() {
+    const auto check = [](const char* function, const char* initial, std::size_t capacity, const std::string& expected, const auto& format) {
+        std::vector<char> buffer(4096, 'Z');
+        std::strcpy(buffer.data(), initial);
+        const int length = format(buffer.data());
+        const auto stored = std::min(expected.size(), capacity - 1);
+        const std::string text(buffer.data(), strnlen(buffer.data(), buffer.size()));
+        if (length == static_cast<int>(expected.size()) && text == expected.substr(0, stored) && buffer[std::max(stored, std::strlen(initial)) + 1] == 'Z') return;
+        std::fprintf(stderr, "%s from its own buffer gave \"%s\" and %d, not \"%s\"\n", function, text.c_str(), length, expected.c_str());
+        throw std::runtime_error("Formatting from the destination buffer failed");
+    };
+    const char* const folder = "/data/game/";
+    const std::string path = "/data/game/setup.ini";
+    check("sprintf", folder, SIZE_MAX, path, [](char* text) { return sprintf_nid_postfix(text, "%s%s", text, "setup.ini"); });
+    check("vsprintf", folder, SIZE_MAX, path, [](char* text) { return FormatUnboundedList(text, "%s%s", text, "setup.ini"); });
+    check("snprintf", folder, 64, path, [](char* text) { return snprintf_nid_postfix(text, 64, "%s%s", text, "setup.ini"); });
+    check("vsnprintf", folder, 64, path, [](char* text) { return FormatList(text, 64, "%s%s", text, "setup.ini"); });
+    check("sprintf", "hp", SIZE_MAX, "hp 1.5", [](char* text) { return sprintf_nid_postfix(text, "%s %.1f", text, 1.5); });
+    check("vsprintf", "hp", SIZE_MAX, "hp 1.5", [](char* text) { return FormatUnboundedList(text, "%s %.1f", text, 1.5); });
+    check("snprintf", folder, 16, path, [](char* text) { return snprintf_nid_postfix(text, 16, "%s%s", text, "setup.ini"); });
+    const std::string tail(1500, 'y');
+    check("sprintf", folder, SIZE_MAX, folder + tail, [&](char* text) { return sprintf_nid_postfix(text, "%s%s", text, tail.c_str()); });
+    check("snprintf", folder, 1000, folder + tail, [&](char* text) { return snprintf_nid_postfix(text, 1000, "%s%s", text, tail.c_str()); });
+    for (const std::size_t length : {std::size_t{511}, std::size_t{512}, std::size_t{513}})
+        check("sprintf", "", SIZE_MAX, std::string(length, 'y'), [&](char* text) { return sprintf_nid_postfix(text, "%s", tail.c_str() + tail.size() - length); });
+}
+
 static void CheckLargeWidths() {
     std::vector<char> big(8192);
     const auto format = [&](const char* text, auto... values) {
@@ -1456,6 +1503,7 @@ int main(int argc, char** argv) {
     CheckScanIgnoredLengths();
     CheckPlainScanResults();
     CheckSizeLimits();
+    CheckOwnBuffer();
     CheckLargeWidths();
     CheckIgnoredLengths();
     CheckCountInWritableFormat();

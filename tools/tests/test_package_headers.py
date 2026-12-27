@@ -237,9 +237,103 @@ class PackageHeadersSymlinkTests(unittest.TestCase):
         with patch.object(Path, "is_symlink", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "Symbolic link loop"):
                 package_headers.resolved_path(self.lib_dir / "fake_loop.hpp")
+class StripCommentsAndRawTests(unittest.TestCase):
+    def strip(self, text):
+        return package_headers._strip_comments_and_raw(text)
+
+    def test_a_line_comment_becomes_spaces_and_keeps_the_newline(self):
+        text = "int a; // note\nint b;\n"
+        stripped = self.strip(text)
+        self.assertNotIn("note", stripped)
+        self.assertIn("int a;", stripped)
+        self.assertIn("int b;", stripped)
+        self.assertEqual(len(stripped), len(text))
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_block_comment_keeps_the_extent_of_its_span(self):
+        text = "a /* xx\nyy */ b\n"
+        stripped = self.strip(text)
+        self.assertNotIn("xx", stripped)
+        self.assertNotIn("yy", stripped)
+        self.assertEqual(len(stripped), len(text))
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_line_comment_does_not_open_a_block(self):
+        text = "int a; // /* b\nint c;\n"
+        stripped = self.strip(text)
+        self.assertNotIn("/*", stripped)
+        self.assertIn("int c;", stripped)
+        self.assertEqual(stripped.count("\n"), text.count("\n"))
+
+    def test_a_string_keeps_its_content_and_its_comment_like_text(self):
+        text = 'const char* s = "not // a comment /* or this */";\n'
+        self.assertEqual(self.strip(text), text)
+
+    def test_a_string_is_kept_while_the_comment_after_it_is_dropped(self):
+        stripped = self.strip('const char* s = "kept"; // dropped\n')
+        self.assertIn('"kept"', stripped)
+        self.assertNotIn("dropped", stripped)
+
+    def test_a_raw_string_is_blanked_with_its_prefix(self):
+        self.assertEqual(self.strip('auto s = R"x(a // b)x";\n'), "auto s = " + " " * 13 + ";\n")
+
+    def test_a_prefixed_raw_string_is_recognised(self):
+        self.assertEqual(self.strip('auto s = u8R"q(line)q";\n'), "auto s = " + " " * 13 + ";\n")
+
+    def test_a_char_literal_keeps_its_quote_from_starting_a_string(self):
+        stripped = self.strip("char q = '\"'; // first\nchar r = '\"'; // second\n")
+        self.assertIn("'\"'", stripped)
+        self.assertNotIn("first", stripped)
+        self.assertNotIn("second", stripped)
+
+    def test_an_unterminated_block_comment_leaves_the_text_alone(self):
+        text = "a /* b\nc\nd\n"
+        self.assertEqual(self.strip(text), text)
+
+    def test_text_without_a_trigger_is_returned_unchanged(self):
+        text = "int a = 1;\n"
+        self.assertEqual(self.strip(text), text)
+
+    def test_a_line_comment_that_ends_the_text_is_blanked(self):
+        text = "int a; // end"
+        stripped = self.strip(text)
+        self.assertNotIn("end", stripped)
+        self.assertEqual(len(stripped), len(text))
+
+    def test_blank_span_pads_every_line_of_a_multiline_span(self):
+        self.assertEqual(package_headers._blank_span("abc\nde", 0, 6), "   \n  ")
+        self.assertEqual(package_headers._blank_span("/*x*/", 0, 5), "     ")
 
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):
+    def test_portable_header_name_validation_rejects_case_collisions_only(self):
+        with self.assertRaisesRegex(RuntimeError, r"prx/lib/Type\.hpp and prx/lib/type\.hpp"):
+            package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/type.hpp"))
+        package_headers.validate_portable_header_names(("prx/a/Type.hpp", "prx/b/type.hpp"))
+        package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/Type.hpp"))
+
+    @unittest.skipIf(os.name == "nt", "case-distinct files cannot coexist on Windows")
+    def test_case_collision_is_rejected_before_existing_archives_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "core/libs/prx/libSample"
+            library.mkdir(parents=True)
+            (root / "LICENSE").write_text("license\n", encoding="utf-8")
+            (library / "libSample.hpp").write_text(
+                '#include "Type.hpp"\n#include "type.hpp"\n', encoding="utf-8")
+            (library / "Type.hpp").write_text("struct TypeUpper {};\n", encoding="utf-8")
+            (library / "type.hpp").write_text("struct TypeLower {};\n", encoding="utf-8")
+            output = root / "out"
+            output.mkdir()
+            zip_path = output / "prx-headers-v1.zip"
+            tar_path = output / "prx-headers-v1.tar.gz"
+            zip_path.write_bytes(b"old zip")
+            tar_path.write_bytes(b"old tar")
+            with self.assertRaisesRegex(RuntimeError, "case-insensitive filesystems"):
+                package_headers.package(root, output, "v1")
+            self.assertEqual(zip_path.read_bytes(), b"old zip")
+            self.assertEqual(tar_path.read_bytes(), b"old tar")
+
     def test_public_headers_requires_some_library_headers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

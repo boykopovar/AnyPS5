@@ -135,7 +135,7 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, bool readOnly) : context(context), properties(properties), readOnly(readOnly) {
     static_assert(sizeof(FileHeader) == 24);
     const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
     saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
@@ -168,8 +168,8 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (loadFromFile && saving) seedFromSibling();
-        if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
+        if (loadFromFile && saving && !readOnly) seedFromSibling();
+        if (!path.empty() && saving && !readOnly) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -482,7 +482,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
 }
 
 void PipelineCache::save(bool final, bool waitForPipelines) try {
-    if (path.empty() || !saving) return;
+    if (path.empty() || readOnly || !saving) return;
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
@@ -743,9 +743,9 @@ void PipelineCache::SaveUnlessBusy() {
 }
 
 std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
-    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    constexpr auto saveIntervalName = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
     constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
-    if (const auto value = setting(name, std::getenv(name), 0u, 4u); value.has_value()) return std::chrono::seconds(std::min(*value, longestSeconds));
+    if (const auto value = setting(saveIntervalName, std::getenv(saveIntervalName), 0u, 4u); value.has_value()) return std::chrono::seconds(std::min(*value, longestSeconds));
     return std::chrono::seconds(std::clamp<std::uint64_t>(lastSaveBytes / PeriodicSaveBytesPerSecond, SaveIntervalSeconds, LongestSaveIntervalSeconds));
 }
 

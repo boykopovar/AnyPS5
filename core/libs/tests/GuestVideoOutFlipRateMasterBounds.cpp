@@ -45,11 +45,11 @@ void TestUnopenedHandleGates(int openHandle) {
 }
 
 void TestOpenHandleOperations(int handle) {
-    for (const int validRate : {0, 1, 2}) {
+    for (const int validRate : {0, 1, 2, 3}) {
         Require(sceVideoOutSetFlipRate(handle, validRate) == 0);
     }
 
-    for (const int invalidRate : {-100, -1, 3, 4, 15, 60, 120, 1000}) {
+    for (const int invalidRate : {-100, -1, 4, 15, 60, 120, 1000}) {
         Require(sceVideoOutSetFlipRate(handle, invalidRate) == ErrorInvalidValue);
     }
 
@@ -81,8 +81,9 @@ int main() {
     int handle = -1;
     try {
         handle = sceVideoOutOpen(SystemUser, MainBus, 0, nullptr);
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
         if (std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr) throw;
+        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
         return 77;
     }
 

@@ -80,9 +80,7 @@ int APS5_VABI sceNpTrophy2GetGroupInfo(int context, int handle, int group_id, Np
         if (data != nullptr) fillPlaceholderData(normalized_group_id, &localData);
     } else {
         const auto group = package->groups.find(group_id);
-        if (group == package->groups.end()) {
-            throw std::invalid_argument(std::string(__func__) + ": group " + std::to_string(group_id) + " is not in " + NpTrophy2::PackagePath(owner->serviceLabel));
-        }
+        if (group == package->groups.end()) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
         fillGroup(*package, *owner, group->first, group->second, details != nullptr ? &localDetails : nullptr, data != nullptr ? &localData : nullptr);
     }
     if (details != nullptr && !GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails))) {
@@ -134,17 +132,8 @@ int APS5_VABI sceNpTrophy2GetGroupInfoArray(int context, int handle, uint32_t of
 }
 
 int APS5_VABI sceNpTrophy2GetGroupIcon(int context, int handle, int group_id, void* buffer, size_t* size) {
-    (void)context;
     (void)handle;
-    (void)group_id;
-    (void)buffer;
-    if (size != nullptr) {
-        const std::size_t iconSize = NP_TROPHY2_ICON_SIZE_NONE;
-        if (!GuestCopyOut_nid_no_patch(size, &iconSize, sizeof(iconSize))) {
-            APS5_INVALID_ARG_EX;
-        }
-    }
-    throw std::runtime_error(std::string(__func__) + ": icon file not found");
+    return NpTrophy2::CopyIcon(context, NpTrophy2::IconKind::Group, group_id, buffer, size, __func__);
 }
 
 }

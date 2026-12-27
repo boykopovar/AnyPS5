@@ -1,0 +1,5 @@
+# libSceVideodec2
+
+## change [Picture getter argument compatibility]
+
+- [Picture getter argument compatibility](../../../core/libs/prx/libSceVideodec2/Export.cpp): other firmware/process modes and physical-console behavior remain unverified. The common prologue follows BunnyFl's [native-code emulator report](https://github.com/boykopovar/AnyPS5/pull/10959#issuecomment-6404011201) and [clarification](https://github.com/boykopovar/AnyPS5/pull/10959#issuecomment-6404317631) for 13.42 module SHA256 `5825514d06cee0b7fdc87de4f428065ff7c2b761b40443f95ee580e1be18776d`, with `sceKernelIsPs4Process` returning 0. This was not independently reproduced here and establishes no valid metadata fields. Named getters share ordered errors, early four-byte validity/padding clears and the unsigned `frameBufferSize > pictureCount * 0x400` check. Unreadable `OutputInfo` or picture-info pointers, and unwritable picture-info destinations, call `GuestFault_nid_no_patch`; console behavior for those pointers is unmeasured.

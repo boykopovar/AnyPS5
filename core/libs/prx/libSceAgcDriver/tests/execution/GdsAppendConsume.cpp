@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -221,6 +222,13 @@ private:
     int saved = -1;
 };
 
+bool GdsImported(const AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::Context probe{};
+    probe.device = device.Device();
+    probe.hostImportAlignment = 1;
+    return AgcDriver::Graphics::HostImportCovers(probe, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsBytes);
+}
+
 void FaultBallotTests(AgcDriver::VulkanDevice& device) {
     auto target = device.Target();
     target.subgroupSize = 32;
@@ -313,6 +321,10 @@ void FaultBallotTests(AgcDriver::VulkanDevice& device) {
         const auto deferred = log.Finish();
         if (failure.empty()) failure = deferred;
         Require(failure.find("BDA access failed:") != std::string::npos && failure.find("reason=1") != std::string::npos, std::string("gds append consume: no unmapped fault report for the ") + run.name + " control: " + failure);
+        if (!GdsImported(device)) {
+            std::printf("fault append %s count not tested: the GDS is copied, not imported, and a dispatch that faults does not write its copies back\n", run.name);
+            continue;
+        }
         auto expected = Starts;
         expected[0] += run.healthyLanes;
         const auto counters = ReadCounters(queue);

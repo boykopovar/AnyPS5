@@ -275,6 +275,15 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     errno = 71;
     Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == 2);
     Require(errno == 71);
+    for (const std::int32_t invalidSpeed : {-1, 3}) {
+        Require(scePlayGoSetInstallSpeed(handle + 1, invalidSpeed) == badHandle);
+        Require(scePlayGoSetInstallSpeed(handle, invalidSpeed) == badSpeed);
+        Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == 2);
+    }
+    for (const std::int32_t validSpeed : {0, 1, 2}) {
+        Require(scePlayGoSetInstallSpeed(handle, validSpeed) == 0);
+        Require(scePlayGoGetInstallSpeed(handle, &speed) == 0 && speed == validSpeed);
+    }
     Require(scePlayGoSetInstallSpeed2(1, 1) == invalidArgument);
     Require(scePlayGoSetInstallSpeed2(-1, 3) == invalidArgument);
     Require(scePlayGoSetInstallSpeed2(0, 3) == badSpeed);
@@ -337,6 +346,15 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     errno = 71;
     Require(scePlayGoPrefetch(handle, reinterpret_cast<const std::uint16_t*>(0x10), 1, 0) == badPointer);
     Require(errno == 71);
+    for (const std::int8_t validLocus : {std::int8_t{0}, std::int8_t{2}, std::int8_t{3}}) Require(scePlayGoPrefetch(handle, &chunk, 1, validLocus) == 0);
+    const std::uint16_t unknownChunk = 1000;
+    for (const std::int8_t invalidLocus : {std::int8_t{-1}, std::int8_t{1}, std::int8_t{4}}) {
+        Require(scePlayGoPrefetch(handle + 1, &chunk, 1, invalidLocus) == badHandle);
+        Require(scePlayGoPrefetch(handle, nullptr, 1, invalidLocus) == badPointer);
+        Require(scePlayGoPrefetch(handle, &chunk, 0, invalidLocus) == badSize);
+        Require(scePlayGoPrefetch(handle, &unknownChunk, 1, invalidLocus) == badChunkId);
+        Require(scePlayGoPrefetch(handle, &chunk, 1, invalidLocus) == badLocus);
+    }
     Require(scePlayGoGetEta(handle, &chunk, 0, &eta) == badSize);
     errno = 71;
     Require(scePlayGoGetEta(handle, &chunk, 1, &eta) == 0 && eta == 0);

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -35,6 +36,16 @@ static bool Throws(Call call) {
         call();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("the console module faults on") != std::string::npos;
     }
     return false;
 }
@@ -147,8 +158,8 @@ static void CheckWithoutPriorityProtection() {
     mutex = nullptr;
     Require(pthread_mutex_init_nid_postfix(&mutex, nullptr) == 0);
     RequireNoCeiling(&mutex);
-    Require(Throws([&] { pthread_mutex_getprioceiling_nid_postfix(nullptr, nullptr); }));
-    Require(Throws([&] { pthread_mutex_setprioceiling_nid_postfix(nullptr, 300, nullptr); }));
+    Require(Faults([&] { pthread_mutex_getprioceiling_nid_postfix(nullptr, nullptr); }));
+    Require(Faults([&] { pthread_mutex_setprioceiling_nid_postfix(nullptr, 300, nullptr); }));
     Require(pthread_mutex_destroy_nid_postfix(&mutex) == 0);
     RequireNoCeiling(&mutex);
 }
@@ -162,8 +173,8 @@ static void CheckPriorityProtected() {
     Require(pthread_mutex_init_nid_postfix(&mutex, &attr) == 0);
     Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
     Require(Ceiling(&mutex) == 300);
-    Require(Throws([&] { pthread_mutex_getprioceiling_nid_postfix(&mutex, nullptr); }));
-    Require(Throws([&] { scePthreadMutexGetprioceiling(&mutex, nullptr); }));
+    Require(Faults([&] { pthread_mutex_getprioceiling_nid_postfix(&mutex, nullptr); }));
+    Require(Faults([&] { scePthreadMutexGetprioceiling(&mutex, nullptr); }));
     errno = 71;
     Require(Throws([&] { pthread_mutex_getprioceiling_nid_postfix(&mutex, reinterpret_cast<int*>(0x10)); }));
     Require(errno == 71);

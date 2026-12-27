@@ -157,11 +157,19 @@ AsyncCallIdentifier APS5_VABI _ZN9Inspector22InspectorDebuggerAgent19asyncCallId
 }
 
 bool APS5_VABI _ZNK9Inspector22RemoteInspectionTarget22remoteDebuggingAllowedEv(const RemoteTarget* self) {
-    return Checked(self, __func__).flag;
+    if (!self) throw std::invalid_argument(std::string(__func__) + ": null this");
+    bool flag = false;
+    if (!ReadBytes(&flag, reinterpret_cast<const std::uint8_t*>(self) + offsetof(RemoteTarget, flag), sizeof(flag)))
+        throw std::invalid_argument(std::string(__func__) + ": unreadable this");
+    return flag;
 }
 
 bool APS5_VABI _ZNK9Inspector22RemoteAutomationTarget20remoteControlAllowedEv(const RemoteTarget* self) {
-    return !Checked(self, __func__).flag;
+    if (!self) throw std::invalid_argument(std::string(__func__) + ": null this");
+    bool flag = false;
+    if (!ReadBytes(&flag, reinterpret_cast<const std::uint8_t*>(self) + offsetof(RemoteTarget, flag), sizeof(flag)))
+        throw std::invalid_argument(std::string(__func__) + ": unreadable this");
+    return !flag;
 }
 
 void APS5_VABI _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(RemoteTarget* self, const RemoteTarget* other) {
@@ -177,8 +185,11 @@ void APS5_VABI _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(RemoteTarget* self,
     const ErrnoGuard savedErrno;
     const GuestArena::HostWrite write(self, sizeof(RemoteTarget));
     if (!write.Open()) throw std::invalid_argument(std::string(__func__) + ": unwritable this");
-    self->identifier = identifier;
-    self->flag = flag;
+    auto* const base = reinterpret_cast<std::uint8_t*>(self);
+    if (!GuestCopyOut_nid_no_patch(base + offsetof(RemoteTarget, identifier), &identifier, sizeof(identifier)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable this");
+    if (!GuestCopyOut_nid_no_patch(base + offsetof(RemoteTarget, flag), &flag, sizeof(flag)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable this");
 }
 
 const OptionalString* APS5_VABI _ZNK9Inspector18InjectedScriptHost16savedResultAliasEv(const InjectedScriptHost* self) {
