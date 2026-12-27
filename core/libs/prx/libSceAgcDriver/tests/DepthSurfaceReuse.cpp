@@ -1087,9 +1087,50 @@ void TestHtileClearFollowsBinding(const Context& context) {
     static_cast<void>(lookup(context, {first.address, FormatR32Float, extent.width, extent.height}));
     Require(clearedImages == std::vector<VkImage>{sharing[0].second}, "sampling a surface with a pending shader clear did not clear that surface alone");
     image = sharing[0].second;
-    Require(!clears(first), "a shader clear that a sample had applied to a surface was applied to it again when it was bound, because another surface with the HTILE still waits for it");
+    clearedImages.clear();
+    DepthSurfaceView(context, first, false);
+    Require(clearedImages.empty(), "a shader clear that a sample had applied to a surface was applied to it again when it was bound, because another surface with the HTILE still waits for it");
     image = sharing[1].second;
     Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
+
+    for (const bool filled : {false, true}) {
+        NoteHtileDepthClear(first.htileAddress, bytes);
+        if (filled) NoteDepthMetadataFill(first.address, static_cast<std::size_t>(DepthSliceBytes(extent, 4u)), 0x3f000000u);
+        else static_cast<void>(lookup(context, {first.address, FormatR32Float, extent.width, extent.height}));
+        DepthSurfaceView(context, first, false);
+        DepthSurfaceView(context, first);
+        const std::string settled = filled ? "a plane fill had replaced" : "a sample had applied";
+        auto leaving = sharer;
+        leaving.htileAddress = second.htileAddress;
+        image = sharing[1].second;
+        Require(!clears(leaving), "a shader clear of an HTILE cleared the surface when it was bound with another HTILE");
+        image = sharing[0].second;
+        Require(!clears(first), "a shader clear that " + settled + " cleared the surface after a draw, because another surface left the HTILE");
+        image = sharing[1].second;
+        Require(!clears(sharer), "a shader clear that " + settled + " on one surface was still taken by another one after a draw into the HTILE");
+    }
+
+    start(first);
+    DepthSurfaceView(context, [&] {
+        auto elsewhere = sharer;
+        elsewhere.htileAddress = second.htileAddress;
+        return elsewhere;
+    }());
+    NoteHtileDepthClear(first.htileAddress, bytes);
+    NoteDepthMetadataFill(first.address, static_cast<std::size_t>(DepthSliceBytes(extent, 4u)), 0x3f000000u);
+    NoteHtileDepthClear(second.htileAddress, bytes);
+    Require(clears(second) && lastClearValue.depth == second.clearDepth, "a surface with a filled plane did not take the shader clear of the HTILE that it joined");
+
+    auto wide = first;
+    wide.extent.width *= 2u;
+    start(wide);
+    DepthSurfaceView(context, sharer);
+    NoteHtileDepthClear(first.htileAddress, 2u * bytes);
+    for (auto leaving : {wide, sharer}) {
+        leaving.htileAddress = 0;
+        DepthSurfaceView(context, leaving);
+    }
+    Require(clears(wide), "a shader clear of an HTILE was lost for a surface that left it, because a smaller surface left it afterwards");
 
     for (const bool replaced : {false, true}) {
         start(none);
