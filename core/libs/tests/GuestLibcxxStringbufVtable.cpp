@@ -171,6 +171,21 @@ void TestOverflowUpdatesGetEnd() {
     outputOnly.vtable->destroy(&outputOnly);
 }
 
+void TestSeekToStartNeedsNoArea() {
+    for (const std::uint32_t mode : {Input, Output}) {
+        GuestStringbuf buf{};
+        buf.mode = mode;
+        _ZNSt3__16localeC1Ev_nid_postfix(&buf.locale);
+        const GuestString initial("hello");
+        _ZNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strERKNS_12basic_stringIcS2_S4_EE_nid_postfix(&buf, &initial);
+        const auto* methods = buf.vtable;
+        Require(methods->seekoff(&buf, 0, 0, Input | Output).offset == 0);
+        Require(methods->seekoff(&buf, 0, 1, mode == Input ? Output : Input).offset == 0);
+        Require(methods->seekoff(&buf, 1, 0, Input | Output).offset == -1);
+        methods->destroy(&buf);
+    }
+}
+
 void TestDeletingDestructor() {
     auto* buf = static_cast<GuestStringbuf*>(_Znwm_nid_postfix(sizeof(GuestStringbuf)));
     new (buf) GuestStringbuf{};
@@ -190,6 +205,7 @@ int main() {
     TestVtableMetadataAndDynamicCast();
     TestVirtualDispatch();
     TestOverflowUpdatesGetEnd();
+    TestSeekToStartNeedsNoArea();
     TestDeletingDestructor();
     return 0;
 }
