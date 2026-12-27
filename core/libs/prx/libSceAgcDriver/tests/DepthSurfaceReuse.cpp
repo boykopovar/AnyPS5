@@ -953,6 +953,34 @@ void TestUntrackedHtileScan(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestCopiedHtileReadEnds(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xb4000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    untrackedHtileBegin = htile + bytes - sizeof(std::uint32_t);
+    untrackedHtileEnd = htile + bytes;
+    const auto lastWordReads = [&](std::size_t clearWord) {
+        std::ranges::fill(words, 0xffffffffu);
+        words[clearWord] = 0u;
+        NoteCopyDestination(htile, bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        untrackedHtileReads = 0;
+        AgcDriver::GuestMemory::SetFlushHook(&CountUntrackedHtileReads);
+        DepthSurfaceView(context, target);
+        AgcDriver::GuestMemory::SetFlushHook(nullptr);
+        return untrackedHtileReads.load();
+    };
+    const auto whole = lastWordReads(words.size() - 1u);
+    Require(lastWordReads(0u) < whole, "a bind read a copied HTILE to its end although its first word keeps the copy's note");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestUntrackedHtileStencilScan(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -1575,6 +1603,44 @@ void TestD16DepthConvertEdgeCases(const Context& context) {
 }
 
 
+void TestPendingImageOverCopiedHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    static int storageTag = 0;
+    Context owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    GuestBlock block(65536u);
+    std::memset(block.data, 0xff, block.bytes);
+    DepthTarget target{0xb4000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = block.Address();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(owned, target);
+    std::memset(block.data, 0xff, block.bytes);
+    std::shared_ptr<StorageTexture> written;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        written = StorageTexture::Create(owned, detiler, DecodeTextureResource(tsharp({block.Address(), FormatR32Float, 128, 128, TileDepth64KB})), 0);
+        written->MarkDirty();
+    }
+    Require(StorageTexture::AnyPendingInside(block.Address(), bytes, nullptr), "the image over the copied HTILE is not pending");
+    untrackedHtileBegin = block.Address();
+    untrackedHtileEnd = block.Address() + bytes;
+    untrackedHtileReads = 0;
+    NoteCopyDestination(block.Address(), bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::GuestMemory::SetFlushHook(&CountUntrackedHtileReads);
+    DepthSurfaceView(owned, target);
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    Require(untrackedHtileReads.load() == 0u, "a bind read a copied HTILE under a pending image, so it stored that image although its words take no clear");
+    ClearDepthSurfaces(owned.device);
+}
+
 void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     static int storageTag = 0;
     Context owned = context;
@@ -1901,6 +1967,8 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestStencilUnormView(context);
     TestUntrackedHtileScan(context);
     TestUntrackedHtileStencilScan(context);
+    TestCopiedHtileReadEnds(context);
+    TestPendingImageOverCopiedHtile(context);
     TestUntrackedHtileDriverStore(context);
     TestReplacedInteriorHtilePage(context);
     TestReplacedStencilPlane(context);
