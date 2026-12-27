@@ -10,6 +10,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 
 static constexpr size_t DIRECT_MEMORY_SIZE = 13824ULL * 1024 * 1024;
+static constexpr size_t DIRECT_MEMORY_OVERFLOW_SIZE = 2048ULL * 1024 * 1024;
 static constexpr size_t GAME_MEMORY_SIZE = 12736ULL * 1024 * 1024;
 static constexpr size_t PS5_PAGE_SIZE = 0x4000;
 
@@ -18,6 +19,8 @@ using HostSharedMemory = void*;
 #else
 using HostSharedMemory = int;
 #endif
+
+struct VirtualQueryInfo;
 
 size_t DirectMemorySize();
 int DirectMemoryAlloc(int64_t searchStart, int64_t searchEnd, size_t len, size_t alignment, int memoryType, int64_t* physOut);
@@ -40,6 +43,8 @@ bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
+bool LimitDirectMemoryProtection(int64_t start, size_t len, int prot);
+bool DirectMemoryProtectionAllowed(int64_t start, size_t len, int prot);
 
 void UnmapDirectMemoryRange(int64_t start, size_t len);
 bool DirectMemoryReleaseClaimed(std::uint64_t first, std::uint64_t last, std::uint64_t* claimEnd);
@@ -64,7 +69,7 @@ void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int
 bool FixedReserveValid(const void* addr, size_t len, size_t alignment);
 void RequireProtectTarget(const void* addr, size_t len, int prot);
 constexpr int KeepMemoryType = -1;
-int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType = KeepMemoryType);
+int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart, size_t alignment, int memoryType = KeepMemoryType, bool limited = true);
 int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment = PS5_PAGE_SIZE, bool exclusive = false, bool allowStackReplacement = false);
 int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags);
 int DoMapZero(void** addr, size_t len, int prot, int flags);
@@ -81,6 +86,7 @@ bool GuestPoolCommit(std::uintptr_t addr);
 std::size_t PoolCommittedBytes();
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
+bool QueryGuestRange(std::uintptr_t address, VirtualQueryInfo& info);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
 void ForgetJitSharedMemory(int descriptor);
 void DuplicateJitSharedMemory(int from, int to);

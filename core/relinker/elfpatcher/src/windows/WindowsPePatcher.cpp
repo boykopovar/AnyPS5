@@ -99,7 +99,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     WindowsTlsLayout tlsLayout;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;

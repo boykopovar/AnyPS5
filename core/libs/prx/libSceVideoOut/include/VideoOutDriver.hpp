@@ -25,6 +25,7 @@
 #include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
 #include "prx/libSceVideoOut/include/HostHdrProbe.hpp"
 #endif
+#include "prx/libSceVideoOut/include/PresentHold.hpp"
 #include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -179,6 +180,8 @@ struct VideoOutConfig {
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;
     uint64_t lastFlipVblank = 0;
+    std::uint64_t vblankClockNanos = 0;
+    std::uint64_t flipClockNanos = 0;
     std::chrono::steady_clock::time_point lastTimingFlip{};
     uint64_t outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
     float gamma = 1.0f;
@@ -217,11 +220,16 @@ struct VideoOutConfig {
     }
 };
 
+void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos);
+void StampFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t vblankNanos, std::uint64_t nowNanos);
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos);
+
 struct FlipQueue;
 
 struct FlipCapture {
     enum State : int { Pending, Shown, NotShown };
     std::atomic<int> state = Pending;
+    std::uint64_t shownClockNanos = 0;
 };
 
 struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this<FlipRequest> {
@@ -237,6 +245,7 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::uint64_t vblank = 0;
     std::uint64_t submitter = 0;
     std::uint64_t submitTsc = 0;
+    std::uint64_t readyClockNanos = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     VideoOutBuffer buffer;
@@ -270,12 +279,15 @@ struct FlipQueue {
     TimedWait::Condition changed;
     std::list<std::shared_ptr<FlipRequest>> requests;
     std::atomic<std::size_t> reservations = 0;
+    PresentHold hold;
     std::uint64_t nextFlipId = 0;
     std::list<std::weak_ptr<FlipRequest>> uncapturedSlaveFlips;
     std::list<std::shared_ptr<FlipRequest>> parkedSlaveFlips;
     std::exception_ptr failure;
     bool stopping = false;
 };
+
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {
 public:
@@ -308,7 +320,7 @@ private:
     bool close(int handle);
     void presentLoop(std::stop_token token, std::promise<void>& started);
     void vblankLoop(std::stop_token token);
-    void vblankEnd(std::uint64_t tick);
+    void vblankEnd(std::uint64_t tick, std::chrono::steady_clock::time_point due);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
     void parkSlaveFlip(std::shared_ptr<FlipRequest> req);
