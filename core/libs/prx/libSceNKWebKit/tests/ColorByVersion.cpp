@@ -128,7 +128,12 @@ std::string Print(TFunction print) {
     if (!text.impl || !text.impl->length) return {};
     if (text.impl->hashAndFlags & 4) return Text(text);
     const auto* const characters = static_cast<const char16_t*>(text.impl->data);
-    return std::string(characters, characters + text.impl->length);
+    std::string result;
+    for (unsigned index = 0; index < text.impl->length; ++index) {
+        Require(characters[index] < 0x80);
+        result.push_back(static_cast<char>(characters[index]));
+    }
+    return result;
 }
 
 std::string Dump(const Color& color) {
@@ -270,6 +275,10 @@ void* MapAt(std::uintptr_t address, std::size_t size) {
 #endif
 }
 
+void ReportSkipped(const char* test) {
+    std::fprintf(stderr, "%s for SDK %08x skipped: the address of its memory is taken\n", test, static_cast<unsigned>(program.sdkVersion));
+}
+
 void Unmap(void* mapped, std::size_t size) {
 #ifdef _WIN32
     static_cast<void>(size);
@@ -292,7 +301,7 @@ void TestObjectAtPageEnd() {
     constexpr std::uintptr_t address = 0xFF00000000;
     constexpr std::size_t size = 0x10000;
     auto* const mapped = static_cast<std::byte*>(MapAt(address, 2 * size));
-    if (!mapped) return;
+    if (!mapped) return ReportSkipped("TestObjectAtPageEnd");
     Close(mapped + size, size);
 
     const Color last = ColorIn(mapped + size - StoredSize(), Space::DisplayP3, someComponents, 1);
@@ -326,6 +335,7 @@ void TestInlineColorIsNoAddress() {
     constexpr std::uint32_t number = 7;
     auto* const mapped = static_cast<std::byte*>(MapAt(address, size));
     if (mapped) std::memcpy(mapped + 3, &number, sizeof(number));
+    else ReportSkipped("TestInlineColorIsNoAddress, memory check");
     const auto isUnchanged = [&] { return !mapped || std::memcmp(mapped + 3, &number, sizeof(number)) == 0; };
 
     const Color green = InlineColor(0x000800FF);
