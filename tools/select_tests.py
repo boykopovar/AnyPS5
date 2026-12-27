@@ -658,7 +658,16 @@ def read_test_selection(path):
     text = path.read_text(encoding="utf-8-sig")
     if text.strip() == CTEST_INDEX_PREFIX:
         return {}
-    selection = json.loads(text)
+
+    def unique_indices(pairs):
+        selection = {}
+        for index, name in pairs:
+            if index in selection:
+                raise ValueError(f"duplicate test index: {index}")
+            selection[index] = name
+        return selection
+
+    selection = json.loads(text, object_pairs_hook=unique_indices)
     if not isinstance(selection, dict) or any(
             not re.fullmatch("[1-9][0-9]*", index) or not isinstance(name, str)
             for index, name in selection.items()):
