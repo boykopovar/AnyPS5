@@ -273,42 +273,6 @@ class ComputedEnvironmentTests(unittest.TestCase):
 
 
 class EnvReferenceTests(unittest.TestCase):
-    def test_conflicts_cli_reports_different_explicit_defaults_with_locations(self):
-        root = self.fixture()
-        first = root / "core" / "libs" / "prx" / "libSceFirst" / "One.cpp"
-        second = root / "core" / "libs" / "prx" / "libSceSecond" / "Two.cpp"
-        first.parent.mkdir(parents=True)
-        second.parent.mkdir(parents=True)
-        first.write_text('kibSetting("APS5_SHARED", 1);\n', encoding="utf-8")
-        second.write_text('kibSetting("APS5_SHARED", 4);\n', encoding="utf-8")
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            code = env_reference.main(["--conflicts", "--root", str(root / "core")])
-        self.assertEqual(code, 1)
-        text = output.getvalue()
-        self.assertIn(f"{first.as_posix()}:1 (1)", text)
-        self.assertIn(f"{second.as_posix()}:1 (4)", text)
-        self.assertIn("APS5_SHARED has conflicting explicit defaults", text)
-
-    def test_conflicts_cli_ignores_equal_and_unknown_defaults(self):
-        found = {"APS5_SHARED": [
-            ("core/One.cpp", 1, "integer", "1"),
-            ("core/Two.cpp", 2, "integer", "1"),
-            ("core/Three.cpp", 3, "integer", ""),
-        ]}
-        output = io.StringIO()
-        self.assertEqual(env_reference.report_conflicts(found, output), 0)
-        self.assertEqual(output.getvalue(), "No conflicting environment kinds or explicit defaults\n")
-
-    def test_conflicts_cli_reports_kind_differences(self):
-        found = {"APS5_SHARED": [
-            ("core/One.cpp", 1, "integer", ""),
-            ("core/Two.cpp", 2, "presence", ""),
-        ]}
-        output = io.StringIO()
-        self.assertEqual(env_reference.report_conflicts(found, output), 1)
-        self.assertIn("core/One.cpp:1 (integer)", output.getvalue())
-        self.assertIn("core/Two.cpp:2 (presence)", output.getvalue())
-
     def test_python_comments_do_not_create_reads(self):
         root = self.fixture()
         (root / "core" / "Sample.cpp").unlink()
@@ -1435,6 +1399,46 @@ class ConstantTableTests(unittest.TestCase):
             )
             found = env_reference.reads([root], BOTH)
         self.assertEqual(set(found), {"APS5_WRAPPER_A", "APS5_WRAPPER_B"})
+
+
+class EnvironmentConflictTests(unittest.TestCase):
+    def test_conflicts_cli_reports_different_explicit_defaults_with_locations(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        first = root / "core" / "libs" / "prx" / "libSceFirst" / "One.cpp"
+        second = root / "core" / "libs" / "prx" / "libSceSecond" / "Two.cpp"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_text('kibSetting("APS5_SHARED", 1);\n', encoding="utf-8")
+        second.write_text('kibSetting("APS5_SHARED", 4);\n', encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = env_reference.main(["--conflicts", "--root", str(root / "core")])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn(f"{first.as_posix()}:1 (1)", text)
+        self.assertIn(f"{second.as_posix()}:1 (4)", text)
+        self.assertIn("APS5_SHARED has conflicting explicit defaults", text)
+
+    def test_conflicts_cli_ignores_equal_and_unknown_defaults(self):
+        found = {"APS5_SHARED": [
+            ("core/One.cpp", 1, "integer", "1"),
+            ("core/Two.cpp", 2, "integer", "1"),
+            ("core/Three.cpp", 3, "integer", ""),
+        ]}
+        output = io.StringIO()
+        self.assertEqual(env_reference.report_conflicts(found, output), 0)
+        self.assertEqual(output.getvalue(), "No conflicting environment kinds or explicit defaults\n")
+
+    def test_conflicts_cli_reports_kind_differences(self):
+        found = {"APS5_SHARED": [
+            ("core/One.cpp", 1, "integer", ""),
+            ("core/Two.cpp", 2, "presence", ""),
+        ]}
+        output = io.StringIO()
+        self.assertEqual(env_reference.report_conflicts(found, output), 1)
+        self.assertIn("core/One.cpp:1 (integer)", output.getvalue())
+        self.assertIn("core/Two.cpp:2 (presence)", output.getvalue())
 
 
 if __name__ == "__main__":
