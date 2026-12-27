@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from configure_seed import checks
+from configure_seed import checks, selected
 
 
 def main(argv=None):
@@ -15,13 +15,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare recognized configure checks in two CMake caches without writing")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--include", action="append", default=[], metavar="GLOB",
+                        help="compare matching check names only; repeat to include several patterns")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help="omit matching check names after inclusion; patterns are case-sensitive")
     args = parser.parse_args(argv)
     def load(path):
         try:
             return checks(path, for_seed=False)
         except (OSError, ValueError) as error:
             parser.error(f"{path}: {error}")
-    before, after = load(args.baseline), load(args.candidate)
+    before = selected(load(args.baseline), args.include, args.exclude)
+    after = selected(load(args.candidate), args.include, args.exclude)
     def record(value):
         return {"value": value[0], "help": value[1]}
     added = [{"name": name, **record(after[name])} for name in sorted(after.keys() - before.keys())]
