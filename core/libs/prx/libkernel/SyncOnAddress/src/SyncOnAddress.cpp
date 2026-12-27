@@ -282,11 +282,15 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     return waited;
 }
 
-template <class TReady>
-bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+template <class TReady, class TOnWake = void (*)()>
+bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller,
+    TOnWake onWake = [] {}) {
     bool woken = false;
     std::optional<std::chrono::nanoseconds> waited;
-    DeferringDelivery([&] { waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken); });
+    DeferringDelivery([&] {
+        waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken);
+        if (waited && woken) onWake();
+    });
     if (waited) {
         KernelTraceWait_nid_postfix("addr", caller, static_cast<std::uint64_t>(waited->count()), !woken);
     }
@@ -993,6 +997,10 @@ void RemoveRwlockWaiterOnThreadExit(void* raw) {
     static_cast<RwlockWait*>(raw)->Finish(false);
 }
 
+void PassRwlockWakeOnThreadExit(void* raw) {
+    WakeAddress(static_cast<RwlockWait*>(raw)->key, 1, false);
+}
+
 int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, const void* sizeArgument, const void* timeArgument, const void* caller) {
     if (const int error = CheckRwlock(rwlock); error != 0) {
         return error;
@@ -1007,11 +1015,13 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
     const bool preferReader = ((std::atomic_ref<std::uint32_t>(rwlock->flags).load() | operationFlags) & URWLOCK_PREFER_READER) != 0;
     const auto key = reinterpret_cast<std::uintptr_t>(writer ? &rwlock->blockedWriters : &rwlock->state);
     RwlockWait wait{rwlock, writer, blocked, key, waiterBit};
+    TimedWait::ThreadExitCleanup retryWake;
     for (;;) {
         int error = 0;
         bool done = false;
         TimedWait::ThreadExitCleanup exitCleanup;
         const bool woken = WaitOnKeyUntil(key, [&] {
+            retryWake.Unregister();
             std::uint32_t current = state.load();
             for (;;) {
                 const bool free = writer ? (current & (URWLOCK_WRITE_OWNER | URWLOCK_MAX_READERS)) == 0
@@ -1035,7 +1045,9 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
             blocked.fetch_add(1);
             exitCleanup.Register(RemoveRwlockWaiterOnThreadExit, &wait);
             return false;
-        }, deadline, caller);
+        }, deadline, caller, [&] {
+            if (writer) retryWake.Register(PassRwlockWakeOnThreadExit, &wait);
+        });
         if (done) {
             return error;
         }
