@@ -1486,6 +1486,39 @@ test("batch rows mark only pending module counts as provisional", async t => {
   assert.match(rows[1].children[1].textContent, /· 0 modules$/u);
 });
 
+test("batch rows identify target blockers per archive and clear them for Linux", async t => {
+  const { get, workers } = await setup(t, "batch-target-blockers");
+  let target = "windows";
+  document.querySelector = () => ({ value: target });
+  const setTarget = value => {
+    target = value;
+    get("target").listeners.get("change")();
+  };
+  get("file").files = [{ name: "game.zip" }, { name: "game.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  const summary = index => ({ files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024,
+    windowsSelectedBytes: index === 0 ? 512 * 1024 ** 2 + 1 : 1024,
+    windowsIconTooLarge: index === 1, warnings: [] });
+  await worker.onmessage({ data: { type: "inspected", index: 0, summary: summary(0) } });
+  await worker.onmessage({ data: { type: "inspected", index: 1, summary: summary(1) } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+
+  const rows = () => get("app-list").children;
+  assert.deepEqual(rows().map(row => row.children[0].textContent), [
+    translate("en", "appRowLabel", { name: "game.zip", index: 1 }),
+    translate("en", "appRowLabel", { name: "game.zip", index: 2 })
+  ]);
+  assert.equal(rows()[0].children[2].textContent, translate("en", "conversionTooLargeHint", { target: "windows" }));
+  assert.equal(rows()[1].children[2].textContent, translate("en", "iconTooLargeHint"));
+  assert.equal(get("convert").disabled, true);
+
+  selectLanguage(get, "de");
+  assert.equal(rows()[0].children[2].textContent, translate("de", "conversionTooLargeHint", { target: "windows" }));
+  setTarget("linux");
+  assert.deepEqual(rows().map(row => row.children.length), [2, 2]);
+});
+
 test("a visible error follows a language switch", async t => {
   const { get } = await setup(t, "locale-error", { fetch: async () => ({ ok: false, status: 404 }) });
   assert.equal(get("error").hidden, false);
