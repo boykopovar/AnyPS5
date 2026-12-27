@@ -2937,12 +2937,13 @@ private:
                 }
             }
         }
+        const auto runtime = RuntimeHeapDependencies();
         for (bool marked = true; marked;) {
             marked = false;
             for (const auto& plan : m_tableColumns) {
                 for (std::size_t index = 0; index < plan.hopReads.size(); index++) {
                     const IrValue* read = plan.hopReads[index];
-                    if (std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
+                    if (runtime.contains(read) || std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
                         continue;
                     }
                     const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* pointer) {
@@ -3017,6 +3018,30 @@ private:
             if (!only) known.emplace(user, false);
             return only;
         });
+    }
+
+    std::unordered_set<const IrValue*> RuntimeHeapDependencies() const {
+        std::unordered_set<const IrValue*> needed;
+        if (!m_bindlessHandles) {
+            return needed;
+        }
+        std::vector<const IrValue*> pending;
+        for (const auto& plan : m_tableColumns) {
+            pending.insert(pending.end(), plan.heap.begin(), plan.heap.end());
+        }
+        while (!pending.empty()) {
+            const IrValue* value = pending.back()->Resolve();
+            pending.pop_back();
+            if (!needed.insert(value).second) {
+                continue;
+            }
+            for (std::size_t argument = 0; argument < value->ArgumentCount(); argument++) {
+                if (const IrValue* operand = value->Argument(argument); operand != nullptr) {
+                    pending.push_back(operand);
+                }
+            }
+        }
+        return needed;
     }
 
     void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {
@@ -3481,7 +3506,10 @@ private:
         const bool flatLineBiasOrOffset = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) != 0u && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
         const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
-        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod) && !memory.imagePacked && memory.imageByElements == 0u;
+        const auto volumeLineAddress = memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset | RdnaImageSampleFlagDerivative);
+        const auto volumeLineLod = memory.imageSampleFlags & ~(volumeLineAddress | RdnaImageSampleGradientCountMask);
+        const bool volumeLineAdjusted = op == IrOpcode::ImageSampleRaw && volumeLineAddress != 0u && (volumeLineLod == 0u || volumeLineLod == RdnaImageSampleFlagLevelZero || volumeLineLod == RdnaImageSampleFlagLod);
+        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod || volumeLineAdjusted) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
         image.layerRowsCompatible = image.layerRowsCompatible && layerRowsSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         image.dimensionQueryOnly = image.dimensionQueryOnly && op == IrOpcode::ImageQueryDimensions;

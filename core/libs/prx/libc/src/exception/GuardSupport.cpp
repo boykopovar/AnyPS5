@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <atomic>
 #include <cstddef>
@@ -142,7 +143,7 @@ ActiveStack* GetActiveStack(bool) {
 
 extern "C" {
 
-int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject) {
+int APS5_VABI __cxa_guard_acquire_nid_no_patch(std::uint64_t* guardObject) {
     auto* bytes = reinterpret_cast<unsigned char*>(guardObject);
     std::atomic_ref<unsigned char> initialized(bytes[0]);
     std::atomic_ref<unsigned char> lock(bytes[1]);
@@ -152,6 +153,7 @@ int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject) {
         unsigned char expected = 0;
         if (lock.compare_exchange_weak(expected, 1, std::memory_order_acquire)) break;
         if (initialized.load(std::memory_order_acquire)) return 0;
+        ReapRaisedDeliveries_nid_no_patch();
         std::this_thread::yield();
     }
     if (initialized.load(std::memory_order_acquire)) { lock.store(0, std::memory_order_release); return 0; }
@@ -163,18 +165,30 @@ int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject) {
     return 1;
 }
 
-void APS5_VABI __cxa_guard_release_nid_postfix(std::uint64_t* guardObject) {
+int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject) {
+    return __cxa_guard_acquire_nid_no_patch(guardObject);
+}
+
+void APS5_VABI __cxa_guard_release_nid_no_patch(std::uint64_t* guardObject) {
     auto* stack = LibcGuard::GetActiveStack(false);
     if (!stack || !stack->Remove(guardObject)) LibcException::Terminate();
     auto* bytes = reinterpret_cast<unsigned char*>(guardObject);
     std::atomic_ref<unsigned char>(bytes[0]).store(1, std::memory_order_release);
     std::atomic_ref<unsigned char>(bytes[1]).store(0, std::memory_order_release);
 }
-void APS5_VABI __cxa_guard_abort_nid_postfix(std::uint64_t* guardObject) {
+
+void APS5_VABI __cxa_guard_release_nid_postfix(std::uint64_t* guardObject) {
+    __cxa_guard_release_nid_no_patch(guardObject);
+}
+void APS5_VABI __cxa_guard_abort_nid_no_patch(std::uint64_t* guardObject) {
     auto* stack = LibcGuard::GetActiveStack(false);
     if (!stack || !stack->Remove(guardObject)) LibcException::Terminate();
     auto* bytes = reinterpret_cast<unsigned char*>(guardObject);
     std::atomic_ref<unsigned char>(bytes[1]).store(0, std::memory_order_release);
+}
+
+void APS5_VABI __cxa_guard_abort_nid_postfix(std::uint64_t* guardObject) {
+    __cxa_guard_abort_nid_no_patch(guardObject);
 }
 
 }

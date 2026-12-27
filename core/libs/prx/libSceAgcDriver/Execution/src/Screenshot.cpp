@@ -41,7 +41,7 @@ std::filesystem::path directory() {
 #endif
     if (configured != nullptr && configured[0] != 0) return configured;
     const std::unique_ptr<char, decltype(&SDL_free)> basePath(SDL_GetBasePath(), SDL_free);
-    if (!basePath) throw std::runtime_error(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
+    if (!basePath) throw AgcDriver::Screenshot::WriteError(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
     return std::filesystem::path(reinterpret_cast<const char8_t*>(basePath.get())) / "anyps5-screenshots";
 }
 
@@ -161,7 +161,7 @@ std::filesystem::path writeUnusedPng(const std::filesystem::path& folder, const 
         const int descriptor = createExclusive(path);
         if (descriptor < 0) {
             if (errno == EEXIST) continue;
-            throw std::runtime_error("Screenshot: cannot create output file");
+            throw AgcDriver::Screenshot::WriteError("Screenshot: cannot create output file");
         }
         const bool written = writeAll(descriptor, png.data(), png.size());
         const bool closed = closeFile(descriptor);
@@ -171,9 +171,9 @@ std::filesystem::path writeUnusedPng(const std::filesystem::path& folder, const 
         }
         std::error_code error;
         std::filesystem::remove(path, error);
-        throw std::runtime_error("Screenshot: cannot write output file");
+        throw AgcDriver::Screenshot::WriteError("Screenshot: cannot write output file");
     }
-    throw std::runtime_error("Screenshot: no unused file name for " + stem + " in " + folder.string());
+    throw AgcDriver::Screenshot::WriteError("Screenshot: no unused file name for " + stem);
 }
 
 }
@@ -228,6 +228,8 @@ std::filesystem::path AgcDriver::Screenshot::Write(std::string_view titleId, std
     }
     const auto png = Decoder::Png::Encode(rgb, width, height, 3, options);
     const auto folder = directory();
-    std::filesystem::create_directories(folder);
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error) throw WriteError("Screenshot: cannot create output directory: " + error.message());
     return writeUnusedPng(folder, std::string(titleId) + "-" + localTimestamp(), png);
 }

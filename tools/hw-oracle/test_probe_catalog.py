@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -681,6 +682,20 @@ class ProbeCatalogCliTests(unittest.TestCase):
                 ])
             self.assertEqual(result, 0)
             self.assertTrue((Path(temporary) / "v-add-f32-edge-values" / "body.s").is_file())
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        command = [sys.executable, probe_catalog.__file__, "list"]
+        plain = subprocess.run(command, capture_output=True, timeout=30)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run(command, stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, plain.returncode, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
 
     def test_generate_reports_a_non_ascii_output_directory_as_utf8(self):
         with tempfile.TemporaryDirectory() as temporary:

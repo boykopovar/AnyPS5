@@ -96,20 +96,15 @@ void TestInvalidSdwaSelectors() {
             const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
             Require(instruction.destination.sdwaSel == 4u, "destination sdwaSel must be 4");
             Require(instruction.destination.sdwaDstUnused == 1u, "destination sdwaDstUnused must be 1");
-            Require(instruction.destination.clamp, "destination clamp must be true");
+            Require(!instruction.destination.clamp, "destination clamp must be dropped");
             Require(instruction.destination.omod == 0u, "destination omod must be 0");
             Require(instruction.source0.negate, "source0 negate must be true");
             Require(instruction.source0.absolute, "source0 absolute must be true");
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (4u << 8u) | (1u << 14u) | (4u << 16u)};
-            bool threw = false;
-            try {
-                ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
-            } catch (const std::invalid_argument&) {
-                threw = true;
-            }
-            Require(threw, "SDWA omod on i16 destination must throw std::invalid_argument");
+            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+            Require(!instruction.destination.clamp && instruction.destination.omod == 0u, "SDWA omod on i16 destination must be dropped");
         }
         {
             const std::array<std::uint32_t, 2> words{opWord, 4u | (7u << 8u) | (4u << 16u)};
