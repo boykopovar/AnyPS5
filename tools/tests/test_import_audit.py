@@ -5049,15 +5049,23 @@ class StrictProviderTests(unittest.TestCase):
         (work.libs / "libSceExpected.prx").write_bytes(build_pe(["BBBBBBBBBBB"]))
         (work.libs / "libSceOther.prx").write_bytes(build_pe(["AAAAAAAAAAA"]))
         registry = work.root / "registry.json"
-        write_registry(registry, [("AAAAAAAAAAA", "libSceExpected.prx")])
+        write_registry(registry, [("AAAAAAAAAAA", "libSceExpected.prx"), ("BBBBBBBBBBB", "libSceExpected.prx")])
         result = work.root / "audit.json"
         self.assertEqual(work.run(registry)[0], 0)
         code, out, err = work.run(registry, "--strict-providers", "--json", str(result))
         self.assertEqual((code, err), (1, ""))
         report = json.loads(result.read_text())
         self.assertEqual(report["library_mismatch"], 1)
-        self.assertEqual(report["imports"][0]["providers"], ["libSceOther.prx"])
+        mismatched = next(record for record in report["imports"] if record["nid"] == "AAAAAAAAAAA")
+        matching = next(record for record in report["imports"] if record["nid"] == "BBBBBBBBBBB")
+        self.assertEqual(mismatched["providers"], ["libSceOther.prx"])
+        self.assertFalse(matching["library_mismatch"])
         self.assertIn("only by a library other than", out)
+        mismatch_lines = [line for line in out.splitlines() if "AAAAAAAAAAA" in line]
+        self.assertEqual(len(mismatch_lines), 1)
+        self.assertIn("libSceExpected.prx", mismatch_lines[0])
+        self.assertIn("libSceOther.prx", mismatch_lines[0])
+        self.assertNotIn("BBBBBBBBBBB", out)
 
     def test_matching_provider_passes(self):
         work = Workspace()
