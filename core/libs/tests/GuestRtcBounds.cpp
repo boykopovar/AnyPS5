@@ -59,7 +59,7 @@ bool Faults(TCall call, const char* function = nullptr) {
     } catch (const std::runtime_error& error) {
         const std::string_view message(error.what());
         return message.find("faults on") != std::string_view::npos &&
-            (function == nullptr || message.find(function) != std::string_view::npos);
+            (function == nullptr || message.starts_with(std::string(function) + " called with"));
     }
     return false;
 }
