@@ -238,6 +238,7 @@ void AppendString(StringBuilder& builder, const StringImpl* string) {
         return;
     }
     if (!string) return;
+    const String ownString = string == builder.string.impl ? builder.string : String();
     if (string->hashAndFlags & 4) AppendCharacters(builder, static_cast<const unsigned char*>(string->data), string->length);
     else AppendCharacters(builder, static_cast<const char16_t*>(string->data), string->length);
 }

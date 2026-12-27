@@ -47,6 +47,7 @@ using NKWebKit::WtfAbi::Indent;
 using NKWebKit::WtfAbi::IsMultiLine;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilderScope;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::TextStream;
 using NKWebKit::WtfAbi::URL;
 
@@ -89,6 +90,11 @@ TextStream& AppendNumberRespectingIntegers(TextStream& stream, double value) {
 
 TextStream& AppendCString(TextStream& stream, const char* string) {
     NKWebKit::WtfAbi::AppendCString(StringBuilderScope(stream.text).builder, string);
+    return stream;
+}
+
+TextStream& AppendString(TextStream& stream, const StringImpl* string) {
+    NKWebKit::WtfAbi::AppendString(StringBuilderScope(stream.text).builder, string);
     return stream;
 }
 
@@ -188,9 +194,7 @@ TextStream& APS5_VABI _ZN3WTF10TextStreamlsEPKv(TextStream* self, const void* po
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsERKNS_6StringE(TextStream* self, const String& string) {
-    auto& stream = Checked(self);
-    NKWebKit::WtfAbi::AppendString(StringBuilderScope(stream.text).builder, string.impl);
-    return stream;
+    return AppendString(Checked(self), string.impl);
 }
 
 String APS5_VABI _ZN3WTF10TextStream7releaseEv(TextStream* self) {
@@ -239,8 +243,7 @@ TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamENS_7SecondsE(TextStream& stream
 }
 
 TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamERKNS_3URLE(TextStream& stream, const URL& url) {
-    NKWebKit::WtfAbi::AppendString(StringBuilderScope(stream.text).builder, url.impl);
-    return stream;
+    return AppendString(stream, url.impl);
 }
 
 }

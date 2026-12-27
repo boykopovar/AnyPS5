@@ -12,6 +12,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -246,6 +247,119 @@ template<typename Layout> void TestAdoptedString(bool shouldCrashOnOverflow) {
     _ZN3WTF13StringBuilder15reserveCapacityEj(wide.Builder(), 8);
     wide.CheckState(shouldCrashOnOverflow);
     Check(wide.Buffer()->length == 8 && wide.Text() == u"\x3b1\x3b2");
+}
+
+String StringWithSeparateCharacters(std::string_view text) {
+    auto* const characters = static_cast<char*>(_ZN3WTF10fastMallocEm(text.size()));
+    std::memcpy(characters, text.data(), text.size());
+    auto* const impl = static_cast<StringImpl*>(_ZN3WTF10fastMallocEm(sizeof(StringImpl)));
+    return String(new (impl) StringImpl{2, static_cast<unsigned>(text.size()), characters, 5});
+}
+
+template<typename Layout, std::size_t Size> const String& OwnString(Object<Layout, Size>& object) {
+    if (!object.Reified()) _ZNK3WTF13StringBuilder11reifyStringEv(object.Builder());
+    return *reinterpret_cast<const String*>(object.bytes + StringOffset);
+}
+
+template<typename Layout> std::u16string BufferText(const Object<Layout>& builder) {
+    const auto* const buffer = builder.Buffer();
+    Check(buffer && builder.Length() <= buffer->length);
+    if (buffer->hashAndFlags & 4) {
+        const auto* const characters = static_cast<const unsigned char*>(buffer->data);
+        return {characters, characters + builder.Length()};
+    }
+    return {static_cast<const char16_t*>(buffer->data), builder.Length()};
+}
+
+template<typename Layout> void TestQuoteOfOwnString(bool shouldCrashOnOverflow) {
+    const auto quote = [&](Object<Layout>& builder, const String& string) {
+        _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(builder.Builder(), string);
+        builder.CheckState(shouldCrashOnOverflow);
+    };
+    Object<Layout> grown(shouldCrashOnOverflow);
+    Append(grown, "abc");
+    quote(grown, OwnString(grown));
+    Check(!grown.Reified() && BufferText(grown) == u"abc\"\"");
+
+    Object<Layout> wide(shouldCrashOnOverflow);
+    AppendWide(wide, u"\x3b1\x3b2\x3b3");
+    quote(wide, OwnString(wide));
+    Check(!wide.Reified() && BufferText(wide) == u"\x3b1\x3b2\x3b3\"\"");
+
+    Object<Layout> adopted(shouldCrashOnOverflow);
+    adopted.AppendInline(StringWithSeparateCharacters("abcdefgh"));
+    quote(adopted, OwnString(adopted));
+    Check(!adopted.Reified() && BufferText(adopted) == u"abcdefgh\"\"");
+
+    const std::string text(4 << 20, 'a');
+    Object<Layout> large(shouldCrashOnOverflow);
+    large.AppendInline(StringWithSeparateCharacters(text));
+    quote(large, OwnString(large));
+    Check(!large.Reified() && BufferText(large) == std::u16string(text.size(), u'a') + u"\"\"");
+
+    Object<Layout> kept(shouldCrashOnOverflow);
+    Append(kept, "abc");
+    const String copy = OwnString(kept);
+    quote(kept, copy);
+    Check(!kept.Reified() && BufferText(kept) == u"abc\"abc\"");
+}
+
+template<typename Layout> void TestQuoteWithinCapacity(bool clearsString) {
+    Object<Layout> own;
+    Append(own, "abc");
+    _ZN3WTF13StringBuilder15reserveCapacityEj(own.Builder(), 64);
+    _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(own.Builder(), OwnString(own));
+    own.CheckState();
+    Check(!own.Reified() == clearsString && own.Buffer()->length == 64);
+    Check(BufferText(own) == (clearsString ? u"abc\"\"" : u"abc\"abc\""));
+
+    Object<Layout> other;
+    Append(other, "abc");
+    _ZN3WTF13StringBuilder15reserveCapacityEj(other.Builder(), 64);
+    OwnString(other);
+    _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(other.Builder(), NarrowString("d"));
+    other.CheckState();
+    Check(!other.Reified() == clearsString && BufferText(other) == u"abc\"d\"");
+}
+
+template<typename Layout> void TestStreamOfOwnString() {
+    const auto append = [](StreamObject<Layout>& stream) {
+        _ZN3WTF10TextStreamlsERKNS_6StringE(stream.Stream(), OwnString(stream));
+        stream.CheckState();
+    };
+    StreamObject<Layout> grown;
+    Append(grown, "abcdefghij");
+    append(grown);
+    Check(!grown.Reified() && grown.Text() == u"abcdefghijabcdefghij");
+
+    StreamObject<Layout> reserved;
+    Append(reserved, "abc");
+    append(reserved);
+    Check(!reserved.Reified() && reserved.Text() == u"abcabc");
+
+    StreamObject<Layout> adopted;
+    adopted.AppendInline(StringWithSeparateCharacters("abcdefgh"));
+    append(adopted);
+    Check(!adopted.Reified() && adopted.Text() == u"abcdefghabcdefgh");
+
+    const std::string text(4 << 20, 'a');
+    StreamObject<Layout> large;
+    large.AppendInline(StringWithSeparateCharacters(text));
+    append(large);
+    Check(!large.Reified() && large.Text() == std::u16string(2 * text.size(), u'a'));
+}
+
+template<typename Layout> void TestFormattedNumberAfterOverflow() {
+    StreamObject<Layout> stream(false);
+    if constexpr (Layout::IsLegacy) stream.bytes[Layout::Overflowed] = 1;
+    else stream.Set(Layout::Length, 0xFFFFFFFF);
+    bool isRejected = false;
+    try {
+        _ZN3WTF10TextStreamlsEd(stream.Stream(), 1.5);
+    } catch (const std::length_error&) {
+        isRejected = true;
+    }
+    Check(isRejected && !stream.Buffer() && !stream.Reified() && !stream.bytes[Layout::CrashFlag]);
 }
 
 void TestStaleCharacters() {
@@ -575,7 +689,16 @@ template<typename Layout> void TestLayout() {
         TestStringBuilder<Layout>(shouldCrashOnOverflow);
         TestEmptyStringBuilder<Layout>(shouldCrashOnOverflow);
         TestAdoptedString<Layout>(shouldCrashOnOverflow);
+        TestQuoteOfOwnString<Layout>(shouldCrashOnOverflow);
     }
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        if (Layout::IsLegacy && version > ProgramSdk::Sdk300) continue;
+        ProgramSdk::Use(version);
+        TestQuoteWithinCapacity<Layout>(version == ProgramSdk::Sdk900);
+    }
+    ProgramSdk::Use(0);
+    TestStreamOfOwnString<Layout>();
+    TestFormattedNumberAfterOverflow<Layout>();
     TestOverflow<Layout>();
     TestCrashingOverflow<Layout>();
     TestWriteJSON<Layout>();

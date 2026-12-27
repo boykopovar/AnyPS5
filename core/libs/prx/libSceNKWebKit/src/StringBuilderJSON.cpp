@@ -13,6 +13,7 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -103,11 +104,12 @@ unsigned RoundUpToPowerOfTwo(unsigned value) {
 
 extern "C" {
 
-void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& string) {
+void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(StringBuilder* self, const String& argument) {
     if (!self) throw std::invalid_argument("null WTF::StringBuilder");
     NKWebKit::WtfAbi::StringBuilderScope scope(*self);
     auto& builder = scope.builder;
     if (NKWebKit::WtfAbi::HasOverflowed(builder)) return;
+    const String& string = &argument == &self->string ? builder.string : argument;
     const auto* impl = string.impl;
     unsigned stringLength = impl ? impl->length : 0;
     bool stringIs8Bit = !impl || (impl->hashAndFlags & 4);
@@ -119,6 +121,12 @@ void APS5_VABI _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(Stri
     if (NKWebKit::WtfAbi::Is8Bit(builder) && !stringIs8Bit) NKWebKit::WtfAbi::AllocateBufferUpConvert(builder, allocationSize);
     else NKWebKit::WtfAbi::ReserveCapacity(builder, allocationSize);
     if (NKWebKit::WtfAbi::HasOverflowed(builder)) return;
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) builder.string = String();
+    if (!string.impl) {
+        impl = nullptr;
+        stringLength = 0;
+        stringIs8Bit = true;
+    }
     if (builder.buffer->hashAndFlags & 4) {
         if (!stringIs8Bit) throw std::logic_error("16-bit string for an 8-bit WTF::StringBuilder buffer");
         auto* characters = static_cast<unsigned char*>(const_cast<void*>(builder.buffer->data));
