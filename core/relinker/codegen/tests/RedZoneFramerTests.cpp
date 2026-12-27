@@ -2783,11 +2783,11 @@ void refusesImplicitAndPopIndexWritesInTableTargets() {
 }
 
 void keepsIslandsOffOutOfFunctionJumpTargets() {
-    std::vector<std::uint8_t> seg(0x58, 0xcc);
-    // jmp 0x20 at offset 0
+    std::vector<std::uint8_t> seg(0x50, 0xc3);
     seg[0] = 0xeb;
-    seg[1] = 0x1e;
-    // leaf at 0x40: mov [rsp-0x20], rsi; mov [rdi], esi; jmp [rcx+rdx*8]
+    seg[1] = 0x00;
+    std::fill_n(seg.begin() + 0x02, 5, std::uint8_t{0xcc});
+    std::fill_n(seg.begin() + 0x0a, 5, std::uint8_t{0xcc});
     const std::vector<std::uint8_t> leaf{
         0x48, 0x89, 0x74, 0x24, 0xe0,
         0x89, 0x37,
@@ -2801,9 +2801,63 @@ void keepsIslandsOffOutOfFunctionJumpTargets() {
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
     const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    require(!sites.empty(), "expected a store guard island to be installed in fallback padding");
     for (const auto& site : sites)
-        require(site.Address + site.Length <= base + 0x20 || site.Address >= base + 0x25,
+        require(site.Address + site.Length <= base + 0x02 || site.Address >= base + 0x07,
                 "a store guard placed an island over an out-of-function jmp target");
+}
+
+void refusesHighByteImmediateWriteToIndex() {
+    std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0x83, 0xf8, 0x01,
+        0x77, 0x1e,
+        0xb4, 0x01,
+        0x48, 0x8d, 0x0d, 0x20, 0x00, 0x00, 0x00,
+        0x48, 0x63, 0x04, 0x81,
+        0x48, 0x01, 0xc8,
+        0xff, 0xe0,
+        0x89, 0x37,
+        0x89, 0x77, 0x04,
+        0x48, 0x8b, 0x44, 0x24, 0xe0,
+        0xc3,
+    };
+    const auto tableOffset = 0x13 + 0x20;
+    code.resize(tableOffset, 0xcc);
+    append(code, {0xe9, 0xff, 0xff, 0xff, 0xe9, 0xff, 0xff, 0xff});
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + 39}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto caseAddr = begin + 30;
+    for (const auto& site : sites)
+        require(site.Address > caseAddr || site.Address + site.Length <= caseAddr,
+                "a guard trusted a bound after mov ah, 1 changed rax");
+}
+
+void refusesRipRelativeIndirectJumpWidening() {
+    std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0,
+        0xff, 0x25, 0x20, 0x00, 0x00, 0x00,
+        0x89, 0x37,
+        0x89, 0x77, 0x04,
+        0x48, 0x8b, 0x44, 0x24, 0xe0,
+        0xc3,
+    };
+    auto input = image({code});
+    const auto begin = input.functions.front().Begin;
+    input.functions = {{begin, begin + code.size()}};
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, {}, &guards);
+    const auto secondStore = begin + 13;
+    for (const auto& site : sites)
+        require(site.Address > secondStore || site.Address + site.Length <= secondStore,
+                "a guard widened across a RIP-relative indirect jump");
 }
 
 int main() {
@@ -2944,6 +2998,8 @@ int main() {
         refusesStaleLoadWhenDispatchRegisterIsOverwritten();
         refusesImplicitAndPopIndexWritesInTableTargets();
         keepsIslandsOffOutOfFunctionJumpTargets();
+        refusesHighByteImmediateWriteToIndex();
+        refusesRipRelativeIndirectJumpWidening();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1133,6 +1133,7 @@ void frameSegment(
             if (keeps) return;
             if (!info.IsTwoByteOpcode && op >= 0xb0 && op <= 0xbf) {
                 copies.erase(static_cast<std::uint8_t>((op & 7) | ((rex & 1) << 3)));
+                if (op <= 0xb7 && rex == 0 && (op & 7) >= 4) copies.erase(static_cast<std::uint8_t>((op & 7) - 4));
                 return;
             }
             copies.clear();
@@ -1201,8 +1202,15 @@ void frameSegment(
             return;
         }
         if (!written) return;
-        if (source && !narrow && copies.contains(*source)) copies.insert(*written);
-        else copies.erase(*written);
+        const bool byteWrite = (!info.IsTwoByteOpcode && (op == 0x8a || op == 0x88 || op == 0x80 || op == 0xc6 || op == 0xf6 || op == 0xfe || op == 0xc0 || op == 0xd0 || op == 0xd2 || (op < 0x40 && (op & 7) < 4 && (op & 1) == 0)))
+            || (info.IsTwoByteOpcode && op >= 0x90 && op <= 0x9f);
+        if (source && !narrow && copies.contains(*source)) {
+            copies.insert(*written);
+        } else {
+            copies.erase(*written);
+            if (byteWrite && rex == 0 && *written >= 4 && *written <= 7)
+                copies.erase(static_cast<std::uint8_t>(*written - 4));
+        }
     };
     std::vector<std::tuple<std::size_t, std::uint64_t, std::optional<std::uint64_t>, std::set<std::uint8_t>>> tableLoads;
     std::optional<std::uint64_t> compared;
@@ -1933,10 +1941,9 @@ void frameSegment(
                 return false;
             };
             for (std::size_t k = 0; k < body.size(); ++k) {
-                if (body[k].Info.FlowKind != ControlFlowKind::IndirectJump) continue;
                 const auto& jump = body[k].Info;
-                const bool pointer = legacyOneByte(at(k), body[k], 0xff) && (jump.ModRmByte >> 6) != 3 && (jump.ModRmByte & 7) != 4 && !jump.HasRipRelativeDisp;
-                if (pointer) continue;
+                const bool ripIndirectJump = legacyOneByte(at(k), body[k], 0xff) && ((jump.ModRmByte >> 3) & 7) == 4 && jump.HasRipRelativeDisp;
+                if (jump.FlowKind != ControlFlowKind::IndirectJump && !ripIndirectJump) continue;
                 const auto entries = tableTargets(k);
                 if (entries) {
                     cases.insert(entries->begin(), entries->end());
