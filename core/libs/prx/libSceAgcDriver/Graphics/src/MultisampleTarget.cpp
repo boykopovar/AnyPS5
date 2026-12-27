@@ -494,7 +494,7 @@ public:
         view = storable.view;
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         allocationBytes += storable.bytes;
-        recorder.Keep(shared_from_this(), static_cast<std::size_t>(storable.bytes));
+        Keep();
     }
 
     std::shared_ptr<Texture> FmaskSampled(const GuestTextureResource& resource, VkComponentMapping components) {
