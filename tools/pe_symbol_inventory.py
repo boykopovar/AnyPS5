@@ -24,7 +24,9 @@ def main(argv=None):
         parser.error(str(error))
     try:
         print(json.dumps({"image_base": module.image_base, "size": module.size, "timestamp": module.timestamp,
-                          "symbol_source": "exports" if module.exported else "coff", "code": code}, ensure_ascii=False, indent=2))
+                          "symbol_source": "exports" if module.exported else "coff",
+                          "export_directory_present": module.export_directory_present, "code": code},
+                         ensure_ascii=False, indent=2))
         sys.stdout.flush()
     except OSError as exc:
         if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):
