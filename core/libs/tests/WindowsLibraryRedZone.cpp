@@ -23,7 +23,7 @@ int main() {
     const volatile std::uint64_t source[4] = {1, 2, 3, 4};
     const LeafStack leaf = MeasureLeaf(source);
     if (leaf.lowestLocal < leaf.stackPointer) {
-        std::fprintf(stderr, "a System V leaf keeps locals %llu bytes below the stack pointer\n", static_cast<unsigned long long>(leaf.stackPointer - leaf.lowestLocal));
+        std::fputs("a System V leaf keeps locals below the stack pointer\n", stderr);
         return 1;
     }
     std::puts("windows_library_red_zone: locals stay at or above the stack pointer");
