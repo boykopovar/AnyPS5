@@ -209,8 +209,9 @@ def dot(result):
 def hotspots(lines, sort_by="max"):
     if sort_by not in ("max", "cumulative"):
         raise ValueError("expected hotspot sort mode 'max' or 'cumulative'")
+    prefix = "[waits] | "
     pattern = re.compile(
-        r" \| (?P<site>[^|]+?) x(?P<calls>\d+) (?P<total_s>[\d.]+)s "
+        r"(?P<site>.+?) x(?P<calls>\d+) (?P<total_s>[\d.]+)s "
         r"\(avg (?P<avg_ms>[\d.]+) ms, max (?P<max_ms>\d+) ms, "
         r"(?P<timeouts>\d+) timeouts, tid (?P<last_tid>\d+)\)"
     )
@@ -218,8 +219,9 @@ def hotspots(lines, sort_by="max"):
                  total_s=float(match["total_s"]), avg_ms=float(match["avg_ms"]),
                  max_ms=int(match["max_ms"]), timeouts=int(match["timeouts"]),
                  last_tid=int(match["last_tid"]))
-            for line in lines if line.startswith("[waits]")
-            for match in pattern.finditer(line)]
+            for line in lines if line.startswith(prefix)
+            for record in line[len(prefix):].rstrip("\r\n").split(" | ")
+            for match in [pattern.fullmatch(record)] if match]
     key = "total_s" if sort_by == "cumulative" else "max_ms"
     return sorted(rows, key=lambda row: -row[key])
 
