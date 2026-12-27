@@ -2494,7 +2494,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     if (LogicOpFromRop(result.colorRop) != VK_LOGIC_OP_COPY) {
         for (const auto& blend : result.blends) Require(blend.blendEnable == VK_FALSE, "a color logic operation together with blending is not implemented");
     }
-    Require(result.reversedBlend == 0 || (exportSlots.size() == 1 && exportCount == 1), "blending into a color target with a reversed component order through a second source color needs that target to be the shader's only color export");
+    Require(result.reversedBlend == 0 || exportCount == 1, "blending into a color target with a reversed component order through a second source color needs that target to be the draw's only written color target");
     if (result.dualSourceBlend) {
         Require(exportSlots.size() == 2 && exportSlots[0] == 0 && exportSlots[1] == 1 && exportCount == 1, "dual-source blending needs pixel exports to MRT slots 0 and 1 and color writes to slot 0 alone");
         Require(result.colors.front().componentMapping == 0xe4u || result.colors.front().componentMapping == 0xc6u, "dual-source blending into a component-swapped color target is unsupported unless the swap only exchanges red and blue");
@@ -2621,6 +2621,10 @@ std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& s
 
 bool DepthStencilTests(const State& state) {
     return state.depth.has_value() && (state.depthTest || state.stencilTest || state.depthBoundsTest);
+}
+
+void DropUnwrittenExports(const State& state, ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    if (state.reversedBlend != 0u) std::fill(pixel.targetOutputMode.begin() + 1, pixel.targetOutputMode.end(), std::uint8_t{0});
 }
 
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state) {
@@ -2909,12 +2913,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
 std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice) {
     const auto* equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(color.tileMode), color.elementBytes);
     Require(equation != nullptr, "a sliced color target has no swizzle equation");
-    const auto coordinates = slice << 24u;
-    std::uint32_t xorBits = 0;
-    for (std::uint32_t bit = 0; bit < equation->bits.size(); ++bit) {
-        xorBits ^= (std::popcount(equation->bits[bit] & coordinates) & 1u) << bit;
-    }
-    return xorBits;
+    return SwizzleSliceXor(*equation, slice);
 }
 
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {

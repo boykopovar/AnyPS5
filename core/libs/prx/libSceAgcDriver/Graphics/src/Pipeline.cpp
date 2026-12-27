@@ -474,6 +474,12 @@ bool ShadersWriteMemory(std::span<const CompiledShader> shaders) {
     return false;
 }
 
+bool ShadersObserveVertexIndex(std::span<const CompiledShader> shaders) {
+    return std::ranges::any_of(shaders, [](const CompiledShader& shader) {
+        return shader.program != nullptr && shader.program->observesVertexIndex;
+    });
+}
+
 bool SampleMaskAfterEarlyTests(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
     if (!state.pixelEarlyZ || !PartialSampleMask(state) || !DepthStencilTests(state)) return false;
     if (UniformSampleMask(state) && !SampleMaskInShader(state, HostSampleLocationsFor(context, state).order, context.staticSampleMaskStopsShading)) return false;
@@ -2450,7 +2456,6 @@ struct DeferredPipelineBuild {
     std::vector<CompiledShader> shaders;
     VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     std::uint64_t hash = 0;
-    std::stop_source stop;
 };
 
 struct DeferredPipelineBuilds {
@@ -2460,7 +2465,6 @@ struct DeferredPipelineBuilds {
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
     std::unordered_map<std::uint64_t, PipelineIdText> pending;
     std::unordered_set<std::uint64_t> failed;
-    std::vector<DeferredPipelineBuild*> active;
     unsigned running = 0;
     bool started = false;
 };
@@ -2519,20 +2523,13 @@ void runDeferredBuilds() {
             builds.wake.wait(lock, [&] { return !builds.queue.empty(); });
             job = std::move(builds.queue.front());
             builds.queue.pop_front();
-            builds.active.push_back(job.get());
             ++builds.running;
         }
         bool failed = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            std::uint64_t spirvBytes = 0;
-            for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
-            const CompileMemory::Background admission(PipelineCompileMemory(job->context.compileMemory), spirvBytes, job->stop.get_token());
-            failed = !admission.Admitted();
-            if (!failed) {
-                const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
-                static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
-            }
+            const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+            static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());
@@ -2543,7 +2540,6 @@ void runDeferredBuilds() {
             std::lock_guard lock(builds.mutex);
             builds.pending.erase(job->hash);
             if (failed) builds.failed.insert(job->hash);
-            std::erase(builds.active, job.get());
             job.reset();
             --builds.running;
         }
@@ -2561,9 +2557,6 @@ void awaitDeferredBuilds(VkDevice device) {
         }
         builds.pending.erase((*it)->hash);
         it = builds.queue.erase(it);
-    }
-    for (auto* job : builds.active) {
-        if (job->context.device == device) job->stop.request_stop();
     }
     builds.idle.wait(lock, [&] { return builds.running == 0; });
     builds.failed.clear();
@@ -2639,7 +2632,6 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
-            builds.active.reserve(workers);
             for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
         }
     }
