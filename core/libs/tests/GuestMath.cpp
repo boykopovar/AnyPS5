@@ -1091,6 +1091,35 @@ static void CheckExpCoshOverflowRounding() {
     }
 }
 
+static void CheckNearbyintSubnormals() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto round, auto tiny, auto one) {
+        using Bits = decltype(tiny);
+        using Value = decltype(one);
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        for (const auto direction : {0u, 0x2000u, 0x4000u, 0x6000u}) {
+            for (const auto control : {0x1f84u, 0x1fc4u, 0x9f84u, 0x9fc4u}) {
+                const bool daz = (control & 0x40) != 0;
+                for (const Bits s : {Bits{0}, sign}) {
+                    asm volatile("fnclex");
+                    _mm_setcsr(control | direction);
+                    errno = 37;
+                    const Value result = round(std::bit_cast<Value>(s | tiny));
+                    Bits expected = s;
+                    if (!daz && s && direction == 0x2000) expected = std::bit_cast<Bits>(-one);
+                    if (!daz && !s && direction == 0x4000) expected = std::bit_cast<Bits>(one);
+                    Require(std::bit_cast<Bits>(result) == expected);
+                    Require(errno == 37);
+                    Require(_mm_getcsr() == (control | direction | (daz ? 0u : 0x20u)));
+                    Require((X87StatusWord() & 0x3f) == 0);
+                }
+            }
+        }
+    };
+    for (const auto bits : {1u, 0x007fffffu}) check(nearbyintf_nid_postfix, bits, 1.0f);
+    for (const auto bits : {1ull, 0x000fffffffffffffull}) check(nearbyint_nid_postfix, bits, 1.0);
+}
+
 static void CheckNearbyintEnvironment() {
     const RestoreFloatingPointState saved;
     const struct {
@@ -6012,6 +6041,7 @@ int main() {
     CheckExactOperations();
     CheckIlogbReadsTheBits();
     CheckNearbyint();
+    CheckNearbyintSubnormals();
     CheckNearbyintEnvironment();
     CheckFegetenv();
     CheckRemquoGuestPointers();
