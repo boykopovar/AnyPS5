@@ -434,13 +434,11 @@ void ThrowOnMainRunLoop(const FirstError& error) {
 
 void WebProcess::DidAnswerSynchronousMessage() {
     --synchronousMessages;
-    FirstError error;
     while (synchronousMessages == 0 && !waitingMessages.empty()) {
         const auto deliver = std::move(waitingMessages.front());
         waitingMessages.pop_front();
-        error.Keep(deliver);
+        deliver();
     }
-    error.Throw();
 }
 
 WebProcess::~WebProcess() {
