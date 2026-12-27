@@ -18,6 +18,7 @@
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Apr/include/AmmPool.hpp"
+#include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
@@ -2289,12 +2290,7 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 }
 
 std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
-#ifndef _WIN32
-    struct DeliverAfterSubmit {
-        ~DeliverAfterSubmit() { TimedWait::DeliverDeferred(); }
-    } deliverAfterSubmit;
-    TimedWait::DeliveryDeferral deferral;
-#endif
+    const SubmissionDelivery delivery;
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
