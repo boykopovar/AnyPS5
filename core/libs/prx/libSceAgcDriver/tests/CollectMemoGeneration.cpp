@@ -892,6 +892,45 @@ void CheckReuseWhileThePrefetchPublishes() {
     SetCollectPrefetch(false);
 }
 
+std::atomic<int> WalksBeforeHold{-1};
+std::atomic<bool> PartialWalkHeld{false};
+std::atomic<bool> PartialWalkReleased{false};
+std::atomic<bool> PartialWalkTimedOut{false};
+
+void HoldPartialWalk(int point) {
+    Hook(point);
+    if (point != 1 || WalksBeforeHold.fetch_sub(1) != 0) return;
+    PartialWalkHeld.store(true);
+    if (!WaitUntilSet(PartialWalkReleased)) PartialWalkTimedOut.store(true);
+}
+
+void CheckPartialPrefetchIsNotCredited() {
+    const auto outer = PrefetchBlocks();
+    const auto range = outer + Block;
+    StartIdlePrefetch();
+    BumpCollectEpoch();
+    CollectBlocks(range + Block, 1);
+    Require(CollectWrites(range, 3 * Block) != 0, "the split range's collect failed");
+    BumpCollectEpoch();
+    WalksBeforeHold.store(1);
+    SetObservationHookForTest(&HoldPartialWalk);
+    const auto contentions = CollectPrefetchContentions();
+    BumpCollectEpoch();
+    const bool held = WaitUntilSet(PartialWalkHeld);
+    std::uint64_t collected = 0;
+    std::thread foreground([&] { collected = CollectWrites(outer, 5 * Block); });
+    const bool contended = WaitUntil([&] { return CollectPrefetchContentions() != contentions; });
+    PartialWalkReleased.store(true);
+    foreground.join();
+    SetObservationHookForTest(&Hook);
+    Require(held && contended && collected != 0 && !PartialWalkTimedOut.load(), "the prefetch was not stopped between the two parts of its range");
+    const auto reuses = CollectPrefetchReuses();
+    const auto walks = OsWalks();
+    Require(CollectWrites(range, 3 * Block) != 0 && OsWalks() == walks, "the wider foreground walk was not reused");
+    Require(CollectPrefetchReuses() == reuses, "a range the prefetch walked only in part was credited to it");
+    SetCollectPrefetch(false);
+}
+
 void CheckPrefetchYieldsUnderContention() {
     const auto busy = Base + 116 * Block;
     WalkTwoRangePeriods(Base + 112 * Block, Base + 114 * Block);
@@ -1012,6 +1051,7 @@ int main(int argc, char** argv) {
         CheckForegroundWalkIsNotPrefetchReuse();
         CheckReuseWhileTheForegroundPublishes();
         CheckReuseWhileThePrefetchPublishes();
+        CheckPartialPrefetchIsNotCredited();
         CheckPrefetchYieldsUnderContention();
         CheckPrefetchYieldsToResumedLock();
     } catch (const std::exception& error) {

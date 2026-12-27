@@ -2633,7 +2633,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     lock.Stabilize();
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     observationPoint(2);
-    if (done != 0 && collectPrefetchThread) notePrefetchWalkedKey(first, stop);
+    if (done != 0 && collectPrefetchThread && done == runs.size()) notePrefetchWalkedKey(first, stop);
     else if (done != 0 && collectPrefetchEnabled()) static_cast<void>(takePrefetchedKey(first, stop));
     for (std::size_t index = 0; index < done; ++index) {
         auto from = tracker.blockOf(runs[index].first);
