@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { apply, current, locales, messages, set, translate } from "../i18n.mjs";
+import { apply, current, locales, messages, pluralCount, set, translate } from "../i18n.mjs";
 
 function placeholders(text) {
   return [...text.matchAll(/\{(\w+)\}/gu)].map(match => match[1]).sort();
@@ -52,6 +52,24 @@ test("placeholders match the English source for every key and locale", () => {
       assert.deepEqual(placeholders(messages[code][key]), placeholders(messages.en[key]), `${code}.${key} placeholders differ from English`);
     }
   }
+});
+
+test("file and module counts use each locale's plural forms", () => {
+  for (const { code } of locales) {
+    const rules = new Intl.PluralRules(code);
+    const counts = new Set([0, 1, 2, 3, 5, 11, 21, 100]);
+    for (const count of counts) {
+      const category = rules.select(count);
+      for (const noun of ["file", "module"]) {
+        const key = `${noun}Count_${category}`;
+        assert.ok(messages[code][key], `${code} is missing ${key}`);
+        assert.equal(pluralCount(code, noun, count), messages[code][key].replace("{count}", String(count)));
+      }
+    }
+  }
+  assert.equal(pluralCount("en", "file", 1), "1 file");
+  assert.equal(pluralCount("de", "file", 1), "1 Datei");
+  assert.equal(pluralCount("xx", "file", 2), "2 files");
 });
 
 test("index.html has no visible text literal without data-i18n or data-i18n-attr", () => {
