@@ -23,6 +23,7 @@
 #include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
 #include "prx/libSceVideoOut/include/HostHdrProbe.hpp"
 #endif
+#include "prx/libSceVideoOut/include/PresentHold.hpp"
 #include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -259,12 +260,15 @@ struct FlipQueue {
     TimedWait::Condition changed;
     std::list<std::shared_ptr<FlipRequest>> requests;
     std::atomic<std::size_t> reservations = 0;
+    PresentHold hold;
     std::uint64_t nextFlipId = 0;
     std::list<std::weak_ptr<FlipRequest>> uncapturedSlaveFlips;
     std::list<std::shared_ptr<FlipRequest>> parkedSlaveFlips;
     std::exception_ptr failure;
     bool stopping = false;
 };
+
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {
 public:

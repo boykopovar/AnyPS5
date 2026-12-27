@@ -1280,10 +1280,9 @@ int NonuniformInitialLifetime(AgcDriver::VulkanDevice& device) {
                     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
                     std::shared_ptr<void> reusedOwner;
                     Require(MultisampleTargetView(recorded, color, reusedOwner) == view && reusedOwner == owner, "initial-content accounting did not reuse its resident target");
-                    const auto targetBytes = recorder.OpenKeptBytes();
-                    Require(targetBytes != 0 && initialBytes == targetBytes + (uniform ? 0u : uploadBytes), "reused target still counts initial upload bytes");
+                    Require(recorder.OpenKeptBytes() == 0, "a reused resident target is charged again or still counts initial upload bytes");
                     KeepMultisampleTarget_nid_no_patch(owner);
-                    Require(recorder.OpenKeptBytes() == targetBytes, "one target is counted twice within a submission");
+                    Require(recorder.OpenKeptBytes() == 0, "keeping a resident target again charges it to the open submission");
                     recorder.Submit();
                 }
                 recorder.Sync();
