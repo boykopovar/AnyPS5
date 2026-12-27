@@ -33,7 +33,7 @@ jobs:
             timeout: 240
           - platform: windows
             runner: windows-latest
-            timeout: 240
+            timeout: 300
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
