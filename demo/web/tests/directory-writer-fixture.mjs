@@ -95,6 +95,12 @@ assert.ok(maximumWrite <= 65536);
 assert.equal(streaming.locked, false);
 assert.equal(streamed.locked, false);
 scenarios++;
+let preflightWrites = 0;
+await assert.rejects(packageArchive({ files: [] }, { executable: new Uint8Array([7]), modules: [] }, "main.exe",
+  new Blob([]), { async directory() {}, async file() { preflightWrites++; return new WritableStream(); } },
+  () => {}, true, { expandedLibraryBytes: 3 }), /release manifest/u);
+assert.equal(preflightWrites, 0);
+scenarios++;
 const packageProgress = [];
 const writtenPaths = [];
 const generatedBytes = new Uint8Array(150000);
@@ -108,7 +114,7 @@ await packageArchive({ files: [] }, {
     writtenPaths.push(name);
     return new WritableStream();
   }
-}, info => packageProgress.push(info), true);
+}, info => packageProgress.push(info), true, { expandedLibraryBytes: 4 });
 assert(writtenPaths.includes("main.exe"));
 assert(writtenPaths.includes("app0/sce_module/runtime.prx"));
 assert.deepEqual(packageProgress.filter(info => info.input === "main.exe").map(info => [info.completed, info.total]), [[65536, 150000], [131072, 150000], [150000, 150000]]);

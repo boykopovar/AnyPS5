@@ -527,6 +527,25 @@ console.log("Rate-limited release checks use the verified site manifest; other r
 console.log("Windows folder output rejected before conversion or file writes");
 console.log("Multiple ZIP inputs stream into separate app roots; invalid inputs name the failing archive");
 
+const sizedLibraries = await zip([["libs/system.prx", new Uint8Array([1, 2, 3])]]);
+for (const expected of [2, 4]) {
+  let writes = 0;
+  await assert.rejects(packageArchive({ files: [] }, { executable: new Uint8Array([7]), modules: [] }, "program.elf",
+    sizedLibraries, { async file() { writes++; return new WritableStream(); } }, () => {}, true,
+    { expandedLibraryBytes: expected }), /expanded library size/u);
+  assert.equal(writes, 0);
+}
+for (const prefix of [undefined, "01-first/"]) {
+  const written = [];
+  await packageArchive({ files: [] }, { executable: new Uint8Array([7]), modules: [] }, "program.elf",
+    sizedLibraries, {
+      async directory(name) { written.push(name); },
+      async file(name) { written.push(name); return new WritableStream(); }
+    }, () => {}, true, { ...(prefix ? { prefix } : {}), expandedLibraryBytes: 3 });
+  assert(written.includes(`${prefix ?? ""}program.elf`));
+  assert(written.includes(`${prefix ?? ""}libs/system.prx`));
+}
+
 for (const compression of [12, 14]) {
   const stored = await zip([["libs/system.prx", new Uint8Array([1, 2, 3]), { level: 0 }]]);
   const bytes = new Uint8Array(await stored.arrayBuffer());
