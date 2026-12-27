@@ -616,6 +616,7 @@ int main(int argc, char** argv) {
 
         if (argc == 2 && std::string(argv[1]) == "--rewatch-only") {
             for (int mode = 0; mode != 3; ++mode) CheckRewatchAfterStencilWrite(*device, shaders, swizzle, mode);
+            CheckSampledClearBesideDepthOnlyHtile(*device, shaders, swizzle);
             return 0;
         }
 
