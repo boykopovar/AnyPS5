@@ -18,6 +18,7 @@ import progress
 import progress_history
 
 OPCODES = Path("core/shader/recompiler/RdnaDecoder/include/RdnaDecoder/RdnaOpcode.hpp")
+PROGRESS_HISTORY_TEST_SHARDS = 6
 
 
 def commit(root, day, message, body, time="12:00:00Z"):
@@ -1198,5 +1199,53 @@ class ClosedPipeTests(unittest.TestCase):
             progress_history.sys.stdout = original
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def progress_history_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProgressHistoryTests)
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def progress_history_test_shard(shard, shard_count=PROGRESS_HISTORY_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = progress_history_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class ProgressHistoryShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in progress_history_test_cases()]
+        sharded = [test.id() for shard in range(PROGRESS_HISTORY_TEST_SHARDS)
+                   for test in iter_test_cases(progress_history_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(progress_history_test_shard(shard)))) > 0
+                            for shard in range(PROGRESS_HISTORY_TEST_SHARDS)))
+
+    def test_invalid_shard_is_rejected(self):
+        for shard, count in ((0, 0), (-1, 2), (2, 2)):
+            with self.subTest(shard=shard, count=count), self.assertRaises(ValueError):
+                progress_history_test_shard(shard, count)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_progress_history.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = progress_history_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

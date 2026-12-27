@@ -52,7 +52,7 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per scope per file. An omitted button keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
 
 ### Controller stick and trigger remapping
 
@@ -69,7 +69,17 @@ SDLAxis:righttrigger = L2
 | `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, or `None`. A leading `-` inverts the stick axis. |
 | `lefttrigger`, `righttrigger` | The same button names as `SDLButton:`, or `None`. `L2` and `R2` keep the analog value. Other buttons are pressed from half travel. |
 
-To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per file. An omitted axis keeps its default or its shared-file assignment. These overrides apply to all controller slots, and names are case-insensitive.
+To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per scope per file. An omitted axis keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots, and names are case-insensitive.
+
+Use `P1` through `P4` after the first colon to customize one controller slot. These settings follow the assigned player slot, including [serial reservations](#stable-player-assignment). A slot-specific assignment takes priority over an assignment for all slots. A title profile can replace a shared-file assignment in the same scope.
+
+Older builds reject these player-scoped entries. Before rolling back, restore compatible copies of the shared INI and any active per-app profiles, or remove the player-scoped button and axis entries from those files.
+
+```ini
+SDLButton:a = Cross
+SDLButton:P2:a = Circle
+SDLAxis:P2:righty = -RightStickY
+```
 
 ### Reloading the mapping
 

@@ -22,6 +22,7 @@ struct FilesystemForwardsRegistration {
             sceKernelUtimes_nid_postfix,
             stat_nid_postfix,
             rmdir_nid_postfix,
+            GuestPathIdentity_nid_no_patch,
         };
         RegisterFilesystemForwards_nid_no_patch(&forwards);
     }

@@ -562,7 +562,7 @@ bool DeclaresCapability(std::span<const std::uint32_t> words, spv::Capability ca
 std::vector<std::array<float, 4>> RunLoad(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, bool arrayed, std::uint32_t fragments) {
     std::vector<std::uint32_t> userData;
     const auto program = CompileLoad(device, texture, userData, arrayed);
-    Require(!DeclaresCapability(program.spirv, spv::CapabilityImageMSArray), "the multisampled image_load declared ImageMSArray, which only multisampled arrayed storage images need");
+    Require(!DeclaresCapability(program.spirv.Words(), spv::CapabilityImageMSArray), "the multisampled image_load declared ImageMSArray, which only multisampled arrayed storage images need");
     std::vector<std::array<float, 4>> loaded(Side * Side * fragments);
     const auto codeAddress = reinterpret_cast<std::uintptr_t>((arrayed ? ArrayLoadCode : LoadCode).data());
     for (std::uint32_t first = 0; first < loaded.size(); first += Threads) {
@@ -1164,6 +1164,34 @@ void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::ve
     Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
 }
 
+float NormalHalf(std::uint16_t bits) {
+    Require((bits & 0x8000u) == 0u && (bits & 0x7c00u) != 0u && (bits & 0x7c00u) != 0x7c00u, "a resolved component is not a positive normal number");
+    return std::ldexp(static_cast<float>(0x400u + (bits & 0x3ffu)), static_cast<int>(bits >> 10u) - 25);
+}
+
+void CheckResolveOfInitial(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    using namespace AgcDriver::Graphics;
+    Block resolved(BlockBytes);
+    const auto destination = DecodeTarget(resolved.Address(), 0u);
+    device.ColorMetadataPass({ColorMetadataPass::Mode::Resolve, {destination}, source});
+    StorageTexture::FlushPending(resolved.Address(), resolved.bytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::byte> stored(resolved.bytes);
+    AgcDriver::GuestMemory::Read(resolved.Address(), stored);
+    const ColorTargetLayout layout(Side, Side, destination.tileMode, destination.elementBytes);
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            std::array<std::uint16_t, 4> texel{};
+            std::memcpy(texel.data(), stored.data() + layout.Offset(x, y), sizeof(texel));
+            for (std::size_t component = 0u; component < texel.size(); ++component) {
+                float sum = 0.0f;
+                for (std::uint32_t sample = 0u; sample < fragments; ++sample) sum += expected[(y * Side + x) * fragments + sample][component];
+                Require(NormalHalf(texel[component]) == sum / static_cast<float>(fragments), "a resolve of samples no draw touched does not average guest memory");
+            }
+        }
+    }
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1181,6 +1209,8 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
             auto color = DecodeTarget(block.Address(), shift);
             color.pipeBankXor = pipeBankXor;
+            CheckResolveOfInitial(device, color, expected, fragments);
+            ClearMultisampleTargets(context.device);
             const auto state = TargetState(color);
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
@@ -1250,10 +1280,9 @@ int NonuniformInitialLifetime(AgcDriver::VulkanDevice& device) {
                     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
                     std::shared_ptr<void> reusedOwner;
                     Require(MultisampleTargetView(recorded, color, reusedOwner) == view && reusedOwner == owner, "initial-content accounting did not reuse its resident target");
-                    const auto targetBytes = recorder.OpenKeptBytes();
-                    Require(targetBytes != 0 && initialBytes == targetBytes + (uniform ? 0u : uploadBytes), "reused target still counts initial upload bytes");
+                    Require(recorder.OpenKeptBytes() == 0, "a reused resident target is charged again or still counts initial upload bytes");
                     KeepMultisampleTarget_nid_no_patch(owner);
-                    Require(recorder.OpenKeptBytes() == targetBytes, "one target is counted twice within a submission");
+                    Require(recorder.OpenKeptBytes() == 0, "keeping a resident target again charges it to the open submission");
                     recorder.Submit();
                 }
                 recorder.Sync();
@@ -2725,6 +2754,167 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     return 0;
 }
 
+alignas(256) constexpr auto TexelStoreCode = [] {
+    auto code = StoreCode;
+    code[16] = 0xf0201f08u;
+    return code;
+}();
+
+constexpr std::uint32_t PendingBlocks = 4;
+constexpr std::uint32_t PendingWidth = 128;
+constexpr std::uint32_t PendingRows = 64;
+constexpr std::uint32_t PendingTargetBlock = 1;
+
+void StorePendingTexels(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t row, const std::array<float, 4>& color, bool linear = false) {
+    const auto height = linear ? PendingRows : PendingBlocks * PendingRows;
+    const std::array<std::uint32_t, 8> texture{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format16161616Float << 20u) | (((PendingWidth - 1u) & 3u) << 30u),
+        ((PendingWidth - 1u) >> 2u) | ((height - 1u) << 14u),
+        0xfacu | ((linear ? 0u : 9u) << 20u) | (9u << 28u),
+        0u, 0u, 0u, 0u,
+    };
+    std::vector<std::uint32_t> userData;
+    const auto program = CompileProgram(device, TexelStoreCode, texture, userData);
+    static_assert(Threads % PendingBlocks == 0u);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const std::array<std::uint32_t, 10> words{0u, 0u, 0u, tid / PendingBlocks, tid % PendingBlocks * (height / PendingBlocks) + row, 0u, std::bit_cast<std::uint32_t>(color[0]), std::bit_cast<std::uint32_t>(color[1]), std::bit_cast<std::uint32_t>(color[2]), std::bit_cast<std::uint32_t>(color[3])};
+        std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
+    }
+    device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(TexelStoreCode.data()));
+    device.WaitIdle();
+}
+
+int PendingStoreUnderTarget(AgcDriver::VulkanDevice& device, std::string_view order) {
+    using namespace AgcDriver::Graphics;
+    Require(order == "older" || order == "newer" || order == "unclaimed" || order == "straddle", "unknown order of the image store and the draw");
+    const bool newer = order == "newer";
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
+    Block block(PendingBlocks * BlockBytes, true);
+    Block control(PendingBlocks * BlockBytes, true);
+    Block output(BlockBytes);
+    const auto bytesOf = [](const Block& from) {
+        const auto* begin = reinterpret_cast<const std::byte*>(from.data);
+        return std::vector<std::byte>(begin, begin + from.bytes);
+    };
+    if (order == "straddle") {
+        const auto address = block.Address() + PendingTargetBlock * BlockBytes;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> under{{{address, address + BlockBytes}}};
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> beside{{{address + BlockBytes, address + 2u * BlockBytes}}};
+        StorePendingTexels(device, address - BlockBytes / 2u, 0u, Written, true);
+        Require(StorageTexture::AnyPendingInside(under), "results that lie half over the 4x target do not count as inside it");
+        Require(!StorageTexture::AnyPendingInside(beside), "results count as inside a range they do not reach");
+        const auto before = bytesOf(block);
+        std::string refusal;
+        try {
+            Draw(device, TargetState(DecodeTarget(address)));
+            device.WaitIdle();
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        if (refusal.empty()) Require(!StorageTexture::AnyPendingInside(under), "the draw left earlier image results waiting under the 4x target");
+        else {
+            Require(refusal.find("pending storage image results overlap native color publication") != std::string::npos, "the draw over half of the image failed: " + refusal);
+            Require(bytesOf(block) == before, "the refused draw changed guest memory");
+        }
+        ClearMultisampleTargets(context.device);
+        std::printf("4x target under waiting image results: results half over it count as inside, the draw %s\n", refusal.empty() ? "stored them first" : "is refused and guest memory unchanged");
+        return 0;
+    }
+    if (order == "unclaimed") {
+        const auto address = block.Address() + PendingTargetBlock * BlockBytes;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> under{{{address, address + BlockBytes}}};
+        StorePendingTexels(device, block.Address(), 0u, Written);
+        Draw(device, TargetState(DecodeTarget(address)));
+        device.WaitIdle();
+        Require(!StorageTexture::AnyPendingInside(under), "the draw left earlier image results waiting under the 4x target");
+        const auto image = StorageTexture::FindLive(block.Address(), block.bytes);
+        Require(image != nullptr, "the stored image is no longer live");
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            image->MarkDirty();
+        }
+        Require(StorageTexture::AnyPendingInside(under), "the image's results are not waiting under the 4x target");
+        const auto before = bytesOf(block);
+        std::string refusal;
+        try {
+            device.Dispatch(CompileBufferLoad(device, address, output.Address()), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()));
+            device.WaitIdle();
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        const auto after = bytesOf(block);
+        ClearMultisampleTargets(context.device);
+        AgcDriver::GuestMemory::FlushGpuWrites(block.Address(), block.bytes);
+        device.WaitIdle();
+        Require(refusal.find("whose samples are only on the host") != std::string::npos, "a shader buffer read of a 4x target with unclaimed image results waiting under it was not refused: " + refusal);
+        Require(after == before, "the refused read changed guest memory");
+        std::printf("4x target under waiting image results: unclaimed results keep the read refused and guest memory unchanged\n");
+        return 0;
+    }
+    StorePendingTexels(device, control.Address(), 0u, Written);
+    AgcDriver::GuestMemory::FlushGpuWrites(control.Address(), control.bytes);
+    device.WaitIdle();
+    const auto first = bytesOf(control);
+    StorePendingTexels(device, control.Address(), 1u, Ones);
+    AgcDriver::GuestMemory::FlushGpuWrites(control.Address(), control.bytes);
+    device.WaitIdle();
+    const auto second = bytesOf(control);
+    for (std::uint32_t index = 0; index < PendingBlocks; ++index) {
+        const auto begin = first.begin() + index * BlockBytes;
+        Require(std::any_of(begin, begin + BlockBytes, [](auto value) { return value != std::byte{}; }), "the image store left block " + std::to_string(index) + " of the control untouched");
+        Require(!std::equal(begin, begin + BlockBytes, second.begin() + index * BlockBytes), "the second image store left block " + std::to_string(index) + " of the control untouched");
+    }
+
+    const auto address = block.Address() + PendingTargetBlock * BlockBytes;
+    const auto color = DecodeTarget(address);
+    const auto colorBytes = static_cast<std::size_t>(MultisampledColorBytes(color));
+    Require(colorBytes == BlockBytes, "the 4x target does not fill exactly one block of the image");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> under{{{address, address + colorBytes}}};
+    StorePendingTexels(device, block.Address(), 0u, Written);
+    Require(StorageTexture::AnyPendingInside(under), "the image store left no results waiting");
+    Draw(device, TargetState(color));
+    auto descriptor = TargetDescriptor(block, SampleShift);
+    descriptor[0] = static_cast<std::uint32_t>(address >> 8u);
+    const auto samples = LoadSamples(device, descriptor);
+    Require(std::find(samples.begin(), samples.end(), Drawn) != samples.end(), "the draw left no drawn sample in the 4x target");
+    Require(!StorageTexture::AnyPendingInside(under), "the draw left earlier image results waiting under the 4x target");
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> whole{{{block.Address(), block.Address() + block.bytes}}};
+    Require(StorageTexture::AnyPendingInside(whole) && StorageTexture::AnyPendingOverlaps(under), "no results of the image are waiting beside the 4x target");
+    Require(MultisampleColorTargetOver(address, colorBytes).has_value(), "the samples of the 4x target are not only on the host before the read");
+    if (newer) StorePendingTexels(device, block.Address(), 1u, Ones);
+
+    auto expected = first;
+    const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, color.elementBytes, Samples, Side, Side, 1u, 0u);
+    layout.Tile(HalfSamples(samples), std::span(expected).subspan(PendingTargetBlock * BlockBytes, colorBytes));
+    Require(!std::equal(expected.begin(), expected.end(), first.begin()), "the 4x target's samples do not change guest memory");
+    if (newer) {
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            if (second[index] != first[index]) expected[index] = second[index];
+        }
+    }
+    const auto matches = [&](const std::uint8_t* data, std::size_t offset, std::size_t bytes) {
+        for (std::size_t index = offset; index < offset + bytes; ++index) {
+            if ((!newer || second[index] != first[index]) && static_cast<std::byte>(data[index - offset]) != expected[index]) return false;
+        }
+        return true;
+    };
+    constexpr std::size_t readBytes = Threads * 4u;
+    for (std::size_t offset = 0; offset < 4096u; offset += readBytes) {
+        std::memset(output.data, 0xee, 2u * readBytes);
+        device.Dispatch(CompileBufferLoad(device, address + offset, output.Address()), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()));
+        device.WaitIdle();
+        AgcDriver::GuestMemory::FlushGpuWrites(output.Address(), output.bytes);
+        Require(matches(output.data, PendingTargetBlock * BlockBytes + offset, readBytes), "a shader buffer read at +" + std::to_string(offset) + " of a 4x target did not return " + (newer ? "the newer image store" : "its samples"));
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(block.Address(), block.bytes);
+    device.WaitIdle();
+    for (std::uint32_t index = 0; index < PendingBlocks; ++index) Require(matches(block.data + index * BlockBytes, index * BlockBytes, BlockBytes), "block " + std::to_string(index) + " of the image has wrong bytes in guest memory after the read");
+    std::printf("4x target under waiting image results: %.*s image store, the read and guest memory have the right bytes\n", static_cast<int>(order.size()), order.data());
+    return 0;
+}
+
 void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -3528,6 +3718,7 @@ int main(int argc, char** argv) {
         if (argc == 4 && std::string_view(argv[1]) == "--reused-publication") {
             return ReusedPublication(*device, argv[2], argv[3]);
         }
+        if (argc == 3 && std::string_view(argv[1]) == "--pending-store-under-target") return PendingStoreUnderTarget(*device, argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--compression-publication") { CompressionPublication(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--publication") { Publication(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-publication") { Publication(*device, true); return 0; }
@@ -3760,15 +3951,14 @@ int main(int argc, char** argv) {
             StoreWords(swizzled, colorBytes, FillOnes);
             CheckUniform(LoadSamples(*device, swizzled, Format16161616Float, mode), Ones, "from the uniform memory of a " + std::to_string(mode) + " swizzle surface no draw rendered to");
         }
-        const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes({Side, Side});
-        Require(htileBytes <= BlockBytes, "the HTILE of the 4x texture does not fit one block");
+        constexpr std::size_t htileBytes = 4096u;
         Block cleared(2u * BlockBytes);
         StoreWords(cleared, colorBytes, FillOnes);
         const auto clearedHtile = cleared.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared to 0.0 over memory of other values");
         AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, sizeof(std::uint32_t), 0u);
         RequireRefused(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile), "over the HTILE", "loading a Z swizzle texture after a fill over part of its HTILE");
-        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, static_cast<std::size_t>(htileBytes), 0u);
+        AgcDriver::Graphics::NoteColorMetadataFill(clearedHtile, htileBytes, 0u);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(cleared, TileZ64KBX, clearedHtile)), {}, "from a Z swizzle surface after a fill of 0 over its whole HTILE");
         Block expanded(2u * BlockBytes);
         StoreWords(expanded, colorBytes, FillOnes);
@@ -3778,7 +3968,7 @@ int main(int argc, char** argv) {
         StoreWords(replaced, colorBytes, FillOnes);
         const auto replacedHtile = replaced.Address() + BlockBytes;
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), {}, "from a Z swizzle surface whose HTILE is all cleared, before its HTILE alone is replaced");
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, static_cast<std::size_t>(htileBytes));
+        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(replacedHtile, htileBytes);
         std::fill_n(reinterpret_cast<std::uint32_t*>(replaced.data + BlockBytes), htileBytes / sizeof(std::uint32_t), 0xffffffffu);
         CheckUniform(LoadSamples(*device, CompressedDescriptor(replaced, TileZ64KBX, replacedHtile)), Ones, "from a Z swizzle surface after its HTILE alone was replaced by expanded tiles");
         Block partial(2u * BlockBytes);

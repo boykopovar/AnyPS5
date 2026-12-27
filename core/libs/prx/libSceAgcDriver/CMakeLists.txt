@@ -501,6 +501,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/WorkerSampler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostAllocator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceTrace.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ProfileOutput.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceTraceThread.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
@@ -512,6 +513,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportSources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostMemorySplit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportVulkan.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Profiles.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ProfilesApply.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderDeviceProfile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Pm4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/NanSpeculationCounters.cpp
@@ -524,6 +527,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -558,6 +562,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryBudget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PlaceholderImages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Recorder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/LabelDemand.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/QueueSubmitter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ParallelCompare.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderInputState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderResources.cpp
@@ -626,6 +632,44 @@ set(agcDriverSources
 )
 
 find_package(Git QUIET)
+set(agcEnvironmentReference ${CMAKE_SOURCE_DIR}/docs/dev/ENVIRONMENT.md)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${agcEnvironmentReference})
+file(READ ${agcEnvironmentReference} agcEnvironmentText)
+string(REGEX MATCHALL "(^|\n)\\|[ \t]*`(APS5|ANYPS5)_[A-Za-z0-9_]+`[ \t]*\\|[^|\n]*\\|" agcFeatureRows "${agcEnvironmentText}")
+set(agcFeatureNames)
+foreach(agcFeatureRow IN LISTS agcFeatureRows)
+    string(REGEX REPLACE "^.*`((APS5|ANYPS5)_[A-Za-z0-9_]+)`.*$" "\\1" agcFeatureName "${agcFeatureRow}")
+    string(REGEX REPLACE "^.*`[ \t]*\\|([^|]*)\\|$" "\\1" agcFeatureKind "${agcFeatureRow}")
+    string(STRIP "${agcFeatureKind}" agcFeatureKind)
+    string(REPLACE "\\" "\\\\" agcFeatureKind "${agcFeatureKind}")
+    string(REPLACE "\"" "\\\"" agcFeatureKind "${agcFeatureKind}")
+    if(NOT DEFINED agcFeatureKind_${agcFeatureName})
+        list(APPEND agcFeatureNames ${agcFeatureName})
+        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
+    elseif(agcFeatureKind MATCHES "(^|[ ,])(path|identifier)([ ,]|$)")
+        set(agcFeatureKind_${agcFeatureName} "${agcFeatureKind}")
+    endif()
+endforeach()
+list(SORT agcFeatureNames)
+list(LENGTH agcFeatureNames agcFeatureSwitchCount)
+set(agcFeatureSwitchList "")
+foreach(agcFeatureName IN LISTS agcFeatureNames)
+    string(APPEND agcFeatureSwitchList "    {\"${agcFeatureName}\", \"${agcFeatureKind_${agcFeatureName}}\"},\n")
+endforeach()
+file(CONFIGURE OUTPUT ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/BootFeatureSwitches.hpp CONTENT [=[
+#pragma once
+
+#include <array>
+
+#include "prx/libSceAgcDriver/Execution/include/HostReport.hpp"
+
+namespace AgcDriver {
+
+inline constexpr std::array<BootFeatureSwitch, @agcFeatureSwitchCount@> BootFeatureSwitches{{
+@agcFeatureSwitchList@}};
+
+}
+]=] @ONLY)
 set(agcTraceRevisionHeader ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/TraceRevision.hpp)
 add_custom_target(agc_trace_revision
         COMMAND ${CMAKE_COMMAND} -DGIT=${GIT_EXECUTABLE} -DSOURCE=${CMAKE_SOURCE_DIR} -DOUTPUT=${agcTraceRevisionHeader} -P ${CMAKE_CURRENT_SOURCE_DIR}/trace_revision.cmake
@@ -842,6 +886,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
     if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
             OR agcExecutionTestName STREQUAL "DepthComparedShared"
+            OR agcExecutionTestName STREQUAL "LabelDemandIdle"
+            OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
@@ -980,6 +1026,10 @@ endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
 
 if(BUILD_TESTING)
+    if(MINGW)
+        target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
+        target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
+    endif()
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)
@@ -1221,6 +1271,7 @@ configure_windows_unwind(agc_shader_replay)
 
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
+        tools/PassRecorder.cpp
         Execution/src/FrameCapture.cpp
 )
 target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
@@ -1385,7 +1436,7 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths|_private_graphics|_deleted_file)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
 endif()
 

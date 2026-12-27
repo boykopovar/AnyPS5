@@ -1559,7 +1559,7 @@ int APS5_VABI pause_nid_postfix(void) {
     return -1;
 }
 
-int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+static int SuspendWithMask(const GuestSignalSet* set) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
         *__error_nid_postfix() = 14;
@@ -1590,8 +1590,13 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     return -1;
 }
 
+int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+    if (set == nullptr) GuestFault_nid_no_patch(__func__);
+    return SuspendWithMask(set);
+}
+
 int APS5_VABI _sigsuspend_nid_postfix(const GuestSignalSet* set) {
-    return sigsuspend_nid_postfix(set);
+    return SuspendWithMask(set);
 }
 
 constexpr std::uintptr_t GuestSigHold = 3;
