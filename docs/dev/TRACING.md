@@ -61,6 +61,11 @@ The match is a case-sensitive substring of the stage name and limits the display
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
+When a title flips on several video outputs, use `--output-handle 7` to include only lines with `output=7`.
+The time window still starts at the first logged flip across all outputs. The selected flips alone contribute
+to stage averages and the outlier list. Lines without an output handle remain in the default report.
+A filtered JSON report identifies the chosen handle in `output`.
+
 Use `--outliers N` to also list the N longest recorded `flip_interval_ms` values in the selected window:
 
 ```sh
