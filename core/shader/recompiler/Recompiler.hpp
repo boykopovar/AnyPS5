@@ -487,6 +487,7 @@ struct SpirvTarget {
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool laneReadShuffle = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
