@@ -65,7 +65,61 @@ def log():
     return [line + "\n" for line in lines]
 
 
+def replayed(passes):
+    lines = ["[ab] in-run A/B: phases of 30.0 s from present 1, settle 2.0 s; A: APS5_NO_BARRIER_BATCH set; B: APS5_NO_BARRIER_BATCH unset"]
+    lines += [line for part in passes for line in part]
+    return [line + "\n" for line in lines]
+
+
+def begins(kind, index, at, seconds):
+    return f"[ab] phase {kind} {index} begins at present {at} (t {seconds:.3f} s): APS5_NO_BARRIER_BATCH {'set' if kind == 'A' else 'unset'}"
+
+
+def settled(kind, index, at, seconds):
+    return f"[ab] phase {kind} {index} settled at present {at} (t {seconds:.3f} s)"
+
+
 class AbSplitTests(unittest.TestCase):
+    def test_the_break_between_two_replay_passes_is_no_frame_time(self):
+        lines = replayed([
+            [begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0), present(3000.0, 500.0, 4), present(3000.0, 700.0, 4), "[frame-replay] pass 1 ran from 1000.000 to 1041.000"],
+            [present(3200.0, 5000.0, 4), present(3200.0, 900.0, 4), begins("B", 1, 12, 64.0), settled("B", 1, 13, 68.0), present(2800.0, 500.0, 4),
+             present(2800.0, 600.0, 4), "[frame-replay] pass 2 ran from 1061.000 to 1101.000"],
+            [begins("A", 2, 23, 128.0), settled("A", 2, 24, 132.0), "[frame-replay] pass 3 ran from 1125.500 to 1165.000"]])
+        result = ab_split.split(lines)
+        first, second, _ = result["phases"]
+        self.assertAlmostEqual(first["metrics"]["frame ms"], (64.0 - 4.0 - 20.0) / 10 * 1000)
+        self.assertAlmostEqual(second["metrics"]["frame ms"], (128.0 - 68.0 - 24.5) / 10 * 1000)
+        self.assertAlmostEqual(first["metrics"]["presents/10s"], 2.5)
+        self.assertAlmostEqual(first["metrics"]["GPU busy ms/frame"], (3000.0 + 3200.0 + 3200.0) / 3)
+        self.assertAlmostEqual(first["metrics"]["GPU idle gaps ms/frame"], (700.0 + 900.0) / 2)
+
+    def test_a_break_while_a_phase_settles_changes_nothing(self):
+        lines = replayed([
+            [begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0), begins("B", 1, 12, 44.0), "[frame-replay] pass 1 ran from 1000.000 to 1045.000"],
+            [settled("B", 1, 13, 70.0), begins("A", 2, 22, 106.0), "[frame-replay] pass 2 ran from 1065.000 to 1110.000"]])
+        first, second, _ = ab_split.split(lines)["phases"]
+        self.assertAlmostEqual(first["metrics"]["frame ms"], 4000.0)
+        self.assertAlmostEqual(second["metrics"]["frame ms"], 4000.0)
+
+    def test_a_break_of_unknown_length_leaves_the_frame_time_out(self):
+        lines = replayed([
+            [begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0), present(3000.0, 500.0, 4), present(3000.0, 500.0, 4), "[frame-replay] pass 1 ran from 1000.000 to 1041.000"],
+            [begins("B", 1, 12, 64.0)]])
+        first, _ = ab_split.split(lines)["phases"]
+        self.assertNotIn("frame ms", first["metrics"])
+        self.assertNotIn("presents/10s", first["metrics"])
+        self.assertAlmostEqual(first["metrics"]["GPU busy ms/frame"], 3000.0)
+
+    def test_replay_passes_out_of_order_are_refused(self):
+        start = [begins("A", 0, 1, 0.0), settled("A", 0, 2, 4.0), "[frame-replay] pass 1 ran from 1000.000 to 1041.000"]
+        for line, reason in (("[frame-replay] pass 3 ran from 1061.000 to 1101.000", "replay pass 3 does not follow pass 1"),
+                             ("[frame-replay] pass 2 ran from 1040.000 to 1101.000", "replay pass 2 does not follow pass 1")):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, reason):
+                ab_split.split(replayed([start, [line]]))
+        with self.assertRaisesRegex(ValueError, "longer than phase A 0"):
+            ab_split.split(replayed([start, [begins("B", 1, 12, 64.0), "[frame-replay] pass 2 ran from 1141.000 to 1181.000"]]))
+
     def test_csv_rendering_preserves_plain_and_spreadsheet_safe_cells(self):
         import ab_split_csv
 

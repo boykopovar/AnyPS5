@@ -1662,7 +1662,10 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, nameCopy);
         if (error != 0) {
             *thread = nullptr;
-            if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            if (error == 63) {
+                *__error_nid_postfix() = error;
+                return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            }
             if (error == 12) return SCE_KERNEL_ERROR_ENOMEM;
             return SCE_KERNEL_ERROR_EFAULT;
         }

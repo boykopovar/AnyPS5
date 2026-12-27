@@ -670,6 +670,10 @@ def main(argv=None):
         for module in modules:
             module_dir = PRX / module
             texts = source_texts(module_dir)
+            if args.out is not None:
+                for source, _ in texts:
+                    if same_file(args.out, source):
+                        raise GapError(f"output {args.out!r} would overwrite input {source!r}")
             provided = _collect_provided_from_texts(module_dir, texts)
             missing, _, _, lines = report_module(module, console[module], provided, db)
             missing_names = {nid: name for nid, name in missing}
