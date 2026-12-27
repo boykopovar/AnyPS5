@@ -63,8 +63,23 @@ std::vector<int> ReservedThreadSelection() {
     return ids;
 }
 
-std::vector<int> Allowed() {
+std::vector<int> EffectiveThreadSelection() {
     auto ids = ReservedThreadSelection();
+    if (!ids.empty()) return ids;
+    using GetDefault = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto getDefault = Kernel32<GetDefault>("GetProcessDefaultCpuSets");
+    Require(getDefault != nullptr, "GetProcessDefaultCpuSets is unavailable");
+    ULONG count = 0;
+    getDefault(GetCurrentProcess(), nullptr, 0, &count);
+    if (count == 0) return ids;
+    std::vector<ULONG> selected(count);
+    Require(getDefault(GetCurrentProcess(), selected.data(), count, &count) != 0, "GetProcessDefaultCpuSets failed");
+    for (ULONG i = 0; i < count; ++i) ids.push_back(static_cast<int>(selected[i]));
+    return ids;
+}
+
+std::vector<int> Allowed() {
+    auto ids = EffectiveThreadSelection();
     if (ids.empty()) {
         for (const auto& set : Sets()) ids.push_back(static_cast<int>(set.id));
     }
@@ -99,6 +114,10 @@ std::vector<int> ReservedThreadSelection() {
     return Allowed();
 }
 
+std::vector<int> EffectiveThreadSelection() {
+    return ReservedThreadSelection();
+}
+
 void SetVariable(const char* name, const char* value) {
     setenv(name, value, 1);
 }
@@ -114,6 +133,12 @@ bool Contains(const std::vector<int>& cpus, int cpu) {
         if (value == cpu) return true;
     }
     return false;
+}
+
+bool SameCpus(std::vector<int> left, std::vector<int> right) {
+    std::sort(left.begin(), left.end());
+    std::sort(right.begin(), right.end());
+    return left == right;
 }
 #endif
 
@@ -150,7 +175,7 @@ int main(int argc, char** argv) {
         AgcDriver::DriverDetail::PinWorkerThread("queue worker");
         workerNoted.set_value();
         workerRelease.get_future().wait();
-        worker = ReservedThreadSelection();
+        worker = EffectiveThreadSelection();
     });
     workerNoted.get_future().wait();
     std::vector<int> committer;
@@ -182,14 +207,14 @@ int main(int argc, char** argv) {
         AgcDriver::DriverDetail::PinWorkerThread("late queue worker");
         lateNoted.set_value();
         lateRelease.get_future().wait();
-        lateWorker = ReservedThreadSelection();
+        lateWorker = EffectiveThreadSelection();
     });
     lateNoted.get_future().wait();
     workerRelease.set_value();
     workerThread.join();
     lateRelease.set_value();
     lateThread.join();
-    Require(lateWorker == worker, "a queue worker registered after the committer reservation has a different placement");
+    Require(SameCpus(lateWorker, worker), "a queue worker registered after the committer reservation has a different placement");
 #ifdef _WIN32
     static_cast<void>(before);
     if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
