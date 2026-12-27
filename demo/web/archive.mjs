@@ -492,13 +492,19 @@ export async function packageArchive(archive, converted, outputName, libraryFile
   try {
     const libraryEntries = await libraries.getEntries();
     if (!libraryEntries.length || libraryEntries.length > 4096) throw new Error(translate(locale, "invalidLibraryArchive"));
+    if (options.expandedLibraryBytes !== undefined && (!Number.isSafeInteger(options.expandedLibraryBytes)
+        || options.expandedLibraryBytes < 0 || options.expandedLibraryBytes > CONVERSION_LIMIT)) throw new Error(translate(locale, "invalidLibrarySize"));
+    let expandedLibraryBytes = 0;
     for (const entry of libraryEntries) {
+      expandedLibraryBytes = safeSize(expandedLibraryBytes + safeSize(entry.uncompressedSize, locale), locale);
+      if (expandedLibraryBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "invalidLibrarySize"));
       if (!entry.filename.startsWith("libs/") || entry.encrypted || ((entry.externalFileAttributes >>> 16) & 0xf000) === 0xa000) throw new Error(translate(locale, "invalidLibraryLayout"));
       if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) throw new Error(translate(locale, "unsupportedCompression", { name: entry.filename }));
       const mode = (entry.externalFileAttributes >>> 16) & 0xf000;
       if (mode && mode !== 0x8000 && mode !== 0x4000) throw new Error(translate(locale, "unsupportedSpecialFile", { name: entry.filename }));
       claim(entry.filename);
     }
+    if (options.expandedLibraryBytes !== undefined && expandedLibraryBytes !== options.expandedLibraryBytes) throw new Error(translate(locale, "invalidLibrarySize"));
     const replaced = new Set(converted.modules.map(module => module.name));
     const originalFiles = archive.files.filter(item => !replaced.has("app0/" + item.name));
     for (const item of originalFiles) claim("app0/" + item.name);

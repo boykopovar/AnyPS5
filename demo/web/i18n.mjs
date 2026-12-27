@@ -191,6 +191,7 @@ export const messages = {
         "phaseCompressingZip": "Compressing ZIP",
         "outputPathCollision": "Output path collision: {name}",
         "invalidLibraryArchive": "Invalid library archive",
+        "invalidLibrarySize": "The expanded library size does not match the release manifest.",
         "invalidLibraryLayout": "Invalid library archive layout",
         "invalidModulePath": "Invalid converted module path",
 
@@ -412,6 +413,7 @@ export const messages = {
         "phaseCompressingZip": "Comprimiendo ZIP",
         "outputPathCollision": "Colisión de ruta de salida: {name}",
         "invalidLibraryArchive": "Archivo de librerías no válido",
+        "invalidLibrarySize": "El tamaño expandido de las bibliotecas no coincide con el manifiesto de la versión.",
         "invalidLibraryLayout": "Estructura de archivo de librerías no válida",
         "invalidModulePath": "Ruta de módulo convertido no válida",
 
@@ -633,6 +635,7 @@ export const messages = {
         "phaseCompressingZip": "ZIP wird komprimiert",
         "outputPathCollision": "Kollision im Ausgabepfad: {name}",
         "invalidLibraryArchive": "Ungültiges Bibliotheksarchiv",
+        "invalidLibrarySize": "Die entpackte Größe der Bibliotheken stimmt nicht mit dem Release-Manifest überein.",
         "invalidLibraryLayout": "Ungültige Struktur des Bibliotheksarchivs",
         "invalidModulePath": "Ungültiger konvertierter Modulpfad",
 
@@ -854,6 +857,7 @@ export const messages = {
         "phaseCompressingZip": "ضغط ZIP",
         "outputPathCollision": "تعارض في مسار الإخراج: {name}",
         "invalidLibraryArchive": "أرشيف المكتبات غير صالح",
+        "invalidLibrarySize": "الحجم بعد فك ضغط المكتبات لا يطابق بيان الإصدار.",
         "invalidLibraryLayout": "بنية أرشيف المكتبات غير صالحة",
         "invalidModulePath": "مسار الوحدة المحوّلة غير صالح",
 
@@ -1075,6 +1079,7 @@ export const messages = {
         "phaseCompressingZip": "Compression du ZIP",
         "outputPathCollision": "Conflit de chemin de sortie : {name}",
         "invalidLibraryArchive": "Archive de bibliothèques invalide",
+        "invalidLibrarySize": "La taille décompressée des bibliothèques ne correspond pas au manifeste de la version.",
         "invalidLibraryLayout": "Structure de l’archive de bibliothèques invalide",
         "invalidModulePath": "Chemin de module converti invalide",
 
@@ -1296,6 +1301,7 @@ export const messages = {
         "phaseCompressingZip": "Compactando ZIP",
         "outputPathCollision": "Conflito de caminho na saída: {name}",
         "invalidLibraryArchive": "Arquivo de bibliotecas inválido",
+        "invalidLibrarySize": "O tamanho expandido das bibliotecas não corresponde ao manifesto da versão.",
         "invalidLibraryLayout": "Estrutura do arquivo de bibliotecas inválida",
         "invalidModulePath": "Caminho de módulo convertido inválido",
 
@@ -1514,6 +1520,7 @@ export const messages = {
         "phaseCompressingZip": "Сжатие ZIP",
         "outputPathCollision": "Конфликт путей результата: {name}",
         "invalidLibraryArchive": "Некорректный архив библиотек",
+        "invalidLibrarySize": "Распакованный размер библиотек не совпадает с манифестом выпуска.",
         "invalidLibraryLayout": "Некорректная структура архива библиотек",
         "invalidModulePath": "Некорректный путь сконвертированного модуля",
         "invalidAppIndex": "Некорректный индекс приложения",
@@ -1728,6 +1735,7 @@ export const messages = {
         "phaseCompressingZip": "ZIP sıkıştırılıyor",
         "outputPathCollision": "Çıktı yolu çakışması: {name}",
         "invalidLibraryArchive": "Geçersiz kütüphane arşivi",
+        "invalidLibrarySize": "Genişletilmiş kütüphane boyutu sürüm manifestiyle eşleşmiyor.",
         "invalidLibraryLayout": "Geçersiz kütüphane arşiv düzeni",
         "invalidModulePath": "Geçersiz dönüştürülmüş modül yolu",
         "invalidAppIndex": "Geçersiz uygulama dizini",
