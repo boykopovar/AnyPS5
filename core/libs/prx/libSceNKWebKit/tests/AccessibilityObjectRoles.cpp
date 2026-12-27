@@ -161,8 +161,8 @@ bool Rejected(const NKWebKit::WtfAbi::String* value) {
 }
 
 unsigned char* MapGuardedPage() {
-#ifdef _WIN32
     const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
     auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(pages != nullptr);
     DWORD previous = 0;
