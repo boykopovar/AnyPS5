@@ -63,6 +63,7 @@ namespace ShaderRecompiler {
         RequestTargetFlag{1u << 8u, &SpirvTarget::sharedInt64Atomics},
         RequestTargetFlag{1u << 9u, &SpirvTarget::coupledF16F64Denorms},
     };
+    inline constexpr std::uint32_t GraphicsFieldsLiftedOffsets = 1u << 31u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;

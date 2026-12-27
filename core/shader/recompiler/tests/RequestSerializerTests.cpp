@@ -2011,6 +2011,14 @@ void VerifyGraphicsFields() {
     const auto replay = serializer.Deserialize(encoded);
     Require(RequestSerializer::Version(encoded) == GraphicsFieldsRequestVersion && std::ranges::equal(replay.request.context.splitState, state));
     Require(serializer.Serialize(replay.request) == encoded);
+    const std::vector<std::uint32_t> lifted{0x1e8cu, 0x1ea4u};
+    split.context.liftedOffsets = lifted;
+    split.graphics->emulateBarycentrics = true;
+    const auto liftedText = serializer.Serialize(split);
+    const auto liftedReplay = serializer.Deserialize(liftedText);
+    Require(RequestSerializer::Version(liftedText) == GraphicsFieldsRequestVersion && std::ranges::equal(liftedReplay.request.context.splitState, state));
+    Require(std::ranges::equal(liftedReplay.request.context.liftedOffsets, lifted) && liftedReplay.request.graphics->emulateBarycentrics);
+    Require(serializer.Serialize(liftedReplay.request) == liftedText && replay.request.context.liftedOffsets.empty());
 }
 
 bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
@@ -2022,7 +2030,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 112u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;
@@ -2101,7 +2109,7 @@ void VerifyRequestLayouts() {
                 Require(Refused(unused, "unsupported recompile request serialization version"));
             }
             if (!graphics) continue;
-            for (std::uint32_t bit = 2u; bit < 32u; ++bit) {
+            for (std::uint32_t bit = 2u; bit < 31u; ++bit) {
                 if (std::ranges::find(GraphicsFieldsTargetFlags, 1u << bit, &RequestTargetFlag::bit) != GraphicsFieldsTargetFlags.end()) continue;
                 auto unknown = expected;
                 unknown[modeOffset + bit / 8u] |= static_cast<std::uint8_t>(1u << (bit % 8u));

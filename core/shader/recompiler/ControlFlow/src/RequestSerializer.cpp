@@ -946,12 +946,18 @@ void readGraphicsFields(Reader& reader, DeserializedRequest& result) {
         request.target.*flag.member = (fields & flag.bit) != 0u;
         fields &= ~flag.bit;
     }
+    const bool lifted = (fields & GraphicsFieldsLiftedOffsets) != 0u;
+    fields &= ~GraphicsFieldsLiftedOffsets;
     if (fields > RuntimeGraphicsFieldsStride) throw std::runtime_error("RequestSerializer: invalid run-time graphics fields mode");
     result.runtimeGraphicsFields = fields;
     result.runtimeDescriptorFields = reader.ReadBool();
     if (reader.ReadBool()) {
         if (!request.graphics.has_value()) throw std::runtime_error("RequestSerializer: specialized image selectors without a graphics context");
         request.graphics->specializedImageSelectors = true;
+    }
+    if (lifted) {
+        result.liftedOffsets = reader.ReadU32Vector();
+        request.context.liftedOffsets = result.liftedOffsets;
     }
 }
 
@@ -967,7 +973,7 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
     const bool gcnOption = request.gcnGuestShaders.has_value();
     const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
     const bool coupledDenorms = request.target.coupledF16F64Denorms;
-    const bool lifted = !request.context.liftedOffsets.empty();
+    const bool lifted = !graphicsFieldsBase && !request.context.liftedOffsets.empty();
     const bool numberedForm = extended || lifted || sharedInt64Atomics || coupledDenorms;
     writer.WriteU32(lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
@@ -1086,9 +1092,11 @@ std::string serializeGraphicsFields(const RecompileRequest& request, std::uint32
     for (const auto& flag : GraphicsFieldsTargetFlags) {
         if (request.target.*flag.member) fields |= flag.bit;
     }
+    if (!request.context.liftedOffsets.empty()) fields |= GraphicsFieldsLiftedOffsets;
     writer.WriteU32(fields);
     writer.WriteBool(PipelineSpecialization::RuntimeDescriptorFields(true));
     writer.WriteBool(selectors);
+    if (!request.context.liftedOffsets.empty()) writer.WriteU32Span(request.context.liftedOffsets);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return buffer;
 }
