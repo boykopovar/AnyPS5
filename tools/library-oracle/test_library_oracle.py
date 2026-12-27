@@ -160,6 +160,49 @@ class LibcComparisonTests(unittest.TestCase):
             self.compare(Script(Done(0, self.summary, "RUN\tlibc_a\n")))
 
 
+class RunCaseTrackingTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.replay_binary = self.root / "library_oracle_replay"
+        self.replay_binary.write_bytes(b"")
+
+    def test_silently_skipped_cases_are_not_marked_as_matching_or_removed(self):
+        golden = self.root / "libc.golden.tsv"
+        golden.write_text("a\tnone\nb\tcall\n", encoding="utf-8")
+        known = self.root / "known.tsv"
+        known.write_text("a\tdiff\tprevious observation\n", encoding="utf-8")
+        with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1 mismatched 0 skipped 1", {"b"})), \
+                mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known)])
+        self.assertNotIn("NOW MATCHES\ta", stdout.getvalue())
+        with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1 mismatched 0 skipped 1", {"b"})), \
+                mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
+        self.assertEqual(library_oracle.load_known(known)["a"], ("diff", "previous observation", ""))
+
+    def test_findings_without_a_final_run_marker_are_still_processed(self):
+        golden = self.root / "libc.golden.tsv"
+        golden.write_text("a\tnone\n", encoding="utf-8")
+        for kind in ("missing", "badspec", "crash"):
+            known = self.root / f"known-{kind}.tsv"
+            known.write_text("a\tdiff\tprevious observation\n", encoding="utf-8")
+            with self.subTest(kind=kind), \
+                    mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=({"a": (kind, "observed")}, "compared 0 mismatched 0 skipped 1", set())), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known)])
+            self.assertIn(f"NEW {kind}\ta\tobserved", stdout.getvalue())
+            self.assertNotIn("NOW MATCHES\ta", stdout.getvalue())
+
+
+
 class KnownTests(unittest.TestCase):
     def test_classify_separates_new_known_and_now_matching_findings(self):
         known = {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", ""), "c": ("diff", "#3", "ret=0x3"), "e": ("crash", "#4", ""), "s": ("skip", "env", "")}
@@ -512,48 +555,6 @@ class OutputTests(unittest.TestCase):
             (Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv").write_bytes(b"damaged")
             library_oracle.main(["libc", "--replay", str(self.replay_binary), "--skip-offline"])
         self.assertIn("cannot be read or does not match the pinned digest, and could not be downloaded again", str(raised.exception))
-
-
-class RunCaseTrackingTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.replay_binary = self.root / "library_oracle_replay"
-        self.replay_binary.write_bytes(b"")
-
-    def test_silently_skipped_cases_are_not_marked_as_matching_or_removed(self):
-        golden = self.root / "libc.golden.tsv"
-        golden.write_text("a\tnone\nb\tcall\n", encoding="utf-8")
-        known = self.root / "known.tsv"
-        known.write_text("a\tdiff\tprevious observation\n", encoding="utf-8")
-        with mock.patch.object(library_oracle, "fetch", return_value=golden), \
-                mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1 mismatched 0 skipped 1", {"b"})), \
-                mock.patch.object(library_oracle, "missing_warning", return_value=None), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known)])
-        self.assertNotIn("NOW MATCHES\ta", stdout.getvalue())
-        with mock.patch.object(library_oracle, "fetch", return_value=golden), \
-                mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1 mismatched 0 skipped 1", {"b"})), \
-                mock.patch.object(library_oracle, "missing_warning", return_value=None), \
-                mock.patch("sys.stdout", new_callable=io.StringIO):
-            library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
-        self.assertEqual(library_oracle.load_known(known)["a"], ("diff", "previous observation", ""))
-
-    def test_findings_without_a_final_run_marker_are_still_processed(self):
-        golden = self.root / "libc.golden.tsv"
-        golden.write_text("a\tnone\n", encoding="utf-8")
-        for kind in ("missing", "badspec", "crash"):
-            known = self.root / f"known-{kind}.tsv"
-            known.write_text("a\tdiff\tprevious observation\n", encoding="utf-8")
-            with self.subTest(kind=kind), \
-                    mock.patch.object(library_oracle, "fetch", return_value=golden), \
-                    mock.patch.object(library_oracle, "replay", return_value=({"a": (kind, "observed")}, "compared 0 mismatched 0 skipped 1", set())), \
-                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
-                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-                library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known)])
-            self.assertIn(f"NEW {kind}\ta\tobserved", stdout.getvalue())
-            self.assertNotIn("NOW MATCHES\ta", stdout.getvalue())
 
 
 if __name__ == "__main__":
