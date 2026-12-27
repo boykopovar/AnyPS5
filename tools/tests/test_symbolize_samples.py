@@ -1424,6 +1424,33 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     {"name": "libSceAgcDriver.prx", "candidate_accepted": timestamp == TIMESTAMP,
                      "identity_recorded": True, "identity_matches": timestamp == TIMESTAMP}])
 
+    def test_tied_inclusive_rankings_are_stable_across_hash_seeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            samples = Path(directory) / "samples.txt"
+            samples.write_text("B;leaf 1\nA;leaf 1\n", encoding="utf-8")
+            command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", directory,
+                       "--top", "2"]
+            outputs = []
+            reports = []
+            for seed in ("1", "2", "3", "42", "123"):
+                environment = os.environ.copy()
+                environment["PYTHONHASHSEED"] = seed
+                result = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(result.stdout)
+                result = subprocess.run(command + ["--json"], capture_output=True, text=True,
+                                        env=environment, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports.append(json.loads(result.stdout))
+
+        self.assertTrue(all(output == outputs[0] for output in outputs))
+        self.assertIn("leaf", outputs[0])
+        self.assertTrue(all(report == reports[0] for report in reports))
+        self.assertEqual(reports[0]["self"], [{"symbol": "leaf", "count": 2}])
+        self.assertEqual(reports[0]["inclusive"], [{"symbol": "leaf", "count": 2},
+                                                   {"symbol": "A", "count": 1}])
+
+
     def test_hex_and_ascii_digit_predicates(self):
         for value in ("0", "ff", "0x1F", "0XaB", "DEADbeef"):
             self.assertTrue(symbolize_samples.is_hex(value), value)
@@ -2138,34 +2165,6 @@ class CompareCapturesTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(expected, result.stderr)
-
-
-class StableSampleRankingTests(unittest.TestCase):
-    def test_tied_inclusive_rankings_are_stable_across_hash_seeds(self):
-        with tempfile.TemporaryDirectory() as directory:
-            samples = Path(directory) / "samples.txt"
-            samples.write_text("B;leaf 1\nA;leaf 1\n", encoding="utf-8")
-            command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", directory,
-                       "--top", "2"]
-            outputs = []
-            reports = []
-            for seed in ("1", "2", "3", "42", "123"):
-                environment = os.environ.copy()
-                environment["PYTHONHASHSEED"] = seed
-                result = subprocess.run(command, capture_output=True, text=True, env=environment, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                outputs.append(result.stdout)
-                result = subprocess.run(command + ["--json"], capture_output=True, text=True,
-                                        env=environment, timeout=5)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                reports.append(json.loads(result.stdout))
-
-        self.assertTrue(all(output == outputs[0] for output in outputs))
-        self.assertIn("leaf", outputs[0])
-        self.assertTrue(all(report == reports[0] for report in reports))
-        self.assertEqual(reports[0]["self"], [{"symbol": "leaf", "count": 2}])
-        self.assertEqual(reports[0]["inclusive"], [{"symbol": "leaf", "count": 2},
-                                                   {"symbol": "A", "count": 1}])
 
 
 if __name__ == "__main__":
