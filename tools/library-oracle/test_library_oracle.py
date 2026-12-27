@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -58,6 +59,24 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("--timeout: must be a positive number of seconds", errors.getvalue())
                 fetch.assert_not_called()
+
+    def test_the_timeout_ceiling_is_checked_before_fetch(self):
+        from contextlib import redirect_stderr
+        self.assertEqual(library_oracle.positive_seconds("0.25"), 0.25)
+        for value in (str(threading.TIMEOUT_MAX + 1), "1e100"):
+            with self.subTest(value=value):
+                errors = io.StringIO()
+                with mock.patch.object(library_oracle, "fetch") as fetch, redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    library_oracle.main(["rtc", "--replay", "replay", "--timeout", value])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--timeout: must be no greater than", errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+                fetch.assert_not_called()
+
+    def test_a_subprocess_timeout_overflow_has_a_concise_diagnostic(self):
+        with self.assertRaises(SystemExit) as raised:
+            library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, Script(OverflowError()))
+        self.assertEqual(str(raised.exception), "x.golden.tsv: timeout 5 s cannot be represented by subprocess on this platform")
 
     def test_an_escaping_exception_is_recorded_with_its_message(self):
         run = Script(Done(3, "", "RUN\te\nterminate called after throwing an instance of 'std::runtime_error'\n  what():  bad packet\n"),
