@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -135,8 +136,24 @@ def known_changes(known, findings, ran_cases):
 def write_known(path, known, findings, ran_cases):
     rows = known_rows(known, findings, ran_cases)
     lines = ["\t".join((case, *row)).rstrip("\t") for case, row in sorted(rows.items())]
-    with path.open("w", encoding="utf-8", newline="\n") as output:
-        output.write("".join(line + "\n" for line in lines))
+    data = "".join(line + "\n" for line in lines).encode("utf-8")
+    partial = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+                                         delete=False) as output:
+            partial = Path(output.name)
+            output.write(data)
+        if path.exists():
+            partial.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(partial, path)
+    except OSError as error:
+        raise OSError(f"could not update known findings at {path}: {error}") from error
+    finally:
+        if partial is not None:
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError as error:
+                raise OSError(f"could not clean up temporary known findings for {path}: {error}") from error
 
 
 def text(value):
