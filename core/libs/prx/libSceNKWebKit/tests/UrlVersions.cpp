@@ -123,6 +123,10 @@ void TestHostCharacters(const Program& program) {
         ExpectURL(program, "abc://a" + text + "b/", acceptedByOtherScheme ? std::optional("abc://a" + (isControl ? PercentEncoded(character) : text) + "b/") : std::nullopt);
     }
     for (const char* host : {"a b", "a<b", "a>b", "a^b", "a%b"}) ExpectURL(program, std::string("http://") + host + "/", std::nullopt);
+    const std::string null(1, '\0');
+    ExpectURL(program, "http://a%00b/", std::nullopt);
+    ExpectURL(program, "http://a" + null + "b/", std::nullopt);
+    ExpectURL(program, "abc://a" + null + "b/", std::nullopt);
 }
 
 void TestNumericHosts(const Program& program) {

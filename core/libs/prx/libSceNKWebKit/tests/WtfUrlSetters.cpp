@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -465,6 +466,11 @@ const Case Cases[] = {
     {R"(file://host/share/x)", R"(data:@0x127.0.0.1%2E'0.\u005C$~https)", "truncatedForUseAsBase", R"(8080~\u00E980809a:\u000A\u20AC\u005C)", R"(1 0 1 0 4 5 5 5 5 5 5 5 1 data:)"},
 };
 
+const Case CasesOfOlderProgram[] = {
+    {R"(http://h/a?b#c)", R"(https:\u001F..0x..\u005C0x9.\u3000\u0009|\u000Ahttp&0x=http)", "setFragmentIdentifier", R"(\Wfile xn--::1\u00E9)", R"(1 1 0 0 5 8 8 8 15 16 42 42 1 https://\u001F..0x../0x9.%E3%80%80|http&0x=http#file%20xn--::1%C3%A9)"},
+    {R"(file:///C:/a/b)", R"(//\u001Fa\u005ChttpsafileaZ+%+/%()", "setPath", R"(\W65536\u00E9)", R"(1 0 0 0 4 7 7 7 9 10 21 21 1 file://\u001Fa/65536%C3%A9)"},
+};
+
 String Decode(std::string text) {
     if (text == "\\N") return String();
     const bool wide = text.rfind("\\W", 0) == 0;
@@ -543,23 +549,32 @@ std::string Apply(URL& url, const std::string& operation, const String& argument
     return returned;
 }
 
-void TestCases() {
-    for (const Case& test : Cases) {
-        const URL empty {};
-        URL base {};
-        const String baseText = Decode(test.base);
-        if (baseText.impl) base = Parse(empty, baseText);
-        URL url = Parse(base, Decode(test.input));
-        const String argument = Decode(test.argument);
-        const std::string returned = Apply(url, test.operation, argument);
-        const std::string actual = returned + Describe(url);
-        if (actual != test.expected) {
-            std::fprintf(stderr, "%s <%s> on <%s>\n  expected %s\n  actual   %s\n", test.operation, test.argument, test.input, test.expected, actual.c_str());
-            std::abort();
-        }
-        String owner(url.impl);
-        String baseOwner(base.impl);
+void TestCase(const Case& test) {
+    const URL empty {};
+    URL base {};
+    const String baseText = Decode(test.base);
+    if (baseText.impl) base = Parse(empty, baseText);
+    URL url = Parse(base, Decode(test.input));
+    const String argument = Decode(test.argument);
+    const std::string returned = Apply(url, test.operation, argument);
+    const std::string actual = returned + Describe(url);
+    if (actual != test.expected) {
+        std::fprintf(stderr, "%s <%s> on <%s>\n  expected %s\n  actual   %s\n", test.operation, test.argument, test.input, test.expected, actual.c_str());
+        std::abort();
     }
+    String owner(url.impl);
+    String baseOwner(base.impl);
+}
+
+void TestCases() {
+    for (const Case& test : Cases) TestCase(test);
+}
+
+void TestCasesOfOlderProgram() {
+    const auto parameters = ProgramSdkVersion::processParameters;
+    ProgramSdkVersion::Set(0x05500000);
+    for (const Case& test : CasesOfOlderProgram) TestCase(test);
+    ProgramSdkVersion::processParameters = parameters;
 }
 
 void TestReferences() {
@@ -593,6 +608,7 @@ void TestNullArguments() {
 }
 
 int main() {
+    TestCasesOfOlderProgram();
     TestCases();
     TestReferences();
     TestNullArguments();
