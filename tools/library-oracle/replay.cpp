@@ -338,10 +338,11 @@ int main(int argc, char** argv) {
             auto arguments = std::make_unique<Arguments>();
             std::uint64_t values[MaximumArguments] {};
             const auto tokens = spec == "-" ? std::vector<std::string>{} : Split(spec, ',');
+            const bool setup = HasFlag(expect, "setup");
             std::string expectedError;
             bool readable = false;
             try {
-                readable = tokens.size() <= MaximumArguments && Build(tokens, ran, *arguments, values) && ExpectedError(columns, expectedError);
+                readable = tokens.size() <= MaximumArguments && Build(tokens, ran, *arguments, values) && ExpectedError(columns, expectedError) && (!setup || expectedError.empty());
             } catch (const std::exception&) {
                 readable = false;
             }
@@ -356,7 +357,6 @@ int main(int argc, char** argv) {
                 ++skipped;
                 continue;
             }
-            const bool setup = HasFlag(expect, "setup");
             std::fprintf(stderr, "RUN\t%s\n", id.c_str());
             std::fflush(stderr);
             std::uint64_t result = 0;

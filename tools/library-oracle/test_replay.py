@@ -49,6 +49,10 @@ class ReplayExecutableTests(unittest.TestCase):
         read = "atoi\tref:copy.0\tret\tok\t0x2a\t-"
         self.assertEqual(self.replay(f"copy\tlibc.sprx\t{copy}", f"read\tlibc.sprx\t{read}"), ({}, "compared 1 mismatched 0 skipped 1"))
 
+    def test_a_setup_row_with_an_errno_is_refused(self):
+        findings, summary = self.replay(f"a\tlibc.sprx\t{OVERFLOW.replace('r64', 'setup')}\terrno=34")
+        self.assertEqual((findings.get("a", ("none",))[0], summary), ("badspec", "compared 0 mismatched 0 skipped 1"))
+
     def test_a_setup_call_that_cannot_run_is_reported(self):
         findings, _ = self.replay("a\tlibc.sprx\toracle_no_such_function\ti:0\tsetup\tok\t0x0\t-", "b\tlibc.sprx\tatoi\tref:gone.0\tsetup\tok\t0x0\t-")
         self.assertEqual({case: kind for case, (kind, _) in findings.items()}, {"a": "missing", "b": "badspec"})
