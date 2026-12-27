@@ -757,6 +757,24 @@ struct WorkerProbe {
     }
 };
 
+static void APS5_VABI WorkerDispatchGate(void* argument, std::uint32_t) {
+    auto& arrived = *static_cast<std::atomic<unsigned>*>(argument);
+    ++arrived;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (arrived != 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(arrived == 2);
+}
+
+static void WorkerDispatchCase() {
+    WorkerProbe probe(0, false, "WorkerDispatch");
+    std::atomic<unsigned> arrived{0};
+    Require(probe.held->SyncPoint() == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "first") == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "second") == 0);
+    probe.Release();
+    Require(arrived == 2);
+}
+
 struct InterleavedSpinSamples {
     SpinSample parked;
     SpinSample spinning;
@@ -1034,6 +1052,7 @@ int RunJobManagerCase(const char* caseName) {
     else if (name == "worker_policy") WorkerPolicyCase();
     else if (name == "worker_wait") WorkerWaitCase();
     else if (name == "worker_wake") WorkerWakeCase();
+    else if (name == "worker_dispatch") WorkerDispatchCase();
     else if (name == "worker_spin") WorkerSpinCase();
     else if (name == "worker_count") WorkerCountCase();
     else if (name == "shutdown_running") ShutdownActiveCase(false, false, false);
