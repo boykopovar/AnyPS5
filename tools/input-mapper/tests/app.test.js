@@ -780,6 +780,63 @@ test('controller slot scopes display independent remaps and preserve them when e
     assert.equal(control('axis-remaps', 'SDLAxis:P4:righty').value, '');
 });
 
+test('player remaps show all-controller assignments without creating overrides', async t => {
+    const app = await setup(t, 'player-remap-hints');
+    const ini = 'SDLButton:a = Circle\nSDLAxis:righty = -RightStickY\nSDLAxis:lefttrigger = None\n';
+    await app.importFile('anyps5-input.ini', ini);
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    const axes = app.get('axis-remaps');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(axes.querySelector('.hint'), null);
+
+    changeValue(scope, 'P2');
+    const row = (rows, name) => rows.children.find(item => item.querySelector('span').textContent === name);
+    for (const [rows, name, destination] of [
+        [buttons, 'SDLButton:P2:a', 'Circle'],
+        [axes, 'SDLAxis:P2:righty', '-RightStickY'],
+        [axes, 'SDLAxis:P2:lefttrigger', 'None']
+    ]) {
+        const remap = row(rows, name);
+        const select = remap.querySelector('select');
+        const hint = remap.querySelector('.hint');
+        assert.equal(hint?.textContent, `All controllers: \u2066${destination}\u2069`);
+        assert.equal(select.getAttribute('aria-labelledby'), remap.querySelector('span').id);
+        assert.equal(select.getAttribute('aria-describedby'), hint.id);
+        assert.equal(select.value, '');
+    }
+    assert.equal(row(buttons, 'SDLButton:P2:b').querySelector('.hint'), null);
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+
+    const button = row(buttons, 'SDLButton:P2:a').querySelector('select');
+    changeValue(button, 'None');
+    assert.match(app.get('preview').value, /SDLButton:P2:a = None\n/u);
+    changeValue(button, '');
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('player hints follow changes to the all-controller mapping and interface language', async t => {
+    const app = await setup(t, 'player-remap-hint-updates');
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:P4:a = Cross\n');
+    changeValue(buttons.querySelector('select'), 'Cross');
+    changeValue(scope, 'P4');
+    changeValue(app.get('language-control').querySelector('select'), 'de');
+    assert.equal(buttons.querySelector('.hint')?.textContent, 'Alle Controller: \u2066Cross\u2069');
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:a = Cross\nSDLButton:P4:a = Cross\n');
+
+    changeValue(scope, '');
+    changeValue(buttons.querySelector('select'), '');
+    changeValue(scope, 'P4');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:P4:a = Cross\n');
+});
+
 test('restoring an imported controller override clears the discard prompt', async t => {
     const app = await setup(t, 'restored-controller-remap');
     await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:b = Cross\n');
