@@ -136,6 +136,50 @@ class LibcComparisonTests(unittest.TestCase):
                     self.assertEqual(case["stdout"], bad.stdout.decode().splitlines())
                     self.assertEqual(case["stderr"], bad.stderr.decode().splitlines())
 
+    def test_timeout_preserves_partial_output_and_marks_remaining_cases_not_run(self):
+        rows = self.row + self.row.replace("libc_a", "libc_b") + self.row.replace("libc_a", "libc_c")
+        missing = Done(0, "MISSING\tlibc_a\tstrlen\nMISSING\tlibc_b\tstrlen\nMISSING\tlibc_c\tstrlen\n"
+                       "SUMMARY\tcompared 0\tmismatched 0\tskipped 3\n", "")
+        timeout = subprocess.TimeoutExpired("replay", 30, output=b"RUN\tlibc_b\npartial stdout\n",
+                                            stderr=b"RUN\tlibc_b\npartial stderr\n")
+        run = Script(missing, Done(0, self.summary, "RUN\tlibc_a\n"), timeout)
+        result = self.compare(run, rows)
+        self.assertEqual(len(run.commands), 3)
+        self.assertEqual(result["cases"], [
+            dict(id="libc_a", outcome="passed", exit=0),
+            dict(id="libc_b", outcome="timeout", exit=None,
+                 stdout=["RUN\tlibc_b", "partial stdout"], stderr=["RUN\tlibc_b", "partial stderr"]),
+            dict(id="libc_c", outcome="not_run", exit=None),
+        ])
+
+    def test_cli_prints_timeout_records_and_returns_nonzero(self):
+        import json
+        from contextlib import redirect_stderr, redirect_stdout
+
+        result = dict(fixture="a" * 64, module="b" * 64, replay="c" * 64, cases=[
+            dict(id="libc_a", outcome="passed", exit=0),
+            dict(id="libc_b", outcome="timeout", exit=None, stdout=["partial"], stderr=[]),
+            dict(id="libc_c", outcome="not_run", exit=None),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            binary = build / "tools/library-oracle" / ("library_oracle_replay.exe" if check_libc.os.name == "nt"
+                                                            else "library_oracle_replay")
+            module = build / "core/libs/libs/unpatched/libc.prx"
+            binary.parent.mkdir(parents=True)
+            module.parent.mkdir(parents=True)
+            binary.write_bytes(b"runner")
+            module.write_bytes(b"module")
+            output, errors = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", ["check_libc.py", "--build", directory]), \
+                    mock.patch.object(check_libc.oracle, "fetch", return_value=Path("fixture.tsv")), \
+                    mock.patch.object(check_libc, "compare", return_value=result), \
+                    redirect_stdout(output), redirect_stderr(errors):
+                status = check_libc.main()
+        self.assertEqual(status, 1)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(json.loads(output.getvalue()), result)
+
     def test_a_changed_module_cannot_pass(self):
         def replay(command, **kwargs):
             module = Path(command[1]) / "libc.prx"
