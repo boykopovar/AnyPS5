@@ -3392,6 +3392,24 @@ static void CheckRemainderf() {
     Require(std::isnan(remainderf_nid_postfix(NAN, 2.0f)) && std::isnan(remainderf_nid_postfix(2.0f, NAN)));
 }
 
+static void CheckExtendedLogStatus() {
+    const RestoreFloatingPointState saved;
+    for (auto logarithm : {logl_nid_postfix, log2l_nid_postfix, log10l_nid_postfix}) {
+        for (long double x : {0.0L, -0.0L, -1.0L, -std::numeric_limits<long double>::infinity(), 1.0L}) {
+            const unsigned flags = x == 0 ? 4u : x < 0 ? 1u : 0u;
+            asm volatile("fnclex");
+            _mm_setcsr(0x1fa0);
+            errno = 37;
+            const auto result = logarithm(x);
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(_mm_getcsr() == (0x1fa0u | flags));
+            if (x == 0) Require(errno == ERANGE && result == -INFINITY);
+            else if (x < 0) Require(errno == EDOM && std::isnan(result));
+            else Require(errno == 37 && result == 0);
+        }
+    }
+}
+
 static void CheckExtendedMath() {
     Require(ExtendedBits(atanl_nid_postfix(INFINITY), 0xc90fdaa22168c235ull, 0x3fff));
     Require(std::fabs(atanl_nid_postfix(1.0L) - 0.785398163397448309616L) < 1e-18L);
@@ -5918,6 +5936,7 @@ int main() {
     CheckCbrtfConsoleBits();
     CheckCbrtlConsoleBits();
     CheckHypotlConsoleBits();
+    CheckExtendedLogStatus();
     CheckExtendedMath();
     CheckAcosl();
     CheckAtanl();
