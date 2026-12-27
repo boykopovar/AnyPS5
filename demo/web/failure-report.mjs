@@ -1,8 +1,8 @@
 import { translate } from "./i18n.mjs";
 
-const LOG_TAIL = 150;
+export const FAILURE_LOG_TAIL = 150;
 
-export function failureReport({ message, phase, input, target, release, releaseVerified = true, log, locale = "en" }) {
+export function failureReport({ message, phase, input, target, release, releaseVerified = true, log, omittedLogLines = 0, locale = "en" }) {
   const context = [];
   if (phase) context.push(translate(locale, "reportPhase", { phase }));
   if (input) context.push(translate(locale, "reportInput", { input }));
@@ -12,9 +12,10 @@ export function failureReport({ message, phase, input, target, release, releaseV
     const tag = revision ? `${release.tag} (${revision})` : release.tag;
     context.push(translate(locale, releaseVerified ? "reportLibraries" : "reportAdvertisedLibraries", { tag }));
   }
-  const tail = (log ?? []).slice(-LOG_TAIL);
+  const tail = (log ?? []).slice(-FAILURE_LOG_TAIL);
   const sections = [String(message)];
   if (context.length) sections.push(context.join("\n"));
   if (tail.length) sections.push(translate(locale, "reportLog", { count: tail.length, log: tail.join("\n") }));
+  if (omittedLogLines > 0) sections.push(translate(locale, "reportOmittedLogLines", { count: omittedLogLines }));
   return sections.join("\n\n");
 }

@@ -1,6 +1,6 @@
 import { abortAndDiscardOutput, OutputDirectoryTransaction } from "./output-directory.mjs";
 import { batchMemoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
-import { failureReport } from "./failure-report.mjs";
+import { FAILURE_LOG_TAIL, failureReport } from "./failure-report.mjs";
 import { apply, current, locales, set as setLocale, translate } from "./i18n.mjs";
 
 const $ = id => document.getElementById(id);
@@ -24,6 +24,7 @@ let completedResult;
 let patchRead;
 const failureDownloadUrls = new Map();
 let logs = [];
+let omittedLogLines = 0;
 let release;
 let verifiedRelease;
 let progressState = null;
@@ -188,6 +189,7 @@ function update() {
   $("release-message").textContent = inspected && releaseFailure ? messageText(releaseFailure) : "";
   $("ready-note").hidden = !$("release-failure").hidden;
   renderProgress();
+  renderLogOmissions();
   renderError();
 }
 
@@ -210,6 +212,19 @@ function renderProgress() {
   const phase = progressPhase(progressState);
   if ($("phase").textContent !== phase) $("phase").textContent = phase;
   if (fileKey) $("current-file").textContent = translate(locale, fileKey, fileValues);
+}
+
+function renderLogOmissions() {
+  const note = $("log-omitted");
+  note.hidden = omittedLogLines === 0;
+  note.textContent = omittedLogLines ? translate(locale, "omittedLogLines", { count: omittedLogLines }) : "";
+}
+
+function clearLog() {
+  logs = [];
+  omittedLogLines = 0;
+  $("log").textContent = "";
+  renderLogOmissions();
 }
 
 function lock(value) {
@@ -307,7 +322,8 @@ async function fail(value, { keepInspection = false, patchError = false, input }
       target: document.querySelector('input[name="target"]:checked').value,
       release,
       verifiedRelease,
-      log: logs.slice()
+      log: logs.slice(),
+      omittedLogLines
     }
   };
   clearProgress();
@@ -330,8 +346,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
   summaries = [];
   inspectionWarnings = [];
   inspectionComplete = false;
-  logs = [];
-  $("log").textContent = "";
+  clearLog();
   $("patch").value = "";
   patchRead = undefined;
   const transaction = outputTransaction;
@@ -372,8 +387,11 @@ async function onMessage({ data }, currentWorker) {
     if (data.type === "progress") {
       if (data.message) {
         const entry = `${data.appName ? `${data.appName}: ` : ""}${data.message.trim()}`;
-        logs = logs.concat(entry.split(/\r\n|[\r\n]/u)).slice(-150);
+        const lines = entry.split(/\r\n|[\r\n]/u);
+        omittedLogLines += Math.max(0, logs.length + lines.length - FAILURE_LOG_TAIL);
+        logs = logs.concat(lines).slice(-FAILURE_LOG_TAIL);
         $("log").textContent = logs.join("\n");
+        renderLogOmissions();
         return;
       }
       progressState = data;
@@ -480,8 +498,7 @@ async function onMessage({ data }, currentWorker) {
       summaries = [];
       inspectionComplete = false;
       clearProgress();
-      logs = [];
-      $("log").textContent = "";
+      clearLog();
       $("patch").value = "";
       patchRead = undefined;
       worker.terminate();
@@ -533,8 +550,7 @@ async function selectInputs(inputs) {
   inspectionComplete = false;
   working = true;
   progressState = inputs.length > 1 ? { phaseKey: "inspectingFiles", fileKey: "inspectingBatch", fileValues: { count: inputs.length } } : { phaseKey: "inspectingFiles" };
-  logs = [];
-  $("log").textContent = "";
+  clearLog();
   for (const id of ["error", "done", "download", "warnings", "selection"]) $(id).hidden = true;
   $("result-announcement").textContent = "";
   $("acknowledge").checked = false;
@@ -583,8 +599,7 @@ $("change").onclick = () => {
   errorState = null;
   releaseFailure = undefined;
   clearProgress();
-  logs = [];
-  $("log").textContent = "";
+  clearLog();
   $("status").hidden = true;
   delete $("status").dataset.inspectionComplete;
   $("file").value = "";
