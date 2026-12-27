@@ -27,12 +27,12 @@ void CheckStorage_nid_no_patch(PthreadMutex* storage) {
 }
 
 void Construct_nid_no_patch(void* self) {
-    auto* storage = static_cast<PthreadMutex*>(_Znwm_nid_postfix(sizeof(PthreadMutex)));
+    auto* storage = static_cast<PthreadMutex*>(_Znwm_nid_no_patch(sizeof(PthreadMutex)));
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage));
     errno = savedErrno;
     if (!copied) {
-        _ZdlPv_nid_postfix(storage);
+        _ZdlPv_nid_no_patch(storage);
         throw std::invalid_argument("std::_Mutex: unwritable object");
     }
     _Mtxinit_nid_postfix(storage, "C++");
@@ -43,7 +43,7 @@ void DestroyStorage_nid_no_patch(void* self, PthreadMutex* storage) noexcept {
         _Mtxdst_nid_postfix(storage);
         storage = ReadObject_nid_no_patch(self);
         if (storage != nullptr)
-            _ZdlPv_nid_postfix(storage);
+            _ZdlPv_nid_no_patch(storage);
     } catch (...) {
         _ZSt9terminatev_nid_postfix();
     }

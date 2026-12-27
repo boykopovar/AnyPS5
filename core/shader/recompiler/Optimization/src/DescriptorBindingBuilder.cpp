@@ -36,14 +36,16 @@ static_assert(PipelineSpecialization::VolumeGatherBase + ShaderInfo::MaxImages <
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::StorageReadBase);
 static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <= PipelineSpecialization::PointRoundCoordBase);
 static_assert(PipelineSpecialization::PointRoundCoordBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::ScaleUnnormalizedBase);
-static_assert(PipelineSpecialization::ScaleUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherBorderBase);
+static_assert(PipelineSpecialization::ScaleUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::VolumeFilterBase);
+static_assert(PipelineSpecialization::VolumeFilterBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherBorderBase);
 static_assert(PipelineSpecialization::GatherBorderBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::FoldOffsetBase);
 static_assert(PipelineSpecialization::FoldOffsetBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::MirrorUnnormalizedBase);
 static_assert(PipelineSpecialization::MirrorUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::SamplerLodBiasBase);
 static_assert(PipelineSpecialization::SamplerLodBiasBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherLodBiasBase);
 static_assert(PipelineSpecialization::GatherLodBiasBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::HalfBorderUnnormalizedBase);
 static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedScaledBase);
-static_assert(PipelineSpecialization::UnnormalizedScaledBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
+static_assert(PipelineSpecialization::UnnormalizedScaledBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::PackedGatherClampBase);
+static_assert(PipelineSpecialization::PackedGatherClampBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
@@ -638,9 +640,49 @@ BufferFields BufferSpecializationFields(const DescriptorValue& descriptor) {
     return {descriptor.dwords[1] & 0xffff0000u, descriptor.dwords[3], descriptor.dwords[0] & 3u, tail != 0u ? 1u : 0u, BufferDescriptorPresent(descriptor)};
 }
 
-DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor) const {
+namespace {
+
+std::optional<std::uint32_t> volumeFilterState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
+    bool samplesVolume = false;
+    bool raisesLod = false;
+    for (const auto& pair : info.sampledPairs) {
+        if (pair.sampler != index) continue;
+        const auto& image = info.images.at(pair.image);
+        if (image.dimension != RdnaImageDimension::Dim3D) continue;
+        samplesVolume = true;
+        if (image.table != NoTable) {
+            raisesLod = true;
+            continue;
+        }
+        const auto& descriptor = snapshot.images.at(pair.image).dwords;
+        raisesLod = raisesLod || ((descriptor[1] >> 8u) & 0xfffu) > ((descriptor[3] >> 12u) & 0xfu) * 256u;
+    }
+    if (!samplesVolume) return std::nullopt;
+    const auto& words = snapshot.samplers.at(index).dwords;
+    const auto magLinear = ((words[2] >> 20u) & 1u) != 0u;
+    const auto minLinear = ((words[2] >> 22u) & 1u) != 0u;
+    const auto sliceFilter = (words[2] >> 24u) & 3u;
+    const bool nearest = sliceFilter == 1u && (magLinear || minLinear);
+    const bool blend = sliceFilter == 2u && !(magLinear && minLinear);
+    if (((words[0] >> 15u) & 1u) != 0u || (!nearest && !blend)) return 0u;
+    const auto reduction = (words[0] >> 29u) & 3u;
+    const auto mipFilter = (words[2] >> 26u) & 3u;
+    auto state = nearest ? VolumeFilter::NearestSlice : VolumeFilter::BlendSlices;
+    if (((words[0] >> 27u) & 1u) != 0u) state |= VolumeFilter::Truncate;
+    if (((words[0] >> 6u) & 7u) <= 1u) state |= VolumeFilter::Periodic;
+    if (reduction == 1u) state |= VolumeFilter::ReduceMin;
+    if (reduction == 2u) state |= VolumeFilter::ReduceMax;
+    if (raisesLod) return state;
+    if (mipFilter == 0u || SamplerMaxLod(words[1]) == 0u) state |= VolumeFilter::HoldsBaseLevel;
+    if (SamplerMinLod(words[1]) == 0u && (words[2] & 0x3fffu) == 0u) state |= VolumeFilter::LevelZeroReadsBaseLevel;
+    return state;
+}
+
+}
+
+DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor, std::optional<std::uint8_t> quadPixelMask) const {
     try {
-        auto plan = prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, true, registrationModules || nullDescriptor);
+        auto plan = prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, true, registrationModules || nullDescriptor, quadPixelMask);
         for (const auto& binding : plan.bindings) {
             if (binding.descriptor.role != DescriptorRole::GuestSamplers) continue;
             for (const auto element : binding.samplerFilterElements) {
@@ -650,11 +692,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         }
         return plan;
     } catch (const std::exception&) {
-        return prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, false, false);
+        return prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, false, false, quadPixelMask);
     }
 }
 
-DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullFields, bool nullImageModes) const {
+DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullFields, bool nullImageModes, std::optional<std::uint8_t> quadPixelMask) const {
     if (stage == IrShaderStage::Pixel && exportMappings.size() != 8u) fail("fragment runtime export mappings are missing");
     if (info.images.size() > ShaderInfo::MaxImages) fail("runtime image count exceeds the static capacity (" + std::to_string(info.images.size()) + " of " + std::to_string(ShaderInfo::MaxImages) + ")");
     DescriptorBindingPlan plan;
@@ -689,6 +731,18 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         }
         if (ScalesIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::ScaleUnnormalizedBase + index, unnormalized.anisotropicSamplers[index] ? 1u : 0u});
         if (info.samplers[index].table != NoTable) continue;
+        if (const auto filter = volumeFilterState(info, snapshot, index)) plan.specialization.push_back({PipelineSpecialization::VolumeFilterBase + index, *filter});
+        if ((info.samplers[index].uses & SamplerUsePackedGather) != 0u) {
+            const auto& words = snapshot.samplers.at(index).dwords;
+            const bool border = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) {
+                if (pair.sampler != index || !pair.packedGather) return false;
+                const auto dimension = info.images.at(pair.image).dimension;
+                const bool rows = dimension != RdnaImageDimension::Dim1D && dimension != RdnaImageDimension::Dim1DArray;
+                return (words[0] & 7u) == 6u || (rows && ((words[0] >> 3u) & 7u) == 6u) || (dimension == RdnaImageDimension::Dim3D && ((words[0] >> 6u) & 7u) >= 6u);
+            });
+            if (border && (words[3] >> 30u) == 3u) fail("a packed horizontal gather through a border color table is not implemented");
+            plan.specialization.push_back({PipelineSpecialization::PackedGatherClampBase + index, words[0] & 0x1ffu});
+        }
         const auto bias = unnormalized.samplers[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
         const bool beyondThreshold = bias < -PipelineSpecialization::SamplerLodBiasShaderThreshold || bias > PipelineSpecialization::SamplerLodBiasShaderThreshold;
         if (beyondThreshold && (!AppliesLodBiasInShader(info.samplers[index]) || (info.samplers[index].uses & (SamplerUseQueryLod | SamplerUseAdjust)) != 0u)) fail("a guest sampler LOD bias beyond the sampler limit reaches a shader use that cannot apply it, which is not implemented");
@@ -973,10 +1027,13 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (ResourceMaterializer::NullImageDescriptor(info.images[resource], descriptor)) metadata.flags |= 1u;
         plan.imageMetadata.push_back({resource, layout.ImageMetadataDword() + resource * static_cast<std::uint32_t>(sizeof(metadata) / sizeof(std::uint32_t)), metadata});
     }
-    if (layout.runtimeStateDwords != 0u) {
-        plan.runtimeState.assign(layout.runtimeStateDwords, 0u);
+    const auto maskDwords = quadPixelMask ? RuntimeAbi::StateQuadPixelMaskDwords : 0u;
+    if (stage == IrShaderStage::Pixel && layout.runtimeStateDwords != maskDwords && layout.runtimeStateDwords != RuntimeAbi::StateDwords + maskDwords) fail("the quad pixel mask does not match its shader data layout");
+    plan.runtimeState.assign(layout.runtimeStateDwords, 0u);
+    if (layout.runtimeStateDwords >= RuntimeAbi::StateDwords) {
         for (std::uint32_t target = 0; target < exportMappings.size(); ++target) plan.runtimeState.at(RuntimeAbi::StateExportMappings + target / 4u) |= static_cast<std::uint32_t>(exportMappings[target]) << (target % 4u * 8u);
     }
+    if (quadPixelMask) plan.runtimeState.back() = *quadPixelMask;
     std::vector<std::uint64_t> samplerMasks(info.samplers.size());
     for (const auto& binding : plan.bindings) {
         if (binding.descriptor.role != DescriptorRole::GuestSamplers) continue;

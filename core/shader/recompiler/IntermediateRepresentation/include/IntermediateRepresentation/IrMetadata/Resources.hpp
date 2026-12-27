@@ -71,6 +71,19 @@ inline constexpr std::uint32_t ReferenceZero = 3u;
 [[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
+namespace VolumeFilter {
+
+inline constexpr std::uint32_t NearestSlice = 1u << 0u;
+inline constexpr std::uint32_t BlendSlices = 1u << 1u;
+inline constexpr std::uint32_t Truncate = 1u << 2u;
+inline constexpr std::uint32_t Periodic = 1u << 3u;
+inline constexpr std::uint32_t ReduceMin = 1u << 4u;
+inline constexpr std::uint32_t ReduceMax = 1u << 5u;
+inline constexpr std::uint32_t HoldsBaseLevel = 1u << 6u;
+inline constexpr std::uint32_t LevelZeroReadsBaseLevel = 1u << 7u;
+
+}
+
 namespace VolumeGather {
 inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
@@ -178,6 +191,7 @@ enum SamplerUse : std::uint16_t {
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
     SamplerUseGatherLod = 1u << 9u,
+    SamplerUsePackedGather = 1u << 10u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
@@ -229,6 +243,7 @@ struct SampledResourcePair {
     std::uint32_t sampler = 0;
     std::uint32_t firstUsePc = 0;
     bool volumeGather = false;
+    bool packedGather = false;
 
     bool operator==(const SampledResourcePair& other) const = default;
 };

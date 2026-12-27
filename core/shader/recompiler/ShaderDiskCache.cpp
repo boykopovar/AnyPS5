@@ -159,7 +159,7 @@ static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the in
 static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 58, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
-static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
+static_assert(fieldCount<SampledResourcePair>() == 5, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
@@ -1238,6 +1238,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(pair.sampler);
         out.Value(pair.firstUsePc);
         out.Value(pair.volumeGather);
+        out.Value(pair.packedGather);
     });
     writer.List(info.inputs, [](Writer& out, const StageInput& input) {
         out.Value(input.kind);
@@ -1367,11 +1368,12 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(sampler.nestedTable);
         in.Value(sampler.table);
     });
-    reader.List(info.sampledPairs, 13, [](Reader& in, SampledResourcePair& pair) {
+    reader.List(info.sampledPairs, 14, [](Reader& in, SampledResourcePair& pair) {
         in.Value(pair.image);
         in.Value(pair.sampler);
         in.Value(pair.firstUsePc);
         in.Value(pair.volumeGather);
+        in.Value(pair.packedGather);
     });
     reader.List(info.inputs, 21, [](Reader& in, StageInput& input) {
         in.Value(input.kind);

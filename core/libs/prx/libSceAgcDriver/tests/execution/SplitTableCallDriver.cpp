@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +50,7 @@ constexpr std::size_t InputOffset = 0x2000;
 constexpr std::size_t OutputOffset = 0x3000;
 constexpr std::size_t WriterOutputOffset = 0x8000;
 constexpr std::size_t UserBlockOffset = 0x5000;
+constexpr std::size_t LabelOffset = 0xa000;
 constexpr std::size_t ReturnOffset = 0x18000;
 constexpr std::size_t ReturnStride = 16;
 constexpr std::size_t CalleeOffset = 0x1f000;
@@ -280,6 +284,117 @@ private:
     std::jthread worker;
 };
 
+struct QueuedCall {
+    std::array<std::uint32_t, Lanes * Groups>* input;
+    std::array<std::uint32_t, Lanes * Groups>* output;
+    volatile std::uint32_t* label;
+    std::vector<std::uint32_t> dispatch;
+};
+
+QueuedCall PlaceQueuedCall(const std::array<Callee, 3>& callees) {
+    auto* block = NewBlock();
+    const auto caller = LoopCaller(true);
+    std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
+    auto* table = reinterpret_cast<std::uint64_t*>(NewBlock());
+    for (std::size_t index = 0; index < callees.size(); ++index) {
+        auto* code = block + CalleeOffset + index * 0x100u;
+        std::memcpy(code, callees[index].code.data(), callees[index].code.size() * sizeof(std::uint32_t));
+        for (std::size_t entry = index; entry < Lanes; entry += callees.size()) table[entry * 2u] = Address(code);
+    }
+    QueuedCall call{reinterpret_cast<std::array<std::uint32_t, Lanes * Groups>*>(block + InputOffset), reinterpret_cast<std::array<std::uint32_t, Lanes * Groups>*>(block + OutputOffset), reinterpret_cast<volatile std::uint32_t*>(block + LabelOffset), {}};
+    for (std::uint32_t index = 0; index < Lanes * Groups; ++index) (*call.input)[index] = 0x9e3779b9u * (index + 1u);
+    call.output->fill(0xdeadbeefu);
+    const auto tableDescriptor = BufferDescriptor(Address(table), Lanes * 16u);
+    std::memcpy(block + UserBlockOffset + TableOffset, tableDescriptor.data(), sizeof(tableDescriptor));
+    std::vector<std::uint32_t> userData(UserData, 0u);
+    const auto inputDescriptor = BufferDescriptor(Address(call.input), sizeof(*call.input));
+    const auto outputDescriptor = BufferDescriptor(Address(call.output), sizeof(*call.output));
+    std::copy(inputDescriptor.begin(), inputDescriptor.end(), userData.begin());
+    std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin() + 4);
+    const auto userBlock = Address(block + UserBlockOffset);
+    userData[12] = static_cast<std::uint32_t>(userBlock);
+    userData[13] = static_cast<std::uint32_t>(userBlock >> 32u);
+    AppendDispatch(call.dispatch, Address(block + CallerOffset), userData);
+    return call;
+}
+
+void SubmitQueued(std::uint32_t queue, const QueuedCall& call, std::uint32_t label) {
+    auto words = call.dispatch;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(call.label));
+    words.insert(words.end(), {0xc0000000u | (3u << 16u) | (WriteData << 8u), 0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), label});
+    Packet submission{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(queue, &submission) == 0, "split table call driver: the compute submission failed");
+}
+
+void CheckQueued(std::uint32_t queue, const QueuedCall& call, std::uint32_t (*served)(std::uint32_t, std::uint32_t)) {
+    AgcDriver::GuestMemory::Read(Address(call.output), std::as_writable_bytes(std::span(*call.output)));
+    for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+        auto wanted = (*call.input)[index];
+        for (std::uint32_t round = 0; round <= (index % Lanes & (MaxCalls - 1u)); ++round) wanted = served(wanted, round);
+        if ((*call.output)[index] == wanted) continue;
+        char text[160];
+        std::snprintf(text, sizeof(text), "split table call driver: queue 0x%x: invocation %u holds 0x%08x, expected 0x%08x", queue, index, (*call.output)[index], wanted);
+        throw std::runtime_error(text);
+    }
+}
+
+std::atomic<std::uint32_t> heldBuilds{0};
+std::atomic<std::uint32_t> releasedBuilds{0};
+
+void HoldBuild(bool background) {
+    if (background) return;
+    const auto build = heldBuilds.fetch_add(1) + 1u;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (releasedBuilds.load() < build && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+struct BuildHold {
+    BuildHold() { AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&HoldBuild); }
+    ~BuildHold() {
+        AgcDriver::VulkanDevice::SetComputeCreateHookForTest(nullptr);
+        releasedBuilds.store(std::numeric_limits<std::uint32_t>::max());
+    }
+};
+
+void RunTwoQueues() {
+    constexpr std::uint32_t heldQueue = 0x20;
+    constexpr std::uint32_t otherQueue = 0x21;
+    const auto other = PlaceQueuedCall(Callees());
+    const auto held = PlaceQueuedCall({{{{0xbf068000u, 0x4a020287u, 0xbe80200eu}}, {{0x4a0202bfu, 0xbe80200eu}}, {{0x34020282u, 0xbe80200eu}}}});
+    std::uint32_t runs = 1;
+    SubmitQueued(otherQueue, other, runs);
+    AgcDriverWaitIdle_nid_postfix();
+    CheckQueued(otherQueue, other, &Served);
+    const std::vector<std::uint32_t> cleared(Lanes * Groups, 0xdeadbeefu);
+    WriteGuest(Address(other.output), std::as_bytes(std::span(cleared)));
+    {
+        const BuildHold hold;
+        SubmitQueued(heldQueue, held, 1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        bool interleaves = true;
+        while (*held.label != 1u && std::chrono::steady_clock::now() < deadline) {
+            const auto build = heldBuilds.load();
+            if (build != releasedBuilds.load()) {
+                if (interleaves) {
+                    SubmitQueued(otherQueue, other, ++runs);
+                    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    while (*other.label != runs && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    interleaves = *other.label == runs;
+                    Require(heldBuilds.load() == build, "split table call driver: the other queue built a pipeline while the held queue built one");
+                }
+                releasedBuilds.store(build);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    CheckQueued(heldQueue, held, [](std::uint32_t value, std::uint32_t callee) {
+        return callee % 3u == 0u ? value + 7u : callee % 3u == 1u ? value + 63u : value << 2u;
+    });
+    CheckQueued(otherQueue, other, &Served);
+    Require(heldBuilds.load() >= Callees().size(), "split table call driver: the held queue built fewer pipelines than its table has callees");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -287,10 +402,12 @@ int main(int argc, char** argv) {
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
         bool holdBackground = false;
+        bool twoQueues = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--held-background") holdBackground = true;
+            else if (argument == "--two-queues") twoQueues = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
             else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
             else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
@@ -313,6 +430,12 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
             driver = probe->DriverId();
+        }
+        if (twoQueues) {
+            RunTwoQueues();
+            AgcDriverShutdown_nid_postfix();
+            std::puts("split table call driver test passed");
+            return 0;
         }
         auto* block = NewBlock();
         const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : LoopCaller(loops);

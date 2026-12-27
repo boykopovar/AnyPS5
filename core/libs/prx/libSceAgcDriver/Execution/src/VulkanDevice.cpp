@@ -1175,6 +1175,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> emptyBuffer;
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
+    std::unique_ptr<Graphics::Buffer> shaderSampleCounter;
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
@@ -1326,8 +1327,7 @@ struct VulkanDevice::State {
         write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         write.pBufferInfo = &described;
         DeviceFunction<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(device, 1, &write, 0, nullptr);
-        workgroupMemory = std::move(memory);
-        return workgroupMemory;
+        return memory;
     }
 
     std::shared_ptr<ScratchPool> ScratchPoolFor(const Graphics::Context& context, const ShaderRecompiler::PipelineIdentity& identity, std::uint32_t slotDwords, std::uint64_t groups) {
@@ -1681,6 +1681,7 @@ struct VulkanDevice::State {
             emptyBuffer.reset();
             oversizedBuffer.reset();
             atomicLockTable.reset();
+            shaderSampleCounter.reset();
             placeholderImages.reset();
             samplerCache.reset();
             textureCache.reset();
@@ -3394,6 +3395,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
     }
+    if (graphicsContext().bufferDeviceAddress) {
+        state->shaderSampleCounter = std::make_unique<Graphics::Buffer>(graphicsContext(), sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto words = state->shaderSampleCounter->Bytes();
+        std::memset(words.data(), 0, words.size());
+    }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
     static std::once_flag bootFeatures;
@@ -3608,11 +3614,27 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (state->bindlessTable) {
         auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
         const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
-        if (liveBudget) options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
+        if (liveBudget) {
+            options.budgetSource = [context = &state->context] { return Graphics::SampledTextureCacheBudget(*context) / 2u; };
+            options.deviceRoomSource = [context = &state->context] {
+                Graphics::TextureService::DeviceRoom room;
+                if (context->memoryProperties2 == nullptr || context->physical == VK_NULL_HANDLE) return room;
+                const auto heap = Graphics::LargestDeviceLocalHeap(context->BudgetMemory());
+                if (!heap) return room;
+                auto reported = Graphics::ReadMemoryBudget(context->memoryProperties2, context->physical, context->memory, 0u);
+                if (reported.heapBudget[*heap] == 0u) return room;
+                Graphics::CapDeviceLocalBudget(context->memory, reported, Graphics::DeviceLocalBudgetCapBytes());
+                const auto owned = Graphics::UsageWithoutHostImports(context->memory, reported, Graphics::HostImportLiveBytes(), context->hostImportsInHeapUsage);
+                room.budget = owned.heapBudget[*heap];
+                room.free = owned.heapBudget[*heap] - std::min(owned.heapBudget[*heap], owned.heapUsage[*heap]);
+                return room;
+            };
+        }
         state->textureService = std::make_unique<Graphics::TextureService>(*state->bindlessTable, std::make_shared<Graphics::DriverBindlessResolver>(state->context), std::make_shared<Graphics::GuestBindlessMemory>(), options);
         state->context.textureService = state->textureService.get();
         const auto budget = liveBudget ? Graphics::SampledTextureCacheBudget(state->context) / 2u : options.budgetBytes;
-        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
+        const auto room = options.deviceRoomSource ? options.deviceRoomSource() : Graphics::TextureService::DeviceRoom{};
+        std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, device memory %llu of %llu MiB free, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present: the limit while free device memory is low and without a memory budget report, and the floor of the drop after a failed allocation)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
     state->journalReplayPending.store(!compileOnly, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
@@ -3942,6 +3964,14 @@ void VulkanDevice::AbandonComputePipelineAhead(const ShaderRecompiler::Recompile
     state->computePipelinesFailed.insert(key);
 }
 
+void VulkanDevice::ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    if (key.identity.Empty()) return;
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    state->computePipelinesQueued.erase(key);
+}
+
 bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline) {
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
@@ -4155,6 +4185,14 @@ std::optional<Graphics::Recorder::LabelHit> VulkanDevice::PendingLabel(std::uint
 
 bool VulkanDevice::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
     return state->recorder && state->recorder->OpenWriteOverlaps(address, bytes);
+}
+
+bool VulkanDevice::PendingLabelIn(std::uint64_t address, std::size_t bytes) const {
+    return state->recorder && state->recorder->PendingLabelIn(address, bytes);
+}
+
+bool VulkanDevice::OpenCompletionPending() const {
+    return state->recorder && state->recorder->OpenCompletionPending();
 }
 
 void VulkanDevice::SealPassWriteOnly() {
@@ -6213,6 +6251,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.nullDescriptors = state->shaderProfile != nullptr && state->shaderProfile->NullDescriptors();
     context.bufferInt64Atomics = state->bufferInt64Atomics;
     context.atomicLockTable = state->atomicLockTable ? state->atomicLockTable->DeviceAddress() : 0;
+    context.shaderSampleCounter = state->shaderSampleCounter.get();
     context.placeholderImages = state->placeholderImages.get();
     context.bindlessTable = state->bindlessTable.get();
     context.textureService = state->textureService.get();
@@ -6306,7 +6345,7 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
 namespace {
 std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders) {
     std::uint64_t key = 0xcbf29ce484222325ull;
-    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
+    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->PipelineVariantId() : 0ull)) * 0x100000001b3ull;
     return key;
 }
 }

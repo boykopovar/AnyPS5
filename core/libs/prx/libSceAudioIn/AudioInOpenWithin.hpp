@@ -13,6 +13,7 @@ namespace audioin::detail {
 struct OpenWithinResult {
     std::uint32_t device = 0;
     bool timedOut = false;
+    bool failed = false;
 };
 
 template <typename TOpen, typename TClose, typename TAbandoned = void (*)(), typename TSettled = void (*)()>
@@ -23,11 +24,18 @@ OpenWithinResult openWithin(std::chrono::milliseconds limit, TOpen open, TClose 
         std::condition_variable done;
         bool finished = false;
         bool abandoned = false;
+        bool failed = false;
         std::uint32_t device = 0;
     };
     auto state = std::make_shared<State>();
     std::thread([state, open = std::move(open), close = std::move(close), settled = std::move(settled)]() mutable {
-        const std::uint32_t device = open();
+        std::uint32_t device = 0;
+        bool failed = false;
+        try {
+            device = open();
+        } catch (...) {
+            failed = true;
+        }
         std::lock_guard lock(state->mutex);
         if (state->abandoned) {
             if (device != 0) close(device);
@@ -35,6 +43,7 @@ OpenWithinResult openWithin(std::chrono::milliseconds limit, TOpen open, TClose 
             return;
         }
         state->device = device;
+        state->failed = failed;
         state->finished = true;
         state->done.notify_all();
     }).detach();
@@ -44,7 +53,7 @@ OpenWithinResult openWithin(std::chrono::milliseconds limit, TOpen open, TClose 
         abandoned();
         return {0, true};
     }
-    return {state->device, false};
+    return {state->device, false, state->failed};
 }
 
 }

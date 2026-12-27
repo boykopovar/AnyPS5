@@ -55,6 +55,9 @@ uint32_t APS5_VABI sceAgcDcbRewindGetSize(void) {
 }
 
 uint32_t* APS5_VABI sceAgcDcbWaitUntilSafeForRendering(CommandBuffer* buf, uint32_t video_out_handle, uint32_t display_buffer_index) {
+    const auto index = static_cast<std::int32_t>(display_buffer_index);
+    if (buf != nullptr && !Agc::Command::ValidDisplayBufferIndex(index)) return nullptr;
+    if (index < 0) return Agc::Command::WriteNop(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(video_out_handle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     packet[0] = AgcDriver::RenderingWaitPacketHeader;
