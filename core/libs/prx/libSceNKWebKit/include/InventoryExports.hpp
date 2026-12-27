@@ -2016,7 +2016,6 @@ int APS5_VABI _ZN7WebCore17PageConsoleClientnaEm();
 int APS5_VABI _ZN7WebCore17PageConsoleClientnwEm();
 int APS5_VABI _ZN7WebCore17TextureMapperTile5paintERNS_13TextureMapperERKNS_20TransformationMatrixEfj();
 int APS5_VABI _ZN7WebCore17cacheDOMStructureERNS_17JSDOMGlobalObjectEPN3JSC9StructureEPKNS2_9ClassInfoE();
-int APS5_VABI _ZN7WebCore17cssValueKeywordIDEN3WTF10StringViewE();
 int APS5_VABI _ZN7WebCore17isStartOfDocumentERKNS_15VisiblePositionE();
 int APS5_VABI _ZN7WebCore17valueToByteStringERN3JSC14JSGlobalObjectENS0_7JSValueE();
 int APS5_VABI _ZN7WebCore18CustomHeaderFieldsD1Ev();
