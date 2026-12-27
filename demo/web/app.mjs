@@ -525,6 +525,10 @@ async function onMessage({ data }, currentWorker) {
       outputTransaction?.commit();
       outputTransaction = null;
       $("result-announcement").textContent = translate(locale, "readyToRun") + " " + $("result-info").textContent;
+      inspectionWarnings = [];
+      $("warning-list").replaceChildren();
+      $("warnings").hidden = true;
+      $("acknowledge").checked = false;
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
