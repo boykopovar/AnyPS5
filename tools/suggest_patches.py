@@ -119,16 +119,26 @@ def read_catalog(directory, object_pairs_hook=None, *, strict_numbers=False):
 
 
 def load_catalog(directory, title, version):
+    entries, _ = load_catalog_with_versions(directory, title, version)
+    return entries
+
+
+def load_catalog_with_versions(directory, title, version):
     entries = []
+    versions = set()
     try:
         found = read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{Path(directory) / 'index.json'}: {error}") from error
     for number, entry in enumerate(found, 1):
-        if not isinstance(entry, dict) or (entry.get("titleId"), entry.get("contentVersion")) != (title, version):
+        if not isinstance(entry, dict) or entry.get("titleId") != title:
             continue
-        entries.append((number, entry))
-    return entries
+        content_version = entry.get("contentVersion")
+        if isinstance(content_version, str) and content_version:
+            versions.add(content_version)
+        if content_version == version:
+            entries.append((number, entry))
+    return entries, sorted(versions)
 
 
 def single_line(value, field):
@@ -334,9 +344,13 @@ def main(argv=None):
         catalog = resolve_path(args.catalog)
         matches = []
         hash_cache = {}
-        entries = load_catalog(catalog, title, version)
+        entries, available_versions = load_catalog_with_versions(catalog, title, version)
         if not entries:
             emit(f"{prefix}: no catalog entry for {title} {version}.")
+            if not args.json and available_versions:
+                shown = available_versions[:10]
+                suffix = f" (+{len(available_versions) - len(shown)} more)" if len(available_versions) > len(shown) else ""
+                emit(f"Available content versions for {title} (unverified): {', '.join(shown)}{suffix}")
             return finish(1, "no_match")
         relinker_errors = False
         for number, entry in entries:

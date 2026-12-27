@@ -696,6 +696,48 @@ class PatchAdvisorTests(unittest.TestCase):
         run.assert_not_called()
 
     @patch.object(suggest_patches.subprocess, "run")
+    def test_version_miss_lists_distinct_unverified_versions_for_title(self, run):
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "03.000.000"}))
+        first = dict(self.entry, contentVersion="02.000.000")
+        duplicate = dict(self.entry, contentVersion="01.000.000")
+        other_title = dict(self.entry, titleId="OTHER00001", contentVersion="99.000.000")
+        self.write_index([first, duplicate, first, other_title])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        rendered = output.getvalue()
+        self.assertIn("Available content versions for TEST00001 (unverified): 01.000.000, 02.000.000", rendered)
+        self.assertNotIn("99.000.000", rendered)
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_version_hint_is_capped_and_unknown_titles_get_no_hint(self, run):
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "12.000.000"}))
+        entries = [dict(self.entry, contentVersion=f"{number:02d}.000.000") for number in range(12)]
+        self.write_index(entries)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        self.assertIn("Available content versions for TEST00001 (unverified): 00.000.000, 01.000.000, 02.000.000, 03.000.000, 04.000.000, 05.000.000, 06.000.000, 07.000.000, 08.000.000, 09.000.000 (+2 more)", output.getvalue())
+        self.param.write_text(json.dumps({"titleId": "UNKNOWN01", "contentVersion": "01.000.000"}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        self.assertNotIn("Available content versions", output.getvalue())
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_version_hint_does_not_change_json_contract(self, run):
+        self.write_index([dict(self.entry, contentVersion="02.000.000")])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise("--json"), 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(set(report), {"schemaVersion", "status", "entries"})
+        self.assertNotIn("Available content versions", output.getvalue())
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
     def test_invalid_timeout_is_rejected_before_relinker(self, run):
         self.assertEqual(self.advise("--timeout-seconds", "0"), 2)
         run.assert_not_called()
