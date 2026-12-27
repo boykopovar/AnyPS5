@@ -188,8 +188,13 @@ def convert(relinker, source, output, extra, windows, flags=()):
 def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
         if prefix == missing:
-            normalized = Path(os.path.abspath(path))
-            return normalized if normalized.is_relative_to(missing) else comparison_path(normalized, links, missing)
+            try:
+                resetting = prefix.parts == missing.parts or prefix.samefile(missing)
+            except FileNotFoundError:
+                resetting = False
+            if resetting:
+                normalized = Path(os.path.abspath(path))
+                return normalized if normalized.parts == path.parts else comparison_path(normalized, links, missing)
         if not prefix.is_symlink():
             continue
         identity = (prefix.parent.resolve() / prefix.name).parts
