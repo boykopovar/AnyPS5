@@ -451,7 +451,12 @@ template<typename TTimer>
 void APS5_VABI RunDelayedCall_nid_no_patch(VoidCallableWrapper* self) {
     auto& call = *static_cast<DelayedCall<TTimer>*>(self);
     TTimer& timer = Checked(std::exchange(call.timer, nullptr), "WTF::RunLoop::DispatchTimer::fired");
-    call.function.Call();
+    try {
+        call.function.Call();
+    } catch (...) {
+        FinishDispatchTimer(timer);
+        throw;
+    }
     FinishDispatchTimer(timer);
 }
 

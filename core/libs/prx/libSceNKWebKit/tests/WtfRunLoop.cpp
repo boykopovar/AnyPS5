@@ -583,6 +583,37 @@ void TestExceptionsLeaveTheLoop() {
     }
 }
 
+bool CycleThrows() {
+    try {
+        Cycle();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestExceptionsFreeADelayedCall() {
+    RunLoop& loop = Current();
+    DispatchAfter(loop, 0, [] { throw std::runtime_error("delayed"); });
+    Require(loop.refCount == 2 && liveCallables == 1);
+    Require(CycleThrows() && loop.refCount == 1 && loop.schedules.size == 0 && liveCallables == 0);
+}
+
+void TestExceptionsFreeASharedDelayedCall() {
+    RunLoop& loop = Current();
+    Release(SharedDispatchAfter(loop, 0, [] { throw std::runtime_error("delayed"); }));
+    Require(loop.refCount == 2 && liveCallables == 1);
+    Require(CycleThrows() && loop.refCount == 1 && loop.schedules.size == 0 && liveCallables == 0);
+
+    SharedDispatchTimer* timer = SharedDispatchAfter(loop, 0, [&] {
+        _ZN3WTF7RunLoop9TimerBase5startENS_7SecondsEb(&timer->base, 0, false);
+        throw std::runtime_error("delayed");
+    });
+    Require(CycleThrows() && timer->refCount == 1 && loop.refCount == 2 && loop.schedules.size == 0);
+    Release(timer);
+    Require(liveCallables == 0 && loop.refCount == 1);
+}
+
 void TestExceptionsLeaveANestedLoop() {
     RunLoop& loop = Current();
     std::string order;
@@ -827,12 +858,13 @@ void TestRefusals() {
 
 int main() {
     ProgramSdk::Install();
-    for (const auto& test : {TestFunctionsRunInOrder, TestRunUntilStopped, TestNestedLoops, TestNestedLoopsSleepWhileOlderFunctionsWait, TestSuspension, TestWakeUpCallback, TestTimers, TestTimersChangeWhileFiring, TestTimersOfOneRound, TestDispatchAfter, TestLayout, TestScheduleOrder, TestExceptionsLeaveTheLoop, TestExceptionsLeaveANestedLoop, TestThreadsDispatchUnderLoad, TestThreadsUseTimersUnderLoad}) {
+    for (const auto& test : {TestFunctionsRunInOrder, TestRunUntilStopped, TestNestedLoops, TestNestedLoopsSleepWhileOlderFunctionsWait, TestSuspension, TestWakeUpCallback, TestTimers, TestTimersChangeWhileFiring, TestTimersOfOneRound, TestDispatchAfter, TestLayout, TestScheduleOrder, TestExceptionsLeaveTheLoop, TestExceptionsLeaveANestedLoop, TestExceptionsFreeADelayedCall, TestThreadsDispatchUnderLoad, TestThreadsUseTimersUnderLoad}) {
         OnThread(test);
         Require(liveCallables == 0 && liveTimers == 0);
     }
     ProgramSdk::Use(ProgramSdk::Sdk900);
     OnThread(TestSharedDispatchAfter);
+    OnThread(TestExceptionsFreeASharedDelayedCall);
     ProgramSdk::Use(ProgramSdk::Sdk300);
     OnThread(TestDispatchAfter);
     ProgramSdk::Use(0);
