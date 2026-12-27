@@ -78,6 +78,14 @@ int main() {
     Require(mapSystemFlexible(&invalid, 0, 3, 0, "empty") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
     Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE + 1, 3, 0, "unaligned") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
     Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE + 1, 3, 0, nullptr) == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
+    Require(mapSystemFlexible(&invalid, PS5_PAGE_SIZE, 0x800, 0, "protection") == SCE_KERNEL_ERROR_EINVAL && invalid == nullptr);
+    void* flagged = nullptr;
+    Require(mapSystemFlexible(&flagged, length, 3, 0x8000, "flagged") == 0 && flagged != nullptr);
+    Require(sceKernelVirtualQuery(flagged, 0, &info, sizeof(info)) == 0);
+    Require(std::strcmp(info.name, "flagged") == 0 && info.protection == 3 && info.is_direct == 0);
+    Require(info.start == reinterpret_cast<std::uintptr_t>(flagged) && info.end == info.start + length);
+    Require(Available() == before);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(flagged), length) == 0);
     void* longest = nullptr;
     Require(mapSystemFlexible(&longest, PS5_PAGE_SIZE, 3, 0, "abcdefghijklmnopqrstuvwxyz01234") == 0 && longest != nullptr);
     Require(sceKernelVirtualQuery(longest, 0, &info, sizeof(info)) == 0 && std::strcmp(info.name, "abcdefghijklmnopqrstuvwxyz01234") == 0);

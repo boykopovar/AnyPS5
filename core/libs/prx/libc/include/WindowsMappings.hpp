@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,10 @@ public:
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static std::uint64_t MemoryQueries() {
         return queries.load(std::memory_order_relaxed);
+    }
+
+    static std::uint64_t KnownZeroLocks() {
+        return knownZeroLocks.load(std::memory_order_relaxed);
     }
 
     bool ResidentRunHasNoAccess(std::uintptr_t address) {
@@ -363,6 +368,7 @@ public:
     }
 
     bool HandleWrite(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
         const auto base = address & ~(pageBytes - 1);
         const auto found = views.find(base);
@@ -396,6 +402,7 @@ public:
     }
 
     bool HandleRead(std::uintptr_t address) {
+        if (mutex.HeldByThisThread()) return false;
         std::lock_guard lock(mutex);
         if (!views.contains(address & ~(pageBytes - 1))) return false;
         const auto memory = query(address);
@@ -732,6 +739,9 @@ public:
             const auto chunk = cursor & ~(chunkBytes - 1);
             const auto chunkEnd = std::min(end, chunk + chunkBytes);
             std::unique_lock lock(mutex);
+#ifdef APS5_COUNT_MAPPING_QUERIES
+            knownZeroLocks.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (zeroPages.empty()) break;
             if (zeroPages.find(chunk) == zeroPages.end()) {
                 cursor = chunkEnd;
@@ -1211,25 +1221,31 @@ private:
         void lock() {
             if (pthread) fallback.lock();
             else AcquireSRWLockExclusive(&native);
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
         }
         bool try_lock() {
-            return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
+            if (!(pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0)) return false;
+            owner.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            return true;
         }
         void unlock() {
             if (replaced) {
                 replaced = false;
                 replacements.fetch_add(1, std::memory_order_release);
             }
+            owner.store(0, std::memory_order_relaxed);
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
         void Replace() noexcept { replaced = true; }
         std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
+        bool HeldByThisThread() const noexcept { return owner.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
         std::atomic<std::uint64_t> replacements{0};
+        std::atomic<DWORD> owner{0};
         bool replaced = false;
         bool pthread;
     };
@@ -1379,12 +1395,13 @@ private:
         while (start < end) {
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
+            auto* const shared = sharedZeroBits(chunk);
             auto& bits = zeroPages[chunk];
             for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
                 const auto mask = std::uint64_t{1} << (bit & 63);
                 if ((bits[bit >> 6] & mask) != 0) continue;
                 bits[bit >> 6] |= mask;
-                zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_add(1, std::memory_order_release);
+                if (shared != nullptr) (*shared)[bit >> 6].fetch_or(mask, std::memory_order_release);
             }
             start = stop;
         }
@@ -1392,22 +1409,27 @@ private:
     }
 
     void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
+        auto* const shared = knownZeroBits(chunk);
         for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
             const auto mask = std::uint64_t{1} << (bit & 63);
             if ((bits[bit >> 6] & mask) == 0) continue;
             bits[bit >> 6] &= ~mask;
-            zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_sub(1, std::memory_order_release);
+            if (shared != nullptr) (*shared)[bit >> 6].fetch_and(~mask, std::memory_order_release);
         }
     }
 
-    static std::size_t zeroFilterSlot(std::uintptr_t page) {
-        return (page >> 12) & (zeroFilterSlots - 1);
-    }
-
     bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
-        for (auto page = start & ~std::uintptr_t{4095}; page < end; page += 4096) {
-            if (zeroFilter[zeroFilterSlot(page)].load(std::memory_order_acquire) != 0) return true;
-            if (page > UINTPTR_MAX - 4096) break;
+        for (auto cursor = start & ~std::uintptr_t{4095}; cursor < end;) {
+            const auto chunk = cursor & ~(chunkBytes - 1);
+            if (chunk / zeroRegionBytes >= zeroRegions.size()) return true;
+            const auto stop = std::min(end, chunk + chunkBytes);
+            if (const auto* const bits = knownZeroBits(chunk)) {
+                for (auto page = cursor; page < stop; page += 4096) {
+                    const auto bit = (page - chunk) >> 12;
+                    if (((*bits)[bit >> 6].load(std::memory_order_acquire) >> (bit & 63) & 1) != 0) return true;
+                }
+            }
+            cursor = stop;
         }
         return false;
     }
@@ -1714,6 +1736,35 @@ private:
     static constexpr std::size_t subpages = pageBytes / subpageBytes;
     static constexpr std::uint8_t allSubpages = (1u << subpages) - 1;
     static constexpr std::size_t chunkBytes = 0x200000;
+    static constexpr std::size_t zeroRegionBytes = std::size_t{1} << 34;
+    static constexpr std::size_t addressBytes = std::size_t{1} << 47;
+    using ZeroBits = std::array<std::atomic<std::uint64_t>, chunkBytes / 4096 / 64>;
+    using ZeroRegion = std::array<std::atomic<ZeroBits*>, zeroRegionBytes / chunkBytes>;
+
+    ZeroBits* knownZeroBits(std::uintptr_t chunk) const {
+        const auto region = chunk / zeroRegionBytes;
+        if (region >= zeroRegions.size()) return nullptr;
+        const auto* const chunks = zeroRegions[region].load(std::memory_order_acquire);
+        return chunks != nullptr ? (*chunks)[chunk % zeroRegionBytes / chunkBytes].load(std::memory_order_acquire) : nullptr;
+    }
+
+    ZeroBits* sharedZeroBits(std::uintptr_t chunk) {
+        const auto region = chunk / zeroRegionBytes;
+        if (region >= zeroRegions.size()) return nullptr;
+        auto* chunks = zeroRegions[region].load(std::memory_order_relaxed);
+        if (chunks == nullptr) {
+            chunks = &zeroRegionStorage.emplace_back();
+            zeroRegions[region].store(chunks, std::memory_order_release);
+        }
+        auto& slot = (*chunks)[chunk % zeroRegionBytes / chunkBytes];
+        auto* bits = slot.load(std::memory_order_relaxed);
+        if (bits == nullptr) {
+            bits = &zeroBitsStorage.emplace_back();
+            slot.store(bits, std::memory_order_release);
+        }
+        return bits;
+    }
+
     struct SharedPage {
         std::array<std::uint64_t, subpages> generation = [] {
             std::array<std::uint64_t, subpages> initial{};
@@ -2394,8 +2445,9 @@ private:
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
-    static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
-    std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
+    std::array<std::atomic<ZeroRegion*>, addressBytes / zeroRegionBytes> zeroRegions{};
+    std::deque<ZeroRegion> zeroRegionStorage;
+    std::deque<ZeroBits> zeroBitsStorage;
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 
@@ -2419,6 +2471,7 @@ private:
     std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
+    static inline std::atomic<std::uint64_t> knownZeroLocks{0};
 #endif
     Lock mutex;
     HANDLE zeroSection = nullptr;

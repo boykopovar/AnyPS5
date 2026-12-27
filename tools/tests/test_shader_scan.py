@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -375,6 +376,51 @@ class ReportTests(unittest.TestCase):
             progress.write_site(output, dict(self.GROUP), dict(self.GROUP))
             self.assertIn("unavailable", (output / "badge-shaders-gfx1013.svg").read_text(encoding="utf-8"))
 
+    def test_profile_comparisons_list_named_changes_when_totals_match(self):
+        def form(kind, missing, untranslated=()):
+            return {"encoding": "VOP2", "form": kind, "total": 3, "decoded": 1,
+                    "translated": 0, "missing": list(missing), "untranslated": list(untranslated)}
+
+        before_forms = [form("base", ("V_A", "V_B"), ("V_U",)),
+                        form("dpp8", ("D_A",), ("D_U",))]
+        after_forms = [form("dpp8", ("D_B",), ("D_U",)),
+                       form("base", ("V_C", "V_B"), ("V_V",))]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 0},
+                       "dpp": {"total": 3, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        before, after = snapshot(before_forms), snapshot(after_forms)
+        report = progress.report(before, after)
+        self.assertIn("No longer listed as not decoded | VOP2 | base | `V_A`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | base | `V_C`", report)
+        self.assertIn("Newly listed as not decoded | VOP2 | dpp8 | `D_B`", report)
+        self.assertIn("No longer listed as without translator | VOP2 | base | `V_U`", report)
+        self.assertIn("Newly listed as without translator | VOP2 | base | `V_V`", report)
+
+        reordered = snapshot([
+            {**item, "missing": list(reversed(item["missing"])),
+             "untranslated": list(reversed(item["untranslated"]))}
+            for item in reversed(after_forms)])
+        self.assertEqual(progress.report(after, reordered), "")
+
+    def test_profile_comparison_separates_form_inventory_changes(self):
+        before = {"encoding": "VOP2", "form": "base", "total": 2,
+                  "missing": [], "untranslated": []}
+        after = [{**before, "total": 3}, {**before, "form": "dpp8"}]
+
+        def snapshot(forms):
+            profile = {"instructions": {"total": 3, "decoded": 1, "translated": 1},
+                       "dpp": {"total": 2, "decoded": 1}, "forms": forms}
+            return {"libraries": self.GROUP, "shaders": self.GROUP,
+                    "shader_source": {"profiles": {"gfx1013": profile}}}
+
+        changes = progress.gfx1013_form_changes(snapshot([before]), snapshot(after))
+        self.assertEqual(changes, [("Form total changed", "VOP2", "base", "2 → 3"),
+                                   ("Form added", "VOP2", "dpp8", "2")])
+
     def test_profile_comparisons_show_introduction_and_skip_unchanged_counts(self):
         before = {"libraries": self.GROUP, "shaders": self.GROUP}
         profile = {"instructions": self.SOURCE["instructions"], "dpp": self.SOURCE["dpp"]}
@@ -384,6 +430,28 @@ class ReportTests(unittest.TestCase):
         invalid = {**before, "shader_source": {"profiles": {"gfx1013": {**profile, "dpp": {"total": 1, "decoded": 2}}}}}
         with self.assertRaisesRegex(ValueError, "count exceeds"):
             progress.validate_snapshot(invalid)
+        invalid = {**before, "shader_source": {"profiles": {"gfx1013": {
+            "instructions": {"total": 10, "decoded": 2, "translated": 9},
+            "dpp": {"total": 0, "decoded": 0}}}}}
+        with self.assertRaisesRegex(ValueError, "gfx1013.instructions.translated must not exceed decoded"):
+            progress.validate_snapshot(invalid)
+        for instructions in ({"total": 10, "decoded": 2, "translated": 2},
+                             {"total": 0, "decoded": 0, "translated": 0}):
+            valid = {**before, "shader_source": {"profiles": {"gfx1013": {
+                "instructions": instructions, "dpp": {"total": 0, "decoded": 0}}}}}
+            progress.validate_snapshot(valid)
+        progress.validate_snapshot(before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.json"
+            candidate = Path(directory) / "candidate.json"
+            baseline.write_text(json.dumps(before), encoding="utf-8")
+            candidate.write_text(json.dumps(invalid), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOLS / "progress.py"), "--compare", str(baseline), str(candidate)],
+                                    capture_output=True, encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("translated must not exceed decoded", result.stderr)
 
     def test_badge_shows_decoded_over_total_and_says_what_it_measures(self):
         svg = progress.shader_source_badge(self.SOURCE)

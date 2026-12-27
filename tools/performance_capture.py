@@ -158,6 +158,26 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     return summary
 
 
+def validate_present_timing(presents, window_end, summary):
+    window_us = summary["window"]["ms"] * 1000
+    if any(presents[index][0] > presents[index + 1][0] for index in range(len(presents) - 1)):
+        raise ValueError("native trace presents are not ordered by time")
+    if presents[0][0] != 0 or presents[-1][0] > window_us + 1:
+        raise ValueError("native trace present times differ from its summary window")
+    if window_end is None:
+        return
+    rounding_us = 0.5 + 0.001
+    if window_end < presents[-1][0] or abs(window_end - window_us) > rounding_us:
+        raise ValueError("native trace present window end differs from its summary window")
+    frames_us = [presents[index][0] - presents[index - 1][0] for index in range(1, len(presents))]
+    frames_us.append(window_end - presents[-1][0])
+    frames_us.sort()
+    for field, fraction in (("p50", 0.5), ("p90", 0.9), ("p99", 0.99), ("max", 1.0)):
+        index = min(len(frames_us) - 1, int(fraction * len(frames_us)))
+        if abs(frames_us[index] - summary["frame_ms"][field] * 1000) > rounding_us:
+            raise ValueError(f"native trace frame times differ from its summary frame_ms.{field}")
+
+
 def validate_trace(raw, summary, process):
     if len(raw) < 2 and b"\x1f\x8b".startswith(raw):
         raise CapturePending("native gzip trace is still being written")
@@ -179,6 +199,7 @@ def validate_trace(raw, summary, process):
         raise ValueError("native trace exceeds its event limit")
     trace = trace_digest.Trace(document)
     process_names, presents = [], []
+    window_end = None
     loss_markers = set()
     for event in events:
         if type(event.get("pid")) is not int or event["pid"] != process:
@@ -198,6 +219,10 @@ def validate_trace(raw, summary, process):
             if type(present) is not int or not 0 <= present <= UINT64_MAX:
                 raise ValueError("native trace present identity must fit uint64")
             presents.append((event["ts"], present))
+        elif event.get("name") == "present window end" and event.get("ph") == "i":
+            if window_end is not None:
+                raise ValueError("native trace has duplicate present window end markers")
+            window_end = event["ts"]
         elif event.get("name") == "trace buffer full" and event.get("ph") == "i":
             loss_markers.add(trace.name(event["tid"]))
     if process_names != ["AnyPS5"]:
@@ -207,11 +232,7 @@ def validate_trace(raw, summary, process):
     first = summary["window"]["first_present"]
     if any(present != first + index for index, (_, present) in enumerate(presents)):
         raise ValueError("native trace present range differs from its summary")
-    if any(presents[index][0] > presents[index + 1][0] for index in range(len(presents) - 1)):
-        raise ValueError("native trace presents are not ordered by time")
-    if presents[0][0] != 0 or any(timestamp < 0 or timestamp > summary["window"]["ms"] * 1000 + 1
-                                   for timestamp, _ in presents):
-        raise ValueError("native trace present times differ from its summary window")
+    validate_present_timing(presents, window_end, summary)
     if trace.losses and not summary["trace_dropped"]:
         raise ValueError("native trace reports event losses absent from its summary")
     if "trace_dropped_threads" in summary:

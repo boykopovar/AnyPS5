@@ -48,6 +48,13 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
+    const bool randomDevice = copy == "/dev/random" || copy == "/dev/urandom";
+    if (randomDevice || copy == "/dev/null") {
+        constexpr int ExecuteAccess = 1;
+        constexpr int WriteAccess = 2;
+        if ((mode & (randomDevice ? ExecuteAccess | WriteAccess : ExecuteAccess)) != 0) { errno = 13; return -1; }
+        return 0;
+    }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
         if (AppArchiveOnly_nid_no_patch(resolved)) {
