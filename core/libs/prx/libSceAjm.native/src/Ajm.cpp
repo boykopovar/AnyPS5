@@ -1869,6 +1869,8 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         packet->size = static_cast<int>(frameBytes);
         int status = avcodec_send_packet(instance.aac, packet.get());
         std::size_t received = 0;
+        const bool lengthUnknown = instance.aacFrameSamples == 0;
+        bool noRoomForFirstFrame = false;
         while (status >= 0 && (status = avcodec_receive_frame(instance.aac, decoded.get())) == 0) {
             if (++received > 1) throw std::runtime_error("AJM M4AAC: one input frame decoded to more than one output frame (raw input holding several access units is not implemented)");
             const auto format = static_cast<AVSampleFormat>(decoded->format);
@@ -1888,10 +1890,17 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
                 for (std::size_t sample = 0; sample < samples; ++sample) {
                     for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(reinterpret_cast<const float*>(decoded->extended_data[channel])[sample], pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
                 }
-                if (!Resampling(instance) && EmittedSamples(instance, samples) * channels * sampleBytes > pcmOutputs.Room()) throw std::runtime_error("AJM M4AAC: a decoded frame of " + std::to_string(samples) + " samples does not fit the " + std::to_string(pcmOutputs.Room()) + " output bytes left (a change of the frame length is not implemented)");
+                noRoomForFirstFrame = !Resampling(instance) && EmittedSamples(instance, samples) * channels * sampleBytes > pcmOutputs.Room();
+                if (noRoomForFirstFrame && lengthUnknown) break;
+                if (noRoomForFirstFrame) throw std::runtime_error("AJM M4AAC: a decoded frame of " + std::to_string(samples) + " samples does not fit the " + std::to_string(pcmOutputs.Room()) + " output bytes left (a change of the frame length is not implemented)");
                 EmitFrame(instance, pcmOutputs, pcm.data(), samples, channels, sampleBytes);
             }
             av_frame_unref(decoded.get());
+        }
+        if (noRoomForFirstFrame) {
+            OpenAac(instance);
+            result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+            break;
         }
         if (status != AVERROR(EAGAIN)) {
             avcodec_flush_buffers(instance.aac);
