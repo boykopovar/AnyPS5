@@ -1925,6 +1925,9 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joining) return SCE_KERNEL_ERROR_EOPNOTSUPP;
         thread->_joining = true;
         registered.unlock();
+        JoinWaitExit exitContext{thread, &lock};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
         while (!thread->_finished.load()) {
             std::optional<std::uint64_t> deadline;
             if (abstime != nullptr) {
@@ -1941,12 +1944,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
                 const auto nanos = seconds > 1 ? std::int64_t{1000000000} : static_cast<std::int64_t>(seconds) * 1000000000 + abstime->tv_nsec - now.tv_nsec;
                 deadline = TimedWait::DeadlineNanos(static_cast<std::uint64_t>((nanos + 999) / 1000));
             }
-            {
-                JoinWaitExit exitContext{thread, &lock};
-                TimedWait::ThreadExitCleanup exitCleanup;
-                exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
-                ThreadCancel::Wait(thread->_join_cv, lock, deadline);
-            }
+            ThreadCancel::Wait(thread->_join_cv, lock, deadline);
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
                 lock.unlock();

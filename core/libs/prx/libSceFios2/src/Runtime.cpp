@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
@@ -913,9 +914,14 @@ void Terminate() {
         }
 
         if (workerToJoin != nullptr) {
-            if (scePthreadJoin(workerToJoin, nullptr) != 0) {
-                const std::lock_guard lock(Global().mutex);
-                State& state = Global();
+            const int joined = scePthreadJoin(workerToJoin, nullptr);
+            exitContext.workerJoined = joined == 0;
+            exitContext.joinedWorker = workerToJoin;
+            const std::lock_guard lock(Global().mutex);
+            State& state = Global();
+            if (joined == 0 || joined == SCE_KERNEL_ERROR_ESRCH) {
+                if (state.worker == workerToJoin) state.worker = nullptr;
+            } else {
                 if (state.terminatingOwner == &exitContext) {
                     state.terminating = false;
                     state.terminatingOwner = nullptr;
@@ -925,10 +931,6 @@ void Terminate() {
                 exitCleanup.Unregister();
                 throw std::runtime_error("libSceFios2: scePthreadJoin failed");
             }
-            exitContext.workerJoined = true;
-            exitContext.joinedWorker = workerToJoin;
-            const std::lock_guard lock(Global().mutex);
-            if (Global().worker == workerToJoin) Global().worker = nullptr;
         }
 
         try {
