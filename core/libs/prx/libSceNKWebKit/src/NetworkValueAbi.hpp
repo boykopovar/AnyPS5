@@ -433,7 +433,7 @@ struct CredentialSdk400 {
 
 template<typename TSpace, typename TCredential, typename TResponse, typename TError>
 struct ChallengeBase {
-    bool isNull = true;
+    unsigned char isNull = 1;
     TSpace protectionSpace;
     TCredential proposedCredential;
     unsigned previousFailureCount{};
@@ -482,8 +482,8 @@ template<typename TBase>
 struct ChallengeWithClient {
     TBase base;
     AuthenticationClientRef authenticationClient;
-    bool isForMainResource{};
-    bool isInMainFrame{};
+    unsigned char isForMainResource{};
+    unsigned char isInMainFrame{};
     URL requestURL;
 };
 
@@ -493,8 +493,8 @@ using AuthenticationChallengeSdk400 = ChallengeWithClient<AuthenticationChalleng
 
 struct AuthenticationChallenge616 {
     AuthenticationChallengeBase616 base;
-    bool isForMainResource{};
-    bool isInMainFrame{};
+    unsigned char isForMainResource{};
+    unsigned char isInMainFrame{};
     URL requestURL;
 };
 
