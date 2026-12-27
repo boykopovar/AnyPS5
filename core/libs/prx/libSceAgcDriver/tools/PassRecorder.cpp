@@ -188,6 +188,105 @@ std::pair<std::uint64_t, std::uint64_t> PassRecorder::pageSpan(const Range& rang
     return {std::max(first, range.begin), std::min(first + PageBytes, range.end)};
 }
 
+void PassRecorder::SendTo(PassStream stream) {
+    outgoing.emplace(std::move(stream));
+}
+
+void PassRecorder::CompareWith(PassStream stream) {
+    reference.emplace(std::move(stream));
+}
+
+std::byte* PassRecorder::shadowOf(std::uint64_t address, std::uint64_t bytes) {
+    const auto* const range = rangeOf(address, bytes);
+    if (range == nullptr) throw std::runtime_error("pass record: the reference names memory outside the capture");
+    return shadow[static_cast<std::size_t>(range - ranges.data())].data() + static_cast<std::size_t>(address - range->begin);
+}
+
+std::uint64_t& PassRecorder::knownDigest(std::uint64_t address) {
+    const auto* const range = rangeOf(address, 1);
+    return digests[range->firstPage + static_cast<std::size_t>((address - (range->begin & ~(PageBytes - 1))) / PageBytes)];
+}
+
+void PassRecorder::keepShadow(const std::vector<PageChange>& changes) {
+    if (!reference) return;
+    for (const auto& change : changes) {
+        const auto* const range = rangeOf(change.address, 1);
+        const auto bytes = static_cast<std::size_t>(std::min((change.address & ~(PageBytes - 1)) + PageBytes, range->end) - change.address);
+        std::memcpy(shadowOf(change.address, bytes), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(change.address)), bytes);
+    }
+}
+
+void PassRecorder::send(const std::string& pass, const std::vector<PageChange>& changes) {
+    std::vector<StreamedRun> runs;
+    for (const auto& change : changes) {
+        const auto* const range = rangeOf(change.address, 1);
+        const auto last = std::min((change.address & ~(PageBytes - 1)) + PageBytes, range->end);
+        const auto* const data = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(change.address));
+        if (runs.empty() || runs.back().address + runs.back().bytes.size() != change.address) runs.push_back({change.address, {}});
+        runs.back().bytes.insert(runs.back().bytes.end(), data, data + (last - change.address));
+    }
+    outgoing->Send(pass, runs);
+}
+
+std::string PassRecorder::compareWithReference(const std::string& pass, const std::vector<PageChange>& changes) {
+    const auto received = reference->Take(pass);
+    MemoryRuns touched;
+    for (const auto& run : received) {
+        std::memcpy(shadowOf(run.address, run.bytes.size()), run.bytes.data(), run.bytes.size());
+        for (auto at = run.address; at < run.address + run.bytes.size(); at = (at & ~(PageBytes - 1)) + PageBytes) touched.emplace_back(at, std::min((at & ~(PageBytes - 1)) + PageBytes, run.address + run.bytes.size()));
+    }
+    for (const auto& change : changes) {
+        const auto* const range = rangeOf(change.address, 1);
+        touched.emplace_back(change.address, std::min((change.address & ~(PageBytes - 1)) + PageBytes, range->end));
+    }
+    std::ranges::sort(touched);
+    touched.erase(std::ranges::unique(touched).begin(), touched.end());
+    std::vector<WordCloseness> results(touched.size());
+    inParallel(touched.size(), [&](std::size_t index) {
+        const auto [first, last] = touched[index];
+        const auto bytes = static_cast<std::size_t>(last - first);
+        const auto* const wanted = shadowOf(first, bytes);
+        auto* const held = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(first));
+        std::array<std::byte, PageBytes> expected;
+        std::array<std::byte, PageBytes> found;
+        std::memcpy(expected.data(), wanted, bytes);
+        std::memcpy(found.data(), held, bytes);
+        maskClocks(first, std::span(expected).first(bytes));
+        maskClocks(first, std::span(found).first(bytes));
+        results[index] = CompareWords(std::span(expected).first(bytes), std::span(found).first(bytes));
+        if (std::memcmp(held, wanted, bytes) == 0) return;
+        AgcDriverPrepareCommandWrite_nid_no_patch(first, bytes);
+        std::memcpy(held, wanted, bytes);
+        knownDigest(first) = digestOf(first, last);
+    });
+    WordCloseness total;
+    std::map<std::string_view, std::uint64_t> formats;
+    for (const auto& result : results) {
+        total.same += result.same;
+        total.rounding += result.rounding;
+        total.minor += result.minor;
+        total.major += result.major;
+        total.higher += result.higher;
+        if (result.Words() != result.same) ++formats[result.format];
+    }
+    ++totals.compared;
+    if (total.minor + total.major != 0) ++totals.apart;
+    const auto apart = total.rounding + total.minor + total.major;
+    std::string text = ",\"compared\":{\"same\":" + std::to_string(total.same) + ",\"rounding\":" + std::to_string(total.rounding) + ",\"minor\":" + std::to_string(total.minor) + ",\"major\":" + std::to_string(total.major);
+    if (apart != 0) {
+        char higher[32];
+        std::snprintf(higher, sizeof(higher), "%.6f", total.higher / static_cast<double>(apart));
+        text += std::string(",\"higher\":") + higher + ",\"pages\":{";
+        bool listed = false;
+        for (const auto& [format, count] : formats) {
+            text += std::string(listed ? "," : "") + "\"" + std::string(format) + "\":" + std::to_string(count);
+            listed = true;
+        }
+        text += "}";
+    }
+    return text + "}";
+}
+
 void PassRecorder::RegisterProgram(std::uint64_t header) {
     if (rangeOf(header, sizeof(Shader)) == nullptr) return;
     Shader fields{};
@@ -204,6 +303,12 @@ void PassRecorder::Start() {
     std::uint64_t bytes = 0;
     for (const auto& range : ranges) bytes += range.end - range.begin;
     static_cast<void>(scan(true));
+    if (reference) {
+        for (const auto& range : ranges) {
+            const auto* const data = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(range.begin));
+            shadow.emplace_back(data, data + (range.end - range.begin));
+        }
+    }
     passes << "{\"kind\":\"start\",\"version\":1,\"page_bytes\":" << PageBytes << ",\"ranges\":" << ranges.size() << ",\"range_bytes\":" << bytes << ",\"range_pages\":" << digests.size() << ",\"digest\":\"" << digestText(digests) << "\"}\n";
     requireWritten(passes, "passes.jsonl");
     stopped.store(false, std::memory_order_release);
@@ -372,16 +477,22 @@ void PassRecorder::flush() const {
 std::uint64_t PassRecorder::digestOf(std::uint64_t begin, std::uint64_t end) const {
     const auto* const data = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(begin));
     const auto bytes = static_cast<std::size_t>(end - begin);
-    auto at = clocks.upper_bound(begin);
-    if (at != clocks.begin() && std::prev(at)->second > begin) --at;
-    if (at == clocks.end() || at->first >= end) return GuestMemory::PageDigest(data, bytes);
+    const auto next = clocks.lower_bound(end);
+    if (next == clocks.begin() || std::prev(next)->second <= begin) return GuestMemory::PageDigest(data, bytes);
     std::array<std::byte, PageBytes> masked;
     std::memcpy(masked.data(), data, bytes);
+    maskClocks(begin, std::span(masked).first(bytes));
+    return GuestMemory::PageDigest(masked.data(), bytes);
+}
+
+void PassRecorder::maskClocks(std::uint64_t begin, std::span<std::byte> bytes) const {
+    const auto end = begin + bytes.size();
+    auto at = clocks.upper_bound(begin);
+    if (at != clocks.begin() && std::prev(at)->second > begin) --at;
     for (; at != clocks.end() && at->first < end; ++at) {
         const auto first = std::max(at->first, begin);
-        std::memset(masked.data() + (first - begin), 0, static_cast<std::size_t>(std::min(at->second, end) - first));
+        std::memset(bytes.data() + (first - begin), 0, static_cast<std::size_t>(std::min(at->second, end) - first));
     }
-    return GuestMemory::PageDigest(masked.data(), bytes);
 }
 
 std::vector<PassRecorder::PageChange> PassRecorder::scan(bool whole) {
@@ -478,6 +589,8 @@ void PassRecorder::end(std::uint32_t queue, Lane& lane) {
     if (pass.kind == "draw") entry += ",\"targets\":" + pairList(pass.targets);
     if (!pass.stores.empty()) entry += ",\"stores\":" + pairList(pass.stores);
     entry += gpuOnly();
+    if (outgoing) send(pass.id, changes);
+    if (reference) entry += compareWithReference(pass.id, changes);
     writeEntry(entry, changes);
     totals.skipped += pass.skipped;
     if (pass.kind == "flip") ++totals.frames;
@@ -496,6 +609,7 @@ void PassRecorder::Write(std::string_view cause, const MemoryRuns& written, cons
         }
     }
     const auto changes = compare(perRange);
+    keepShadow(changes);
     std::string entry = "{\"pass\":\"cpu." + std::to_string(writes++) + "\",\"kind\":\"cpu\",\"cause\":\"";
     entry += cause;
     writeEntry(entry + "\",\"frame\":" + std::to_string(totals.frames), changes);

@@ -2462,11 +2462,11 @@ struct PassRecord {
     std::vector<PassEntry> entries;
 };
 
-PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem::path& capture, const std::string& name) {
+PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem::path& capture, const std::string& name, const std::string& options = "") {
     const auto directory = capture / name;
     std::filesystem::remove_all(directory);
     const auto log = capture / (name + ".log");
-    const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --gpu-passes \"" + directory.string() + "\" > \"" + (capture / (name + ".json")).string() + "\" 2> \"" + log.string() + "\"");
+    const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --gpu-passes \"" + directory.string() + "\"" + options + " > \"" + (capture / (name + ".json")).string() + "\" 2> \"" + log.string() + "\"");
     const auto errors = readFile(log);
     check(code == 0, "agc_frame_replay --gpu-passes exited with " + std::to_string(code) + ": " + std::string(reinterpret_cast<const char*>(errors.data()), errors.size()));
     const auto bytes = readFile(directory / "pages.bin");
@@ -2524,9 +2524,11 @@ void testPassRecord(const std::filesystem::path& tool) {
     auto buffer = commands(layout.firstCommands);
     sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
     writeDone(buffer, layout.label);
-    const std::array<std::uint32_t, 8> clockStore{0xc0064900u, 0x06200504u, 0x60000000u, static_cast<std::uint32_t>(at(clock)), static_cast<std::uint32_t>(at(clock) >> 32u), 0u, 0u, 0u};
-    std::vector<std::uint32_t> words(clockStore.begin(), clockStore.end());
+    const auto storeClock = [&](std::vector<std::uint32_t>& packets, const std::uint32_t* target) { packets.insert(packets.end(), {0xc0064900u, 0x06200504u, 0x60000000u, static_cast<std::uint32_t>(at(target)), static_cast<std::uint32_t>(at(target) >> 32u), 0u, 0u, 0u}); };
+    std::vector<std::uint32_t> words;
+    storeClock(words, clock);
     appendFill(words, fill, filled);
+    storeClock(words, filled);
     appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), false, 0, 0);
     words.insert(words.end(), {0xc0012d00u, 3u, 2u});
     appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), true, 0, 0);
@@ -2563,8 +2565,9 @@ void testPassRecord(const std::filesystem::path& tool) {
     const std::vector<std::byte> untouched(PageBytes);
     auto labels = untouched;
     std::memcpy(labels.data(), &Done, sizeof(Done));
+    constexpr std::uint32_t ClockWords = 2;
     std::array<std::uint32_t, FillWords> values{};
-    for (std::uint32_t index = 0; index < FillWords; ++index) values[index] = index * 7u + FillOffset;
+    for (std::uint32_t index = ClockWords; index < FillWords; ++index) values[index] = index * 7u + FillOffset;
     Pages depthPages;
     for (std::size_t offset = 0; offset < drawn.size(); offset += PageBytes) {
         const auto page = std::span(drawn).subspan(offset, PageBytes);
@@ -2589,7 +2592,7 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(record.lines.back().find("\"unattributed_pages\":0,") != std::string::npos, "memory changed outside every recorded pass and write: " + record.lines.back());
     check(passes[0].after == Pages{{at(layout.firstTarget), digest(first)}, {at(layout.label), digest(labels)}}, "the first copy's pass does not hold the copied page and the label's page without its clock: " + passes[0].line);
     check(passes[0].before.at(at(layout.firstTarget)) == digest(untouched), "the first copy's pass does not name the page's content before the copy: " + passes[0].line);
-    check(passes[1].after == Pages{{at(filled), digest(std::as_bytes(std::span(values)))}}, "the dispatch's pass does not hold the filled page: " + passes[1].line);
+    check(passes[1].after == Pages{{at(filled), digest(std::as_bytes(std::span(values)))}}, "the dispatch's pass does not hold the filled page without its clock: " + passes[1].line);
     check(passes[1].line.find("\"stage\":\"compute\",\"address\":" + std::to_string(at(fill)) + ",") != std::string::npos && passes[1].line.find("\"groups\":[" + std::to_string(FillGroups) + ",1,1]") != std::string::npos, "the dispatch's pass does not name its program and size: " + passes[1].line);
     const auto& depth = passes[2].after;
     check(passValues(passes[2].line, "work").at(0) == 2 && !depth.empty() && depth.begin()->first >= at(planes.base) && depth.rbegin()->first < at(planes.base) + BlockBytes, "the two depth draws did not share a pass that changes the depth plane: " + passes[2].line);
@@ -2598,13 +2601,32 @@ void testPassRecord(const std::filesystem::path& tool) {
     check(recordPasses(tool, capture, "record again").lines == record.lines, "two records of one capture differ");
     char program[17];
     std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(at(fill)));
+    const auto bytesFile = (capture / "pass bytes.bin").string();
+    const auto apart = [&](const PassEntry& entry) {
+        const auto found = entry.line.find("\"compared\":{");
+        check(found != std::string::npos, "a pass was not compared with the reference: " + entry.line);
+        const auto compared = entry.line.substr(found);
+        return passValues(compared, "rounding").at(0) + passValues(compared, "minor").at(0) + passValues(compared, "major").at(0);
+    };
+    check(recordPasses(tool, capture, "record with bytes", " --pass-bytes \"" + bytesFile + "\"").lines == record.lines, "sending the bytes of each pass changed the record");
+    for (const auto& entry : recordPasses(tool, capture, "record against itself", " --against \"" + bytesFile + "\"").entries) {
+        if (entry.line.find("\"kind\":\"cpu\"") == std::string::npos) check(apart(entry) == 0, "a pass differs from the same pass of an equal replay: " + entry.line);
+    }
     setVariable("APS5_SKIP_SHADER", program);
     const auto skipped = recordPasses(tool, capture, "record without the fill");
+    const auto against = recordPasses(tool, capture, "record without the fill against the first", " --against \"" + bytesFile + "\"");
     setVariable("APS5_SKIP_SHADER", "");
+    std::vector<PassEntry> compared;
+    std::ranges::copy_if(against.entries, std::back_inserter(compared), [](const PassEntry& entry) { return entry.line.find("\"kind\":\"cpu\"") == std::string::npos; });
+    check(compared.size() == passes.size(), "the replay without the fill compared " + std::to_string(compared.size()) + " passes, expected " + std::to_string(passes.size()));
+    for (std::size_t index = 0; index < compared.size(); ++index) check(apart(compared[index]) == (index == 1 ? FillWords - ClockWords : 0), "pass " + std::to_string(index) + " of a replay without the fill has " + std::to_string(apart(compared[index])) + " words that differ: " + compared[index].line);
+    const auto restored = [&](const PassEntry& entry) { return entry.line.find("\"kind\":\"cpu\"") != std::string::npos && entry.after.contains(at(filled)); };
+    check(std::ranges::any_of(skipped.entries, restored) && std::ranges::none_of(against.entries, restored), "the bytes of a wrong pass were not replaced by the reference's before the next frame");
+    check(compared[6].before.at(at(filled)) == digest(std::as_bytes(std::span(values))), "a later pass does not start from the reference's bytes after a wrong pass: " + compared[6].line);
     const auto differing = std::mismatch(record.entries.begin(), record.entries.end(), skipped.entries.begin(), skipped.entries.end(), [](const PassEntry& expected, const PassEntry& found) { return expected.line == found.line; });
     check(differing.first != record.entries.end() && differing.first->line == passes[1].line && differing.second->line.find("\"skipped\":1,") != std::string::npos, "the first entry that differs is not the dispatch that was left out: " + (differing.first == record.entries.end() ? std::string("none") : differing.first->line));
 
-    for (const std::string option : {" --repeat 2", " --no-pace"}) {
+    for (const std::string option : {" --repeat 2", " --no-pace", " --pass-bytes unused --against unused"}) {
         const auto log = capture / "refused.log";
         const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --gpu-passes \"" + (capture / "refused").string() + "\"" + option + " 2> \"" + log.string() + "\"");
         const auto text = readFile(log);

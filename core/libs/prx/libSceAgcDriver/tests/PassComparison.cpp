@@ -1,0 +1,216 @@
+#include "prx/libSceAgcDriver/tools/PassStream.hpp"
+#include "prx/libSceAgcDriver/tools/WordCloseness.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using AgcDriver::CompareWords;
+using AgcDriver::PassStream;
+using AgcDriver::StreamedRun;
+using AgcDriver::WordCloseness;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error("pass comparison: " + message);
+}
+
+template <class Reference, class Tested>
+WordCloseness Compare(const Reference& reference, const Tested& tested) {
+    return CompareWords(std::as_bytes(std::span(reference)), std::as_bytes(std::span(tested)));
+}
+
+std::string Text(const WordCloseness& result) {
+    return std::string(result.format) + " same " + std::to_string(result.same) + " rounding " + std::to_string(result.rounding) + " minor " + std::to_string(result.minor) + " major " + std::to_string(result.major);
+}
+
+constexpr std::size_t PageWords = 1024;
+
+class Values {
+public:
+    std::uint32_t Next() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(state >> 32u);
+    }
+
+    float Between(float first, float last) { return first + (last - first) * static_cast<float>(Next()) / 4294967296.0f; }
+
+private:
+    std::uint64_t state = 1;
+};
+
+std::uint32_t Bits(float value) {
+    return std::bit_cast<std::uint32_t>(value);
+}
+
+std::uint32_t Half(float value) {
+    const auto bits = Bits(value);
+    return ((bits >> 16u) & 0x8000u) | (((bits & 0x7fffffffu) - 0x38000000u) >> 13u);
+}
+
+float Moved(Values& values, float distance) {
+    return 1.0f + ((values.Next() & 1u) != 0 ? distance : -distance);
+}
+
+std::uint32_t FloatWord(Values& values, float distance, std::uint32_t& tested) {
+    const auto value = values.Between(-1000.0f, 1000.0f);
+    tested = Bits(value * Moved(values, distance));
+    return Bits(value);
+}
+
+std::uint32_t HalfWord(Values& values, float distance, std::uint32_t& tested) {
+    std::uint32_t reference = 0;
+    tested = 0;
+    for (const unsigned shift : {0u, 16u}) {
+        const auto value = values.Between(1.0f, 60.0f) * ((values.Next() & 1u) != 0 ? 1.0f : -1.0f);
+        reference |= Half(value) << shift;
+        tested |= Half(value * Moved(values, distance)) << shift;
+    }
+    return reference;
+}
+
+std::uint32_t ByteWord(Values& values, float distance, std::uint32_t& tested) {
+    std::uint32_t reference = 0;
+    tested = 0;
+    const auto steps = static_cast<int>(distance * 256.0f + 0.5f);
+    for (const unsigned shift : {0u, 8u, 16u, 24u}) {
+        const auto value = 100 + static_cast<int>(values.Next() % 56u);
+        reference |= static_cast<std::uint32_t>(value) << shift;
+        tested |= static_cast<std::uint32_t>(value + ((values.Next() & 1u) != 0 ? steps : -steps)) << shift;
+    }
+    return reference;
+}
+
+struct Case {
+    std::string_view format;
+    std::uint32_t (*word)(Values&, float, std::uint32_t&);
+};
+
+constexpr std::array Cases{Case{"32_float", FloatWord}, Case{"16_16_float", HalfWord}, Case{"8_8_8_8_unorm", ByteWord}};
+
+void CheckBands() {
+    constexpr float Rounding = 1.0f / 256;
+    constexpr float Minor = 1.0f / 32;
+    constexpr float Major = 1.0f / 4;
+    for (const auto& entry : Cases) {
+        for (const auto distance : {0.0f, Rounding * 0.5f, Minor, Major}) {
+            Values values;
+            std::vector<std::uint32_t> reference(PageWords);
+            std::vector<std::uint32_t> tested(PageWords);
+            for (std::size_t index = 0; index < PageWords; ++index) reference[index] = entry.word(values, distance, tested[index]);
+            const auto result = Compare(reference, tested);
+            const auto text = "a page of " + std::string(entry.format) + " words moved by " + std::to_string(distance) + ": " + Text(result);
+            Require(result.Words() == PageWords, text);
+            if (distance == 0.0f) Require(result.same == PageWords, text);
+            else if (distance == Major) Require(result.major > PageWords * 9 / 10 && result.same + result.rounding == 0, text);
+            else Require(result.format == entry.format && (distance == Minor ? result.minor : result.rounding) == PageWords, text);
+        }
+    }
+}
+
+void CheckDirection() {
+    const std::vector<std::uint32_t> reference(PageWords, Bits(2.0f));
+    const std::vector<std::uint32_t> brighter(PageWords, Bits(4.0f));
+    Require(Compare(reference, brighter).higher > 0 && Compare(brighter, reference).higher < 0, "the sign does not say which side is brighter");
+}
+
+void CheckSpecialValues() {
+    constexpr auto Nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr auto Infinite = std::numeric_limits<float>::infinity();
+    const std::array<std::uint32_t, 2> nan{Bits(Nan), Bits(Nan) | 1u};
+    const std::array<std::uint32_t, 2> value{Bits(1.0f), Bits(1.0f)};
+    const std::array<std::uint32_t, 2> infinite{Bits(Infinite), Bits(Infinite)};
+    const std::array<std::uint32_t, 2> otherNan{Bits(Nan) | 2u, Bits(Nan) | 3u};
+    Require(Compare(value, nan).major == 2, "a NaN in place of a value is not a large difference");
+    Require(Compare(value, infinite).major == 2, "an infinity in place of a value is not a large difference");
+    Require(Compare(nan, otherNan).same == 2, "two NaNs with other bits are not the same");
+}
+
+void CheckTail() {
+    const std::array<std::uint8_t, 7> reference{1, 2, 3, 4, 5, 6, 7};
+    auto tested = reference;
+    tested.back() = 200;
+    const auto result = Compare(reference, tested);
+    Require(result.Words() == 2 && result.same == 1, "a range that ends inside a word: " + Text(result));
+    bool refused = false;
+    try {
+        static_cast<void>(Compare(reference, std::array<std::uint8_t, 6>{}));
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    Require(refused, "ranges of different sizes were compared");
+}
+
+StreamedRun Run(std::uint64_t address, std::size_t bytes, unsigned char value) {
+    return {address, std::vector<std::byte>(bytes, std::byte{value})};
+}
+
+bool Equal(const std::vector<StreamedRun>& first, const std::vector<StreamedRun>& second) {
+    return std::ranges::equal(first, second, [](const StreamedRun& left, const StreamedRun& right) { return left.address == right.address && left.bytes == right.bytes; });
+}
+
+bool Refuses(PassStream& stream, const std::string& pass, std::string_view reason) {
+    try {
+        static_cast<void>(stream.Take(pass));
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find(reason) != std::string_view::npos;
+    }
+    return false;
+}
+
+void CheckStream(const std::filesystem::path& file) {
+    const std::vector<StreamedRun> first{Run(0x1000, 4096, 1), Run(0x9000, 100, 2)};
+    const std::vector<StreamedRun> second{Run(0x2000, 8192, 3)};
+    {
+        auto writer = PassStream::Writer(file);
+        writer.Send("0.0", first);
+        writer.Send("32.0", second);
+        writer.Send("0.1", {});
+    }
+    {
+        auto reader = PassStream::Reader(file);
+        Require(Equal(reader.Take("32.0"), second), "a pass of another queue that comes later in the stream does not hold its bytes");
+        Require(Equal(reader.Take("0.0"), first), "a pass that was read ahead does not hold its bytes");
+        Require(reader.Take("0.1").empty(), "a pass that changed nothing holds bytes");
+        Require(Refuses(reader, "0.2", "ended without pass 0.2"), "a pass that the reference does not have was found");
+    }
+    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 100);
+    {
+        auto reader = PassStream::Reader(file);
+        Require(Equal(reader.Take("0.0"), first) && Refuses(reader, "0.1", "ended inside pass"), "a stream that ends inside a pass was not refused");
+    }
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << std::string(64, 'x');
+    {
+        auto reader = PassStream::Reader(file);
+        Require(Refuses(reader, "0.0", "is not a pass stream"), "a file that is no pass stream was not refused");
+    }
+    std::filesystem::remove(file);
+}
+
+}
+
+int main() {
+    try {
+        CheckBands();
+        CheckDirection();
+        CheckSpecialValues();
+        CheckTail();
+        CheckStream(std::filesystem::temp_directory_path() / ("agc_driver_pass_comparison-" + std::to_string(std::random_device{}()) + ".bin"));
+        std::puts("pass comparison tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+}
