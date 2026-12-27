@@ -1,8 +1,12 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -49,9 +53,35 @@ void Header(HTTPHeaderName name, std::u16string_view value, bool expected, bool 
     entry.value.impl = nullptr;
 }
 
+void CheckNumbersOfProgram(std::uint32_t sdkVersion, int contentType, int names) {
+    ProgramSdkVersion::Set(sdkVersion);
+    for (int number = -1; number <= names; ++number) {
+        Text value(u"text/plain", false);
+        CommonHeader entry{std::bit_cast<ProgramHeaderName>(number), value.value};
+        HTTPHeaderMap map{{&entry, 1, 1}, {nullptr, 0, 0}};
+        if (number >= 0 && number < names) {
+            Check(u"GET", map, number == 0 || number == contentType, "header number", false);
+        } else {
+            Text method(u"GET", false);
+            ++checks;
+            try {
+                _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(method.value, map);
+                ++failures;
+                std::fprintf(stderr, "header number %d of version %08x did not throw\n", number, sdkVersion);
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        entry.value.impl = nullptr;
+    }
+}
+
 }  // namespace
 
 int main() {
+    CheckNumbersOfProgram(0x03200000, 25, 84);
+    CheckNumbersOfProgram(0x08000000, 25, 90);
+    CheckNumbersOfProgram(0x09000000, 26, 95);
+    ProgramSdkVersion::Set(0);
     for (bool wide : {false, true}) {
         HTTPHeaderMap empty{};
         for (auto method : {u"GET", u"HEAD", u"POST"}) Check(method, empty, true, "simple method", wide);
