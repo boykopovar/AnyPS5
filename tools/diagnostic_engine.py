@@ -822,11 +822,15 @@ def timeline(options):
         trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
-    notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]
+    lost = sum(count for _, _, count in trace.losses)
+    notes = [f"{layout['left_out']} bars omitted", f"{lost} recorded lost events"]
     page = trace_timeline.page(trace_timeline.svg(layout), options.path.name, notes)
     with options.output.open("x", encoding="utf8", errors="backslashreplace") as stream:
         stream.write(page)
-    return {"timeline": str(options.output), "bars": len(layout["bars"])}
+    result = {"timeline": str(options.output), "bars": len(layout["bars"])}
+    if lost:
+        result.update(status="incomplete", events_lost=lost)
+    return result
 
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
