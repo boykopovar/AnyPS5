@@ -1143,7 +1143,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
-    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay);
+    const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();
+    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask);
     const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
@@ -1163,7 +1164,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
             static std::set<std::uint64_t> logged;
             if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
             program.Metadata().bindingLayoutComplete = false;
-            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false);
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask);
         }
         if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
             throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
@@ -1281,7 +1282,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
@@ -1873,7 +1874,7 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
     return {entry->module, std::move(built)};
 }
 
-std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor) {
+std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, std::optional<std::uint8_t> quadPixelMask, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor) {
     struct BindingPlanKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, BindingPlanKeyStorage>();
     key.clear();
@@ -1905,6 +1906,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
     }
     key.push_back(exports.size());
     for (const auto mapping : exports) key.push_back(mapping);
+    key.push_back(quadPixelMask.value_or(0xffu));
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<PreparedBindingPlan>> plans;
     std::shared_ptr<PreparedBindingPlan> plan;
@@ -1919,7 +1921,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
     }
     runOnce(*plan, [&] {
         try {
-            plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, nullDescriptor);
+            plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, nullDescriptor, quadPixelMask);
         } catch (...) {
             plan->failure = std::current_exception();
         }
@@ -1946,7 +1948,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
-        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {UnnormalizedScaledBase, "unnormalized-scaled", false}, {PackedGatherClampBase, "packed-gather-clamp", false}, {PipelineSpecialization::RectListCullNan, "rect-list-cull-nan", true}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};
     static_assert(std::ranges::is_sorted(ranges, {}, &Range::first), "SpecializationConstantName's ranges must stay in numeric order");
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
@@ -2161,7 +2163,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
-    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats, request.target.nullDescriptor);
+    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.context.pixel ? request.context.pixel->RuntimeQuadPixelMask() : std::nullopt, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats, request.target.nullDescriptor);
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -3196,6 +3198,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     mix(request.layout.pushConstantOffsetBytes);
     if (request.context.pixel) {
         for (const auto mapping : request.context.pixel->targetExportMapping) mix(mapping);
+        if (const auto mask = request.context.pixel->RuntimeQuadPixelMask()) mix(*mask);
         for (const auto packing : request.context.pixel->targetExportPacking) mix(static_cast<std::uint64_t>(packing));
         mix(request.context.pixel->dualSourceBlend);
         mix(request.context.pixel->reversedBlend);
@@ -3672,7 +3675,7 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     if (handle.artifact == nullptr || !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
-    if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
+    if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & (SamplerUseGatherLod | SamplerUsePackedGather)) != 0u; })) return nullptr;
     validateSIntExportsUnlocked(*handle.source, request);
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});

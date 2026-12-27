@@ -116,15 +116,8 @@ short TestExtended(const ExtendedBits& bits) {
     return exponent != 0 || bits.mantissa != 0 ? Denormal : Zero;
 }
 
-void RaiseLibcError(int exceptions) {
-    if ((exceptions & (FE_OVERFLOW | FE_UNDERFLOW)) != 0) exceptions |= FE_INEXACT;
-    std::feraiseexcept(exceptions);
-    const bool range = (exceptions & FE_INVALID) == 0 &&
-        (exceptions & (FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW)) != 0;
-    errno = range ? ERANGE : EDOM;
-}
-
 short ScaleExtended(long double& value, long long exponent) {
+    exponent = std::clamp(exponent, -200000LL, 200000LL);
     const ExtendedBits parts = Bits(value);
     const std::uint16_t sign = parts.signExponent & 0x8000;
     if ((parts.signExponent & 0x7fff) == 0x7fff) {
@@ -173,13 +166,6 @@ short ScaleExtended(long double& value, long long exponent) {
 }
 
 short ExpScaled(long double& x, long long scale, long double multiplier) {
-    std::fexcept_t entryFlags;
-    std::fegetexceptflag(&entryFlags, FE_ALL_EXCEPT);
-    const int entryErrno = errno;
-    auto finalize = [&](long double value, short kind) -> short {
-        x = value;
-        return kind;
-    };
     constexpr long double inverseLn2 = 0xb.8aa3b295c17f0bcp-3L;
     constexpr long double ln2Low = -0xe.8e7bcd5e4f1d9ccp-35L;
     constexpr long double tiny = 0x1p-66L;
@@ -190,58 +176,13 @@ short ExpScaled(long double& x, long long scale, long double multiplier) {
     constexpr long double q0 = 0x8.45a5963c196b530p-17L;
     constexpr long double q1 = 0xf.83a71f722cba3c4p-10L;
     constexpr long double inputLimit = 29490.0L;
-    if (std::isinf(x)) {
-        if (x > 0.0L) {
-            if (multiplier == 0.0L) {
-                x = std::numeric_limits<long double>::quiet_NaN();
-                RaiseLibcError(FE_INVALID);
-                return NotANumber;
-            }
-            if (std::isinf(multiplier)) x = multiplier;
-            else x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-            return Infinite;
-        }
-        if (std::isinf(multiplier)) {
-            x = std::numeric_limits<long double>::quiet_NaN();
-            RaiseLibcError(FE_INVALID);
-            return NotANumber;
-        }
-        return finalize(std::copysign(0.0L, multiplier), Zero);
+    if (x < -inputLimit) {
+        x = 0.0L * multiplier;
+        return Zero;
     }
-    if (std::isinf(multiplier)) {
-        x = multiplier;
-        return Infinite;
-    }
-    if (x == 0.0L) {
-        if (scale == 0) return finalize(multiplier, Finite);
-        long double result = multiplier;
-        std::fexcept_t productFlags;
-        std::fegetexceptflag(&productFlags, FE_ALL_EXCEPT);
-        const short resultKind = ScaleExtended(result, scale);
-        x = result;
-        if (resultKind == Infinite) {
-            RaiseLibcError(FE_OVERFLOW);
-            return Infinite;
-        }
-        if (resultKind == Zero) {
-            RaiseLibcError(FE_UNDERFLOW);
-            return Zero;
-        }
-        if (resultKind == Denormal) {
-            std::fesetexceptflag(&productFlags, FE_ALL_EXCEPT);
-            errno = entryErrno;
-            return Finite;
-        }
-        return resultKind;
-    }
-    if (scale == 0 && x == 1.0L && multiplier == 1.0L) {
-        x = 0xa.df85458a2bb4a9bp-2L;
-        return Finite;
-    }
-    if (x < -inputLimit) return finalize(std::copysign(0.0L, multiplier), Zero);
     if (x > inputLimit) {
-        x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-        RaiseLibcError(FE_OVERFLOW);
+        x = std::numeric_limits<long double>::infinity() * multiplier;
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
     const long double g = x * inverseLn2;
@@ -254,36 +195,30 @@ short ExpScaled(long double& x, long long scale, long double multiplier) {
     x += nn * static_cast<long double>(ln2High);
     x += nn * ln2Low;
     if (x > -tiny && x < tiny) {
-        x = 1.0L;
+        x = multiplier;
     } else {
         const long double w = x * x;
         const long double even = ((p0 * w + p1) * w + p2) * w;
         const long double odd = x * ((q0 * w + q1) * w + 0.5L);
         x = ((even + odd) + 1.0L) / ((even - odd) + 1.0L);
+        x *= multiplier;
     }
-    x *= multiplier;
-    if (std::isinf(x)) {
+    if (TestExtended(Bits(x)) == Infinite) {
         x = std::copysign(std::numeric_limits<long double>::infinity(), multiplier);
-        RaiseLibcError(FE_OVERFLOW);
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
-    const short result = ScaleExtended(x, n + scale);
+    const auto combined = static_cast<std::uint64_t>(n) + static_cast<std::uint64_t>(scale);
+    const short result = ScaleExtended(x, static_cast<std::int64_t>(combined));
     if (result == Infinite) {
-        RaiseLibcError(FE_OVERFLOW);
+        _Feraise_nid_postfix(0x08);
         return Infinite;
     }
     if (result == Zero) {
-        RaiseLibcError(FE_UNDERFLOW);
+        _Feraise_nid_postfix(0x10);
         return Zero;
     }
-    if (result == Denormal) {
-        const int raised = std::fetestexcept(FE_ALL_EXCEPT);
-        std::fesetexceptflag(&entryFlags, FE_ALL_EXCEPT);
-        errno = entryErrno;
-        if ((raised & FE_INEXACT) != 0) std::feraiseexcept(FE_INEXACT);
-        return Finite;
-    }
-    return result;
+    return result == Denormal ? Finite : result;
 }
 
 template<typename TFloat>
@@ -955,17 +890,9 @@ long long APS5_VABI llrintl_nid_postfix(long double x) {
 }
 
 long double APS5_VABI sqrtl_nid_postfix(long double x) {
-    const auto bits = Bits(x);
-    const int field = bits.signExponent & 0x7fff;
-    const bool negative = (bits.signExponent & 0x8000u) != 0 && (field != 0x7fff ? field != 0 || bits.mantissa != 0 : bits.mantissa == 0x8000000000000000ull);
-    if (negative) {
-        std::fenv_t environment;
-        std::fegetenv(&environment);
-        const long double result = std::sqrt(x);
-        std::fesetenv(&environment);
-        std::feraiseexcept(FE_INVALID);
-        errno = EDOM;
-        return result;
+    if (!ExtendedNan(Bits(x)) && x < 0.0L) {
+        _Feraise_nid_postfix(0x01);
+        return -std::numeric_limits<long double>::quiet_NaN();
     }
     return std::sqrt(x);
 }
@@ -1089,29 +1016,28 @@ short APS5_VABI _LDtest_nid_postfix(const long double* value) {
 namespace {
 
 short ExtendedExp(long double* value, long double y, std::int64_t offset) {
-    offset = std::clamp<std::int64_t>(offset, -200000, 200000);
     const long double x = *value;
     const short xKind = TestExtended(Bits(x));
-    const short yKind = (std::isnan(y) ? NotANumber : std::isinf(y) ? Infinite : (y == 0.0L ? Zero : TestExtended(Bits(y))));
+    const short yKind = TestExtended(Bits(y));
     if (xKind == NotANumber) return NotANumber;
     if (yKind == NotANumber) {
         *value = y;
         return NotANumber;
     }
-    if (xKind == Infinite) {
+    if (std::isinf(x)) {
         if (x > 0.0L) {
-            if (yKind == Zero) {
+            if (y == 0.0L) {
                 *value = std::numeric_limits<long double>::quiet_NaN();
-                RaiseLibcError(FE_INVALID);
+                _Feraise_nid_postfix(0x01);
                 return NotANumber;
             }
             if (yKind == Infinite) *value = y;
             else *value = std::copysign(std::numeric_limits<long double>::infinity(), y);
             return Infinite;
         }
-        if (yKind == Infinite) {
+        if (std::isinf(y)) {
             *value = std::numeric_limits<long double>::quiet_NaN();
-            RaiseLibcError(FE_INVALID);
+            _Feraise_nid_postfix(0x01);
             return NotANumber;
         }
         *value = std::copysign(0.0L, y);
@@ -1137,11 +1063,11 @@ short ExtendedExp(long double* value, long double y, std::int64_t offset) {
         const short resultKind = ScaleExtended(result, offset);
         *value = result;
         if (resultKind == Infinite) {
-            RaiseLibcError(FE_OVERFLOW);
+            _Feraise_nid_postfix(0x08);
             return Infinite;
         }
         if (resultKind == Zero) {
-            RaiseLibcError(FE_UNDERFLOW);
+            _Feraise_nid_postfix(0x10);
             return Zero;
         }
         if (resultKind == Denormal) {

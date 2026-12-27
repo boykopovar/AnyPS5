@@ -1330,6 +1330,14 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
+bool StartedOverUnderHeader(std::span<const std::byte> file, std::span<const std::byte> header) {
+    constexpr std::size_t GenerationOffset = 12;
+    constexpr std::size_t SourceVersionOffset = 16;
+    if (file.size() < JournalHeaderBytes || header.size() != JournalHeaderBytes) return false;
+    const auto same = [&](std::size_t begin, std::size_t end) { return std::ranges::equal(file.subspan(begin, end - begin), header.subspan(begin, end - begin)); };
+    return same(0, GenerationOffset) && !same(GenerationOffset, SourceVersionOffset) && same(SourceVersionOffset, JournalHeaderBytes);
+}
+
 void ReplacedJournalAtTheCapStartsOver() {
     using namespace NarrowConstantStoreFixture;
     constexpr std::size_t SourceVersionOffset = 16;
@@ -1368,7 +1376,7 @@ void ReplacedJournalAtTheCapStartsOver() {
     const auto after = Snapshot();
     Require(after.journal.writeFailures == before.journal.writeFailures, "a journal replaced by another build at the cap dropped a record: " + std::to_string(after.journal.writeFailures - before.journal.writeFailures) + " write failures");
     const auto rewritten = ReadJournal(path);
-    Require(rewritten.size() >= JournalHeaderBytes && std::equal(ownHeader.begin(), ownHeader.end(), rewritten.begin()) && rewritten.size() < 1024u * 1024u, "a journal replaced by another build was not started over under this build's header");
+    Require(StartedOverUnderHeader(rewritten, ownHeader) && rewritten.size() < 1024u * 1024u, "a journal replaced by another build was not started over under this build's header");
     const auto identities = ReadJournalComputeIdentities(path);
     Require(std::ranges::find(identities, AgcDriver::Graphics::DescribedPipelineIdentity(result)) != identities.end(), "the journal started over does not hold the new pipeline");
     for (const auto& identity : identities) Require(identity.low < 1000u || identity.low >= 1024u, "a record of the replaced journal survived the start over");
@@ -1722,7 +1730,7 @@ void ForeignDeviceHeaderStartsOver() {
     AgcDriver::Graphics::FlushPipelineJournal();
     Require(Snapshot().journal.writeFailures == before.journal.writeFailures, "a journal started over by a run on another device configuration dropped this run's record");
     const auto rewritten = ReadJournal(path);
-    Require(rewritten.size() >= JournalHeaderBytes && std::equal(ownHeader.begin(), ownHeader.end(), rewritten.begin()), "a record was appended under the header of a run on another device configuration");
+    Require(StartedOverUnderHeader(rewritten, ownHeader), "a record was appended under the header of a run on another device configuration");
     const auto identities = ReadJournalComputeIdentities(path);
     Require(std::ranges::find(identities, added) != identities.end(), "the journal started over does not hold this run's new pipeline");
     for (const auto& identity : identities) Require(identity.low < 2000u || identity.low >= 3000u, "a record of the other configuration's journal survived the start over");
@@ -1743,6 +1751,17 @@ std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem
     return blobs;
 }
 
+std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+    std::size_t bytes = 0;
+    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    std::vector<std::byte> data(bytes);
+    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
+    return bytes;
+}
+
 void CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
@@ -1751,6 +1770,7 @@ void CompileOnlyReplayTests() {
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
+    bool driverHasCache = false;
     {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
@@ -1762,12 +1782,11 @@ void CompileOnlyReplayTests() {
         Draw(*device, DecodeTarget(target), Program(red));
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
+        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
     const auto directory = journalPath.parent_path();
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
-    }
+    for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
+    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
@@ -1787,7 +1806,7 @@ void CompileOnlyReplayTests() {
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
-    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
+    Require(!driverHasCache || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();
