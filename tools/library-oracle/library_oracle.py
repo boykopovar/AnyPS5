@@ -268,6 +268,12 @@ def missing_warning(binary, modules, findings, run=subprocess.run):
     return "\n".join(note for note in (module_warning(absent, modules), load_warning(names, absent, modules)) if note) or None
 
 
+def reject_duplicate_families(families, parser):
+    duplicates = sorted({family for family in families if families.count(family) > 1})
+    if duplicates:
+        parser.error(f"duplicate families: {', '.join(duplicates)}")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -290,6 +296,7 @@ def main(argv=None):
     binary = args.replay or default_replay(args.build)
     if not binary.is_file():
         raise SystemExit(f"no library_oracle_replay at {binary}; build it with: cmake --build {args.build} --target library_oracle_replay")
+    reject_duplicate_families(args.families, parser)
     known = load_known(args.known)
     skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)

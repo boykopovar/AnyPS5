@@ -24,7 +24,7 @@ struct BindingAllocationResult : CompiledBindingLayout {
 
 class BindingAllocator {
 public:
-    [[nodiscard]] BindingAllocationResult Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules = false, bool stencilReplay = false, bool runtimeDescriptorHeaps = true, bool quadPixelMask = false) const;
+    [[nodiscard]] BindingAllocationResult Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules = false, bool stencilReplay = false, bool runtimeDescriptorHeaps = true, bool quadPixelMask = false, bool runtimeGraphicsImageState = true) const;
     [[nodiscard]] const IrDescriptorBinding& FindBinding(const IrBindingLayout& layout, DescriptorBindingKind kind) const;
 
 };
