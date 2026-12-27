@@ -45,6 +45,11 @@ void FileAccess(const std::filesystem::path& directory) {
             Require(Io::WeaklyCanonicalPath(missing) == Io::WeaklyCanonicalPath(prefix + missing.native()),
                     "Windows path prefix changed the destination of a missing file");
         }
+        for (const auto* suffix : {L".", L" "}) {
+            const std::filesystem::path literal(L"\\\\?\\" + missing.native() + suffix);
+            Require(Io::NormalizePath(literal) == literal, "Extended path lost a literal trailing character");
+            Require(Io::WeaklyCanonicalPath(literal).filename() == literal.filename(), "Missing filename was normalized");
+        }
     }
 #endif
     const auto original = directory / Io::NativePath("caf\xc3\xa9-\xe6\x97\xa5\xe6\x9c\xac.bin");

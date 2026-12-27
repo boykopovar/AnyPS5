@@ -258,6 +258,55 @@ def check_dangling_output_links(relinker, work):
             json.loads(registry.read_text())
 
 
+def check_output_link_expansions(relinker, work):
+    if os.name == "nt":
+        return
+    for depth, expected in ((5, "Output paths collide"), (6, "Too many output symlink expansions")):
+        case = work / f"expansions-{depth}"
+        command, paths, _ = prepare(case, True)
+        paths["module"].parent.rmdir()
+        paths["module"].parent.parent.rmdir()
+        (case / "link0").symlink_to("app0")
+        for level in range(1, depth + 1):
+            previous = f"link{level - 1}"
+            (case / f"link{level}").symlink_to(f"{previous}/../{previous}")
+        paths["executable"].symlink_to(f"link{depth}/../{paths['registry'].name}")
+        before = tree_snapshot(case)
+        for options in (["--dry-run"], ["--dry-run-json"], []):
+            result = subprocess.run([str(relinker), *options, *command], cwd=case,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=20)
+            assert result.returncode == 2 and expected in result.stderr, (depth, options, result)
+            if options == ["--dry-run-json"]:
+                assert not result.stdout, result.stdout
+            assert tree_snapshot(case) == before, (depth, options)
+
+
+def check_literal_output_links(relinker, work):
+    if os.name != "nt":
+        return
+    for name, suffix in (("ordinary", ""), ("dot", "."), ("space", " ")):
+        case = work / f"literal-{name}"
+        command, paths, _ = prepare(case, True)
+        source = command[-2]
+        target = "\\\\?\\" + source + suffix if suffix else source
+        try:
+            paths["executable"].symlink_to(target)
+        except OSError as error:
+            if error.winerror != 1314:
+                raise
+            print("Windows symlink privilege unavailable")
+            return
+        before = tree_snapshot(case)
+        for option in ("--dry-run", "--dry-run-json"):
+            result = subprocess.run([str(relinker), option, *command], cwd=case,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=20)
+            if suffix:
+                assert result.returncode == 0, (name, option, result)
+            else:
+                assert result.returncode == 2 and "overwrite the input executable" in result.stderr, (option, result)
+            assert tree_snapshot(case) == before, (name, option)
+
+
 def directory_outputs(relinker, work):
     labels = {"module": "Guest module", "registry": "Registry", "module-registry": "Registry",
               "needed": "Needed libraries", "module-needed": "Needed libraries", "diagnostics": "Windows import diagnostics",
@@ -292,6 +341,8 @@ def main():
         metadata_checked = metadata_inputs(relinker, work)
         filesystem_aliases(relinker, work)
         check_dangling_output_links(relinker, work)
+        check_output_link_expansions(relinker, work)
+        check_literal_output_links(relinker, work)
         directory_outputs(relinker, work)
         for windows, dry_run in itertools.product((False, True), repeat=2):
             case = work / f"directory-collision-{windows}-{dry_run}"

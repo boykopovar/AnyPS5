@@ -227,7 +227,8 @@ bool SameOutputFile(const std::filesystem::path& first, const std::filesystem::p
     return Io::SameFile(first, second);
 }
 
-std::filesystem::path ResolveOutputPath(std::filesystem::path path, std::set<std::filesystem::path>& links) {
+std::filesystem::path ResolveOutputPath(std::filesystem::path path, std::set<std::filesystem::path>& links,
+                                        std::size_t& remainingExpansions) {
     std::vector<std::filesystem::path> suffix;
     while (path.has_relative_path() && !Io::OutputPathExists(path)) {
         suffix.push_back(path.filename());
@@ -248,7 +249,10 @@ std::filesystem::path ResolveOutputPath(std::filesystem::path path, std::set<std
         }
         if (!links.insert(component).second)
             throw Domain::RelinkerException("Output symlink loop: " + Io::Utf8Path(component));
-        destination = ResolveOutputPath(target->has_root_path() ? *target : destination / *target, links);
+        if (remainingExpansions == 0)
+            throw Domain::RelinkerException("Too many output symlink expansions: " + Io::Utf8Path(component));
+        --remainingExpansions;
+        destination = ResolveOutputPath(target->has_root_path() ? *target : destination / *target, links, remainingExpansions);
         links.erase(component);
     }
     return destination;
@@ -256,7 +260,8 @@ std::filesystem::path ResolveOutputPath(std::filesystem::path path, std::set<std
 
 std::filesystem::path OutputDestinationPath(const std::filesystem::path& path) {
     std::set<std::filesystem::path> links;
-    return ResolveOutputPath(path, links);
+    std::size_t remainingExpansions = 64;
+    return ResolveOutputPath(path, links, remainingExpansions);
 }
 
 bool SameOutputDestination(const std::filesystem::path& firstPath, const std::filesystem::path& secondPath, const bool probeAliases) {

@@ -69,6 +69,11 @@ std::filesystem::path AbsolutePath(const std::filesystem::path& path) {
 
 std::filesystem::path NormalizePath(const std::filesystem::path& path) {
 #ifdef _WIN32
+    const auto& text = path.native();
+    if (text.starts_with(L"\\\\?\\") && (text.ends_with(L'.') || text.ends_with(L' '))) {
+        const auto leaf = path.filename();
+        if (leaf != L"." && leaf != L"..") return path;
+    }
     if (NeedsNativePathHandling(path)) {
         std::error_code error;
         const auto normalized = ReadWindowsPath([&](wchar_t* output, const DWORD count) {
@@ -198,11 +203,7 @@ std::optional<std::filesystem::path> ReadSymlinkTarget(const std::filesystem::pa
     std::memcpy(name.data(), data.data() + begin, header.substituteLength);
     if (name.find(L'\0') != std::wstring::npos) malformed();
     if (header.flags & SYMLINK_FLAG_RELATIVE) return name;
-    if (name.starts_with(L"\\??\\UNC\\")) return L"\\\\" + name.substr(8);
-    if (name.starts_with(L"\\??\\")) {
-        if (name.size() >= 7 && name[5] == L':' && name[6] == L'\\') return name.substr(4);
-        return L"\\\\?\\" + name.substr(4);
-    }
+    if (name.starts_with(L"\\??\\")) return L"\\\\?\\" + name.substr(4);
     return name;
 #else
     if (!std::filesystem::is_symlink(path)) return std::nullopt;
