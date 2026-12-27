@@ -10940,8 +10940,6 @@ void GuestBufferMemory::MarkStagedWrites() const {
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
         if (found == nullptr || !found->gpuCopy || found->direct != nullptr) continue;
-        // The copy-back is recorded when the run closes, so MarkDirectWrites skips the region; the
-        // completion's stamp needs this order to keep the image results recorded after the dispatch.
         if (recordOrder == 0) recordOrder = NextRecordOrder();
         directWritesOrder = recordOrder;
         std::uint64_t order = 0;
