@@ -236,6 +236,15 @@ constexpr LeftCase LeftCases[]{
         plane.Flushes();
         Require(plane.Holds(DrawnDepth) == LeftTexels, "a draw writing depth did not reach guest memory");
     }},
+    {"repeated draw", [](LeftPlane& plane) {
+        const auto context = plane.device.graphicsContext();
+        AgcDriver::Graphics::DepthTarget target{plane.surface.depth, plane.surface.stencil, LeftExtent, plane.surface.format, 1.0f, plane.surface.clearStencil, plane.surface.htile, plane.surface.htileStencil};
+        target.depthSwizzle = plane.surface.swizzle;
+        Require(AgcDriver::Graphics::RepeatDepthSurfaceView(context, target, true, false) != VK_NULL_HANDLE, "a draw cannot repeat a depth surface that has left nothing to the guest");
+        plane.StoresBesideGuestWrite();
+        Require(AgcDriver::Graphics::RepeatDepthSurfaceView(context, target, true, false) == VK_NULL_HANDLE, "a draw repeats a depth surface that has not loaded the guest's write");
+        Require(plane.ShowsBeyond(0.6f) == UnitTexels, "a draw does not see the guest's write");
+    }},
     {"store of the other units", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.Flushes();
