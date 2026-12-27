@@ -142,6 +142,23 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(by_cumulative[0]["avg_ms"], 5)
         self.assertEqual(by_cumulative[0]["timeouts"], 2)
 
+    def test_wait_log_preserves_site_bars_and_isolates_malformed_records(self):
+        lines = [
+            "[waits] | read a|b.so+0x1 x3 0.1s (avg 12.1 ms, max 30 ms, "
+            "2 timeouts, tid 8) | ordinary x10 0.2s (avg 4 ms, max 40 ms, "
+            "1 timeouts, tid 9)",
+            "[waits] | broken x4 malformed | healthy x2 1s "
+            "(avg 10 ms, max 20 ms, 0 timeouts, tid 10)",
+        ]
+
+        rows = subject.hotspots(lines)
+
+        self.assertEqual([row["site"] for row in rows],
+                         ["ordinary", "read a|b.so+0x1", "healthy"])
+        self.assertEqual(rows[1]["calls"], 3)
+        self.assertEqual(rows[1]["timeouts"], 2)
+        self.assertEqual(rows[1]["last_tid"], 8)
+
     def test_wait_log_cli_selects_cumulative_order(self):
         import subprocess
         import tempfile
