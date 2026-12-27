@@ -242,10 +242,16 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
         self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
         self.repo.commit("fix(test): mention (#13) but merge (#4242)")
-        revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
+        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
         self.repo.write("other.txt", "unrelated\n")
         self.repo.commit("fix(test): an unrelated pull request (#9000)")
-        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {4242: revision})
+        self.assertEqual(
+            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
+            {4242: squash_revision, 4243: quoted_revision},
+        )
 
 
 

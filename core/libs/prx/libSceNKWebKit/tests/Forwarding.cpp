@@ -133,10 +133,10 @@ static int FinishAllocationResults(const AllocationResult* results, std::size_t 
 int main() {
     RequireStub(&JSRemoteInspectorDisableAutoStart);
     RequireStub(&WKAccessibilityEnableEnhancedAccessibility);
-    RequireStub(&WKContextGetApplicationCacheManager);
-    RequireStub(&WKContextGetKeyValueStorageManager);
-    RequireStub(&WKContextGetResourceCacheManager);
-    RequireStub(&WKContextGetWebsiteDataStore);
+    Require(WKContextGetApplicationCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetKeyValueStorageManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetResourceCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
+    Require(WKContextGetWebsiteDataStore(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     RequireStub(&_ZN3JSC11createErrorEPNS_14JSGlobalObjectENS_9ErrorTypeERKN3WTF6StringE);
     RequireStub(&_ZN3JSC17DeferredWorkTimerD1Ev);
     RequireStub(&_ZN3JSC18GCActivityCallbackD2Ev);

@@ -579,7 +579,12 @@ public:
                 extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
                 context.dmaBufImport = true;
             }
-            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .hostPointerImport = true}).readTrapsOverHostPointerImports;
+#ifdef _WIN32
+            constexpr bool windows = true;
+#else
+            constexpr bool windows = false;
+#endif
+            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .windows = windows, .hostPointerImport = true}).readTrapsOverHostPointerImports;
             VkPhysicalDeviceImageViewMinLodFeaturesEXT minLod{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
             if (hasExtension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &minLod};
@@ -667,17 +672,6 @@ public:
                 address.pNext = &robustness;
             }
             if (pushDescriptors) extensionsEnabled.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-            VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
-            if (enableTimeline && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
-                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timelineFeatures};
-                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
-                if (timelineFeatures.timelineSemaphore == VK_TRUE) {
-                    timelineFeatures.pNext = address.pNext;
-                    address.pNext = &timelineFeatures;
-                    extensionsEnabled.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-                    timelineEnabled = true;
-                }
-            }
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &address};
             const std::array<VkDeviceQueueCreateInfo, 2> queueInfos{queue, settle};
             device.queueCreateInfoCount = settleFamily != noSettleFamily && settleFamily != family ? 2 : 1;
@@ -723,7 +717,6 @@ public:
     bool PushDescriptors() const { return pushDescriptors; }
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
-    bool TimelineEnabled() const { return timelineEnabled; }
     bool Graphics() const { return graphics; }
     bool TimelineSemaphores() const { return timelineSemaphores; }
     bool Timestamps() const {
@@ -790,7 +783,6 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
-    bool timelineEnabled = false;
     bool timelineSemaphores = false;
 };
 
@@ -882,7 +874,7 @@ bool asyncTimelineReturnTests() {
         return false;
     }
     Device& device = *created;
-    if (!device.TimelineEnabled()) {
+    if (!device.TimelineSemaphores()) {
         std::puts("async timeline return test skipped: timeline semaphores are unavailable");
         return false;
     }
@@ -7370,6 +7362,25 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
     auto& staged = build(discrete);
     Require(!inPlace(staged), "a build over the resident range was bound in place");
     finish(staged);
+    const auto reuse = [&](bool skips, const std::string& what) {
+        const auto before = ResidentCounts();
+        Require(staged.StagingDecisionsCurrent(), what + ": the build holding the current resident range was not reusable");
+        staged.RecordStagingCopies(recorder);
+        finish(staged);
+        const auto after = ResidentCounts();
+        const auto skipped = grew(before.skipped, after.skipped);
+        const auto copied = grew(before.copied, after.copied);
+        Require(after.resident == 1 && skipped == (skips ? 1u : 0u) && copied == (skips ? 0u : 1u), what + ": reported " + std::to_string(after.resident) + " resident, " + std::to_string(skipped) + " skipped, " + std::to_string(copied) + " copied, expected 1 / " + (skips ? "1 / 0" : "0 / 1"));
+    };
+    reuse(true, "a cached build over unchanged guest memory");
+    constexpr std::uint64_t forgetSlotSpan = std::uint64_t{65536} * 65536u;
+    for (const auto& [offset, what] : {std::pair{forgetSlotSpan, "4 GiB above the resident range"}, std::pair{std::uint64_t{0}, "inside the resident range"}}) {
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(element + offset), 65536);
+        reuse(false, std::string("the first reuse after pages were forgotten ") + what);
+        reuse(true, std::string("the second reuse after pages were forgotten ") + what);
+        reuse(true, std::string("the third reuse after pages were forgotten ") + what);
+    }
+    Require(unchanged(), "reuses of a resident build after forgotten pages changed the guest bytes");
     Require(staged.StagingDecisionsCurrent(), "a build holding the current resident range was not reusable");
     ClearResidentRanges(context.device);
     Require(!staged.StagingDecisionsCurrent(), "a build holding a dropped resident range stayed reusable");

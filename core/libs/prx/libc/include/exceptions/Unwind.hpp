@@ -540,9 +540,11 @@ void* HostUnwinder(void* returnAddress, const char* name, void* own);
 
 extern "C" {
     _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
+    _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_no_patch(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
     _Unwind_Reason_Code APS5_VABI __gcc_personality_v0_nid_postfix(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
     _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Exception*);
     [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception*);
+    [[noreturn]] void APS5_VABI _Unwind_Resume_nid_no_patch(_Unwind_Exception*);
     _Unwind_Reason_Code APS5_VABI _Unwind_Resume_or_Rethrow_nid_postfix(_Unwind_Exception*);
     void APS5_VABI _Unwind_DeleteException_nid_postfix(_Unwind_Exception*);
 }

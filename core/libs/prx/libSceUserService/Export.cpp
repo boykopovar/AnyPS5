@@ -668,7 +668,7 @@ int APS5_VABI sceUserServiceGetRegisteredUserIdList(UserServiceRegisteredUserIdL
 int APS5_VABI sceUserServiceGetUserColor(int user_id, int* color) {
  const int index = UserIndex(user_id);
  if (color == nullptr || index < 0) {
-  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+  GuestFault_nid_no_patch(__func__);
  }
  const int userColor = index;
  const int savedErrno = errno;

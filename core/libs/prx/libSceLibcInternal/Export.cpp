@@ -313,6 +313,8 @@ APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
 
 [[noreturn]] void APS5_VABI sceLibcInternalPending4_123_nid_no_patch(const char* message, const GuestLocale::String* path1,
     const GuestLocale::String* path2, LibcException::ErrorCode code) {
+    if (message == nullptr || path1 == nullptr || path2 == nullptr || code.category == nullptr)
+        GuestFault_nid_no_patch(__func__);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
@@ -603,7 +605,7 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
 
 size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time, const GuestLocale::TimeInfo* names) {
     const std::string formatText = CStrftimeFormat(format, names, time);
-    return strftime_nid_postfix(destination, count, formatText.c_str(), time);
+    return strftime_nid_no_patch(destination, count, formatText.c_str(), time);
 }
 
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {

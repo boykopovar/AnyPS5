@@ -688,6 +688,10 @@ void* InsertDouble(Stream& stream, double value) {
     return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(&stream, value);
 }
 
+void* InsertPointer(Stream& stream, const void* value) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPKv_nid_postfix(&stream, value);
+}
+
 template <typename TInsert, typename TValue>
 std::string Inserted(TInsert insert, TValue value, std::uint32_t flags, std::int64_t width = 0, int fill = Eof, std::int64_t precision = 6) {
     StreamLocale locale(LibcxxNumPutFacet_nid_no_patch());
@@ -896,6 +900,12 @@ void TestStreamFailures() {
     RequireInvalid([] { _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(nullptr, 1); });
 }
 
+void TestInsertPointer() {
+    const auto* const value = reinterpret_cast<const void*>(std::uintptr_t{0x12ab});
+    RequireText(Inserted(InsertPointer, value, 0), "12ab");
+    RequireText(Inserted(InsertPointer, value, 0, 9, '*'), "*****12ab");
+}
+
 void TestClassicLocale() {
     Require(_ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&Classic(),
         &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix) == LibcxxNumPutFacet_nid_no_patch());
@@ -934,6 +944,7 @@ int main() {
     TestInserters();
     TestGuestFacet();
     TestStreamFailures();
+    TestInsertPointer();
     TestClassicLocale();
     std::puts("libc++ num_put tests passed");
     return 0;
