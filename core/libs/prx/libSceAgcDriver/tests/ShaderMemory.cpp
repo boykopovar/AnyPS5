@@ -11290,6 +11290,13 @@ void verifyMeshConfiguration() {
         std::vector<std::uint64_t> full;
         RecompileCacheKey::Build(fragment, full);
         require(masked != full, "the quad pixel mask is not part of the recompile cache key");
+        for (const std::uint8_t mask : {std::uint8_t{0x1}, std::uint8_t{0x6}, std::uint8_t{0x8}, std::uint8_t{0x9}}) {
+            fragment.context.pixel->quadPixelMask = mask;
+            std::vector<std::uint64_t> other;
+            RecompileCacheKey::Build(fragment, other);
+            require(other == masked, "quad pixel masks the shader reads at run time gave different recompile cache keys");
+        }
+        fragment.context.pixel->quadPixelMask = 0xfu;
         fragment.context.pixel->quadSampleMask = {0x1u, 0x2u, 0x0u, 0xffffu};
         const auto sampled = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(fragment));
         require(sampled.request.context.pixel.has_value() && sampled.request.context.pixel->quadSampleMask == std::array<std::uint16_t, 4>{0x1u, 0x2u, 0x0u, 0xffffu}, "the quad sample masks were lost in serialization");
