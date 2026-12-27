@@ -579,7 +579,12 @@ public:
                 extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
                 context.dmaBufImport = true;
             }
-            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .hostPointerImport = true}).readTrapsOverHostPointerImports;
+#ifdef _WIN32
+            constexpr bool windows = true;
+#else
+            constexpr bool windows = false;
+#endif
+            context.memoryPolicy.readTrapsOverHostPointerImports = AgcDriver::Graphics::ChooseMemoryPolicy({.driver = driverProperties.driverID, .windows = windows, .hostPointerImport = true}).readTrapsOverHostPointerImports;
             VkPhysicalDeviceImageViewMinLodFeaturesEXT minLod{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
             if (hasExtension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &minLod};
@@ -667,17 +672,6 @@ public:
                 address.pNext = &robustness;
             }
             if (pushDescriptors) extensionsEnabled.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-            VkPhysicalDeviceTimelineSemaphoreFeaturesKHR timelineFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
-            if (enableTimeline && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
-                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timelineFeatures};
-                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
-                if (timelineFeatures.timelineSemaphore == VK_TRUE) {
-                    timelineFeatures.pNext = address.pNext;
-                    address.pNext = &timelineFeatures;
-                    extensionsEnabled.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-                    timelineEnabled = true;
-                }
-            }
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &address};
             const std::array<VkDeviceQueueCreateInfo, 2> queueInfos{queue, settle};
             device.queueCreateInfoCount = settleFamily != noSettleFamily && settleFamily != family ? 2 : 1;
@@ -723,7 +717,6 @@ public:
     bool PushDescriptors() const { return pushDescriptors; }
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
-    bool TimelineEnabled() const { return timelineEnabled; }
     bool Graphics() const { return graphics; }
     bool TimelineSemaphores() const { return timelineSemaphores; }
     bool Timestamps() const {
@@ -790,7 +783,6 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
-    bool timelineEnabled = false;
     bool timelineSemaphores = false;
 };
 
@@ -882,7 +874,7 @@ bool asyncTimelineReturnTests() {
         return false;
     }
     Device& device = *created;
-    if (!device.TimelineEnabled()) {
+    if (!device.TimelineSemaphores()) {
         std::puts("async timeline return test skipped: timeline semaphores are unavailable");
         return false;
     }
@@ -3342,6 +3334,95 @@ void storeRunTests(const Device& device, Recorder& recorder) {
 
 std::atomic<std::uint64_t> multisampleUseWalks{0};
 
+struct SettleWaitFailure {
+    PFN_vkGetDeviceProcAddr resolve;
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = VK_SUCCESS;
+    VkResult submitResult = VK_SUCCESS;
+    VkResult idleResult = VK_SUCCESS;
+    std::uint64_t timeout = 0;
+    unsigned waits = 0;
+    unsigned submits = 0;
+    unsigned idles = 0;
+    unsigned destroys = 0;
+    unsigned frees = 0;
+};
+
+SettleWaitFailure* settleWaitFailure = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL settleWaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
+    auto& failure = *settleWaitFailure;
+    if (failure.result != VK_SUCCESS) {
+        failure.timeout = timeout;
+        ++failure.waits;
+        return failure.result;
+    }
+    return reinterpret_cast<PFN_vkWaitForFences>(failure.resolve(device, "vkWaitForFences"))(device, count, fences, all, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL settleQueueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto& failure = *settleWaitFailure;
+    if (failure.submitResult != VK_SUCCESS) {
+        ++failure.submits;
+        return failure.submitResult;
+    }
+    if (failure.result != VK_SUCCESS) return VK_SUCCESS;
+    return reinterpret_cast<PFN_vkQueueSubmit>(failure.resolve(failure.device, "vkQueueSubmit"))(queue, count, submits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL settleQueueWaitIdle(VkQueue queue) {
+    auto& failure = *settleWaitFailure;
+    if (failure.idleResult != VK_SUCCESS) {
+        ++failure.idles;
+        return failure.idleResult;
+    }
+    return reinterpret_cast<PFN_vkQueueWaitIdle>(failure.resolve(failure.device, "vkQueueWaitIdle"))(queue);
+}
+
+VKAPI_ATTR void VKAPI_CALL settleDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
+    auto& failure = *settleWaitFailure;
+    if (buffer == failure.buffer) ++failure.destroys;
+    reinterpret_cast<PFN_vkDestroyBuffer>(failure.resolve(device, "vkDestroyBuffer"))(device, buffer, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL settleFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    auto& failure = *settleWaitFailure;
+    if (memory == failure.memory) ++failure.frees;
+    reinterpret_cast<PFN_vkFreeMemory>(failure.resolve(device, "vkFreeMemory"))(device, memory, allocator);
+}
+
+PFN_vkVoidFunction VKAPI_CALL settleWaitDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleWaitForFences);
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleQueueSubmit);
+    if (std::strcmp(name, "vkQueueWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleQueueWaitIdle);
+    if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleDestroyBuffer);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleFreeMemory);
+    return settleWaitFailure->resolve(device, name);
+}
+
+struct ImportProbeFailure {
+    PFN_vkGetDeviceProcAddr resolve;
+    VkDevice device = VK_NULL_HANDLE;
+    VkResult submitResult = VK_SUCCESS;
+    unsigned submits = 0;
+};
+
+ImportProbeFailure* importProbeFailure = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL importProbeQueueSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    auto& failure = *importProbeFailure;
+    ++failure.submits;
+    if (failure.submitResult != VK_SUCCESS) return failure.submitResult;
+    return reinterpret_cast<PFN_vkQueueSubmit>(failure.resolve(failure.device, "vkQueueSubmit"))(queue, count, submits, fence);
+}
+
+PFN_vkVoidFunction VKAPI_CALL importProbeDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(importProbeQueueSubmit);
+    return importProbeFailure->resolve(device, name);
+}
+
 #ifdef _WIN32
 bool deferredSettleTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -3647,48 +3728,6 @@ bool settleWriteOrderTests(const Device& device) {
     return true;
 }
 
-struct SettleWaitFailure {
-    PFN_vkGetDeviceProcAddr resolve;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = VK_SUCCESS;
-    std::uint64_t timeout = 0;
-    unsigned waits = 0;
-    unsigned destroys = 0;
-    unsigned frees = 0;
-};
-
-SettleWaitFailure* settleWaitFailure = nullptr;
-
-VKAPI_ATTR VkResult VKAPI_CALL settleWaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 all, std::uint64_t timeout) {
-    auto& failure = *settleWaitFailure;
-    if (failure.result != VK_SUCCESS) {
-        failure.timeout = timeout;
-        ++failure.waits;
-        return failure.result;
-    }
-    return reinterpret_cast<PFN_vkWaitForFences>(failure.resolve(device, "vkWaitForFences"))(device, count, fences, all, timeout);
-}
-
-VKAPI_ATTR void VKAPI_CALL settleDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator) {
-    auto& failure = *settleWaitFailure;
-    if (buffer == failure.buffer) ++failure.destroys;
-    reinterpret_cast<PFN_vkDestroyBuffer>(failure.resolve(device, "vkDestroyBuffer"))(device, buffer, allocator);
-}
-
-VKAPI_ATTR void VKAPI_CALL settleFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
-    auto& failure = *settleWaitFailure;
-    if (memory == failure.memory) ++failure.frees;
-    reinterpret_cast<PFN_vkFreeMemory>(failure.resolve(device, "vkFreeMemory"))(device, memory, allocator);
-}
-
-PFN_vkVoidFunction VKAPI_CALL settleWaitDeviceProc(VkDevice device, const char* name) {
-    if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleWaitForFences);
-    if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleDestroyBuffer);
-    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(settleFreeMemory);
-    return settleWaitFailure->resolve(device, name);
-}
-
 bool settleWaitFailureTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
     auto context = device.GetContext();
@@ -3698,7 +3737,9 @@ bool settleWaitFailureTests(const Device& device) {
     PrepareImportWatch(context);
     if (!settledImportsWatchPrivate(context)) return false;
     ClearHostImports(context.device);
-    SettleWaitFailure failure{context.deviceProc};
+    SettleWaitFailure failure{};
+    failure.resolve = context.deviceProc;
+    failure.device = context.device;
     settleWaitFailure = &failure;
     context.deviceProc = settleWaitDeviceProc;
     context.functions = nullptr;
@@ -4487,7 +4528,262 @@ bool settleInitialDccCommitterTests(const Device& device) {
     if (failure) std::rethrow_exception(failure);
     return passed;
 }
+
+bool windowsSettleFailureTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    constexpr std::size_t bytes = std::size_t{2} << 20;
+    if (base.hostImportAlignment == 0 || base.hostImportAlignment > 65536 || base.settleQueue == VK_NULL_HANDLE || !WriteWatched()) {
+        std::cout << "skipped, private host imports or a settle queue are unavailable\n";
+        return false;
+    }
+    std::lock_guard gpu(GpuMutex());
+    PrepareImportWatch(base);
+    if (!settledImportsWatchPrivate(base)) {
+        std::cout << "skipped, host imports of watched private memory are compared\n";
+        return false;
+    }
+    ClearHostImports(base.device);
+    SettleWaitFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    void* block = AllocateWatched(bytes, 65536);
+    Require(block != nullptr, "no watched block for the Windows immediate settle test");
+    struct Backing {
+        const Context& base;
+        SettleWaitFailure& failure;
+        void* block;
+        std::size_t bytes;
+        bool added = false;
+        ~Backing() {
+            failure.result = VK_SUCCESS;
+            failure.submitResult = VK_SUCCESS;
+            failure.idleResult = VK_SUCCESS;
+            try {
+                ClearHostImports(base.device);
+            } catch (const std::exception& error) {
+                std::cerr << "Windows immediate settle failure cleanup did not finish: " << error.what() << '\n';
+            }
+            settleWaitFailure = nullptr;
+            if (added) {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            ReleaseWatched(block, bytes);
+        }
+    } backing{base, failure, block, bytes};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+        backing.added = true;
+    }
+    settleWaitFailure = &failure;
+    auto context = base;
+    context.deviceProc = settleWaitDeviceProc;
+    context.functions = nullptr;
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    struct Case {
+        const char* name;
+        VkResult waitResult;
+        VkResult submitResult;
+        VkResult idleResult;
+        const char* message;
+    };
+    const Case cases[] = {
+        {"wait lost, idle lost", VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkWaitForFences (settle): Vulkan result -4"},
+        {"submit lost", VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, "AGC graphics: vkQueueSubmit (settle): Vulkan result -4"},
+        {"wait out of memory, idle lost", VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkQueueWaitIdle (settle): Vulkan result -4"},
+        {"wait out of memory, idle ok", VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_SUCCESS, ""},
+    };
+    for (const auto& item : cases) {
+        failure.result = item.waitResult;
+        failure.submitResult = item.submitResult;
+        failure.idleResult = item.idleResult;
+        failure.waits = failure.submits = failure.idles = 0;
+        std::string error;
+        bool imported = false;
+        try {
+            imported = HostImportFor(context, address, bytes) != nullptr;
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        const auto waits = failure.waits;
+        const auto submits = failure.submits;
+        failure.result = VK_SUCCESS;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        Require(error == item.message && !imported && waits + submits > 0,
+            std::string("Windows immediate settle case '") + item.name + "' reported '" + error + "' instead of '" + item.message + "' (imported=" + (imported ? "yes" : "no") + ", waits=" + std::to_string(waits) + ", submits=" + std::to_string(submits) + ")");
+        ClearHostImports(base.device);
+    }
+    const auto* after = HostImportFor(context, address, bytes);
+    Require(after != nullptr && !after->unwatched, "an import without an injected settle failure did not succeed after the failure cases");
+    ClearHostImports(base.device);
+    std::cout << "Windows immediate settle failures propagate device loss and preserve the first failing step\n";
+    return true;
+}
+
 #endif
+
+bool dmaBufSettleFailureTests(const Device& device) {
+#ifndef __linux__
+    static_cast<void>(device);
+    std::cout << "skipped, dma-buf imports require Linux\n";
+    return false;
+#else
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    if (!base.dmaBufImport) {
+        std::cout << "skipped, dma-buf host imports are unavailable\n";
+        return false;
+    }
+    const int fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        std::cout << "skipped, /dev/udmabuf cannot be opened\n";
+        return false;
+    }
+    close(fd);
+    constexpr std::uint64_t unit = 65536;
+    constexpr std::size_t bytes = 32 * unit;
+    std::unique_lock gpu(GpuMutex());
+    PrepareImportWatch(base);
+    ClearHostImports(base.device);
+    SettleWaitFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    std::mutex settleMutex;
+    struct Backing {
+        const Context& base;
+        SettleWaitFailure& failure;
+        void* block = nullptr;
+        std::int64_t physical = -1;
+        ~Backing() {
+            failure.result = VK_SUCCESS;
+            failure.submitResult = VK_SUCCESS;
+            failure.idleResult = VK_SUCCESS;
+            try {
+                ClearHostImports(base.device);
+            } catch (const std::exception& error) {
+                std::cerr << "dma-buf settle failure cleanup did not finish: " << error.what() << '\n';
+            }
+            settleWaitFailure = nullptr;
+            if (block != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(block), bytes);
+            if (physical >= 0) sceKernelReleaseDirectMemory(physical, bytes);
+        }
+    } backing{base, failure};
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, unit, 0, &backing.physical) == 0, "allocate the dma-buf settle failure backing");
+    Require(sceKernelMapDirectMemory(&backing.block, bytes, 0x33, 0, backing.physical, unit) == 0, "map the dma-buf settle failure backing");
+    std::memset(backing.block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(backing.block);
+    const auto* import = HostImportFor(base, address, bytes);
+    if (import == nullptr || !import->dmaBuf) {
+        std::cout << "skipped, the device does not import direct memory through dma-buf\n";
+        return false;
+    }
+    ClearHostImports(base.device);
+    auto context = base;
+    context.deviceProc = settleWaitDeviceProc;
+    context.functions = nullptr;
+    context.settleQueue = base.queue;
+    context.settlePool = base.pool;
+    context.settleFamily = base.queueFamily;
+    context.settleQueueMutex = &settleMutex;
+    settleWaitFailure = &failure;
+    struct Case {
+        VkResult waitResult;
+        VkResult submitResult;
+        VkResult idleResult;
+        const char* message;
+    };
+    const Case cases[] = {
+        {VK_ERROR_DEVICE_LOST, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkWaitForFences (settle): Vulkan result -4"},
+        {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_SUCCESS, "AGC graphics: vkQueueSubmit (settle): Vulkan result -4"},
+        {VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS, VK_ERROR_DEVICE_LOST, "AGC graphics: vkQueueWaitIdle (settle): Vulkan result -4"},
+    };
+    for (const auto& item : cases) {
+        failure.result = item.waitResult;
+        failure.submitResult = item.submitResult;
+        failure.idleResult = item.idleResult;
+        failure.waits = failure.submits = failure.idles = 0;
+        std::string error;
+        try {
+            static_cast<void>(HostImportFor(context, address, bytes));
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        failure.result = VK_SUCCESS;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        Require(error == item.message, std::string("a dma-buf settle failure reported '") + error + "' instead of '" + item.message + "'");
+        Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected settle failure");
+        ClearHostImports(base.device);
+    }
+    {
+        auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        GuestAllocations::Mapped mapped;
+        for (const auto& range : lease) if (range->address == address) mapped.emplace_back(range);
+        Require(!mapped.empty(), "the dma-buf settle failure backing is not a mapped guest range");
+        failure.result = VK_ERROR_DEVICE_LOST;
+        failure.submitResult = VK_SUCCESS;
+        failure.idleResult = VK_SUCCESS;
+        std::string error;
+        try {
+            Require(ImportMappedRanges(context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "the map-time import pass swallowed a device-lost dma-buf settle");
+        } catch (const std::exception& caught) {
+            error = caught.what();
+        }
+        failure.result = VK_SUCCESS;
+        Require(error == "AGC graphics: vkWaitForFences (settle): Vulkan result -4", "the map-time import pass did not propagate a device-lost dma-buf settle");
+        Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected map-time settle failure");
+        ClearHostImports(base.device);
+    }
+    std::cout << "dma-buf settle failures preserve device loss and its first failing step\n";
+    return true;
+#endif
+}
+
+
+bool importProbeDeviceLostTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+#ifdef _WIN32
+    if (base.settleQueue == VK_NULL_HANDLE || base.settleQueueMutex == nullptr) {
+        std::cout << "skipped, no settle queue is available for the import probe\n";
+        return false;
+    }
+#endif
+    if (base.hostImportAlignment == 0 || !WriteWatched()) {
+        std::cout << "skipped, host imports or write watching are unavailable for the import probe\n";
+        return false;
+    }
+    std::unique_lock gpu(GpuMutex());
+    PrepareImportWatch(base);
+    ImportProbeFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    failure.submitResult = VK_ERROR_DEVICE_LOST;
+    importProbeFailure = &failure;
+    struct Reset {
+        ~Reset() { importProbeFailure = nullptr; }
+    } reset;
+    auto context = base;
+    context.deviceProc = importProbeDeviceProc;
+    context.functions = nullptr;
+    std::string error;
+    try {
+        static_cast<void>(ProbeImportWriteProtection(context));
+    } catch (const std::exception& caught) {
+        error = caught.what();
+    }
+    failure.submitResult = VK_SUCCESS;
+    Require(failure.submits != 0, "the import probe never submitted its queue work");
+    Require(error.find("vkQueueSubmit") != std::string::npos && error.find("Vulkan result -4") != std::string::npos,
+        std::string("the import probe reported '") + error + "' instead of a vkQueueSubmit device loss");
+    Check(base.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(base.device), "vkDeviceWaitIdle after an injected probe device loss");
+    ClearHostImports(base.device);
+    std::cout << "import probe device losses reach the caller\n";
+    return true;
+}
 
 bool multisampleUseCollectTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
@@ -7066,6 +7362,25 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, Resident
     auto& staged = build(discrete);
     Require(!inPlace(staged), "a build over the resident range was bound in place");
     finish(staged);
+    const auto reuse = [&](bool skips, const std::string& what) {
+        const auto before = ResidentCounts();
+        Require(staged.StagingDecisionsCurrent(), what + ": the build holding the current resident range was not reusable");
+        staged.RecordStagingCopies(recorder);
+        finish(staged);
+        const auto after = ResidentCounts();
+        const auto skipped = grew(before.skipped, after.skipped);
+        const auto copied = grew(before.copied, after.copied);
+        Require(after.resident == 1 && skipped == (skips ? 1u : 0u) && copied == (skips ? 0u : 1u), what + ": reported " + std::to_string(after.resident) + " resident, " + std::to_string(skipped) + " skipped, " + std::to_string(copied) + " copied, expected 1 / " + (skips ? "1 / 0" : "0 / 1"));
+    };
+    reuse(true, "a cached build over unchanged guest memory");
+    constexpr std::uint64_t forgetSlotSpan = std::uint64_t{65536} * 65536u;
+    for (const auto& [offset, what] : {std::pair{forgetSlotSpan, "4 GiB above the resident range"}, std::pair{std::uint64_t{0}, "inside the resident range"}}) {
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(element + offset), 65536);
+        reuse(false, std::string("the first reuse after pages were forgotten ") + what);
+        reuse(true, std::string("the second reuse after pages were forgotten ") + what);
+        reuse(true, std::string("the third reuse after pages were forgotten ") + what);
+    }
+    Require(unchanged(), "reuses of a resident build after forgotten pages changed the guest bytes");
     Require(staged.StagingDecisionsCurrent(), "a build holding the current resident range was not reusable");
     ClearResidentRanges(context.device);
     Require(!staged.StagingDecisionsCurrent(), "a build holding a dropped resident range stayed reusable");
@@ -8978,6 +9293,218 @@ void vertexWindowSeriesTests(const Device& device, Recorder& recorder) {
     words[(bytes - quad) / 4] = 0x4242;
     const auto stored = CopyDrawInput(context, &recorder, address, bytes, 1, Use::Vertex, bytes - quad, true);
     Require(!stored.reused && std::memcmp(stored.buffer->Bytes().data() + bytes - quad, reinterpret_cast<const void*>(address + bytes - quad), quad) == 0, "a store in the vertex window that served the falling draws was not seen");
+}
+
+void ownedStorageSnapshotTests(const Device& device, Recorder& recorder) {
+    using namespace AgcDriver::GuestMemory;
+    constexpr std::size_t bytes = 4 * 65536;
+    constexpr std::size_t copyBytes = 65536;
+    auto context = device.GetContext();
+    Require(context.hostImportAlignment != 0 && context.hostImportAlignment <= 65536, "owned storage tests need host imports aligned within 64 KiB");
+#ifdef _WIN32
+    void* block = AllocateWatched(bytes, 65536);
+    constexpr bool reusable = true;
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+    constexpr bool reusable = false;
+#endif
+    Require(block != nullptr, "cannot allocate the owned storage fixture");
+    struct Release {
+        void* block;
+        ~Release() {
+#ifdef _WIN32
+            ReleaseWatched(block, bytes);
+#else
+            std::free(block);
+#endif
+        }
+    } release{block};
+    std::memset(block, 0x31, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto begin = address + 65536;
+    const auto element = begin + 1;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        const Context& context;
+        void* block;
+        ~Unregister() {
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+        }
+    } unregister{context, block};
+    Require(HostImportFor(context, address, bytes) != nullptr, "the owned storage fixture was not imported");
+    ShaderRecompiler::RecompileResult program;
+    program.pushConstants.resize(4);
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {static_cast<std::uint32_t>(element), static_cast<std::uint32_t>(element >> 32u) & 0xffffu, static_cast<std::uint32_t>(copyBytes - 1), 0x31000000u};
+    binding.bufferWritten = {false};
+    program.bindings.push_back(binding);
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    DescriptorCache cache(context);
+    context.descriptorCache = &cache;
+    Recorder snapshots(context);
+    snapshots.Activate();
+    {
+        ShaderResources resources(context, shader);
+        Unwatch(address, bytes);
+        Require(!Watched(begin, copyBytes), "the owned storage fixture is tracked");
+        const auto draw = [&] {
+            const auto bindings = resources.PrepareDrawBindings(snapshots);
+            Require(bindings != nullptr && bindings->snapshots.size() == 1, "the ordinary read-only storage input was not snapshotted");
+            const auto& snapshot = bindings->snapshots.front();
+            const auto contents = snapshot.Bytes();
+            Require(contents.size() == copyBytes && std::memcmp(contents.data(), reinterpret_cast<const void*>(begin), copyBytes) == 0, "the storage snapshot has stale or incorrectly adjusted bytes");
+            return snapshot.buffer;
+        };
+        BumpCollectEpoch();
+        const auto first = draw();
+        BumpCollectEpoch();
+        const auto second = draw();
+        Require((second == first) == reusable, "an unchanged untracked storage input was copied again");
+        if (!reusable) Require(draw() == second, "a host without native owned proofs lost its epoch memo");
+        auto* guest = reinterpret_cast<std::uint8_t*>(begin);
+        guest[128] ^= 0xffu;
+        if (!reusable) BumpCollectEpoch();
+        const auto cpu = draw();
+        Require(cpu != second, "the epoch memo hid a CPU store from the owned storage proof");
+        guest[0] ^= 0xffu;
+        if (!reusable) BumpCollectEpoch();
+        const auto prefix = draw();
+        Require(prefix != cpu, "the owned storage proof omitted its adjusted prefix");
+        guest[copyBytes - 1] ^= 0xffu;
+        if (!reusable) BumpCollectEpoch();
+        const auto tail = draw();
+        Require(tail != prefix, "the owned storage proof omitted its final copied byte");
+        MarkWritten(begin + 256, 4);
+        const auto gpu = draw();
+        Require(gpu != tail, "an owned storage input outlived an untracked GPU stamp");
+        MarkPossiblyWritten(begin + 512, 4);
+        Require(draw() != gpu, "an owned storage input outlived a possible GPU store");
+#ifdef _WIN32
+        const auto beforePrefixWrite = draw();
+        snapshots.OnComplete([guest] { guest[0] ^= 0x5au; });
+        snapshots.NotePendingWrite(begin, 1);
+        const auto afterPrefixWrite = draw();
+        Require(afterPrefixWrite != beforePrefixWrite && !snapshots.PendingWriteOverlaps(begin, 1), "a pending writer in the adjusted prefix was not flushed");
+#endif
+        snapshots.NotePendingWrite(element + 1024, 4);
+        Require(resources.PrepareDrawBindings(snapshots) == nullptr, "a pending writer was replaced by a CPU storage snapshot");
+        snapshots.Sync();
+#ifdef _WIN32
+        const auto beforeCollect = draw();
+        std::array<void*, copyBytes / 4096> pages{};
+        auto count = pages.size();
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(begin, copyBytes, pages.data(), &count, true), "the storage clearing collect failed");
+        Require(draw() != beforeCollect, "a clearing collect left an owned storage snapshot reusable");
+        const auto beforeProtection = draw();
+        GuestArena::GuestArenaSetProtection_nid_postfix(begin, copyBytes, PAGE_READWRITE);
+        Require(draw() != beforeProtection, "a protection notification left an owned storage snapshot reusable");
+        GuestArena::GuestArenaPinWritable_nid_postfix(reinterpret_cast<void*>(begin), copyBytes);
+        const auto pinned = draw();
+        const auto pinnedAgain = draw();
+        Require(pinnedAgain != pinned, "an unchanged input with a refused owned proof unexpectedly reused its old snapshot");
+        guest[16] ^= 0xffu;
+        Require(draw() != pinnedAgain, "a refused owned arm fell back to the stale epoch memo");
+        GuestArena::GuestArenaUnpinWritable_nid_postfix(reinterpret_cast<void*>(begin), copyBytes);
+#endif
+        const auto beforeRegistry = draw();
+        alignas(64) static std::byte other[64];
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(other, sizeof(other), true, true, true);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(other);
+        }
+        Require(draw() != beforeRegistry, "an owned storage input outlived a registry mutation");
+        if (const auto disabled = RuntimeSwitches::Find("APS5_NO_OWNED_DRAW_SNAPSHOTS"); disabled.has_value()) {
+            RuntimeSwitches::Assign(*disabled, true);
+            BumpCollectEpoch();
+            const auto off = draw();
+            BumpCollectEpoch();
+            Require(draw() != off, "disabled owned storage snapshots still reused an untracked copy");
+            RuntimeSwitches::Assign(*disabled, false);
+        }
+        snapshots.Sync();
+    }
+#ifdef _WIN32
+    {
+        auto mixed = program;
+        auto& shared = mixed.bindings.front();
+        shared.count = 3;
+        shared.guestDescriptor.clear();
+        for (const auto [start, length] : {std::pair{address, std::size_t{256}}, std::pair{element, copyBytes - 1}, std::pair{address + 2 * copyBytes, std::size_t{256}}}) {
+            const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(start >> 32u) & 0xffffu, static_cast<std::uint32_t>(length), 0x31000000u};
+            shared.guestDescriptor.insert(shared.guestDescriptor.end(), descriptor.begin(), descriptor.end());
+        }
+        shared.bufferWritten = {false, false, false};
+        const CompiledShader threeBuffers{ShaderRecompiler::ShaderStage::Compute, &mixed, 0};
+        ShaderResources resources(context, threeBuffers);
+        Unwatch(address, bytes);
+        BumpCollectEpoch();
+        const auto first = resources.PrepareDrawBindings(snapshots);
+        Require(first != nullptr && first->snapshots.size() == 3, "the mixed storage fixture did not select all three buffers");
+        const auto last = address + 2 * copyBytes;
+        snapshots.OnComplete([last] {
+            reinterpret_cast<std::uint8_t*>(last)[0] ^= 0x5au;
+            MarkWritten(last, 1);
+        });
+        snapshots.NotePendingWrite(begin, 1);
+        const auto second = resources.PrepareDrawBindings(snapshots);
+        Require(second != nullptr && second->snapshots.size() == 3 && !snapshots.PendingWriteOverlaps(begin, 1), "the mixed storage fixture did not flush its adjusted prefix");
+        Require(second->snapshots[1].buffer == first->snapshots[1].buffer, "the disjoint completion prevented the middle owned storage hit");
+        const auto after = second->snapshots[2].Bytes();
+        Require(after.size() == 256 && std::memcmp(after.data(), reinterpret_cast<const void*>(last), after.size()) == 0, "an owned storage flush left a later epoch memo on an old tracker stamp");
+        snapshots.Sync();
+    }
+    {
+        auto overlapping = program;
+        auto& shared = overlapping.bindings.front();
+        shared.count = 2;
+        const std::array<std::uint32_t, 4> prefix{static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(begin >> 32u) & 0xffffu, 1, 0x31000000u};
+        shared.guestDescriptor.insert(shared.guestDescriptor.end(), prefix.begin(), prefix.end());
+        shared.bufferWritten.push_back(true);
+        const CompiledShader writesPrefix{ShaderRecompiler::ShaderStage::Compute, &overlapping, 0};
+        ShaderResources resources(context, writesPrefix);
+        Unwatch(address, bytes);
+        Require(resources.PrepareDrawBindings(snapshots) == nullptr, "a storage snapshot included another writable binding in its adjusted prefix");
+    }
+    const std::array ranges{std::pair{address, address + bytes}};
+    Rewatch(ranges);
+    Require(Watched(begin, copyBytes), "the containing-range fixture did not become tracked");
+    const auto proof = snapshots.ArmOwnedDrawInput(begin, copyBytes, Recorder::SnapshotUse::Storage);
+    Require(!proof.words.empty(), "the containing-range fixture refused its owned proof");
+    auto held = std::make_shared<Buffer>(context, copyBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(held->Bytes().data(), reinterpret_cast<const void*>(begin), copyBytes);
+    snapshots.KeepOwnedDrawInput(begin, copyBytes, proof, held, Recorder::SnapshotUse::Storage, 0);
+    const auto offset = std::max<std::uint64_t>(context.limits.minStorageBufferOffsetAlignment, 4);
+    reinterpret_cast<std::uint8_t*>(begin)[offset] ^= 0xffu;
+    VkDeviceSize selectedOffset = 0;
+    Require(snapshots.ReusableDrawSnapshot(begin + offset, copyBytes / 2, Recorder::SnapshotUse::Storage, nullptr, proof.since, &selectedOffset) == nullptr, "a containing-range lookup bypassed an owned storage proof");
+    if (std::getenv("TEST_OWNED_STORAGE_EVICT") != nullptr) {
+        constexpr std::uint64_t fakeBase = 0x2000000000ull;
+        for (std::size_t i = 0; i < Recorder::DrawSnapshotEntries; ++i)
+            snapshots.KeepDrawSnapshot(fakeBase + i * 65536, copyBytes, 1, 1, held, Recorder::SnapshotUse::Storage);
+        const auto fresh = snapshots.ArmOwnedDrawInput(begin, copyBytes, Recorder::SnapshotUse::Storage);
+        Require(!fresh.words.empty(), "storage eviction fixture could not arm its input");
+        std::memcpy(held->Bytes().data(), reinterpret_cast<const void*>(begin), copyBytes);
+        snapshots.KeepOwnedDrawInput(begin, copyBytes, fresh, held, Recorder::SnapshotUse::Storage, 0);
+    }
+#endif
+    snapshots.Sync();
+    recorder.Activate();
 }
 
 void ownedDrawInputTests(const Device& device, Recorder& recorder) {
@@ -18638,6 +19165,73 @@ void metadataPassTests(const Device& device, Recorder& recorder) {
     Require(std::all_of(keys, keys + keyCount, [](std::uint8_t key) { return key == 0xff; }), "the keys after a clear behind a pending key store are not uncompressed");
 }
 
+void metadataPassRefusalTests(const Device& device) {
+    auto context = device.GetContext();
+    context.detiler = nullptr;
+    constexpr std::size_t surfaceBytes = 262144;
+    constexpr std::size_t bytes = 4 * surfaceBytes;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the refused metadata pass block");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        void* block;
+        ~Unregister() {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+        }
+    } unregister{block};
+    auto* texels = static_cast<std::uint8_t*>(block);
+    auto* keys = texels + 2 * surfaceBytes;
+    const auto target = [&](std::size_t index, std::uint32_t elementBytes) {
+        ColorTarget color{};
+        color.address = reinterpret_cast<std::uint64_t>(texels + index * surfaceBytes);
+        color.extent = elementBytes == 16u ? VkExtent2D{128, 128} : VkExtent2D{256, 256};
+        color.format = elementBytes == 16u ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        color.bytes = surfaceBytes;
+        color.componentMapping = 0xe4u;
+        color.tileMode = ColorTileMode::RenderTarget;
+        color.elementBytes = elementBytes;
+        color.dccAddress = reinterpret_cast<std::uint64_t>(keys + index * surfaceBytes);
+        color.dccPipeAligned = true;
+        color.clearWords = {0x80402010u, 0};
+        return color;
+    };
+    const auto first = target(0, 4u);
+    const auto prepare = [&](std::uint8_t secondKey) {
+        std::memset(texels, 0x55, 2 * surfaceBytes);
+        std::memset(keys, 0x20, surfaceBytes);
+        std::memset(keys + surfaceBytes, secondKey, surfaceBytes);
+    };
+    const auto refused = [&](const ColorTarget& second, const char* expected, const std::string& what) {
+        std::string error;
+        try {
+            RunColorMetadataPass(context, {ColorMetadataPass::Mode::EliminateFastClear, {first, second}});
+        } catch (const std::exception& exception) {
+            error = exception.what();
+        }
+        Require(error.find(expected) != std::string::npos, "a metadata pass over " + what + " was not refused: " + error);
+        Require(std::all_of(texels, texels + 2 * surfaceBytes, [](std::uint8_t byte) { return byte == 0x55; }), "a metadata pass refused for " + what + " had already written its first target");
+        Require(std::all_of(keys, keys + surfaceBytes, [](std::uint8_t key) { return key == 0x20; }), "a metadata pass refused for " + what + " had already rewritten the keys of its first target");
+    };
+    prepare(0x10);
+    refused(target(1, 4u), "comp-to-single", "comp-to-single keys");
+    prepare(0x20);
+    keys[surfaceBytes] = 0xff;
+    refused(target(1, 4u), "per-block metadata", "per-block keys");
+    prepare(0x20);
+    refused(target(1, 16u), "over 64 bits", "a register clear of a 128-bit texel");
+    prepare(0x20);
+    RunColorMetadataPass(context, {ColorMetadataPass::Mode::EliminateFastClear, {first, target(1, 4u)}});
+    for (std::size_t i = 0; i < 2 * surfaceBytes; i += 4) Require(texels[i] == 0x10 && texels[i + 1] == 0x20 && texels[i + 2] == 0x40 && texels[i + 3] == 0x80, "a metadata pass over two register clears did not store CB_COLOR_CLEAR_WORD in both targets");
+}
+
 // The data word positions of a dispatch-cache variant (Driver.cpp's data-only hits): leaves
 // located among the runs' words, aliased, unaligned, out-of-run and mismatched ones skipped.
 void dataWordPositionsTests() {
@@ -20875,8 +21469,10 @@ void splitRepackTests(const Device& device, Recorder& recorder) {
         std::memcpy(source->Bytes().data() + word * 4u, &value, sizeof(value));
     }
     struct Variant { TextureRepack repack; std::uint32_t offset; std::uint32_t bytes; std::uint32_t expansion; };
-    constexpr std::array<Variant, 5> variants{{
+    constexpr std::array<Variant, 7> variants{{
         {TextureRepack::DepthStencilToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::StencilDepthToFloat, 8u, words * 4u, 2u},
+        {TextureRepack::Stencil32Stride, 8u, words * 4u, 1u},
         {TextureRepack::Float10_11_11, 4u, words * 4u, 1u},
         {TextureRepack::Depth32Stride, 8u, words * 4u, 1u},
         {TextureRepack::Rotate1_5_5_5, 0u, words * 4u, 1u},
@@ -22419,6 +23015,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         std::cout << "host imports unavailable: " << what << " not tested\n";
         return false;
     }
+    if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
     constexpr std::size_t surfaceA = 256 * 256 * 4;
     constexpr std::size_t surfaceB = 128 * 128 * 8;
     constexpr std::size_t keyCount = surfaceB / 256;
@@ -24062,6 +24659,7 @@ int main(int argc, char** argv) {
             return settleWriteOrderTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--settle-wait-failure-only") return settleWaitFailureTests(device) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--windows-settle-failure-only") return windowsSettleFailureTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-first-use-only") return settleFirstUseTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-earlier-import-only") return settleEarlierImportTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-retire-only") return settleRetireTests(device) ? 0 : 77;
@@ -24283,7 +24881,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--clear-hand-over-only") {
             clearHandOverTests(device, recorder, false);
             if (!clearHandOverTests(device, recorder, true)) {
-                std::cout << "skipped, the device imports no watched host memory for the clear-key hand-over\n";
+                std::cout << "skipped, the clear-key hand-over was not tested in watched memory\n";
                 return 77;
             }
             return 0;
@@ -24443,6 +25041,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--idle-publish-dmabuf-wait-only") {
             return idlePublishDmaBufWaitTests(device, recorder) ? 0 : 77;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--dma-buf-settle-failure-only") {
+            return dmaBufSettleFailureTests(device) ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--import-probe-device-lost-only") {
+            return importProbeDeviceLostTests(device) ? 0 : 77;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--idle-publish-wait-only") {
             if (!AgcDriver::Graphics::UnitShadowEnabled() || device.GetContext().hostImportAlignment == 0) {
                 std::cout << "skipped, unit shadows or host imports are unavailable\n";
@@ -24556,6 +25160,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--flush-wait-mip-chain-only") return flushWaitMipChainTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--metadata-pass-only") {
             metadataPassTests(device, recorder);
+            metadataPassRefusalTests(device);
             std::cout << "Color metadata pass tests passed\n";
             return 0;
         }
@@ -24626,6 +25231,36 @@ int main(int argc, char** argv) {
                 return 77;
             }
             std::cout << "DCC keys under unit shadows tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--owned-storage-snapshots-only") {
+            const bool traceOwned = std::getenv("TEST_OWNED_STORAGE_TRACE") != nullptr;
+            if (traceOwned) AgcDriver::PerformanceTrace::Present(1, 1, nullptr);
+            ownedStorageSnapshotTests(device, recorder);
+            if (traceOwned) {
+#ifdef _WIN32
+                const auto threads = AgcDriver::PerformanceTrace::ThreadTotals();
+                Require(threads.has_value(), "cannot collect owned storage trace totals");
+                std::map<std::string, std::uint64_t> counts;
+                for (const auto& thread : *threads) for (const auto& total : thread.totals) {
+                    if (std::string_view(total.scope).starts_with("OwnedStorage.") || std::string_view(total.scope).starts_with("OwnedDraw.")) counts[total.scope] += total.count;
+                }
+                Require(counts["OwnedStorage.arm_attempt"] == counts["OwnedStorage.arm_success"] + counts["OwnedStorage.arm_refused"] && counts["OwnedStorage.arm_refused"] != 0 && counts["OwnedStorage.arm_success"] != 0 && counts["OwnedStorage.reused"] != 0 && counts["OwnedStorage.invalidated"] != 0, "owned storage trace missed decisions");
+                Require(counts["OwnedStorage.proof_check"] >= counts["OwnedStorage.arena_check"] && counts["OwnedStorage.arena_check"] != 0 && counts["OwnedStorage.check_blocks_requested"] >= counts["OwnedStorage.arena_check"] && counts["OwnedStorage.arm_blocks_requested"] >= counts["OwnedStorage.arm_success"], "owned storage trace missed proof or block counts");
+                Require(counts["OwnedDraw.arm_attempt"] == 0 && counts["OwnedDraw.reused"] == 0 && counts["OwnedDraw.proof_check"] == 0 && counts["OwnedDraw.arena_check"] == 0 && counts["OwnedDraw.arm_blocks_requested"] == 0 && counts["OwnedDraw.check_blocks_requested"] == 0, "storage decisions were counted as draw inputs");
+                if (std::getenv("TEST_OWNED_STORAGE_EVICT") != nullptr) Require(counts["OwnedStorage.evicted_other"] != 0 && counts["OwnedStorage.evicted_other_by_owned"] != 0, "owned storage insertion did not count its non-owned eviction");
+#endif
+                if (std::getenv("TEST_OWNED_STORAGE_UNBOUND") != nullptr) {
+                    const auto beforeStorage = AgcDriver::PerformanceTrace::OwnedStorageUnbound();
+                    const auto beforeDraw = AgcDriver::PerformanceTrace::OwnedDrawUnbound();
+                    std::thread unbound([] { AgcDriver::PerformanceTrace::CountOwnedDraw("OwnedStorage.test_unbound"); });
+                    unbound.join();
+                    Require(AgcDriver::PerformanceTrace::OwnedStorageUnbound() == beforeStorage + 1 && AgcDriver::PerformanceTrace::OwnedDrawUnbound() == beforeDraw, "unbound storage event was lost or counted as draw");
+                }
+                AgcDriver::PerformanceTrace::Present(1, 1, nullptr);
+                AgcDriver::PerformanceTrace::StopOutput();
+            }
+            std::cout << "Owned storage snapshot tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--owned-draw-inputs-only") {
@@ -24896,6 +25531,7 @@ int main(int argc, char** argv) {
         rotatedRepackTests(device, recorder);
         atomicViewTests(device, recorder);
         metadataPassTests(device, recorder);
+        metadataPassRefusalTests(device);
         cmaskPassTests(device, recorder);
         pendingKeyStoreTests(device, recorder);
         shadowedKeyStoreTests(device, recorder);

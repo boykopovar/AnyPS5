@@ -630,4 +630,46 @@ int main() {
     Require(errno == 71);
 
     Require(sceVoiceEnd_nid_postfix() == 0);
+
+    VoiceInitParam reuseInit{};
+    reuseInit.app_type = 4;
+    Require(sceVoiceInit(&reuseInit, 100) == 0);
+    std::vector<std::byte> reuseMemory(0xc0000);
+    VoiceStartParam reuseStart{};
+    reuseStart.container = reuseMemory.data();
+    reuseStart.mem_size = static_cast<std::uint32_t>(reuseMemory.size());
+    Require(sceVoiceStart(&reuseStart) == 0);
+
+    std::vector<std::uint32_t> reusePorts;
+    reusePorts.reserve(128);
+    for (std::uint32_t index = 0; index < 128; ++index) {
+        VoicePortParam reuseParam{};
+        reuseParam.port_type = index < 2 ? 1 : 3;
+        reuseParam.pcmaudio.buffer_size = 1024;
+        reuseParam.pcmaudio.sample_rate = 16000;
+        std::uint32_t reusePort = 255;
+        Require(sceVoiceCreatePort(&reusePort, &reuseParam) == 0 && reusePort == index);
+        reusePorts.push_back(reusePort);
+    }
+    for (std::uint32_t input = 0; input < 2; ++input) {
+        for (const std::uint32_t output : {63u, 64u, 127u}) {
+            Require(sceVoiceConnectIPortToOPort(reusePorts[input], reusePorts[output]) == 0);
+        }
+    }
+
+    Require(sceVoiceDeletePort(reusePorts[64]) == 0);
+    VoicePortParam replacementParam{};
+    replacementParam.port_type = 3;
+    replacementParam.pcmaudio.buffer_size = 1024;
+    replacementParam.pcmaudio.sample_rate = 16000;
+    std::uint32_t replacement = 255;
+    Require(sceVoiceCreatePort(&replacement, &replacementParam) == 0 && replacement == 64);
+    for (std::uint32_t input = 0; input < 2; ++input) {
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], replacement) == portNotFound);
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], reusePorts[63]) == 0);
+        Require(sceVoiceDisconnectIPortFromOPort(reusePorts[input], reusePorts[127]) == 0);
+    }
+    Require(sceVoiceConnectIPortToOPort(reusePorts[0], replacement) == 0);
+    Require(sceVoiceDisconnectIPortFromOPort(reusePorts[0], replacement) == 0);
+    Require(sceVoiceEnd_nid_postfix() == 0);
 }

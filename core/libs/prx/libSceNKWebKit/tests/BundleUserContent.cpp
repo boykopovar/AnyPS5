@@ -65,16 +65,16 @@ int main() {
     const void* styleSrc2 = WKStringCreateWithUTF8CString("div { color: blue; }");
 
     WKBundleAddUserStyleSheet(bundle, pageGroup, nullptr, styleSrc1, url1, nullptr, nullptr, 1);
-    Require(group->userStyleSheets.size() == 1);
-    const auto* sheet1 = NKWebKit::Cast<NKWebKit::UserStyleSheet>(group->userStyleSheets[0].Get(), "main");
+    Require(group->userContentController->userStyleSheets.size() == 1);
+    const auto* sheet1 = group->userContentController->userStyleSheets[0].Get();
     Require(sheet1->source == u"body { background: red; }");
     Require(sheet1->baseURL == "https://example.com/page1");
     Require(sheet1->forMainFrameOnly == true);
     Require(sheet1->scriptWorld.Get() == nullptr);
 
     WKBundleAddUserStyleSheet(bundle, pageGroup, worldRef, styleSrc2, url2, nullptr, nullptr, 0);
-    Require(group->userStyleSheets.size() == 2);
-    const auto* sheet2 = NKWebKit::Cast<NKWebKit::UserStyleSheet>(group->userStyleSheets[1].Get(), "main");
+    Require(group->userContentController->userStyleSheets.size() == 2);
+    const auto* sheet2 = group->userContentController->userStyleSheets[1].Get();
     Require(sheet2->scriptWorld.Get() == world);
     Require(sheet2->forMainFrameOnly == false);
 
@@ -86,19 +86,19 @@ int main() {
     Require(group->userContentController->userScripts.empty());
 
     WKBundleRemoveUserStyleSheet(bundle, pageGroup, worldRef, url2);
-    Require(group->userStyleSheets.size() == 1);
+    Require(group->userContentController->userStyleSheets.size() == 1);
 
     WKBundleRemoveUserStyleSheets(bundle, pageGroup, nullptr);
-    Require(group->userStyleSheets.empty());
+    Require(group->userContentController->userStyleSheets.empty());
 
     WKBundleAddUserScript(bundle, pageGroup, nullptr, scriptSrc1, nullptr, nullptr, nullptr, 0, 0);
     WKBundleAddUserStyleSheet(bundle, pageGroup, nullptr, styleSrc1, nullptr, nullptr, nullptr, 0);
     Require(group->userContentController->userScripts.size() == 1);
-    Require(group->userStyleSheets.size() == 1);
+    Require(group->userContentController->userStyleSheets.size() == 1);
 
     WKBundleRemoveAllUserContent(bundle, pageGroup);
     Require(group->userContentController->userScripts.empty());
-    Require(group->userStyleSheets.empty());
+    Require(group->userContentController->userStyleSheets.empty());
 
     const void* locStr = WKStringCreateWithUTF8CString("userSheet.css");
     WKBundleSetUserStyleSheetLocation(bundle, pageGroup, locStr);
