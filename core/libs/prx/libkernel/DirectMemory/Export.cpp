@@ -118,6 +118,8 @@ struct RangeNameState {
  std::map<uintptr_t, NamedRange> names;
 };
 
+using RangeNameEntry = std::map<uintptr_t, NamedRange>::node_type;
+
 RangeNameState& RangeNames() {
  static auto* state = new RangeNameState;
  return *state;
@@ -176,6 +178,23 @@ int NameVirtualRange(const void* addr, uint64_t len, std::string name) {
 
 void NameMappedRange(const void* addr, uint64_t len, const char* name) {
  if (std::string copy; name && CopyMappedName(name, copy)) NameVirtualRange(addr, len, std::move(copy));
+}
+
+RangeNameEntry CallerRangeName(const void* returnAddress) {
+ char name[32];
+ std::snprintf(name, sizeof(name), "anon:%012llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(returnAddress)));
+ std::map<uintptr_t, NamedRange> entry;
+ entry.emplace(0, NamedRange{0, name});
+ return entry.extract(entry.begin());
+}
+
+void NameUnnamedRange(const void* addr, uint64_t len, RangeNameEntry entry) {
+ const auto start = reinterpret_cast<uintptr_t>(addr);
+ entry.key() = start;
+ entry.mapped().end = start + len;
+ std::lock_guard lock(RangeNames().lock);
+ EraseRangeNames(start, start + len);
+ RangeNames().names.insert(std::move(entry));
 }
 
 static int ReadMapSlot(void** addr, void*& hint) {
@@ -490,11 +509,13 @@ int APS5_VABI sceKernelEnableDmemAliasing(void) {
 int APS5_VABI sceKernelMapDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
  (void)alignment;
+ auto unnamed = CallerRangeName(__builtin_return_address(0));
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
  const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
+ NameUnnamedRange(hint, len, std::move(unnamed));
  return WriteMapSlot(addr, hint);
 }
 
@@ -513,19 +534,24 @@ int APS5_VABI sceKernelMapDirectMemory2(void** addr, size_t len, int type, int p
 int APS5_VABI sceKernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
  if (UndefinedProtection(prot) || RefusedFlexibleFlag(flags)) return SCE_KERNEL_ERROR_EINVAL;
  constexpr int IgnoredHeapFlag = 0x8000;
+ auto unnamed = CallerRangeName(__builtin_return_address(0));
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr_in_out, hint)) return error;
  const int result = _mapFlexible(addr_in_out ? &hint : nullptr, len, prot, flags & ~IgnoredHeapFlag);
- return result != 0 ? result : WriteMapSlot(addr_in_out, hint);
+ if (result != 0) return result;
+ NameUnnamedRange(hint, len, std::move(unnamed));
+ return WriteMapSlot(addr_in_out, hint);
 }
 
 int APS5_VABI sceKernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags, int64_t direct_memory_start, size_t alignment, const char* name) {
  if (UndefinedProtection(prot)) return SCE_KERNEL_ERROR_EINVAL;
+ auto unnamed = CallerRangeName(__builtin_return_address(0));
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
  const int result = DoMapDirect(addr ? &hint : nullptr, len, prot, flags, direct_memory_start, alignment);
  if (result != 0) return result;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
+ NameUnnamedRange(hint, len, std::move(unnamed));
  if (const int error = WriteMapSlot(addr, hint)) return error;
  if (!name) return FailWithErrno(SCE_KERNEL_ERROR_EFAULT);
  constexpr std::size_t NameLimit = 32;
@@ -986,15 +1012,18 @@ int APS5_VABI sceKernelBatchMap2(KernelBatchMapEntry* entries, int num_entries, 
 
 int32_t APS5_VABI sceKernelMapNamedSystemFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags, const char* name) {
     constexpr size_t MaximumNameLength = 32;
-    if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    constexpr int IgnoredSystemFlag = 0x8000;
+    if (UndefinedProtection(prot) || len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     std::string copy;
     const int error = name == nullptr ? 0 : CopyRangeName(name, MaximumNameLength, copy);
     if (name != nullptr && error != 0 && error != 63) throw std::runtime_error("sceKernelMapNamedSystemFlexibleMemory: unreadable name");
+    auto unnamed = CallerRangeName(__builtin_return_address(0));
     void* hint = nullptr;
     if (const int slotError = ReadMapSlot(addr_in_out, hint)) return slotError;
-    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags);
+    const int result = DoMapAnon(addr_in_out ? &hint : nullptr, len, prot, flags == IgnoredSystemFlag ? 0 : flags);
     if (result != 0) return result;
     _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
+    NameUnnamedRange(hint, len, std::move(unnamed));
     if (const int slotError = WriteMapSlot(addr_in_out, hint)) return slotError;
     if (name == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;

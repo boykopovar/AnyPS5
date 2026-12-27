@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -6,8 +7,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -208,6 +211,64 @@ static void RequireUnusableOutputsFault() {
     Require(sceKernelDeleteEventFlag(flag) == SCE_OK);
 }
 
+static int errnoMismatches = 0;
+
+static void CheckErrno(const char* call, int result, int expectedResult, int expectedErrno) {
+    const int actual = *__error_nid_postfix();
+    *__error_nid_postfix() = 77;
+    if (result == expectedResult && actual == expectedErrno) return;
+    ++errnoMismatches;
+    std::fprintf(stderr, "%s: result 0x%x errno %d; expected 0x%x errno %d\n", call, static_cast<unsigned>(result), actual, static_cast<unsigned>(expectedResult), expectedErrno);
+    *__error_nid_postfix() = 77;
+}
+
+static void RequireGuestErrno() {
+    const int saved = *__error_nid_postfix();
+    *__error_nid_postfix() = 77;
+    KernelEventFlag flag = nullptr;
+    CheckErrno("create, attribute 0x30", sceKernelCreateEventFlag(&flag, "errno", 0x30, 0, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, attribute 0xffffffff", sceKernelCreateEventFlag(&flag, "errno", 0xffffffffu, 0, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, null name", sceKernelCreateEventFlag(&flag, nullptr, 0x21, 0, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    for (const std::size_t length : {32u, 40u})
+        CheckErrno("create, long name", sceKernelCreateEventFlag(&flag, std::string(length, 'x').c_str(), 0x21, 0, nullptr), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+    CheckErrno("create, unreadable name", sceKernelCreateEventFlag(&flag, reinterpret_cast<const char*>(0x10), 0x21, 0, nullptr), SCE_KERNEL_ERROR_EFAULT, 77);
+    Require(flag == nullptr);
+    CheckErrno("create, 31-byte name", sceKernelCreateEventFlag(&flag, std::string(31, 'x').c_str(), 0x21, 0, nullptr), SCE_OK, 77);
+
+    std::uint64_t pattern = 0;
+    for (const KernelUseconds limit : {1000u, 20000u}) {
+        KernelUseconds timeout = limit;
+        CheckErrno("wait, timeout", sceKernelWaitEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern, &timeout), SCE_KERNEL_ERROR_ETIMEDOUT, 60);
+    }
+    KernelUseconds timeout = 1000;
+    CheckErrno("wait, timeout, null result", sceKernelWaitEventFlag(flag, 1, EVF_WAITMODE_AND, nullptr, &timeout), SCE_KERNEL_ERROR_ETIMEDOUT, 60);
+    timeout = 1000;
+    CheckErrno("wait, zero pattern", sceKernelWaitEventFlag(flag, 0, EVF_WAITMODE_AND, &pattern, &timeout), SCE_KERNEL_ERROR_EINVAL, 22);
+    for (const std::uint32_t mode : {0x0u, 0x3u, 0x4u, 0x31u})
+        CheckErrno("wait, invalid mode", sceKernelWaitEventFlag(flag, 1, mode, &pattern, &timeout), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("poll, unsatisfied", sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern), SCE_KERNEL_ERROR_EBUSY, 16);
+    CheckErrno("poll, unwritable result", sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND, reinterpret_cast<std::uint64_t*>(0x10)), SCE_KERNEL_ERROR_EFAULT, 77);
+    CheckErrno("poll, zero pattern", sceKernelPollEventFlag(flag, 0, EVF_WAITMODE_AND, &pattern), SCE_KERNEL_ERROR_EINVAL, 22);
+    for (const std::uint32_t mode : {0x0u, 0x3u, 0x31u, 0x32u})
+        CheckErrno("poll, invalid mode", sceKernelPollEventFlag(flag, 1, mode, &pattern), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("set, null handle", sceKernelSetEventFlag(nullptr, 1), SCE_KERNEL_ERROR_ESRCH, 3);
+
+    CheckErrno("set", sceKernelSetEventFlag(flag, 1), SCE_OK, 77);
+    CheckErrno("wait", sceKernelWaitEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern, &timeout), SCE_OK, 77);
+    CheckErrno("poll", sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern), SCE_OK, 77);
+    CheckErrno("clear", sceKernelClearEventFlag(flag, 0), SCE_OK, 77);
+    CheckErrno("delete", sceKernelDeleteEventFlag(flag), SCE_OK, 77);
+
+    CheckErrno("wait, deleted handle", sceKernelWaitEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern, &timeout), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("wait, null handle", sceKernelWaitEventFlag(nullptr, 1, EVF_WAITMODE_AND, &pattern, &timeout), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("poll, deleted handle", sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND, &pattern), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("poll, null handle", sceKernelPollEventFlag(nullptr, 1, EVF_WAITMODE_AND, &pattern), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("poll, unknown handle", sceKernelPollEventFlag(reinterpret_cast<KernelEventFlag>(0x1234), 1, EVF_WAITMODE_AND, &pattern), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("set, deleted handle", sceKernelSetEventFlag(flag, 1), SCE_KERNEL_ERROR_ESRCH, 77);
+    Require(errnoMismatches == 0);
+    *__error_nid_postfix() = saved;
+}
+
 int main() {
     for (int round = 0; round < 20; ++round) {
         RequireEachSetReleasesOnlyItsWaiter();
@@ -217,5 +278,6 @@ int main() {
         RequireCancelOrDeleteReleasesEveryWaiter(false);
         RequireUnusableOutputsFault();
     }
+    RequireGuestErrno();
     return 0;
 }

@@ -89,6 +89,7 @@ struct SurfaceGeometry {
 };
 std::uint32_t FullMipChainLevels(std::uint32_t width, std::uint32_t height, std::uint32_t depth);
 SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor);
+bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureResource& chain);
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor);
 std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor);
 struct MinLodResidency {

@@ -177,6 +177,7 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    bool laneReadShuffle = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
@@ -255,6 +256,8 @@ struct SpirvEmitterState {
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t bufferElementOverride = 0;
+    std::uint32_t bufferByteOffsetOverride = 0;
     std::uint32_t nestedRegionDepth = 0;
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
@@ -422,6 +425,7 @@ struct SpirvEmitterState {
     std::uint32_t cachedSpannedWaveBase6 = 0;
     std::uint32_t perVertexVariable = 0;
     std::uint32_t barycentricReciprocalWVariable = 0;
+    std::uint32_t sampleOffsetTable = 0;
     std::uint32_t pointSizeVariable = 0;
     std::uint32_t clipDistanceVariable = 0;
     std::optional<std::uint32_t> zeroPositionClipIndex;

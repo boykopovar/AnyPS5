@@ -36,12 +36,16 @@ struct IrProgramMetadata {
     std::uint32_t pixelPerspectiveInputs = 0;
     std::uint32_t pixelVertexOrderInputs = 0;
     std::uint32_t pixelFirstVertexInputs = 0;
+    std::uint32_t pixelCenterInputs = 0;
+    std::uint32_t pixelSampleInputs = 0;
     bool directedF32Interpolation = false;
     bool pixelIteratesSamples = false;
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
     bool barycentricBuiltinsReadFragCoord = false;
     bool invalidatesCaches = false;
+    bool scalarMemoryAtomics = false;
+    bool scalarMemoryAtomics64 = false;
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;
     std::vector<IrValue*> nanSpeculationLaneWrites;
