@@ -766,7 +766,7 @@ class Check:
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
-        added, removed, dropped = {}, set(), set()
+        added, removed = {}, set()
         path, number, in_hunk = "", 0, False
         for line in git("diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
                         "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests", f":(top){doc}").split("\n"):
@@ -775,11 +775,8 @@ class Check:
             elif line.startswith("@@"):
                 number = int(re.search(r"\+(\d+)", line).group(1)) - 1
                 in_hunk = True
-            elif in_hunk:
-                if path == doc:
-                    if line.startswith("-"):
-                        dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
-                elif line.startswith("+"):
+            elif in_hunk and path != doc:
+                if line.startswith("+"):
                     number += 1
                     for reader, match in env_reference.line_reads(line[1:]):
                         if reader != "SwitchOn":
@@ -789,6 +786,10 @@ class Check:
                                    if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        base_has_doc = git("ls-tree", "--full-tree", "--name-only", self.base, "--", doc).strip() == doc
+        base_documented = set(env_reference.documented_names(git("show", f"{self.base}:{doc}"))) if base_has_doc else set()
+        documented = set(env_reference.documented_names(self.show(doc))) if doc in self.tree else set()
+        dropped = base_documented - documented
         changed_cpp = {path for path in self.status.keys() | self.renamed_from
                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
         if changed_cpp:
@@ -841,10 +842,8 @@ class Check:
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
-        pattern = env_reference.documented_pattern(env_reference.PREFIXES)
-        documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
-            documented |= set(pattern.findall(git("show", f"{self.target}:{doc}"))) - dropped
+            documented |= set(env_reference.documented_names(git("show", f"{self.target}:{doc}"))) - dropped
         for name, (source, line) in sorted(added.items()):
             if name not in documented:
                 self.report("env-reference", source, line, f"{name} is read here but has no row in {doc}")

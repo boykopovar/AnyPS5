@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -26,7 +27,7 @@ FAMILIES = {
     "rtc": "fd525ed88202eb4634d5608b031e72592a7f1fde0da1b0ceba2df65090ebf67d",
     "userservice": "c9f1b88cd1d113bc129dfdd62f3301f5a59ac820a8601ea64a74dfc89b39f21e",
 }
-LOCAL = {"agcargs": HERE / "agcargs.golden.tsv"}
+LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd")}
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
@@ -143,6 +144,8 @@ def positive_seconds(value):
         raise argparse.ArgumentTypeError("must be a positive number of seconds") from None
     if not 0 < seconds < float("inf"):
         raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    if seconds > threading.TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError(f"must be no greater than {threading.TIMEOUT_MAX:g} seconds on this platform")
     return seconds
 
 
@@ -164,6 +167,8 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
             code, output, errors = done.returncode, text(done.stdout), text(done.stderr)
         except subprocess.TimeoutExpired as expired:
             code, output, errors, hung = None, text(expired.stdout), text(expired.stderr), True
+        except OverflowError:
+            raise SystemExit(f"{golden}: timeout {timeout:g} s cannot be represented by subprocess on this platform") from None
         findings = dict(failures)
         summary = None
         for line in output.splitlines():
@@ -175,11 +180,14 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
                 summary = " ".join(fields[1:])
         if not hung and code == 0 and summary is not None:
             return findings, summary
-        started = [line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")]
+        error_lines = errors.splitlines()
+        run_markers = [(index, line.split("\t", 1)[1]) for index, line in enumerate(error_lines) if line.startswith("RUN\t")]
+        started = [case for _, case in run_markers]
         if not started or started[-1] in skipped:
             tail = errors.strip().splitlines()[-1:] or ["no output"]
             raise SystemExit(f"{golden}: the replay failed before reaching a case: {tail[0]}")
-        thrown = [line.split("what():", 1)[1].strip() for line in errors.splitlines() if "what():" in line]
+        active_errors = error_lines[run_markers[-1][0] + 1:]
+        thrown = [line.split("what():", 1)[1].strip() for line in active_errors if "what():" in line]
         if hung:
             failures[started[-1]] = ("hang", f"timed out after {timeout} s")
         elif thrown:
@@ -210,10 +218,15 @@ def case_ids(golden):
 
 
 def default_replay(build):
-    for name in ("library_oracle_replay.exe", "library_oracle_replay"):
-        found = sorted(build.rglob(name))
-        if found:
-            return found[0]
+    native_name = "library_oracle_replay.exe" if sys.platform == "win32" else "library_oracle_replay"
+    other_name = "library_oracle_replay" if sys.platform == "win32" else "library_oracle_replay.exe"
+    native = sorted(path for path in build.rglob(native_name) if path.is_file())
+    found = native or sorted(path for path in build.rglob(other_name) if path.is_file())
+    if len(found) == 1:
+        return found[0]
+    if found:
+        paths = "\n  ".join(str(path) for path in found)
+        raise SystemExit(f"multiple library_oracle_replay candidates under {build}:\n  {paths}\npass --replay to select one")
     raise SystemExit(f"no library_oracle_replay under {build}; build it with: cmake --build {build} --target library_oracle_replay")
 
 
@@ -255,6 +268,12 @@ def missing_warning(binary, modules, findings, run=subprocess.run):
     return "\n".join(note for note in (module_warning(absent, modules), load_warning(names, absent, modules)) if note) or None
 
 
+def reject_duplicate_families(families, parser):
+    duplicates = sorted({family for family in families if families.count(family) > 1})
+    if duplicates:
+        parser.error(f"duplicate families: {', '.join(duplicates)}")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -277,10 +296,11 @@ def main(argv=None):
     binary = args.replay or default_replay(args.build)
     if not binary.is_file():
         raise SystemExit(f"no library_oracle_replay at {binary}; build it with: cmake --build {args.build} --target library_oracle_replay")
+    reject_duplicate_families(args.families, parser)
     known = load_known(args.known)
     skip = {case for case, (kind, *_) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
-    findings, ran_cases, offline, idle = {}, set(), [], []
+    findings, finding_families, ran_cases, offline, idle = {}, {}, set(), [], []
     for family in families:
         try:
             golden = fetch(family, cache)
@@ -294,13 +314,22 @@ def main(argv=None):
         print(f"{family}: {summary}")
         if re.search(r"\bcompared 0\b", summary):
             idle.append(family)
-        findings.update(found)
+        for case, finding in found.items():
+            if case in findings and findings[case] != finding:
+                previous = finding_families[case][0]
+                raise SystemExit(f"case {case} has incompatible findings in {previous} and {family}; known findings were not updated")
+            findings[case] = finding
+            finding_families.setdefault(case, []).append(family)
         ran_cases |= case_ids(golden) - skip
     if len(offline) == len(families):
         return SKIPPED
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
+    unread = sorted(case for case, (kind, _) in findings.items() if kind == "badspec")
+    if args.write_known and unread:
+        print(f"nothing written: {binary} cannot read the arguments of {len(unread)} calls, the first is {unread[0]}; build library_oracle_replay again")
+        return 1
     if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
