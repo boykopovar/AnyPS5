@@ -1213,7 +1213,10 @@ int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     value[6] = static_cast<std::uint8_t>(time >> 48);
     value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
     std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) {
+        *__error_nid_postfix() = guestFault;
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return 0;
 }
 

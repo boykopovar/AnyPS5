@@ -2,6 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "SceTypes.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cerrno>
@@ -137,14 +138,18 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(sfo);
 
     Require(sceKernelUuidCreate(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    *__error_nid_postfix() = 77;
     Require(sceKernelUuidCreate(reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*__error_nid_postfix() == 14);
     const auto hostTime = [] {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + 12219292800ull * 10000000ull;
     };
     std::uint32_t first[4]{};
     std::uint32_t second[4]{};
     const std::uint64_t timeBefore = hostTime();
+    *__error_nid_postfix() = 77;
     Require(sceKernelUuidCreate(first) == 0 && sceKernelUuidCreate(second) == 0);
+    Require(*__error_nid_postfix() == 77);
     const std::uint64_t timeAfter = hostTime();
     for (const std::uint32_t* uuid : {first, second}) Require((uuid[1] >> 28) == 1u && (uuid[2] & 0xc0u) == 0x80u);
     Require(std::memcmp(first, second, sizeof(first)) != 0);
