@@ -443,6 +443,39 @@ std::uint32_t byteWithContext(SpirvEmitterState& state, const RuntimeDescriptor&
     return prepared.alignDword ? Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u)) : byte;
 }
 
+struct ScalarBufferAddress {
+    std::uint32_t byte;
+    std::uint32_t wideByte;
+    std::uint32_t inBounds;
+};
+
+ScalarBufferAddress scalarBufferAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t displacement, std::uint32_t bytes) {
+    auto& state = context.state;
+    if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "scalar buffer bounds require shaderInt64");
+    state.module.EmitCapability(spv::CapabilityInt64);
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    const auto address = EmitAddU32(state, offset, ConstantU32(state, displacement));
+    const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset);
+    const auto byte = EmitAndConstant(state, address, ~3u);
+    const auto wideByte = Unary(state, spv::OpUConvert, u64, byte);
+    const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
+    const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
+    const auto limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
+    const auto word = Binary(state, spv::OpShiftRightLogical, u32, byte, ConstantU32(state, 2u));
+    const auto lastWord = bytes > 4u ? EmitAddU32(state, word, ConstantU32(state, bytes / 4u - 1u)) : word;
+    const auto inBounds = both(state, noCarry, both(state, resource.valid, Binary(state, spv::OpULessThan, TypeBool(state), lastWord, limit)));
+    return {byte, wideByte, inBounds};
+}
+
+RuntimeAddress scalarComponentAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t componentOffset, std::uint32_t bytes) {
+    auto& state = context.state;
+    const auto& memory = context.Memory(instruction);
+    const auto scalar = scalarBufferAddress(context, instruction, resource, context.Arg(instruction, 2u), memory.offset + componentOffset, bytes);
+    return {memory.gpuDescriptor ? Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, scalar.wideByte) : scalar.byte, scalar.inBounds};
+}
+
 RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t bytes, std::uint32_t tail) {
     auto& state = context.state;
     const auto prepared = prepareAddressContext(context, instruction, resource);
@@ -464,6 +497,7 @@ RuntimeAddress guestAddress(SpirvValueEmitContext& context, const IrValue& instr
 }
 
 RuntimeAddress addressWithContext(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, const RuntimeAddressContext& prepared, std::uint32_t componentOffset, std::uint32_t bytes) {
+    if (context.Memory(instruction).kind == ResourceKind::ScalarBuffer) return scalarComponentAddress(context, instruction, resource, componentOffset, bytes);
     auto& state = context.state;
     const bool contiguous = componentOffset != 0u && contiguousElements(context.Memory(instruction));
     const auto offset = componentByteOffset(context, instruction, resource, componentOffset);
@@ -479,11 +513,15 @@ std::array<RuntimeAddress, 4> dwordAddresses(SpirvValueEmitContext& context, con
     auto& state = context.state;
     const auto u32 = TypeU32(state);
     const auto prepared = prepareAddressContext(context, instruction, resource);
+    std::array<RuntimeAddress, 4> addresses{};
+    if (context.Memory(instruction).kind == ResourceKind::ScalarBuffer) {
+        for (std::uint32_t component = 0; component < components; ++component) addresses[component] = scalarComponentAddress(context, instruction, resource, component * 4u, bytes);
+        return addresses;
+    }
     const auto bound = offsetBound(state, prepared, ConstantU32(state, bytes));
     const bool constantStep = !GcnGuestShaders();
     auto step = ConstantU32(state, 4u);
     if (constantStep && components > 1u && !contiguousElements(context.Memory(instruction))) step = Select(state, u32, resource.swizzle, Binary(state, spv::OpShiftLeftLogical, u32, prepared.indices, ConstantU32(state, 2u)), step);
-    std::array<RuntimeAddress, 4> addresses{};
     std::uint32_t byte = 0u;
     for (std::uint32_t component = 0; component < components; ++component) {
         const auto offset = componentByteOffset(context, instruction, resource, component * 4u);
@@ -1693,9 +1731,13 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
         if (runtimeAlignment) fields.scalarWhole = whole;
         fieldCache(context)[descriptorKey(context, *handle)].emplace_back(state.currentBlock, fields);
     }
+    const auto& memory = context.Memory(instruction);
     const auto offset = context.Arg(instruction, 1u);
-    const auto address = context.Memory(instruction).offset != 0u ? EmitAddU32(state, offset, ConstantU32(state, context.Memory(instruction).offset)) : offset;
-    const auto noCarry = context.Memory(instruction).offset != 0u ? Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset) : 0u;
+    const auto immediate = memory.liftedOffsetSlot != MemoryInfo::NoLiftedOffset
+        ? EmitAddU32(state, EmitShaderDataDwordLoad(state, state.program.Metadata().bindings.LiftedOffsetDword() + memory.liftedOffsetSlot), ConstantU32(state, memory.componentIndex * 4u))
+        : memory.offset != 0u ? ConstantU32(state, memory.offset) : 0u;
+    const auto address = immediate != 0u ? EmitAddU32(state, offset, immediate) : offset;
+    const auto noCarry = immediate != 0u ? Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, offset) : 0u;
     const ScalarWordRange range{Select(state, u32, resource.valid, limit, ConstantU32(state, 0u)), whole};
     if (direct) return readBuffer(context, instruction, address, 32u, noCarry, &range);
     const auto inRange = Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2u)), range.end);

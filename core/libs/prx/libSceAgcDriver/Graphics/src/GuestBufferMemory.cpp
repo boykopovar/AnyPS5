@@ -597,6 +597,7 @@ struct HostImports {
     VkPhysicalDevice reportedDevice = VK_NULL_HANDLE;
     std::chrono::steady_clock::time_point reportedAt{};
     std::uint64_t reportedBudget = 0;
+    std::uint64_t grownBudget = 0;
     std::uint32_t reportedHeap = 0;
     std::uint64_t reportedHeapBudget = 0;
     std::uint64_t reportedHeapUsage = 0;
@@ -2555,20 +2556,22 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
             state.reportedHeap = heap.value_or(0);
             state.reportedHeapBudget = heap ? report.heapBudget[*heap] : 0;
             state.reportedHeapUsage = heap ? report.heapUsage[*heap] : 0;
+            state.grownBudget = GrownHostImportBudget(HostImportBudget(context.memory, physicalMemoryBytes()), state.reportedHeapBudget, state.reportedHeapUsage, importedTotal(state));
             state.reportedDevice = context.physical;
             state.reportedAt = now;
         }
         reported = state.reportedBudget;
     }
     noteReportedBudget(state, configured, set, reported);
-    const auto budget = HostImportBudgetWith(configured, set, reported, state.allocationFailed, state.ceiling);
+    const bool grows = !set && !state.allocationFailed && reported != std::numeric_limits<std::uint64_t>::max();
+    const auto budget = HostImportBudgetWith(grows ? state.grownBudget : configured, set, reported, state.allocationFailed, state.ceiling);
     if (budget > state.growthFloor) state.growthDue = true;
     return budget;
 }
 
 std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
     const auto configured = importBudget(context);
-    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+    const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : budget > configured ? "the default, raised into the host heap's free memory" : "the default";
     if (state.reportedHeapBudget == 0) return source;
     char text[192];
     std::snprintf(text, sizeof(text), "%s; host heap %u reports a budget of %llu MiB and a usage of %llu MiB", source, state.reportedHeap, static_cast<unsigned long long>(state.reportedHeapBudget >> 20u), static_cast<unsigned long long>(state.reportedHeapUsage >> 20u));
@@ -6083,6 +6086,22 @@ VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysic
     if (!importsInUsage) return reported;
     if (const auto heap = hostHeapIndex(memory)) reported.heapUsage[*heap] -= std::min<VkDeviceSize>(reported.heapUsage[*heap], liveBytes);
     return reported;
+}
+
+std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t granted, std::uint64_t usage, std::uint64_t liveBytes) {
+#ifdef _WIN32
+    constexpr std::uint64_t largest = 6144ull << 20u;
+    constexpr std::uint64_t reserve = 2048ull << 20u;
+    constexpr std::uint64_t step = 256ull << 20u;
+    if (granted == 0 || usage < liveBytes) return configured;
+    const auto held = usage - liveBytes + reserve;
+    return std::max(configured, std::min(largest, granted > held ? (granted - held) / step * step : 0u));
+#else
+    static_cast<void>(granted);
+    static_cast<void>(usage);
+    static_cast<void>(liveBytes);
+    return configured;
+#endif
 }
 
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling) {
@@ -10202,7 +10221,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
     }
 }
 
-void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) const {
+void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, bool copyBacksOwed) const {
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     const auto forget = [&](const Region& region) {
@@ -10215,10 +10234,10 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
     };
     std::uint64_t generation = 0;
     for (const auto& region : regions) {
-        if (!region.gpuCopy || !region.deviceLocal || !region.copiedBack || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0 || region.resident) continue;
+        if (!region.gpuCopy || !region.deviceLocal || !(region.copiedBack || copyBacksOwed) || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0 || region.resident) continue;
         const auto bytes = region.end - region.begin;
         const auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(bytes), false);
-        if (serial == 0) {
+        if (serial == 0 || (region.carriedAliasGeneration && !GuestMemory::UnchangedSinceCollected(region.begin, static_cast<std::size_t>(bytes), *region.carriedAliasGeneration))) {
             forget(region);
             continue;
         }
@@ -10922,7 +10941,7 @@ void GuestBufferMemory::MarkStagedWrites() const {
     }
 }
 
-void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
+void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed) const {
     std::uint64_t recordOrder = 0;
     struct ResidentMark {
         const Region* region;
@@ -10933,7 +10952,7 @@ void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
     auto& resident = ShaderRecompiler::ThreadOwned(residentSlot);
     resident.clear();
     for (const auto& region : regions) {
-        if (!region.resident || !region.gpuCopy || !region.copiedBack) continue;
+        if (!region.resident || !region.gpuCopy || !(region.copiedBack || copyBacksOwed)) continue;
         auto& residents = Residents();
         std::lock_guard lock(residents.mutex);
         const auto found = residents.ranges.find({region.begin, region.end});
