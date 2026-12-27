@@ -619,9 +619,9 @@ static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t 
     GuardedBytes result;
     result.fill(GuardByte);
     Require(compute(result.data(), args, 980, 320, 480, 1.0f, {320, 480}) == result.data());
-    decltype(args.viewportFit) viewportFit;
+    WebCore::ViewportFit613 viewportFit;
     std::memcpy(&viewportFit, result.data() + offsetof(WebCore::ViewportAttributes, viewportFit), sizeof(viewportFit));
-    Require(viewportFit == args.viewportFit);
+    Require(viewportFit == static_cast<WebCore::ViewportFit613>(args.viewportFit));
     Require(std::all_of(result.begin() + sizeof(WebCore::ViewportAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
 }
 
