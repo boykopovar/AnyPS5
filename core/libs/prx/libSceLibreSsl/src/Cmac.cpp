@@ -49,30 +49,35 @@ struct CleansedBytes {
     }
 };
 
-void RequireReadable(const void* source, std::size_t length, const char* message) {
-    if (length == 0) return;
-    ErrnoGuard guard;
-    if (source == nullptr) throw std::invalid_argument(message);
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, length);
-    if (!GuestReadable_nid_no_patch(source, length)) throw std::invalid_argument(message);
+[[noreturn]] void Reject(const char* message, const char* faulting) {
+    if (faulting != nullptr) GuestFault_nid_no_patch(faulting);
+    throw std::invalid_argument(message);
 }
 
-void CopyIn(void* destination, const void* source, std::size_t length, const char* message) {
+void RequireReadable(const void* source, std::size_t length, const char* message, const char* faulting = nullptr) {
     if (length == 0) return;
     ErrnoGuard guard;
-    if (source == nullptr) throw std::invalid_argument(message);
+    if (source == nullptr) Reject(message, faulting);
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, length);
+    if (!GuestReadable_nid_no_patch(source, length)) Reject(message, faulting);
+}
+
+void CopyIn(void* destination, const void* source, std::size_t length, const char* message, const char* faulting = nullptr) {
+    if (length == 0) return;
+    ErrnoGuard guard;
+    if (source == nullptr) Reject(message, faulting);
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, length);
     if (!GuestReadable_nid_no_patch(source, length) || !GuestCopyIn_nid_no_patch(destination, source, length))
-        throw std::invalid_argument(message);
+        Reject(message, faulting);
 }
 
 class GuestWriteScope {
 public:
-    GuestWriteScope(void* pointer, std::size_t length, const char* message)
+    GuestWriteScope(void* pointer, std::size_t length, const char* message, const char* faulting = nullptr)
         : guard(pointer ? pointer : nullptr, pointer ? length : 0) {
         if (length == 0) return;
         if (pointer == nullptr || !guard.Open() || !GuestWritable_nid_no_patch(pointer, length))
-            throw std::invalid_argument(message);
+            Reject(message, faulting);
     }
     GuestWriteScope(const GuestWriteScope&) = delete;
     GuestWriteScope& operator=(const GuestWriteScope&) = delete;
@@ -82,15 +87,15 @@ private:
     GuestArena::HostWrite guard;
 };
 
-void RequireWritable(void* destination, std::size_t length, const char* message) {
-    GuestWriteScope scope(destination, length, message);
+void RequireWritable(void* destination, std::size_t length, const char* message, const char* faulting = nullptr) {
+    GuestWriteScope scope(destination, length, message, faulting);
 }
 
-void CopyOut(void* destination, const void* source, std::size_t length, const char* message) {
+void CopyOut(void* destination, const void* source, std::size_t length, const char* message, const char* faulting = nullptr) {
     if (length == 0) return;
-    GuestWriteScope writeScope(destination, length, message);
+    GuestWriteScope writeScope(destination, length, message, faulting);
     if (!GuestCopyOut_nid_no_patch(destination, source, length))
-        throw std::invalid_argument(message);
+        Reject(message, faulting);
 }
 
 LibreSslCipher ReadCipher(const LibreSslCipher* cipher, const char* message) {
@@ -466,11 +471,11 @@ int APS5_VABI CMAC_Update_nid_postfix(LibreSslCmac* context, const void* data, s
     const auto blockSize = method.blockSize;
     if (!ValidBlockSize(blockSize) || local.value.lastLength < 0 || local.value.lastLength > blockSize)
         throw std::invalid_argument("CMAC_Update: invalid context state");
-    RequireReadable(data, length, "CMAC: unreadable guest buffer");
+    RequireReadable(data, length, "CMAC: unreadable guest buffer", __func__);
     const auto* bytes = static_cast<const unsigned char*>(data);
     if (local.value.lastLength != 0) {
         const auto take = std::min(length, static_cast<std::size_t>(blockSize - local.value.lastLength));
-        CopyIn(local.value.lastBlock + local.value.lastLength, bytes, take, "CMAC: unreadable guest buffer");
+        CopyIn(local.value.lastBlock + local.value.lastLength, bytes, take, "CMAC: unreadable guest buffer", __func__);
         local.value.lastLength += static_cast<std::int32_t>(take);
         bytes += take;
         length -= take;
@@ -485,7 +490,7 @@ int APS5_VABI CMAC_Update_nid_postfix(LibreSslCmac* context, const void* data, s
     }
     while (length > static_cast<std::size_t>(blockSize)) {
         unsigned char block[16];
-        CopyIn(block, bytes, static_cast<std::size_t>(blockSize), "CMAC: unreadable guest buffer");
+        CopyIn(block, bytes, static_cast<std::size_t>(blockSize), "CMAC: unreadable guest buffer", __func__);
         const bool encrypted = EncryptBlock(local.value, method, local.value.previousBlock, block);
         Cleanse(block, sizeof(block));
         if (!encrypted) {
@@ -495,7 +500,7 @@ int APS5_VABI CMAC_Update_nid_postfix(LibreSslCmac* context, const void* data, s
         bytes += blockSize;
         length -= blockSize;
     }
-    CopyIn(local.value.lastBlock, bytes, length, "CMAC: unreadable guest buffer");
+    CopyIn(local.value.lastBlock, bytes, length, "CMAC: unreadable guest buffer", __func__);
     local.value.lastLength = static_cast<std::int32_t>(length);
     CopyOut(context, &local.value, sizeof(local.value), "CMAC_Update: unwritable context");
     return 1;
@@ -513,10 +518,10 @@ int APS5_VABI CMAC_Final_nid_postfix(LibreSslCmac* context, unsigned char* outpu
     if (!ValidBlockSize(blockSize) || local.value.lastLength < 0 || local.value.lastLength > blockSize)
         throw std::invalid_argument("CMAC_Final: invalid context state");
     const std::size_t reported = static_cast<std::size_t>(blockSize);
-    RequireWritable(length, sizeof(reported), "CMAC_Final: unwritable output length");
-    if (output != nullptr) RequireWritable(output, reported, "CMAC_Final: unwritable output buffer");
+    RequireWritable(length, sizeof(reported), "CMAC_Final: unwritable output length", __func__);
+    if (output != nullptr) RequireWritable(output, reported, "CMAC_Final: unwritable output buffer", __func__);
     if (output == nullptr) {
-        CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length");
+        CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length", __func__);
         return 1;
     }
     const bool full = local.value.lastLength == blockSize;
@@ -529,8 +534,8 @@ int APS5_VABI CMAC_Final_nid_postfix(LibreSslCmac* context, unsigned char* outpu
     for (int index = 0; index < blockSize; ++index) tag.value[index] = local.value.lastBlock[index] ^ subkey[index];
     const bool encrypted = EncryptBlock(local.value, method, tag.value, tag.value);
     const unsigned char cleared[16]{};
-    CopyOut(output, encrypted ? tag.value : cleared, reported, "CMAC_Final: unwritable output buffer");
-    CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length");
+    CopyOut(output, encrypted ? tag.value : cleared, reported, "CMAC_Final: unwritable output buffer", __func__);
+    CopyOut(length, &reported, sizeof(reported), "CMAC_Final: unwritable output length", __func__);
     CopyOut(context, &local.value, sizeof(local.value), "CMAC_Final: unwritable context");
     return encrypted ? 1 : 0;
 }

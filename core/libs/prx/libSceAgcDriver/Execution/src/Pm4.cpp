@@ -373,7 +373,7 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
         ValidateRegisterWrite(packet, opcode, queue);
         return;
     }
-    if (opcode == 0x10 && (header & 0xffu) == 0 && (packet[1] & 0xffff0000u) != 0x68750000u) return;
+    if (opcode == 0x10 && (header & 0xffu & ~PredicatedHeaderFlag) == 0 && (packet[1] & 0xffff0000u) != 0x68750000u) return;
     ValidateGeneral(packet, queue, header, opcode);
 }
 
@@ -1394,7 +1394,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, 0x69, packet[1] - GcnConfigContextOffset + static_cast<std::uint32_t>(i - 2), packet[i]);
             return;
         case 0x69: case 0x76: case 0x79: case 0x7a: {
-            if (IsTagMarker(packet)) return;
+            if (IsTagMarker(packet)) {
+                if ((packet[2] & 0xff800000u) == 0xce000000u) queue = std::move(*std::make_unique<QueueState>());
+                return;
+            }
             const auto offset = registerOffset(packet[1]);
             if (offset.has_value()) for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, opcode, *offset + static_cast<std::uint32_t>(i - 2), packet[i]);
             return;
