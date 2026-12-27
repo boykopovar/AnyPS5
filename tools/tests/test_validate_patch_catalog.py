@@ -34,11 +34,11 @@ class CatalogValidatorTests(unittest.TestCase):
         self.entry = {"titleId": "TEST00001", "contentVersion": "01.000.000", "patch": "patch.toml",
                       "targets": {"module.prx": hashlib.sha256(b"module").hexdigest()}}
 
-    def run_validator(self, entries=None):
+    def run_validator(self, entries=None, *options):
         (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": entries if entries is not None else [self.entry]}))
         output, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            result = validate_patch_catalog.main(["--catalog", str(self.catalog)])
+            result = validate_patch_catalog.main(["--catalog", str(self.catalog), *options])
         return result, output.getvalue(), errors.getvalue()
 
     def test_valid_legacy_and_metadata_entries_need_no_game_files(self):
@@ -83,6 +83,33 @@ class CatalogValidatorTests(unittest.TestCase):
         first = dict(self.entry, id="sample_fix")
         second = dict(self.entry, id="sample_fix", targets={"module.prx": "a" * 64})
         self.assertEqual(self.run_validator([first, second])[0], 0)
+        result, output, _ = self.run_validator([first, second], "--json")
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output)["conflicts"], [])
+
+    def test_three_way_conflict_lists_every_member_and_peer_in_both_orders(self):
+        patch_names = ("one.toml", "two.toml", "three.toml")
+        for name in patch_names:
+            (self.catalog / name).write_bytes(self.patch.read_bytes())
+        entries = [dict(self.entry, id="sample_fix", patch=name) for name in patch_names]
+        for ordered in (entries, list(reversed(entries))):
+            with self.subTest(order=[entry["patch"] for entry in ordered]):
+                result, output, errors = self.run_validator(ordered, "--json")
+                self.assertEqual(result, 2)
+                report = json.loads(output)
+                self.assertEqual((report["total"], report["invalid"]), (3, 2))
+                self.assertEqual([entry["valid"] for entry in report["entries"]], [True, False, False])
+                expected = [{"entry": number, "patch": entry["patch"], "titleId": entry["titleId"],
+                             "contentVersion": entry["contentVersion"], "id": "sample_fix",
+                             "peers": sorted(set((1, 2, 3)) - {number})}
+                            for number, entry in enumerate(ordered, 1)]
+                self.assertEqual(report["conflicts"], expected)
+                self.assertEqual(errors, "")
+        result, output, errors = self.run_validator(entries)
+        self.assertEqual(result, 2)
+        self.assertIn("Potential duplicate-ID matches:", errors)
+        self.assertIn("Entry 1 ('one.toml'), id 'sample_fix' for TEST00001 01.000.000: peers 2, 3", errors)
+        self.assertIn("Catalog validation: 2 invalid of 3 entries.", errors)
 
     def test_same_id_on_disjoint_targets_can_match_one_build(self):
         first = dict(self.entry, id="sample_fix")
