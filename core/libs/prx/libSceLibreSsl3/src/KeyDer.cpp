@@ -1753,13 +1753,20 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
         LibreSsl3Certificate* previous = nullptr;
         if (!CopyGuestIn(&previous, output, sizeof(previous)))
             throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        std::int32_t* references = nullptr;
         if (previous) {
-            std::int32_t* const references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
-            if (output == reinterpret_cast<LibreSsl3Certificate**>(references))
+            references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
+            const auto slot = reinterpret_cast<std::uintptr_t>(output);
+            const auto count = reinterpret_cast<std::uintptr_t>(references);
+            if (slot <= count ? count - slot < sizeof(LibreSsl3Certificate*) : slot - count < sizeof(std::int32_t))
                 throw std::invalid_argument("d2i_X509_bio: output slot aliases the previous certificate");
             if (!GuestReadable_nid_no_patch(references, sizeof(std::int32_t)) ||
                 !GuestWritable_nid_no_patch(references, sizeof(std::int32_t)))
                 throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        }
+        if (!GuestWritable_nid_no_patch(output, sizeof(LibreSsl3Certificate*)))
+            throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+        if (previous) {
             LibreSsl3Certificate* cleared = nullptr;
             if (!CopyGuestOut(output, &cleared, sizeof(cleared)))
                 throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");

@@ -69,6 +69,44 @@ struct ScopedThrowingWrite {
     ScopedThrowingWrite& operator=(const ScopedThrowingWrite&) = delete;
 };
 
+struct StraddlePages {
+    std::size_t pageSize = HostPageSize();
+    unsigned char* pages = nullptr;
+
+    StraddlePages() {
+#ifdef _WIN32
+        pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(pages != nullptr, "straddle pages");
+#else
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "straddle pages");
+        pages = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~StraddlePages() {
+#ifdef _WIN32
+        static_cast<void>(VirtualFree(pages, 0, MEM_RELEASE));
+#else
+        static_cast<void>(munmap(pages, pageSize * 2));
+#endif
+    }
+
+    StraddlePages(const StraddlePages&) = delete;
+    StraddlePages& operator=(const StraddlePages&) = delete;
+
+    void ProtectSecondReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READONLY, &previous) != 0, "straddle protection");
+#else
+        Require(mprotect(pages + pageSize, pageSize, PROT_READ) == 0, "straddle protection");
+#endif
+    }
+
+    unsigned char* SlotAddress() const { return pages + pageSize - 6; }
+};
+
 long allocations = 0;
 
 void* APS5_VABI Allocate(std::size_t size) { void* p = std::malloc(size ? size : 1); if (p) ++allocations; return p; }
@@ -317,6 +355,73 @@ void Run() {
     BIO_free_nid_postfix(throwingBio);
     Require(threwDuringPublication && throwingSlot == nullptr, "a throwing publication is rejected and leaves the slot empty");
     Require(allocations == baseline, "a throwing publication releases the decoded certificate");
+
+    {
+        LibreSsl3Certificate* overlapHeld = Decode(Certificate);
+        Require(overlapHeld != nullptr, "the certificate decodes for the overlapping slot");
+        auto* const overlap = reinterpret_cast<LibreSsl3X509*>(overlapHeld);
+        const std::int32_t savedValid = overlap->valid;
+        std::memcpy(reinterpret_cast<unsigned char*>(overlapHeld) + 24, &overlapHeld, sizeof(overlapHeld));
+        LibreSsl::Bio* overlapBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+        Require(overlapBio != nullptr, "bio for the overlapping slot");
+        bool rejectedOverlap = false;
+        try {
+            d2i_X509_bio_nid_postfix(
+                overlapBio, reinterpret_cast<LibreSsl3Certificate**>(reinterpret_cast<unsigned char*>(overlapHeld) + 24));
+        } catch (const std::invalid_argument&) {
+            rejectedOverlap = true;
+        }
+        BIO_free_nid_postfix(overlapBio);
+        Require(rejectedOverlap, "an output slot overlapping the reference count is rejected");
+        overlap->valid = savedValid;
+        overlap->references = 1;
+        FreeCertificate_nid_no_patch(overlapHeld);
+        Require(allocations == baseline, "the overlapping slot certificate is released");
+    }
+
+    {
+        StraddlePages straddle;
+        auto* const straddleSlot = reinterpret_cast<LibreSsl3Certificate**>(straddle.SlotAddress());
+        straddle.ProtectSecondReadOnly();
+        LibreSsl::Bio* straddleBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+        Require(straddleBio != nullptr, "bio for the straddling slot");
+        bool rejectedStraddle = false;
+        try {
+            d2i_X509_bio_nid_postfix(straddleBio, straddleSlot);
+        } catch (const std::invalid_argument&) {
+            rejectedStraddle = true;
+        }
+        BIO_free_nid_postfix(straddleBio);
+        Require(rejectedStraddle, "a partially writable output slot is rejected");
+        std::uintptr_t slotValue = 1;
+        std::memcpy(&slotValue, straddle.SlotAddress(), sizeof(slotValue));
+        Require(slotValue == 0, "a partially writable output slot is not written");
+        Require(allocations == baseline, "a partially writable output slot allocates nothing");
+    }
+
+    {
+        LibreSsl3Certificate* straddleHeld = Decode(Certificate);
+        Require(straddleHeld != nullptr, "the certificate decodes for the occupied straddling slot");
+        StraddlePages straddle;
+        std::memcpy(straddle.SlotAddress(), &straddleHeld, sizeof(straddleHeld));
+        straddle.ProtectSecondReadOnly();
+        LibreSsl::Bio* straddleBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+        Require(straddleBio != nullptr, "bio for the occupied straddling slot");
+        bool rejectedStraddle = false;
+        try {
+            d2i_X509_bio_nid_postfix(straddleBio, reinterpret_cast<LibreSsl3Certificate**>(straddle.SlotAddress()));
+        } catch (const std::invalid_argument&) {
+            rejectedStraddle = true;
+        }
+        BIO_free_nid_postfix(straddleBio);
+        Require(rejectedStraddle, "a partially writable occupied output slot is rejected");
+        LibreSsl3Certificate* slotValue = nullptr;
+        std::memcpy(&slotValue, straddle.SlotAddress(), sizeof(slotValue));
+        Require(slotValue == straddleHeld && reinterpret_cast<LibreSsl3X509*>(straddleHeld)->references == 1,
+                "a partially writable occupied slot keeps its certificate reference");
+        FreeCertificate_nid_no_patch(straddleHeld);
+        Require(allocations == baseline, "the straddling slot certificate is released");
+    }
 }
 
 }
