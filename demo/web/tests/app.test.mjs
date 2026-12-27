@@ -1462,12 +1462,12 @@ test("selected batch details follow a language switch", async t => {
   await inspect(workers[0], names.length);
   const rows = () => get("app-list").children.map(row => row.children.map(cell => cell.textContent));
   assert.equal(get("archive-name").textContent, "2 app ZIPs");
-  assert.deepEqual(rows(), names.map(name => [name, "1 files · 1.0 KiB expanded · 0 modules"]));
+  assert.deepEqual(rows(), names.map(name => [name, "1 file · 1.0 KiB expanded · 0 modules"]));
 
   selectLanguage(get, "de");
   assert.equal(document.documentElement.lang, "de");
   assert.equal(get("archive-name").textContent, "2 App-ZIPs");
-  assert.deepEqual(rows(), names.map(name => [name, "1 Dateien · 1.0 KiB entpackt · 0 Module"]));
+  assert.deepEqual(rows(), names.map(name => [name, "1 Datei · 1.0 KiB entpackt · 0 Module"]));
 });
 
 test("batch rows mark only pending module counts as provisional", async t => {
