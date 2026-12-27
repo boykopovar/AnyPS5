@@ -5073,6 +5073,22 @@ int main(int argc, char** argv) {
         static_cast<int>(0x80410116) && *sceNetErrnoLoc() == 22 && plain == resolved);
     Require(sceNetResolverStartNtoaMultipleRecords(resolver, "localhost", nullptr, 5000000, 1, 0) ==
         static_cast<int>(0x80410116) && *sceNetErrnoLoc() == 22);
+    plain.fill(0xA5);
+    Require(sceNetResolverStartNtoaMultipleRecords(resolver, "localhost", reinterpret_cast<NetResolverInfo*>(plain.data()), 0, 0, 0x10000) == 0);
+    Require(plain == resolved);
+    Require(sceNetResolverGetError(resolver, &resolver_error) == 0 && resolver_error == 0);
+    Require(sceNetResolverStartNtoaMultipleRecords(resolver, nullptr, reinterpret_cast<NetResolverInfo*>(plain.data()), 0, 0, 0x10000) ==
+        static_cast<int>(0x80410116) && plain == resolved);
+    Require(Failed(sceNetResolverStartNtoaMultipleRecords(resolver, reinterpret_cast<const char*>(0x10), reinterpret_cast<NetResolverInfo*>(plain.data()), 0, 0, 0x10000), 14) && plain == resolved);
+    const auto rejectsRecords = [&](auto lookup, const char* hostname, int flags) {
+        bool threw = false;
+        try { lookup(resolver, hostname, reinterpret_cast<NetResolverInfo*>(plain.data()), 0, 0, flags); }
+        catch (const std::runtime_error&) { threw = true; }
+        return threw && plain == resolved;
+    };
+    for (const int flags : {0x1, 0x2, 0x10001, 0x20000}) Require(rejectsRecords(&sceNetResolverStartNtoaMultipleRecords, "localhost", flags));
+    for (const char* literal : {"127.0.0.1", "::1"}) Require(rejectsRecords(&sceNetResolverStartNtoaMultipleRecords, literal, 0x10000));
+    Require(rejectsRecords(&sceNetResolverStartNtoaMultipleRecordsEx, "localhost", 0x10000));
     const auto resolvedPlain = plain;
     {
         ScopedResolverLookupOverride lookupOverride(FailResolverLookup);
@@ -5081,12 +5097,6 @@ int main(int argc, char** argv) {
     }
     Require(plain == resolvedPlain);
     Require(sceNetResolverGetError(resolver, &resolver_error) == 0 && resolver_error == static_cast<int>(0x804101E1));
-    for (const int flags : {0x1, 0x10000}) {
-        bool threw = false;
-        try { sceNetResolverStartNtoaMultipleRecords(resolver, "localhost", reinterpret_cast<NetResolverInfo*>(plain.data()), 5000000, 1, flags); }
-        catch (const std::runtime_error&) { threw = true; }
-        Require(threw && plain == resolved);
-    }
 
     const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
     char reverse[256]{};
