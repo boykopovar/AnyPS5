@@ -357,7 +357,7 @@ int APS5_VABI sceAudioOut2PortDestroy(AudioOut2PortHandle port) try {
     const AudioOutCall call;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
-    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!entry) return port != 0 && port <= g_ports.size() ? SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED : SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     AUDIOOUT2_TRACE("t=%.3f PortDestroy port %llu (data sets %llu)\n", AudioOut2TraceSeconds(), static_cast<unsigned long long>(port), static_cast<unsigned long long>(entry->dataSets));
     *entry = AudioOut2Port{};
     return 0;

@@ -87,7 +87,8 @@ static void SetEnvironment(const char* name, const std::string& value) {
 
 namespace {
 
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr std::uint32_t formatStereoFloat = 2u << 8;
 constexpr AudioOut2PortHandle portSentinel = 0x6B6B;
 
@@ -136,7 +137,7 @@ void DestroyedContextIsInvalid() {
     AudioOut2PortHandle port = 0;
     Require(CreatePort(context, &port) == 0, "a port was not created on a live context");
     Require(sceAudioOut2ContextDestroy(context) == 0, "a live context was not destroyed");
-    Require(sceAudioOut2PortDestroy(port) == errorInvalidHandle, "a port outlived its destroyed context");
+    Require(sceAudioOut2PortDestroy(port) == errorPortAlreadyDestroyed, "a port outlived its destroyed context");
     RequireInvalidContext(context);
 }
 

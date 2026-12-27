@@ -14,7 +14,8 @@
 
 namespace {
 
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
 constexpr int errorInvalidParam = static_cast<int>(0x80268001);
 constexpr int errorFlagWithout8Channels = static_cast<int>(0x80268001);
@@ -312,7 +313,7 @@ void TestPortStateAndDestroyLifecycle(AudioOut2ContextHandle ctx) {
     Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
 
     Require(sceAudioOut2PortDestroy(port) == 0);
-    Require(sceAudioOut2PortDestroy(port) == errorInvalidHandle);
+    Require(sceAudioOut2PortDestroy(port) == errorPortAlreadyDestroyed);
     Require(sceAudioOut2PortDestroy(deadPortHandle) == errorInvalidHandle);
     Require(sceAudioOut2PortGetState(port, &state) == errorInvalidHandle);
 
