@@ -109,7 +109,11 @@ for (const [revision, expectedRevision, target, toIntel] of [
   await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
   await conversion.self.onmessage({ data: { type: "convert", target, toIntel, mode: "memory" } });
   const complete = conversion.progress.find(item => item.type === "complete");
+  const verified = conversion.progress.find(item => item.type === "verified-release");
   assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.ok(verified, JSON.stringify(conversion.progress));
+  assert.equal(verified.release.tag, release.tag);
+  assert.equal(verified.release.revision, expectedRevision);
   assert.equal(complete.release, release.tag);
   assert.equal(archiveOptions.length, 1);
   assert.equal(complete.revision, expectedRevision);
