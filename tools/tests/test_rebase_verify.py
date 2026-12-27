@@ -128,6 +128,27 @@ class RebaseVerifyTests(unittest.TestCase):
     def test_a_clean_rebase_keeps_every_line_author_and_commit(self):
         self.assertEqual(self.verify(), [])
 
+    def test_criss_cross_history_reports_all_ambiguous_merge_bases(self):
+        first = self.commit_tree_file(self.base, b"first.txt", b"first\n", "feat(tools): first side")
+        second = self.commit_tree_file(self.base, b"second.txt", b"second\n", "feat(tools): second side")
+        tree = self.git("show", "-s", "--format=%T", first)
+        old = self.git("commit-tree", tree, "-p", first, "-p", second, "-m", "merge first second")
+        onto = self.git("commit-tree", tree, "-p", second, "-p", first, "-m", "merge second first")
+        self.git("update-ref", "refs/heads/criss-old", old)
+        self.git("update-ref", "refs/heads/criss-onto", onto)
+        with self.assertRaisesRegex(RuntimeError, "old branch: ambiguous merge base") as raised:
+            rebase_verify.verify(self.root, "criss-old", onto, "criss-onto")
+        self.assertIn(first, str(raised.exception))
+        self.assertIn(second, str(raised.exception))
+
+    def test_unrelated_history_reports_the_side_and_both_commits(self):
+        tree = self.git("mktree", input_bytes=b"")
+        unrelated = self.git("commit-tree", tree, "-m", "unrelated root")
+        with self.assertRaisesRegex(RuntimeError, "old branch: histories have no common merge base") as raised:
+            rebase_verify.unique_merge_base(self.root, self.old, unrelated, "old branch")
+        self.assertIn(self.old, str(raised.exception))
+        self.assertIn(unrelated, str(raised.exception))
+
     def test_a_check_lists_the_files_of_each_range_once(self):
         with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
             self.assertEqual(self.verify(), [])
@@ -534,6 +555,17 @@ class RebaseDiffTextTests(unittest.TestCase):
         with patch.object(rebase_verify, "git", return_value=diff.encode("utf-8")):
             _, _, positions = rebase_verify.diff_lines(Path("."), "base", "head")
         self.assertEqual(positions["f.cpp"], {"p": [2], "q": [4]})
+
+    def test_long_changed_lines_show_distinct_suffixes_after_a_shared_prefix(self):
+        prefix = "same prefix " * 10
+        old_line = prefix + "LEFT"
+        new_line = prefix + "RIGHT"
+        _, old = self.changes(old_line, "-")
+        _, new = self.changes(new_line, "-")
+        problems = rebase_verify.differences(old, new, deleted=True)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any("<124 chars>" in problem and problem.endswith("LEFT") for problem in problems), problems)
+        self.assertTrue(any("<125 chars>" in problem and problem.endswith("RIGHT") for problem in problems), problems)
 
     def test_unicode_separators_cannot_hide_changed_added_text(self):
         for separator in ("\u0085", "\u2028", "\u2029"):

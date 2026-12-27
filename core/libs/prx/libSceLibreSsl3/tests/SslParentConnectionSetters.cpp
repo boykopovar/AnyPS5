@@ -94,6 +94,9 @@ void APS5_VABI InfoLine(const LibreSsl3Ssl*, int, int) {}
 
 constexpr std::uint8_t TwoProtocols[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
 constexpr std::uint8_t OneProtocol[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+constexpr std::uint8_t UnprefixedName[] = {'h', '2'};
+constexpr std::uint8_t EmptyName[] = {0};
+constexpr std::uint8_t TruncatedName[] = {2, 'h', '2', 9, 'h', 't', 't', 'p'};
 
 void TestParentAlpnProtocols() {
     const long baseline = liveBlocks;
@@ -128,6 +131,42 @@ void TestParentAlpnProtocols() {
     Require(SSL_set_alpn_protos_nid_postfix(ssl3, TwoProtocols, sizeof(TwoProtocols)) == 0);
     SSL_free_nid_postfix(ssl);
     SSL_CTX_free_nid_postfix(context);
+    Require(liveBlocks == baseline);
+}
+
+template<typename TLength>
+void RequireContextAlpnRules(LibreSsl3SslCtx* context, std::uint8_t* const& list, const TLength& length) {
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, TwoProtocols, sizeof(TwoProtocols)) == 0);
+    const auto* const stored = list;
+    Require(stored != nullptr && stored != TwoProtocols);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, UnprefixedName, sizeof(UnprefixedName)) == 1);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, EmptyName, sizeof(EmptyName)) == 1);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, TruncatedName, sizeof(TruncatedName)) == 1);
+    Require(list == stored && length == sizeof(TwoProtocols) && std::memcmp(list, TwoProtocols, sizeof(TwoProtocols)) == 0);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, nullptr, sizeof(TwoProtocols)) == 0);
+    Require(list == nullptr && length == 0);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, OneProtocol, sizeof(OneProtocol)) == 0);
+    Require(list != nullptr && length == sizeof(OneProtocol) && std::memcmp(list, OneProtocol, sizeof(OneProtocol)) == 0);
+    Require(SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(context, OneProtocol, 0) == 0);
+    Require(list == nullptr && length == 0);
+}
+
+void TestContextAlpnProtocols() {
+    const long baseline = liveBlocks;
+    for (const LibreSslMethod* method : {TLS_client_method_nid_postfix(), SSLv23_server_method_nid_postfix(),
+                                         DTLSv1_client_method_nid_postfix(), DTLSv1_server_method_nid_postfix()}) {
+        LibreSslCtx* context = SSL_CTX_new_nid_postfix(method);
+        Require(context != nullptr);
+        RequireContextAlpnRules(reinterpret_cast<LibreSsl3SslCtx*>(context), context->internal->alpnClientProtoList,
+                                context->internal->alpnClientProtoListLen);
+        Require(TailUntouched(context) && TailUntouched(context->internal));
+        SSL_CTX_free_nid_postfix(context);
+    }
+    auto* context = static_cast<LibreSsl3SslCtx*>(calloc_nid_postfix(1, sizeof(LibreSsl3SslCtx)));
+    Require(context != nullptr);
+    context->method = TLS_method_nid_postfix();
+    RequireContextAlpnRules(context, context->alpnClientProtoList, context->alpnClientProtoListLength);
+    free_nid_postfix(context);
     Require(liveBlocks == baseline);
 }
 
@@ -183,6 +222,7 @@ void TestLibreSsl3Connection(const LibreSsl3SslMethod* method) {
 int main() {
     InitializeHeap();
     TestParentAlpnProtocols();
+    TestContextAlpnProtocols();
     TestParentInfoCallback();
     TestParentQuic();
     TestLibreSsl3Connection(TLS_method_nid_postfix());
