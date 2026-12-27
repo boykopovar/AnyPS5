@@ -254,5 +254,7 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   a signed decimal code or part of a name: `python3 tools/sce_error.py 0x80020016`,
   `python3 tools/sce_error.py EINVAL --library libkernel`.
   An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
-  names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
+  names with more than one code and codes with more than one name in a library. Add `--strict-scan` to fail with
+  diagnostics when a source file or directory cannot be read, rather than treating an incomplete scan as complete.
+  Add `--json` for machine-readable output.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.
