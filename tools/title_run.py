@@ -295,7 +295,10 @@ def relink_args(entry, platform, intel_host=False, frame_red_zone=False):
     return args
 
 
-RED_ZONE_SUMMARY = re.compile(r"^Red-zone framing: (\d+) of (\d+) red-zone leaves left unframed\s*$", re.MULTILINE)
+RED_ZONE_SUMMARY = re.compile(
+    r"^Red-zone framing: (\d+) of (\d+) red-zone leaves left unframed(?:, (\d+) images without function bounds)?\s*$",
+    re.MULTILINE,
+)
 RED_ZONE_SKIPPED = re.compile(r"^Red-zone framing: skipped (\d+): (.+?) in (.+?)\s*$", re.MULTILINE)
 RED_ZONE_NO_BOUNDS = re.compile(r"^Red-zone framing: .+ has no function bounds in \.eh_frame and is not framed\s*$", re.MULTILINE)
 
@@ -306,11 +309,11 @@ def parse_red_zone(text):
     matches = RED_ZONE_SUMMARY.findall(final)
     if not matches:
         return None
-    unframed, leaves = (int(value) for value in matches[-1])
+    unframed_text, leaves_text, missing_text = matches[-1]
     skipped = [{"count": int(count), "reason": reason, "image": image}
                for count, reason, image in RED_ZONE_SKIPPED.findall(final)]
-    images_without_bounds = len(RED_ZONE_NO_BOUNDS.findall(final))
-    return {"leaves": leaves, "unframed": unframed, "images_without_bounds": images_without_bounds, "skipped": skipped}
+    images_without_bounds = int(missing_text) if missing_text else len(RED_ZONE_NO_BOUNDS.findall(final))
+    return {"leaves": int(leaves_text), "unframed": int(unframed_text), "images_without_bounds": images_without_bounds, "skipped": skipped}
 
 
 ERROR = re.compile(r"what\(\):|libc\+\+abi(?:\.dylib)?: terminating(?![\w-])|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
@@ -1818,9 +1821,7 @@ def run_cli(argv, capture_resources):
     windows.add_argument("--trace-seconds", metavar="START:LENGTH")
     parser.add_argument("--scene", help="operator description of the scene used for warm-up and capture")
     parser.add_argument("--warmup-seconds", type=positive, help="warm-up duration before each capture (default: 60)")
-    red_zone_flags = parser.add_mutually_exclusive_group()
-    red_zone_flags.add_argument("--frame-red-zone", action="store_true", help="Windows: pass --frame-red-zone when relinking (default for smoke runs)")
-    red_zone_flags.add_argument("--no-frame-red-zone", action="store_true", help="Windows: do not pass --frame-red-zone when relinking")
+    parser.add_argument("--frame-red-zone", action="store_true", help="Windows: pass --frame-red-zone when relinking")
     args = parser.parse_args(argv)
     validate_performance_args(parser, args)
     args.ids = list(dict.fromkeys(args.ids))
@@ -1841,7 +1842,7 @@ def run_cli(argv, capture_resources):
     platform = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
     if args.frame_red_zone and platform != "windows":
         parser.error("--frame-red-zone is only supported on Windows")
-    frame_red_zone = platform == "windows" and (True if args.frame_red_zone else False if args.no_frame_red_zone else args.profile == "smoke")
+    frame_red_zone = bool(args.frame_red_zone)
     try:
         titles = load_titles(args.titles)
     except (OSError, ValueError) as error:

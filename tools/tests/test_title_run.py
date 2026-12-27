@@ -3117,7 +3117,7 @@ class RedZoneReportingTests(unittest.TestCase):
             "Relinking with --module-dir extra\n"
             "Red-zone framing: extra.prx has no function bounds in .eh_frame and is not framed\n"
             "Red-zone framing: skipped 2: store with no room for a guard in libfmod.prx\n"
-            "Red-zone framing: 2 of 760 red-zone leaves left unframed\n"
+            "Red-zone framing: 2 of 760 red-zone leaves left unframed, 1 images without function bounds\n"
         )
         self.assertEqual(
             title_run.parse_red_zone(log),
@@ -3127,6 +3127,10 @@ class RedZoneReportingTests(unittest.TestCase):
                 "images_without_bounds": 1,
                 "skipped": [{"count": 2, "reason": "store with no room for a guard", "image": "libfmod.prx"}],
             },
+        )
+        self.assertEqual(
+            title_run.parse_red_zone("Red-zone framing: 0 of 612 red-zone leaves left unframed\n"),
+            {"leaves": 612, "unframed": 0, "images_without_bounds": 0, "skipped": []},
         )
 
     def test_render_markdown_and_compare_include_red_zone_coverage(self):
