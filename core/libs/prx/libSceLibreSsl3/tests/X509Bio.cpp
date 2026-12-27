@@ -3,6 +3,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cstddef>
@@ -38,6 +39,35 @@ void Require(bool condition, const char* message) {
     std::fprintf(stderr, "failed: %s\n", message);
     std::abort();
 }
+
+struct ThrowingWrite {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    bool armed = false;
+    bool fired = false;
+};
+
+ThrowingWrite throwingWrite;
+
+void ThrowingHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!throwingWrite.armed || throwingWrite.fired) return;
+    if (address != throwingWrite.address || bytes != throwingWrite.bytes) return;
+    throwingWrite.fired = true;
+    throw std::runtime_error("host write hook");
+}
+
+struct ScopedThrowingWrite {
+    ScopedThrowingWrite(std::uintptr_t address, std::size_t bytes) {
+        throwingWrite = {address, bytes, true, false};
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
+    }
+    ~ScopedThrowingWrite() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        throwingWrite.armed = false;
+    }
+    ScopedThrowingWrite(const ScopedThrowingWrite&) = delete;
+    ScopedThrowingWrite& operator=(const ScopedThrowingWrite&) = delete;
+};
 
 long allocations = 0;
 
@@ -244,6 +274,49 @@ void Run() {
 #endif
     FreeCertificate_nid_no_patch(readOnlyHeld);
     Require(allocations == baseline, "the read-only slot certificate is released");
+
+#ifdef _WIN32
+    auto* emptyPage = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(emptyPage != nullptr, "read-only empty slot page");
+    DWORD emptyPrevious = 0;
+    Require(VirtualProtect(emptyPage, pageSize, PAGE_READONLY, &emptyPrevious) != 0, "read-only empty slot protection");
+#else
+    void* emptyMapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(emptyMapped != MAP_FAILED, "read-only empty slot page");
+    auto* emptyPage = static_cast<unsigned char*>(emptyMapped);
+    Require(mprotect(emptyPage, pageSize, PROT_READ) == 0, "read-only empty slot protection");
+#endif
+    auto* const emptySlot = reinterpret_cast<LibreSsl3Certificate**>(emptyPage);
+    LibreSsl::Bio* emptyBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(emptyBio != nullptr, "bio for the read-only empty slot");
+    bool rejectedPublication = false;
+    try {
+        d2i_X509_bio_nid_postfix(emptyBio, emptySlot);
+    } catch (const std::exception&) {
+        rejectedPublication = true;
+    }
+    BIO_free_nid_postfix(emptyBio);
+    Require(rejectedPublication && *emptySlot == nullptr, "a read-only empty slot rejects publication");
+    Require(allocations == baseline, "a refused publication releases the decoded certificate");
+#ifdef _WIN32
+    Require(VirtualFree(emptyPage, 0, MEM_RELEASE) != 0, "read-only empty slot page release");
+#else
+    Require(munmap(emptyPage, pageSize) == 0, "read-only empty slot page release");
+#endif
+
+    LibreSsl3Certificate* throwingSlot = nullptr;
+    LibreSsl::Bio* throwingBio = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(throwingBio != nullptr, "bio for the throwing publication");
+    bool threwDuringPublication = false;
+    try {
+        ScopedThrowingWrite hook{reinterpret_cast<std::uintptr_t>(&throwingSlot), sizeof(throwingSlot)};
+        d2i_X509_bio_nid_postfix(throwingBio, &throwingSlot);
+    } catch (const std::runtime_error&) {
+        threwDuringPublication = true;
+    }
+    BIO_free_nid_postfix(throwingBio);
+    Require(threwDuringPublication && throwingSlot == nullptr, "a throwing publication is rejected and leaves the slot empty");
+    Require(allocations == baseline, "a throwing publication releases the decoded certificate");
 }
 
 }

@@ -1755,6 +1755,8 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
             throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
         if (previous) {
             std::int32_t* const references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
+            if (output == reinterpret_cast<LibreSsl3Certificate**>(references))
+                throw std::invalid_argument("d2i_X509_bio: output slot aliases the previous certificate");
             if (!GuestReadable_nid_no_patch(references, sizeof(std::int32_t)) ||
                 !GuestWritable_nid_no_patch(references, sizeof(std::int32_t)))
                 throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
