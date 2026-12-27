@@ -518,6 +518,14 @@ class OutputTests(unittest.TestCase):
             write.assert_not_called()
         self.assertEqual(self.run_main(["libc"], (({"known": ("missing", "sceMissing")}, "compared 1 mismatched 0 skipped 0"),))[0], 0)
 
+    def test_write_known_refuses_a_replay_that_cannot_read_a_call(self):
+        found = {"a": ("badspec", "0x1,0x2"), "known": ("diff", "x")}
+        with mock.patch.object(library_oracle, "write_known") as write:
+            status, output = self.run_main(["libc"], ((found, "compared 1 mismatched 1 skipped 1"),), ["--write-known"])
+            write.assert_not_called()
+        self.assertEqual(status, 1)
+        self.assertIn("cannot read the arguments of 1 calls, the first is a;", output)
+
     def test_a_damaged_cache_file_that_cannot_be_replaced_fails(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
                 mock.patch.object(library_oracle.fetch, "__defaults__", (mock.Mock(side_effect=library_oracle.urllib.error.URLError("timed out")),)), \

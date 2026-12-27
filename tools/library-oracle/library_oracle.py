@@ -26,7 +26,7 @@ FAMILIES = {
     "rtc": "fd525ed88202eb4634d5608b031e72592a7f1fde0da1b0ceba2df65090ebf67d",
     "userservice": "c9f1b88cd1d113bc129dfdd62f3301f5a59ac820a8601ea64a74dfc89b39f21e",
 }
-LOCAL = {"agcargs": HERE / "agcargs.golden.tsv"}
+LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd")}
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
@@ -301,6 +301,10 @@ def main(argv=None):
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
+    unread = sorted(case for case, (kind, _) in findings.items() if kind == "badspec")
+    if args.write_known and unread:
+        print(f"nothing written: {binary} cannot read the arguments of {len(unread)} calls, the first is {unread[0]}; build library_oracle_replay again")
+        return 1
     if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
