@@ -384,7 +384,15 @@ void vertexPointListTests() {
         queue.context[0x192] = sprite;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "point sprite texture coordinates (SPI_PS_INPUT_CNTL PT_SPRITE_TEX) are not implemented");
         queue.context[0x1b5] = 0x4869u;
-        Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        std::vector<AgcDriver::Graphics::RegisterRead> pointLog;
+        {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&pointLog);
+            Require(AgcDriver::Graphics::DecodeState(queue).vertexPoints, "PT_SPRITE_TEX was refused with point sprites off");
+        }
+        for (const auto offset : {0x280u, 0x281u, 0x1b5u}) {
+            Require(std::ranges::any_of(pointLog, [&](const auto& read) { return read.bank == AgcDriver::Graphics::RegisterBank::Context && read.offset == offset; }), "the point list decode did not read context register " + std::to_string(offset));
+        }
+        for (const auto read : pointLog) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a point list register the decoder reads: " + std::to_string(read.offset));
     }
 }
 
@@ -18459,6 +18467,111 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
+void pipelineJournalDeletedFileTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-deleted-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_MAX_MIB", "1", 1);
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0004ull;
+    const auto module = [](std::uint32_t workgroupDwords) {
+        ShaderRecompiler::RecompileResult result;
+        result.spirv = makeModule({});
+        result.workgroupMemoryDwords = workgroupDwords;
+        result.pushConstants.resize(16);
+        result.hostSubgroupSize = 32;
+        return result;
+    };
+    const auto replayed = [&](std::uint64_t pipelines, std::uint64_t modules, const std::string& what) {
+        FlushPipelineJournal();
+        const auto before = PipelineJournalTotals();
+        auto replay = StartPipelineJournalReplay(context, fingerprint, {[](const ShaderRecompiler::RecompileResult&, bool, std::stop_token) { return ComputePipelineReplayStatus::Built; }});
+        Require(replay != nullptr, "the replay did not start " + what);
+        replay->Wait();
+        const auto after = PipelineJournalTotals();
+        const auto built = after.replayedCompute - before.replayedCompute;
+        const auto rejected = after.replayRejected - before.replayRejected;
+        Require(after.loadedRecipes == pipelines && after.loadedModules == modules && after.droppedRecords == 0 && built == pipelines && rejected == 0 && after.writeFailures == 0,
+                "the journal held " + std::to_string(after.loadedRecipes) + " pipelines and " + std::to_string(after.loadedModules) + " modules, dropped " + std::to_string(after.droppedRecords) + " records and rejected " + std::to_string(rejected) + " pipelines " + what);
+    };
+    replayed(0, 0, "before the first record");
+    const auto journal = PipelineJournalPath();
+    const auto shared = module(1);
+    RecordComputePipeline(shared, false);
+    replayed(1, 1, "after the first record");
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    RecordComputePipeline(shared, true);
+    replayed(1, 1, "after its file was deleted");
+    RecordComputePipeline(shared, false);
+    replayed(2, 1, "after a pipeline of the deleted file was recorded again");
+
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    for (std::uint32_t workgroupDwords = 2; workgroupDwords < 10; ++workgroupDwords) RecordComputePipeline(module(workgroupDwords), false);
+    replayed(8, 8, "after its file was deleted again");
+    std::vector<std::byte> other;
+    Require(ShaderRecompiler::ReadWholeFile(journal, other), "cannot read the other process's journal");
+    Require(std::filesystem::remove(journal), "the journal file could not be deleted");
+    auto longer = module(10);
+    longer.pushConstants.resize(48);
+    RecordComputePipeline(longer, false);
+    replayed(1, 1, "before another process started the file over");
+    Require(std::filesystem::file_size(journal) < other.size(), "the other process's journal is not longer than the one it replaces");
+    {
+        std::ofstream file(journal, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(other.data()), static_cast<std::streamsize>(other.size()));
+        file.close();
+        Require(file.good(), "cannot write the other process's journal");
+    }
+    RecordComputePipeline(longer, true);
+    replayed(9, 9, "after another process started the file over");
+
+    const auto generation = [&] {
+        constexpr std::size_t GenerationOffset = 12;
+        std::vector<std::byte> bytes;
+        Require(ShaderRecompiler::ReadWholeFile(journal, bytes) && bytes.size() >= GenerationOffset + sizeof(std::uint32_t), "cannot read the journal's header");
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + GenerationOffset, sizeof(value));
+        return value;
+    };
+    const auto kept = generation();
+    const auto evicted = PipelineJournalTotals().evictedRecords;
+    std::mt19937 random(1);
+    for (std::uint32_t workgroupDwords = 100; workgroupDwords < 124; ++workgroupDwords) {
+        auto large = module(workgroupDwords);
+        auto words = makeModule({});
+        for (std::uint32_t word = 0; word < 16384; ++word) words.push_back(random());
+        large.spirv = std::move(words);
+        RecordComputePipeline(large, false);
+        FlushPipelineJournal();
+        if (PipelineJournalTotals().evictedRecords != evicted) break;
+        Require(generation() == kept, "an append changed the journal's generation");
+    }
+    Require(PipelineJournalTotals().evictedRecords != evicted, "the journal was not rewritten at its size cap");
+    Require(generation() != kept, "a rewrite at the size cap kept the journal's generation, so another process would not notice it");
+    Require(mock.live == 0, "the deleted journal test leaked Vulkan objects");
+}
+
 void pipelineJournalTests(bool longPath = false, bool extended = false, bool privateGraphics = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
@@ -19995,6 +20108,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
             deferredRelinkAfterClearTests();
             std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-deleted-file") {
+            pipelineJournalDeletedFileTests();
             return 0;
         }
 #if defined(_WIN32) || defined(__APPLE__)

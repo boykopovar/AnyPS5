@@ -228,7 +228,7 @@ function localizedError(render) {
 function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
-  const message = [messageText(errorState.message), ...errorState.appended].join("\n");
+  const message = [messageText(errorState.message), ...errorState.appended.map(messageText)].join("\n");
   const { context, progress } = errorState;
   const phase = progress ? progressPhase(progress) : context.phase;
   const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
@@ -259,6 +259,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
   if (failing) return;
   failing = true;
   errorState = {
+    worker,
     message: value,
     patchError,
     appended: [],
@@ -695,10 +696,20 @@ $("convert").onclick = async () => {
       const parent = await window.showDirectoryPicker({ mode: "readwrite" });
       if (currentWorker !== worker) return;
       const name = await outputFolderName(stem, target);
-      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker);
+      const discard = async transaction => {
+        try { await transaction.discard(); }
+        catch (error) {
+          if (errorState?.worker !== currentWorker || $("error").hidden) return;
+          const message = error instanceof Error ? error.message : String(error);
+          errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
+          errorState.renderedLocale = null;
+          renderError();
+        }
+      };
+      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker, discard);
       if (!transaction) return;
       if (currentWorker !== worker) {
-        await transaction.discard();
+        await discard(transaction);
         return;
       }
       outputTransaction = transaction;
