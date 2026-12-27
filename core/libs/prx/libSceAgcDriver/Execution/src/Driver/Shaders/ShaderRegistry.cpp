@@ -1139,7 +1139,6 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (target != 0u) targets.insert(target);
         if (call.entryStride == 0u) break;
     }
-    if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
     struct CachedTable {
         std::vector<std::uint8_t> table;
         std::vector<ShaderRecompiler::TableCallee> callees;
@@ -1340,7 +1339,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         try {
             callees.push_back(ReadUserDataCallee(address, call.linkRegister, link.dependencies));
         } catch (const std::exception& error) {
-            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls user data s[" + std::to_string(call.userDataRegister) + ":" +
+            ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls user data s[" + std::to_string(call.userDataRegister) + ":" +
                 std::to_string(call.userDataRegister + 1u) + "] at program counter " + hexText(call.programCounter) + ", but " + error.what());
         }
     }
@@ -1349,7 +1348,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         try {
             tableCallees.push_back(ReadTableCallees(request, call, link.dependencies));
         } catch (const std::exception& error) {
-            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
+            ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
         }
     }
     for (std::size_t index = 0; index < tableCalls.size(); ++index) ReportTableCallSplit(request.shader.codeAddress, program, tableCalls[index], tableCallees[index], request.context.waveSize);
@@ -1443,6 +1442,8 @@ std::shared_ptr<OwnedRecompileRequest> OwnRecompileRequest(const ShaderRecompile
     owned->request.context.userData = owned->userData;
     owned->fallbacks.assign(source.context.linkedCallFallbacks.begin(), source.context.linkedCallFallbacks.end());
     owned->request.context.linkedCallFallbacks = owned->fallbacks;
+    owned->liftedOffsets.assign(source.context.liftedOffsets.begin(), source.context.liftedOffsets.end());
+    owned->request.context.liftedOffsets = owned->liftedOffsets;
     owned->regionBytes.reserve(memory.size());
     owned->regions.reserve(memory.size());
     for (const auto& region : memory) {
@@ -1547,7 +1548,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
         callees = ReadTableCallees(request, readCall, dependencies, true, &calleeHashes);
     } catch (const std::exception& error) {
-        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(readCall.programCounter) + ", but " + error.what());
+        ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(readCall.programCounter) + ", but " + error.what());
     }
     ReportTableCallSplit(request.shader.codeAddress, site->program, readCall, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
@@ -1708,6 +1709,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
 }
 
 constexpr std::size_t ParallelStackBytes = 64u << 20u;
+constexpr std::size_t SpeculativeTasksPerThread = 8u;
 
 struct ParallelRun {
     std::function<void(std::size_t)> work;
@@ -2740,6 +2742,24 @@ public:
         task();
     }
 
+    bool TrySubmit(std::function<void()>& task, bool budgeted, std::uint64_t program) {
+        std::unique_lock lock(mutex);
+        if (threads == 0 || closed || tasks.size() >= std::size_t{threads} * SpeculativeTasksPerThread) return false;
+        const auto sequence = submitted + 1;
+        const auto entry = unfinished.insert(sequence);
+        try {
+            tasks.push_back({std::move(task), nullptr, sequence, budgeted, program});
+        } catch (...) {
+            unfinished.erase(entry.first);
+            throw;
+        }
+        submitted = sequence;
+        if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
+        lock.unlock();
+        ready.notify_one();
+        return true;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -3092,6 +3112,10 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
 
 void SubmitComputePrebuild(std::function<void()> task) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+}
+
+bool TrySubmitComputePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().TrySubmit(task, true, 0);
 }
 
 void AwaitLibraryPrebuilds() {

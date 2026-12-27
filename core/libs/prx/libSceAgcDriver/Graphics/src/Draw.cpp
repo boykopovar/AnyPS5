@@ -1754,8 +1754,13 @@ bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
     return found != reads.onCpu.end() && found->second;
 }
 
+std::atomic<std::uint64_t> IndirectRecordChecks{0};
+
+std::uint64_t IndirectRecordCheckCountForTest() { return IndirectRecordChecks.load(std::memory_order_relaxed); }
+
 bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return false;
+    IndirectRecordChecks.fetch_add(1, std::memory_order_relaxed);
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
     if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
@@ -2204,6 +2209,7 @@ struct DrawInputs {
     DrawResult result = DrawResult::Handled;
     // An empty auto draw: nothing to record.
     bool nothing = false;
+    std::uint32_t vertexOffset = 0;
     std::uint64_t indexBytes = 0;
     std::shared_ptr<Buffer> indices;
     VkBuffer indexHandle = VK_NULL_HANDLE;
@@ -2640,6 +2646,8 @@ namespace {
 
 DrawInputs prepareDrawInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& drawPlan, DrawTimer& timer, PerformanceTimer& timing, const std::function<bool()>& deviceCurrent) {
     DrawInputs inputs;
+    inputs.vertexOffset = draw.firstVertex;
+    bool baseClamped = false;
     const auto reads = draw.indirect ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(draw.indexCount) * draw.instanceCount;
     inputs.indexBytes = drawPlan.indexBytes;
     inputs.fragmentOutputs = drawPlan.fragmentOutputs;
@@ -2747,8 +2755,18 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 }
             };
             expand(readIndex);
-            const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(draw.firstVertex));
-            Require(static_cast<std::int64_t>(minIdx) + offset >= 0 && static_cast<std::int64_t>(maxIdx) + offset <= std::numeric_limits<std::uint32_t>::max(), "indexed draw vertex range overflow");
+            Require(IndexedVertexRangeFits(minIdx, maxIdx, draw.firstVertex), "indexed draw vertex range overflow");
+            const auto& expandedAttributes = shaders.front().program->vertexAttributes;
+            if (!state.stages.mesh && !state.primitiveRestart && !expandedAttributes.empty() && !ShadersWriteMemory(shaders) && !ShadersObserveVertexIndex(shaders) && ZeroFetchAllZeroPadded(expandedAttributes)) {
+                if (const auto record = ZeroFetchBaseRecord(ZeroFetchVertex(expandedAttributes), minIdx, draw.firstVertex); record && ZeroFetchBasePastSlack(*record, maxIdx, draw.firstVertex)) {
+                    std::fill(outIndices, outIndices + outputIndexCount, 0u);
+                    minIdx = 0u;
+                    maxIdx = 0u;
+                    inputs.vertexOffset = *record;
+                    baseClamped = true;
+                }
+            }
+            Require(IndexedVertexRangeFits(minIdx, maxIdx, inputs.vertexOffset), "indexed draw vertex range overflow");
         } else {
             const std::uint32_t lastVertex = state.quadList ? primitives * 4u - 1u : primitives + 1u;
             Require(draw.firstVertex <= std::numeric_limits<std::uint32_t>::max() - lastVertex, "auto draw vertex range overflow");
@@ -2778,9 +2796,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const bool restartLeft = draw.indirect.has_value();
         auto bounds = DrawIndexRange(kept, draw.indexSize, restartLeft);
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
-        if (const auto zeroFrom = bounds && !shaders.front().program->vertexAttributes.empty() ? ZeroFetchVertex(shaders.front().program->vertexAttributes) : std::nullopt) {
-            const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - static_cast<std::int32_t>(draw.firstVertex), 0, std::numeric_limits<std::uint32_t>::max()));
-            if (bounds->highest >= limit && bounds->highest - limit >= ZeroFetchSlack) bounds = ClampDrawIndices(kept, draw.indexSize, restartLeft, limit);
+        const auto& restartAttributes = shaders.front().program->vertexAttributes;
+        if (const auto zeroFrom = bounds && !restartAttributes.empty() ? ZeroFetchVertex(restartAttributes) : std::nullopt) {
+            if (const auto clamp = ZeroFetchClampFor(zeroFrom, bounds->lowest, bounds->highest, draw.firstVertex, ZeroFetchSlack, !draw.indirect && !ShadersWriteMemory(shaders) && !ShadersObserveVertexIndex(shaders) && ZeroFetchAllZeroPadded(restartAttributes))) {
+                bounds = ClampDrawIndices(kept, draw.indexSize, restartLeft, clamp->limit);
+                inputs.vertexOffset = clamp->vertexOffset;
+                baseClamped = clamp->baseRecord;
+            }
         }
         if (!bounds) {
             inputs.nothing = true;
@@ -2842,15 +2864,16 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
             return inputs;
         }
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
-        if (const auto zeroFrom = state.stages.mesh || shaders.front().program->vertexAttributes.empty() ? std::nullopt : ZeroFetchVertex(shaders.front().program->vertexAttributes)) {
-            const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - static_cast<std::int32_t>(draw.firstVertex), 0, std::numeric_limits<std::uint32_t>::max()));
-            if (*highest >= limit && *highest - limit >= ZeroFetchSlack) {
+        const auto& fetchAttributes = shaders.front().program->vertexAttributes;
+        if (const auto zeroFrom = state.stages.mesh || fetchAttributes.empty() ? std::nullopt : ZeroFetchVertex(fetchAttributes)) {
+            const bool allowBaseClamp = !draw.indirect && behindWriter == nullptr && !ShadersWriteMemory(shaders) && !ShadersObserveVertexIndex(shaders) && ZeroFetchAllZeroPadded(fetchAttributes);
+            if (const auto clamp = ZeroFetchClampFor(zeroFrom, lowest, *highest, draw.firstVertex, ZeroFetchSlack, allowBaseClamp)) {
                 GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
                 auto clamped = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
                 const auto bytes = clamped->Bytes().first(static_cast<std::size_t>(indexBytes));
                 GuestMemory::Read(draw.indexAddress, bytes, draw.indexSize);
                 PerformanceTrace::Transferred(TransferReason::DrawInput, bytes.size());
-                const auto clampedBounds = ClampDrawIndices(bytes, draw.indexSize, skipRestart, limit);
+                const auto clampedBounds = ClampDrawIndices(bytes, draw.indexSize, skipRestart, clamp->limit);
                 import = nullptr;
                 copy = DrawInputCopy{};
                 copy.buffer = std::move(clamped);
@@ -2860,6 +2883,8 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 }
                 highest = clampedBounds->highest;
                 lowest = clampedBounds->lowest;
+                inputs.vertexOffset = clamp->vertexOffset;
+                baseClamped = clamp->baseRecord;
             }
         }
         if (args != nullptr && args->capturedRecords &&
@@ -2895,10 +2920,10 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     inputs.vertexHandles.reserve(attributes.size());
     // An indexed draw's vertex offset moves every fetch: the copy must reach the last one.
     if (draw.indexed) {
-        const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(draw.firstVertex));
+        const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(inputs.vertexOffset));
         Require(static_cast<std::int64_t>(inputs.minIndex) + offset >= 0 && static_cast<std::int64_t>(inputs.maxIndex) + offset <= std::numeric_limits<std::uint32_t>::max(), "indexed draw vertex range overflow");
-        inputs.maxIndex += draw.firstVertex;
-        inputs.minIndex += draw.firstVertex;
+        inputs.maxIndex += inputs.vertexOffset;
+        inputs.minIndex += inputs.vertexOffset;
     }
     const VertexPlanLease planLease;
     auto& fetches = planLease->fetches;
@@ -2931,21 +2956,23 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         // An indirect draw's counts are unknown here: the descriptor's whole range is copied.
         const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance)) + widened;
         const auto& fields = attribute.resource.fields;
+        const auto stride = (fields[1] >> 16u) & 0x3fffu;
+        const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
+        const auto select = VertexBufferOutOfBoundsSelect(attribute);
+        const auto validBytes = stride != 0 && select == 0u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
         const auto firstByte = !wholeRange ? VertexBufferReadOffset(attribute, draw.indexed ? inputs.minIndex : draw.firstVertex, draw.firstInstance) : 0;
-        const bool aliasesTarget = state.hasColorTarget && address + bytes > state.color.MemoryAddress() && state.color.MemoryAddress() + state.color.bytes > address + firstByte;
+        const bool zeroPaddedVertex = baseClamped && attribute.fetchIndex == 0 && stride != 0;
+        const bool aliasesTarget = VertexFetchAliasesTarget(address, bytes, firstByte, zeroPaddedVertex, state.hasColorTarget, state.color.MemoryAddress(), state.color.bytes);
         if (aliasesTarget && args != nullptr && args->capturedRecords) {
             inputs.result = DrawResult::NeedsIndividualRecords;
             return inputs;
         }
         Require(!aliasesTarget, "vertex buffer aliases the render target");
-        const auto stride = (fields[1] >> 16u) & 0x3fffu;
         const auto bindingBytes = VertexBindingBytes(bytes, stride);
         Require(bindingBytes <= std::numeric_limits<std::uint64_t>::max() - address, "vertex binding range overflow");
         fetchOf[i] = fetches.size();
         fetches.push_back({address, address + bytes, stride, attribute.fetchIndex, DecodeVertexFormat(attribute).alignment});
-        const auto recordBytes = static_cast<std::uint64_t>(fields[2]) * stride;
-        const auto validBytes = stride != 0 && VertexBufferOutOfBoundsSelect(attribute) == 0u ? std::min(recordBytes, static_cast<std::uint64_t>(bytes)) : static_cast<std::uint64_t>(bytes);
         fetchValid.push_back(static_cast<std::size_t>(validBytes));
         fetchLimit.push_back(args == nullptr ? std::max<std::uint64_t>(VertexDescriptorEnd(attribute, widened), address + bytes) : address + bytes);
         fetchBindingEnd.push_back(address + bindingBytes);
@@ -3338,8 +3365,9 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 
 // The draw commands of one draw: the vertex and index buffer binds, then the direct draw, the
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
-bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
+bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, std::optional<std::uint32_t> vertexOffsetOverride = std::nullopt) {
     bool emitted = false;
+    const auto vertexOffset = vertexOffsetOverride.value_or(inputs.vertexOffset);
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
@@ -3366,7 +3394,7 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
     if (inputs.expandedIndexCount != 0u) {
         context.Resolved(&DeviceFunctions::cmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, inputs.indexHandle, inputs.indexOffset, VK_INDEX_TYPE_UINT32);
         CountVkDraw(VkDrawKind::Indexed);
-        context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, inputs.expandedIndexCount, draw.instanceCount, 0, static_cast<std::int32_t>(draw.firstVertex), draw.firstInstance);
+        context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, inputs.expandedIndexCount, draw.instanceCount, 0, static_cast<std::int32_t>(vertexOffset), draw.firstInstance);
         emitted = true;
         return true;
     }
@@ -3374,7 +3402,7 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
     if (args == nullptr) {
         if (draw.indexed) {
             CountVkDraw(VkDrawKind::Indexed);
-            context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, pieceFirstIndex ? draw.indexCount : inputs.indexCount.value_or(draw.indexCount), draw.instanceCount, pieceFirstIndex.value_or(0u), static_cast<std::int32_t>(draw.firstVertex), draw.firstInstance);
+            context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, pieceFirstIndex ? draw.indexCount : inputs.indexCount.value_or(draw.indexCount), draw.instanceCount, pieceFirstIndex.value_or(0u), static_cast<std::int32_t>(vertexOffset), draw.firstInstance);
             recorded(subdraw++);
             emitted = true;
         } else {
@@ -3434,7 +3462,7 @@ struct DrawNotes {
     std::uint64_t countingProgram = 0;
 };
 
-void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr) {
+void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr, std::optional<std::uint32_t> vertexOffsetOverride = std::nullopt) {
     const bool shaderCounted = inputs.shaderCountsSamples && state.countsSamples;
     if (notes != nullptr) {
         notes->sampled = true;
@@ -3443,7 +3471,7 @@ void recordDrawCommands(const Context& context, VkCommandBuffer commands, const 
         if (shaderCounted) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
         else context.recorder->NoteSampledDraw(commands, state.countsSamples);
     }
-    if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex)) return;
+    if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex, vertexOffsetOverride)) return;
     if (notes != nullptr) notes->guestWork = true;
     else NoteGuestWorkIn(context, commands);
 }
@@ -3723,6 +3751,13 @@ bool StencilReplayStrip(const Context& context, const State& state, std::span<co
         std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::none_of(shader.program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat || parameter.perVertex || parameter.flatP10 || parameter.flatP20 || parameter.vertexOrder; }); });
 }
 
+struct ResumeSamples {
+    Recorder* recorder;
+    ~ResumeSamples() {
+        if (recorder != nullptr) recorder->ResumeSampledDraws();
+    }
+};
+
 struct StencilReplayPass {
     std::uint32_t word;
     std::uint32_t reference;
@@ -3770,12 +3805,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
     bool bitwise = false;
     auto passes = StencilReplayPasses(state, pipeline, replay, false, bitwise);
     bool held = false;
-    struct ResumeSamples {
-        Recorder* recorder;
-        ~ResumeSamples() {
-            if (recorder != nullptr) recorder->ResumeSampledDraws();
-        }
-    } resume{sampleHolder};
+    const ResumeSamples resume{sampleHolder};
     const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed) {
         std::uint32_t unusedSubdraw = 0;
         if (held) sampleHolder->HoldSampledDraws();
@@ -3789,7 +3819,8 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
             recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, pass.reference);
             std::memcpy(block.data() + referenceOffset, &pass.word, sizeof(pass.word));
             pipeline.PushConstants(commands, stages, block);
-            recordDrawCommands(context, commands, selected, piece, inputs, nullptr, VK_NULL_HANDLE, 0, nullptr, unusedSubdraw, firstIndex, notes);
+            recordDrawCommands(context, commands, selected, piece, inputs, nullptr, VK_NULL_HANDLE, 0, nullptr, unusedSubdraw, firstIndex, notes,
+                               indirect != nullptr && piece.indexed ? std::optional<std::uint32_t>(piece.firstVertex) : std::nullopt);
         }
     };
     std::vector<std::pair<Pm4::DrawParameters, std::optional<std::uint32_t>>> spans;
@@ -4242,6 +4273,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
+        const ResumeSamples resume{recorder};
+        recorder->HoldSampledDraws();
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
     }
     };
@@ -4613,7 +4646,7 @@ bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
-    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
+    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnTileMode == b.gcnTileMode && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
 }
 
 struct AttachmentMemo {
@@ -6011,6 +6044,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
+        const ResumeSamples resume{recorded ? recorder : nullptr};
+        if (recorded) recorder->HoldSampledDraws();
         recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
     }
     if (meshArguments != nullptr && recorded) recorder->Keep(meshArguments);
