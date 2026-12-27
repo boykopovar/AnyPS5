@@ -82,7 +82,7 @@ extern "C" Bignum* APS5_VABI BN_dup_nid_postfix(const Bignum* source) {
 }
 
 extern "C" Bignum* APS5_VABI BN_bin2bn_nid_disambig1_nid_postfix(const unsigned char* bytes, int length, Bignum* result) {
-    Bignum* stored = BN_bin2bn_nid_postfix(bytes, length, result);
+    Bignum* stored = LibreSslBinToBignum_nid_no_patch(bytes, length, result);
     if (stored && length == 0) stored->neg = 0;
     return stored;
 }
