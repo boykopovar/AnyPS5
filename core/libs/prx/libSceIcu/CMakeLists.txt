@@ -25,7 +25,7 @@ target_sources(libSceIcu PRIVATE LocaleByteSink.cpp LocaleTagSink.cpp)
 target_sources(libSceIcu PRIVATE LocaleInstance.cpp LocaleAliases.cpp)
 target_sources(libSceIcu PRIVATE LocaleBuilder.cpp LocaleKeywordNames.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
-target_sources(libSceIcu PRIVATE ResourceData.cpp)
+target_sources(libSceIcu PRIVATE ResourceData.cpp ResourceFallback.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_resource_data_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceData.cpp)
@@ -36,6 +36,21 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_resource_data PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_resource_data PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_resource_fallback_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceFallback.cpp)
+    target_include_directories(guest_icu_resource_fallback_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_resource_fallback_tests PRIVATE libSceIcu libc libkernel icu_common)
+    configure_windows_unwind(guest_icu_resource_fallback_tests)
+    add_test(NAME guest_icu_resource_fallback COMMAND guest_icu_resource_fallback_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/collate/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_resource_fallback PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_resource_fallback PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
