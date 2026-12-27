@@ -429,6 +429,39 @@ class OutputTests(unittest.TestCase):
         self.replay_binary = Path(directory.name) / "library_oracle_replay"
         self.replay_binary.write_bytes(b"")
 
+    def test_duplicate_families_fail_before_fetch_replay_or_write(self):
+        from contextlib import redirect_stderr
+        with tempfile.TemporaryDirectory() as directory:
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            errors = io.StringIO()
+            with mock.patch.object(library_oracle, "fetch") as fetch, \
+                    mock.patch.object(library_oracle, "replay") as replay, \
+                    mock.patch.object(library_oracle, "write_known") as write, redirect_stderr(errors), \
+                    self.assertRaises(SystemExit) as raised:
+                library_oracle.main(["libc", "libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("duplicate families: libc", errors.getvalue())
+            fetch.assert_not_called()
+            replay.assert_not_called()
+            write.assert_not_called()
+
+    def test_distinct_families_run_in_requested_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "rtc.tsv"
+            second = Path(directory) / "libc.tsv"
+            first.write_text("first\tcall\n", encoding="utf-8")
+            second.write_text("second\tcall\n", encoding="utf-8")
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", side_effect=[first, second]) as fetch, \
+                    mock.patch.object(library_oracle, "replay", side_effect=[({}, "compared 1"), ({}, "compared 1")]), \
+                    mock.patch.object(library_oracle, "case_ids", side_effect=[{"first"}, {"second"}]), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO):
+                library_oracle.main(["rtc", "libc", "--replay", str(self.replay_binary), "--known", str(known)])
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], ["rtc", "libc"])
+
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
         from unittest.mock import patch
