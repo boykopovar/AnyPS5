@@ -358,7 +358,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def identity(self, path, transformed=False):
         name = path.split("/")[2]
-        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.headers.get("Host", "").startswith("localhost:"):
+        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.server.tls is None and self.headers.get("Host", "").startswith("localhost:"):
             identity_targets.append(self.path)
             content = bytes((offset * 13 + 71) % 251 for offset in range(100000))
             self.send_response(200)
