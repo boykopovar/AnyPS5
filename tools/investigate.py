@@ -91,15 +91,41 @@ def observation(paths):
     return run, public, private, functions
 
 
-def report_matrix(inputs):
+def comparison(a, b, x, y, include_system=False):
+    keys = x.keys() | y.keys()
+    if not include_system:
+        keys = keys - {"system"}
+    changed = sorted(k for k in keys if x.get(k) != y.get(k))
+    changed += [k for k in ("title", "version", "host", "recording", "pad_sha256")
+                if a.get(k) != b.get(k)]
+    reasons = list(changed)
+    for row in (a, b):
+        if (not all(row[k] for k in ("title", "version", "host", "commit")) or row["modified"] is not False
+                or row["partial"] or row["stage"] == "unknown" or row["coverage"] != "complete"):
+            reasons.append("unknown or incomplete run conditions")
+        if row["recording"] != "supplied":
+            reasons.append("missing or truncated input")
+    if any("[redacted]" in json.dumps(v) for v in (x, y)):
+        reasons.append("redacted comparison data")
+    if any(v.get("configFiles") for v in (x, y)):
+        reasons.append("config file contents unverified")
+    limits = sorted(set(reasons))
+    return dict(changed_fields=changed, comparison_limits=limits,
+                next_check=("Recapture with matched settings and complete input." if limits else
+                            "Confirm identical scene and host before comparing outcomes."))
+
+
+def report_matrix(inputs, baseline=None):
     seen = {}
     evidence = defaultdict(list)
     results = []
     contexts = []
+    input_results = {}
     for index, paths in enumerate(inputs, 1):
         if not 1 <= len(paths) <= 3:
             raise ValueError("use REPORT [RECIPE [PAD]]")
         run, row, context, functions = observation(paths)
+        input_results[index] = (run, row, context)
         if run in seen:
             if seen[run] != (row, context):
                 raise ValueError("different evidence supplied for the same run")
@@ -118,26 +144,22 @@ def report_matrix(inputs):
                   limitations=["Review before sharing. Filtering cannot guarantee privacy.",
                                "Missing calls need not cause stops. No playability rating.",
                                "Verify scene and recording provenance manually. No commands were run from these files."])
-    if len(results) == 2:
+    if baseline is not None:
+        if type(baseline) is not int or baseline not in input_results:
+            raise ValueError("baseline must select an input number")
+        baseline_run, a, x = input_results[baseline]
+        comparisons = []
+        for row, context in zip(results, contexts):
+            run = input_results[row["input"]][0]
+            if run == baseline_run:
+                continue
+            comparisons.append(dict(baseline=baseline, input=row["input"],
+                                    **comparison(a, row, x, context)))
+        output["comparisons"] = comparisons
+    elif len(results) == 2:
         a, b = results
         x, y = contexts
-        output["changed_fields"] = sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k))
-        output["changed_fields"] += [k for k in ("title", "version", "host", "recording", "pad_sha256")
-                                     if a.get(k) != b.get(k)]
-        reasons = list(output["changed_fields"])
-        for row in results:
-            if (not all(row[k] for k in ("title", "version", "host", "commit")) or row["modified"] is not False
-                    or row["partial"] or row["stage"] == "unknown" or row["coverage"] != "complete"):
-                reasons.append("unknown or incomplete run conditions")
-            if row["recording"] != "supplied":
-                reasons.append("missing or truncated input")
-        if any("[redacted]" in json.dumps(v) for v in contexts):
-            reasons.append("redacted comparison data")
-        if any(v.get("configFiles") for v in contexts):
-            reasons.append("config file contents unverified")
-        output["comparison_limits"] = sorted(set(reasons))
-        output["next_check"] = ("Recapture with matched settings and complete input." if reasons else
-                                "Confirm identical scene and host before comparing outcomes.")
+        output.update(comparison(a, b, x, y, include_system=True))
     return output
 
 
@@ -190,11 +212,12 @@ def main():
     parser.add_argument("--run", type=Path, nargs="+", action="append", required=True,
                         help="REPORT [RECIPE [PAD]], repeat in observation order")
     parser.add_argument("--plan", action="store_true", help="suggest one untested midpoint in the local Git repository")
+    parser.add_argument("--baseline", type=int, help="compare every other distinct run against this 1-based --run input")
     args = parser.parse_args()
     if len(args.run) > 32:
         parser.error("maximum 32 runs")
     try:
-        output = report_matrix(args.run)
+        output = report_matrix(args.run, args.baseline)
         if args.plan:
             output["plan"] = regression_plan(output)
         write_stdout(json.dumps(output, indent=2) + "\n")

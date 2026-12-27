@@ -82,6 +82,24 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(group["titles"], 2)
         self.assertEqual(group["observations"], 3)
 
+    def test_baseline_compares_every_other_run_independently(self):
+        reports = []
+        for index, host in enumerate(("linux", "linux", "windows"), 1):
+            run_id = format(index, "x") * 32
+            self.report["run"]["id"] = run_id
+            self.report["system"]["os"] = host
+            self.report["run"]["incomplete"] = index == 3
+            self.recipe["run"]["id"] = run_id
+            reports.append(self.inputs(index))
+        output = tool.report_matrix([[paths[0], paths[1], paths[2]] for paths in reports], baseline=1)
+        comparisons = output["comparisons"]
+        self.assertEqual([item["input"] for item in comparisons], [2, 3])
+        self.assertEqual(comparisons[0]["changed_fields"], [])
+        self.assertEqual(comparisons[0]["comparison_limits"], ["config file contents unverified"])
+        self.assertEqual(comparisons[1]["changed_fields"], ["host"])
+        self.assertEqual(comparisons[1]["comparison_limits"],
+                         ["config file contents unverified", "host", "unknown or incomplete run conditions"])
+
     def test_midpoint(self):
         a = dict(stage="loads", exit="abort", stop="other", commit="a" * 40)
         b = dict(a, stage="starts", commit="b" * 40)
