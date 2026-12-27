@@ -424,6 +424,41 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith("| libSce") for line in table.splitlines()), progress.REPORT_ROWS)
         self.assertIn("3 more libraries", table)
 
+    def test_legacy_opcode_enumerators_ignore_comments_and_source_layout(self):
+        isa_text = "\n".join(("BUFFER_ATOMIC_ADD VOP3", "BUFFER_ATOMIC_AND VOP3",
+                                "BUFFER_ATOMIC_OR VOP3", "BUFFER_ATOMIC_XOR VOP3", ""))
+        fixtures = (
+            """const char* note = \"enum class RdnaOpcode { BufferAtomicAdd, }\";
+            enum class RdnaOpcode : int {
+                /* BufferAtomicAdd, */
+                BufferAtomicAnd = makeCode(1, 2), BufferAtomicOr = 3, BufferAtomicXor
+            };
+            """,
+            """enum class RdnaOpcode : int {
+                BufferAtomicAnd = makeCode(1, 2),
+                BufferAtomicOr = 3,
+                BufferAtomicXor,
+            };
+            """,
+        )
+        results = []
+        with tempfile.TemporaryDirectory() as directory:
+            opcodes = Path(directory) / "RdnaOpcode.hpp"
+            isa = Path(directory) / "rdna_isa.txt"
+            isa.write_text(isa_text, encoding="utf-8")
+            for source in fixtures:
+                opcodes.write_text(source, encoding="utf-8")
+                with patch.multiple(progress, OPCODES=opcodes, ISA=isa):
+                    results.append(progress.collect_shaders())
+        for result in results:
+            self.assertEqual(result["done"], 3)
+            self.assertEqual(result["total"], 4)
+            self.assertEqual(result["extra"], [])
+            self.assertEqual(result["groups"][0]["done_names"], [
+                "BUFFER_ATOMIC_AND", "BUFFER_ATOMIC_OR", "BUFFER_ATOMIC_XOR"])
+            self.assertEqual(result["groups"][0]["todo_names"], ["BUFFER_ATOMIC_ADD"])
+        self.assertEqual(results[0], results[1])
+
     def test_opcodes_counted_through_variants_are_not_listed_as_uncounted(self):
         with tempfile.TemporaryDirectory() as directory:
             opcodes = Path(directory) / "RdnaOpcode.hpp"
