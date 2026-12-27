@@ -1452,6 +1452,31 @@ test("simple failures do not show a failure report download", async t => {
   assert.equal(get("error").children.length, 1);
 });
 
+test("conversion failures use the verified worker release and ignore a late prior release", async t => {
+  const { get, workers } = await setup(t, "verified-release-failure-context", {
+    fetch: async () => ({ ok: true, json: async () => ({
+      tag: "v1-preview", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } }
+    }) })
+  });
+  const first = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+  const revision = "0123456789abcdef0123456789abcdef01234567";
+  await first.onmessage({ data: { type: "verified-release", release: { tag: "v1.2.3", revision } } });
+  await first.onmessage({ data: { type: "error", message: "converter load failed" } });
+  let report = get("error").children[1].children[1].textContent;
+  assert.match(report, new RegExp(`Libraries: v1\\.2\\.3 \\(${revision}\\)`, "u"));
+  assert.doesNotMatch(report, /v1-preview/u);
+
+  get("change").onclick();
+  const replacement = await selected(get, workers, "replacement.zip");
+  await first.onmessage({ data: { type: "verified-release", release: { tag: "v9-late", revision } } });
+  await get("convert").onclick();
+  await replacement.onmessage({ data: { type: "error", message: "failed before verification" } });
+  report = get("error").children[1].children[1].textContent;
+  assert.match(report, /Advertised libraries: v1-preview/u);
+  assert.doesNotMatch(report, /v1\.2\.3|v9-late/u);
+});
+
 for (const stage of ["inspection", "conversion"]) {
   test(`failure details translate the recorded ${stage} progress`, async t => {
     const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
