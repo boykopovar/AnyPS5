@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -25,6 +26,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <algorithm>
@@ -107,6 +109,7 @@ VkComponentSwizzle ComponentSwizzleFor(std::uint8_t dstSel) {
 
 VkComponentMapping ViewComponents(const GuestTextureResource& resource) {
     if (IsConvertedTextureFormat(resource.format) && !IsRepackedTextureFormat(resource.format) && resource.format != static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (resource.dimension == TextureDimension::k2DMsaa && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     const auto channel = [&](std::uint8_t dstSel) { return TextureComponentChannel(resource.format, ComponentSwizzleFor(dstSel)); };
     return {channel(resource.dstSelX), channel(resource.dstSelY), channel(resource.dstSelZ), channel(resource.dstSelW)};
 }
@@ -161,6 +164,7 @@ struct TextureKey {
     std::array<std::uint32_t, 8> words;
     std::array<std::uint32_t, 4> components;
     bool depthCompare = false;
+    bool tableViewClamp = false;
     AllocationIdentity allocation;
     bool operator==(const TextureKey&) const = default;
 };
@@ -173,15 +177,16 @@ std::uint64_t hashWords(std::uint64_t hash, const std::uint32_t* words, std::siz
 struct TextureKeyHash {
     std::size_t operator()(const TextureKey& key) const noexcept {
         auto hash = 14695981039346656037ull ^ reinterpret_cast<std::uintptr_t>(key.device);
-        hash = hashWords(hash, key.words.data(), key.words.size()) ^ static_cast<std::uint64_t>(key.depthCompare);
+        hash = hashWords(hash, key.words.data(), key.words.size()) ^ static_cast<std::uint64_t>(key.depthCompare) ^ (static_cast<std::uint64_t>(key.tableViewClamp) << 1u);
         for (const auto value : {key.allocation.rangeAddress, key.allocation.rangeBytes, key.allocation.allocationAddress, key.allocation.allocationBytes, key.allocation.backingSerial, static_cast<std::uint64_t>(key.allocation.flags)}) hash = (hash ^ value) * 1099511628211ull;
         return static_cast<std::size_t>(hashWords(hash, key.components.data(), key.components.size()));
     }
 };
 
-TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false) {
+TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words, VkComponentMapping components, bool depthCompare = false, bool tableViewClamp = false) {
     TextureKey key{device, {}, {static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a)}};
     key.depthCompare = depthCompare;
+    key.tableViewClamp = tableViewClamp;
     key.allocation = ImageAllocationIdentity(words);
     std::copy(words.begin(), words.end(), key.words.begin());
     key.words[5] &= ~((0xfffu << 8u) | (1u << 25u));
@@ -735,7 +740,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         const auto& digests = entry.digestMemo.Digests();
         const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
         if (!digested && entry.bytes.empty()) continue;
-        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
+        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes)) || AnyShadowedOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
         if (pending) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + candidate.bytes}}};
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
@@ -1207,7 +1212,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         cache.sampledReclaimCharge = initialReserved;
     }
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
-    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
     const auto increasedGrant = granted - std::min(granted, initialBudget);
     const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
@@ -1238,6 +1243,11 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     cache.budgetRead = now;
     cache.budget = budget;
     return budget;
+}
+
+bool hostAdmissionApplies(const Context& context, const TextureCache& cache, std::uint64_t budget) {
+    return budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
+        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap;
 }
 
 // A snapshot over memory outside the write watch is compared with guest memory again only when this
@@ -1389,9 +1399,9 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
 }
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false);
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes = 0, bool depthCompare = false, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool layerRows = false, bool tableViewClamp = false);
 
-std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
+std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto resource = UnmappedArrayViewSlice(windowed);
@@ -1440,13 +1450,13 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     if (depthBitsWidth == 32u && resource.format != float32) {
         auto bits = resource;
         bits.format = float32;
-        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows);
+        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
     }
     constexpr auto unorm16 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
     if (depthBitsWidth == 16u && resource.format != unorm16) {
         auto normalized = resource;
         normalized.format = unorm16;
-        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows);
+        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
     }
     const auto viewedWindow = [&] {
         const auto window = ViewedArrayWindow(resource, false);
@@ -1459,7 +1469,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         static std::atomic<std::uint64_t> windows{0};
         const auto count = windows.fetch_add(1) + 1;
         if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] sampled array view 0x%llx (%ux%u format %u, dimension %d, slices %u..%u) served from its viewed slices at 0x%llx; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, static_cast<int>(resource.dimension), resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(window.baseAddress), static_cast<unsigned long long>(count));
-        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows);
+        return cachedTexture(context, words, window, components, 0, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp);
     }
     if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
     const auto residency = depthCompare || layerRows || SrgbExpandsToRgba8(context, resource.format) ? std::nullopt : MinLodResidentLevels(resource);
@@ -1640,7 +1650,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     auto slabs = slabbed ? committedSlabs(resource, guestBytes, committed) : std::nullopt;
     const auto snapshotSize = snapshotBytes(slabs, bytes);
     auto& cache = Textures();
-    const auto key = MakeTextureKey(context.device, words, components, depthCompare);
+    const auto key = MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp);
     std::lock_guard lock(cache.mutex);
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
@@ -1800,7 +1810,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     auto admissionBudget = budget;
-    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 &&
+    if (hostAdmissionApplies(context, cache, budget) &&
         (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
@@ -1925,7 +1935,7 @@ void reportHostResidency() {
 }
 #endif
 
-std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
+std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows, bool tableViewClamp) {
 #ifdef _WIN32
     reportHostResidency();
 #endif
@@ -1937,7 +1947,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     };
     if (memo.depth != 0 || words.size() > 8 || RuntimeSwitches::Set(RuntimeSwitch::NoSampledLookupMemo)) {
         const Nesting nested(memo.depth);
-        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows);
+        return lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp);
     }
     const Nesting outer(memo.depth);
     SampledLookupKey key;
@@ -1947,7 +1957,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     key.address = requested.baseAddress;
     key.guestBytes = guestBytes;
     key.components = static_cast<std::uint32_t>(components.r) | (static_cast<std::uint32_t>(components.g) << 8u) | (static_cast<std::uint32_t>(components.b) << 16u) | (static_cast<std::uint32_t>(components.a) << 24u);
-    key.flags = (depthCompare ? 1u : 0u) | (layerRows ? 2u : 0u) | (static_cast<std::uint32_t>(multisampleViewType) << 2u);
+    key.flags = (depthCompare ? 1u : 0u) | (layerRows ? 2u : 0u) | (tableViewClamp ? 1u << 31u : 0u) | (static_cast<std::uint32_t>(multisampleViewType) << 2u);
     if (const auto found = memo.proofs.find(key); found != memo.proofs.end()) {
         if (auto texture = provedSampledLookup(context, found->second)) {
             auto& cache = Textures();
@@ -1965,12 +1975,12 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
     const auto allocations = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto unwatched = GuestMemory::UnwatchSerial();
     const auto pushes = lookupLogPushes;
-    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows);
+    auto texture = lookupSampledTexture(context, words, requested, components, guestBytes, depthCompare, multisampleViewType, layerRows, tableViewClamp);
     if (texture == nullptr || lookupLogPushes != pushes + 1 || lookupLog().empty()) return texture;
     const auto& record = lookupLog().back();
     if (!MemoizableSampledLookup(record, *texture) || StorageTexture::PendingSerial() != pendingSerial || HostImportSetGeneration() != imports || GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations || GuestMemory::UnwatchSerial() != unwatched || DepthSurfaceOverlaps(context.device, record.resource.baseAddress, record.bytes)) return texture;
     if (memo.proofs.size() >= SampledLookupMemoEntries) memo.proofs.clear();
-    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare), record, pendingSerial, imports, allocations, unwatched});
+    memo.proofs.insert_or_assign(key, SampledLookupProof{texture, MakeTextureKey(context.device, words, components, depthCompare, tableViewClamp), record, pendingSerial, imports, allocations, unwatched});
     return texture;
 }
 
@@ -2496,6 +2506,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
+            if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
@@ -2505,7 +2516,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
-        if (recording && image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recording) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
     }
     if (recording) {
         for (auto& resource : evictedResources) {
@@ -2621,6 +2636,17 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     return sampledBudget(context, cache);
 }
 
+void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+    if (texture != nullptr) noteReleased(texture, address);
+}
+
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    const auto budget = sampledBudget(context, cache);
+    return hostAdmissionApplies(context, cache, budget) ? cache.hostAdmissionBudget : budget;
+}
+
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
     static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
     if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
@@ -2653,11 +2679,32 @@ std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<
     return cachedTexture(context, words, resource, ViewComponents(resource), 0, false, multisampleViewType);
 }
 
+bool TableEntryTakesViewClamp(const Context& context, const GuestTextureResource& resource) {
+    return !context.imageViewMinLod && context.imageViewMinLodExtension && EffectiveMinLod(resource) != 0.0f;
+}
+
+std::shared_ptr<Texture> cachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType) {
+    if (EffectiveMinLod(resource) == 0.0f) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType);
+    Require(context.imageViewMinLod || context.imageViewMinLodExtension, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
+    if (!TableEntryTakesViewClamp(context, resource)) return cachedTexture(context, words, resource, components, guestBytes, depthCompare, multisampleViewType);
+    auto viewContext = context;
+    viewContext.imageViewMinLod = true;
+    return cachedTexture(viewContext, words, resource, components, guestBytes, depthCompare, multisampleViewType, false, true);
+}
+
+std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::span<const std::uint32_t> words) {
+    const auto resource = DecodeTextureResource(words);
+    return cachedTableTexture(context, words, resource, ViewComponents(resource), 0, false, VK_IMAGE_VIEW_TYPE_2D);
+}
+
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
-    Require(context.imageViewMinLod || EffectiveMinLod(resource) == 0.0f, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
     CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
     if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
-    return cachedTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare);
+    return cachedTableTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D);
+}
+
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
@@ -2726,7 +2773,13 @@ void ClearCachedTextures(VkDevice device) {
     for (const auto& image : cleared) {
         std::vector<std::shared_ptr<ShaderResources>> resources;
         SharedResourceCache().RemoveImage(image.get(), &resources);
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+        auto* recorder = Recorder::Active();
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recorder->Recording()) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
+        if (recorder != nullptr && recorder->Recording()) {
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
                 recorder->Keep(std::move(resource));
@@ -2896,7 +2949,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                             if (stalled.submissions != 0u) noteStalledStretch(cache, present);
                             for (auto it = cache.entries.end(); it != cache.entries.begin();) {
                                 --it;
-                                if (it->texture->Dirty()) {
+                                if (it->texture->HasUnstoredResults()) {
                                     ++storagePending;
                                     continue;
                                 }
@@ -2926,10 +2979,17 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         }
                         std::vector<std::shared_ptr<ShaderResources>> resources;
                         const bool removed = SharedResourceCache().TryRemoveImage(image.get(), &resources);
-                        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
-                            for (auto& resource : resources) recorder->Keep(std::move(resource));
+                        auto* recorder = Recorder::Active();
+                        if (recorder != nullptr && recorder->Recording()) {
+                            for (auto& resource : resources) {
+                                resource->KeepStorageImageBytes(*recorder);
+                                recorder->Keep(std::move(resource));
+                            }
                         }
                         resources.clear();
+                        if (recorder != nullptr && image.use_count() > 1) {
+                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+                        }
                         ++storageEntries;
                         image.reset();
                         freed = ImageMemoryReleasedBytes() - releasedBefore;
@@ -3104,7 +3164,9 @@ ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler:
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
-        if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (image == nullptr) return;
+        recorder.Retain(image);
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -5153,12 +5215,12 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         auto& surface = validatedTextures[i];
         if (!surface.valid) return fail(FastFail::NoRecord);
         surface.committedProved = false;
+        if (textures[i]->Released()) return fail(FastFail::Replaced);
         if (surface.depth) {
             if (textures[i]->RefreshedPerUse() && PerUsePartialWalk()) continue;
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return fail(FastFail::Depth);
             continue;
         }
-        if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
@@ -5312,11 +5374,11 @@ bool ShaderResources::fastRevalidateEach() {
     for (std::size_t i = 0; i < textures.size(); ++i) {
         auto& surface = validatedTextures[i];
         if (!surface.valid) return false;
+        if (textures[i]->Released()) return false;
         if (surface.depth) {
             if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return false;
             continue;
         }
-        if (textures[i]->Released()) return false;
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceAt(address)) return false;
@@ -5794,6 +5856,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
                     entry.count = static_cast<std::uint32_t>(words.size());
                     entry.shape = binding.imageShape;
                     entry.depthCompare = !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element);
+                    entry.table = false;
                     entry.known = true;
                 }
                 ++textureIndex;
@@ -5812,6 +5875,7 @@ void ShaderResources::subscribeIndex(std::span<const CompiledShader> shaders) {
             entry.count = 8;
             entry.shape = element < table.images->imageShapes.size() ? std::optional(table.images->imageShapes[element]) : std::nullopt;
             entry.depthCompare = element < table.images->imageDepthCompare.size() && table.images->imageDepthCompare[element];
+            entry.table = true;
             entry.known = true;
         }
     }
@@ -5882,7 +5946,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         const auto words = firstLayerWords(std::span<const std::uint32_t>(element.words.data(), element.count), element.shape, narrowed, false);
         const auto resource = DecodeTextureResource(words);
         const VkImageViewType multisampleViewType = element.shape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-        auto texture = cachedTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType);
+        auto texture = element.table ? cachedTableTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType) : cachedTexture(context, words, resource, ViewComponents(resource), 0, element.depthCompare, multisampleViewType);
         if (texture == nullptr) return false;
         if (texture != textures[i]) replaced.emplace_back(i, std::move(texture));
     }
@@ -5893,6 +5957,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
+        recorder->Retain(textures[i]->SharedStorageSource());
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);
@@ -6346,7 +6411,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             const auto words = firstLayerWords(raw, images.imageShapes.at(element), narrowed, false);
             const auto resource = DecodeTextureResource(words);
             const VkImageViewType multisampleViewType = images.imageShapes.at(element) == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            auto got = cachedTexture(context, words, resource, ViewComponents(resource), 0, images.imageDepthCompare.at(element), multisampleViewType);
+            auto got = cachedTableTexture(context, words, resource, ViewComponents(resource), 0, images.imageDepthCompare.at(element), multisampleViewType);
             if (got == textures[textureIndex]) return true;
             walkMismatch = std::move(got);
             walkMismatchAt = textureIndex;
@@ -7023,6 +7088,11 @@ void ResourceCache::Remove(const Key& key, const ShaderResources* object) {
         if (found == index.end() || found->second->second.get() != object) return;
     }
     erase(key);
+}
+
+void ResourceCache::DropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+    std::lock_guard lock(mutex);
+    dropReleasedTextures(evicted);
 }
 
 bool ResourceCache::TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted) {
@@ -8735,16 +8805,18 @@ void ShaderResources::resolveImageTables() {
             return {};
         };
         const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
             const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
             const auto index = table.elementTextures[representative];
             const auto source = representativeSources.find(representative);
             const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
             if (!message.empty()) {
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
                 table.map[faults + element] = rejectTableElement(table, words, message);
                 counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            const auto own = DecodeTextureResource(words);
+            table.map[faults + element] = ShaderRecompiler::ImageTableAbi::OwnExtentCode(std::max(own.width >> own.baseLevel, 1u), std::max(own.height >> own.baseLevel, 1u));
             if (forcesSrgb(element, source->second) != textureSrgb[index]) {
                 place(element, textures[index], source->second, SurfaceGuestBytes(source->second), textureFirstLayer[index]);
             } else {
@@ -8810,8 +8882,7 @@ void ShaderResources::resolveImageTables() {
         };
         const auto lookupSampled = [&](std::uint32_t element, const SampledEntry& sampled) {
             const VkImageViewType multisampleViewType = binding.imageShapes.at(element) == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            Require(context.imageViewMinLod || EffectiveMinLod(sampled.resource) == 0.0f, "a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
-            return cachedTexture(context, sampled.words, sampled.resource, sampled.components, sampled.guestBytes, sampled.depthCompare, multisampleViewType);
+            return cachedTableTexture(context, sampled.words, sampled.resource, sampled.components, sampled.guestBytes, sampled.depthCompare, multisampleViewType);
         };
         const auto resolveLive = [&](std::uint32_t element, std::span<const std::uint32_t> words) -> std::string {
             DecodedEntry decoded;
@@ -9156,7 +9227,7 @@ void ShaderResources::resolveImageTables() {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
-                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
@@ -9247,7 +9318,7 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
     if (!SameSurfaceLayout(sampled, from)) return TableVramMiss::Pitch;
     if (sampled.tileMode != from.tileMode || sampled.pipeBankXor != from.pipeBankXor) return TableVramMiss::Tile;
     if (!ArrayLayersServeView(from, sampled)) return TableVramMiss::Layers;
-    if (sampled.mipCount > from.mipCount) return TableVramMiss::Levels;
+    if (!LevelsLieAsInChain(sampled, from)) return TableVramMiss::Levels;
     return TableVramMiss::Fits;
 }
 
@@ -9857,6 +9928,13 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         const auto begin = address - item.adjustment;
         const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, item.adjustment));
         if (override == moved.end() && (bytes > maxSnapshotBytes || totalSnapshotBytes + bytes > maxSnapshotBytes)) continue;
+        const bool owned = !usesBda && override == moved.end() && bytes > uploadLimit && !RuntimeSwitches::Set(RuntimeSwitch::NoOwnedDrawSnapshots) && GuestArena::GuestArenaWriteWatched_nid_postfix() && !GuestMemory::Watched(begin, bytes);
+        if (owned) {
+            if (guestMemory.WritesOverlap(begin, bytes)) continue;
+            GuestMemory::FlushGpuWrites(begin, bytes);
+            stamped = false;
+            if (recorder.PendingWriteOverlaps(begin, bytes)) continue;
+        }
         const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto forgetSerial = GuestMemory::ForgetSerial();
         if (!stamped) {
@@ -9864,9 +9942,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             stamped = true;
         }
         VkDeviceSize offset = 0;
-        auto buffer = recorder.UnwrittenDrawSnapshot(begin, bytes, stamp, &offset);
+        auto buffer = owned ? recorder.ReusableOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage, nullptr) : recorder.UnwrittenDrawSnapshot(begin, bytes, stamp, &offset);
         static const bool verifySnapshots = std::getenv("APS5_VERIFY_DRAW_SNAPSHOTS") != nullptr;
-        if (verifySnapshots && buffer != nullptr) {
+        if (verifySnapshots && !owned && buffer != nullptr) {
             static std::atomic<std::uint64_t> checked{0}, differing{0};
             const auto fast = buffer->Bytes().subspan(static_cast<std::size_t>(offset), bytes);
             VkDeviceSize slowOffset = 0;
@@ -9892,13 +9970,15 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 const auto generation = GuestMemory::CollectWrites(begin, bytes);
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
+                    const auto proof = owned && generation == 0 ? recorder.ArmOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage) : Recorder::OwnedDrawInputProof{};
                     buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                     fill(buffer->Bytes().data());
-                    recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
+                    if (owned && generation == 0) recorder.KeepOwnedDrawInput(begin, bytes, proof, buffer, Recorder::SnapshotUse::Storage, 0);
+                    else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
                 }
             }
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
-            else if (!uploaded || stamp[1] != 0) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
+            else if (!owned && (!uploaded || stamp[1] != 0)) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
         }
         keep({index, begin, std::move(buffer), offset, bytes});
         totalSnapshotBytes += bytes;
@@ -9912,6 +9992,18 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
     }
     return result;
+}
+
+void ShaderResources::RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const {
+    const auto serial = recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max();
+    if (bda != nullptr) bda->NoteUse(serial);
+    if (use != nullptr && use->record != nullptr) use->record->NoteUse(serial);
+    if (bindings == nullptr) return;
+    recorder.Keep(bindings);
+    for (const auto& snapshot : bindings->snapshots) {
+        if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
+        else if (snapshot.handle != VK_NULL_HANDLE) recorder.NotePendingRead(snapshot.address, snapshot.bytes, Recorder::ReadKind::DispatchElement);
+    }
 }
 
 namespace {
@@ -10188,26 +10280,8 @@ std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const 
 }
 
 void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
-    const auto hits = StorageTexture::DccKeyWriterHits(writes);
-    if (hits.empty()) return;
     const auto source = describeDccKeyWriter(compute, drawShaders);
-    const auto packet = GuestMemory::CurrentPacket();
-    for (const auto& hit : hits) {
-        std::fprintf(stderr,
-            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
-            source.c_str(),
-            static_cast<unsigned long long>(hit.surfaceAddress),
-            static_cast<unsigned long long>(hit.surfaceBytes),
-            DccKeysName(hit.uploadedKeys),
-            static_cast<unsigned long long>(hit.keysAddress),
-            static_cast<unsigned long long>(hit.keysBytes),
-            static_cast<unsigned long long>(hit.writeBegin),
-            static_cast<unsigned long long>(hit.writeEnd),
-            static_cast<unsigned long long>(hit.hitBegin),
-            static_cast<unsigned long long>(hit.hitEnd),
-            packet.opcode,
-            packet.queue);
-    }
+    StorageTexture::TraceDccKeyWriters(source.c_str(), writes);
 }
 
 }
@@ -10253,7 +10327,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
@@ -10271,8 +10346,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
-    guestMemory.MarkDirectWrites(recorder);
-    guestMemory.NoteCarriedShadows(recorder, reachable);
+    guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
+    guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
     guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();

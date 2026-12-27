@@ -27,7 +27,6 @@ struct Generator {
     ~Generator() { Icu::DateTimePatternGeneratorBackend::Close(handle); }
 };
 
-std::mutex g_openMutex;
 std::mutex g_generatorsMutex;
 std::unordered_map<const void*, std::shared_ptr<Generator>> g_openGenerators;
 
@@ -199,7 +198,7 @@ UDateTimePatternGenerator* APS5_VABI udatpg_open_nid_postfix(const char* locale,
     const auto generator = std::make_shared<Generator>();
     auto outgoing = incoming;
     {
-        std::lock_guard lock(g_openMutex);
+        std::lock_guard lock(Icu::hostDefaultLocaleMutex);
         const std::string guestDefault = Icu::DefaultLocaleName();
         if (!Icu::DateTimePatternGeneratorBackend::SetDefaultLocale(guestDefault.c_str())) NotImplemented_nid_no_patch(__func__);
         generator->handle = Icu::DateTimePatternGeneratorBackend::Open((locale ? requested : guestDefault).c_str(), &outgoing);

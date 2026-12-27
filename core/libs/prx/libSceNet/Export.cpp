@@ -54,6 +54,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
@@ -186,6 +187,7 @@ constexpr std::uint32_t NET_EPOLLIN = 0x1;
 constexpr std::uint32_t NET_EPOLLHUP = 0x10;
 constexpr std::uint32_t NET_EPOLLDESCID = 0x10000;
 constexpr int NET_RESOLVER_ASYNC = 0x1;
+constexpr int NET_RESOLVER_START_NTOA_DISABLE_IPADDRESS = 0x10000;
 constexpr int NET_SOL_SOCKET = 0xFFFF;
 constexpr int NET_IPPROTO_IP = 0;
 constexpr int NET_IPPROTO_TCP = 6;
@@ -229,6 +231,11 @@ constexpr int NET_SO_BROADCAST = 0x20;
 constexpr int NET_SO_LINGER = 0x80;
 constexpr int NET_SO_ONESBCAST = 0x10000;
 constexpr int NET_SO_USECRYPTO = 0x20000;
+constexpr int NET_SO_OPTION_1017 = 0x1017;
+constexpr int NET_SO_OPTION_1108 = 0x1108;
+constexpr int NET_SO_POLICY = 0x1201;
+constexpr int NET_SO_OPTION_1202 = 0x1202;
+constexpr int NET_SO_OPTION_1203 = 0x1203;
 constexpr int NET_SO_USESIGNATURE = 0x40000;
 constexpr int NET_SO_OOBINLINE = 0x100;
 constexpr int NET_SO_SNDBUF = 0x1001;
@@ -254,6 +261,16 @@ bool KeptSocketOption(int option) {
 }
 
 bool WriteOnlySocketOption(int option) { return option == 0x4000 || option == 0x8000; }
+
+int IgnoredSocketOptionError(int family, int type, int option, int value) {
+    if (family != NET_AF_INET || (type != NET_SOCK_STREAM && type != NET_SOCK_DGRAM)) return NET_EOPNOTSUPP;
+    if (option == NET_SO_USECRYPTO || option == NET_SO_OPTION_1108) return 0;
+    const bool known = option == NET_SO_POLICY || option == NET_SO_OPTION_1203 || option == NET_SO_OPTION_1017;
+    if (!known || (value != 0x100 && value != 4 && (value < -1 || value > 2))) return NET_EOPNOTSUPP;
+    if (option == NET_SO_POLICY) return value == 0x100 ? NET_EINVAL : 0;
+    if (option == NET_SO_OPTION_1203) return value == 1 || value == 2 || value == 4 ? 0 : NET_EINVAL;
+    return value >= 0 && value <= 2 ? 0 : NET_EINVAL;
+}
 
 bool RawProtocolEntry(int family, int protocol) {
     if (family == NET_AF_INET6) {
@@ -1911,6 +1928,15 @@ int APS5_VABI sceNetListen(int s, int backlog) {
     return 0;
 }
 
+static bool host_timeout_ended_accept(const NativeSocketHandle& listener) {
+#ifdef __linux__
+    return errno == EAGAIN && !listener.nonblock.load() && (listener.shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0;
+#else
+    static_cast<void>(listener);
+    return false;
+#endif
+}
+
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     std::uint32_t capacity = 0;
     if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
@@ -1928,9 +1954,12 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     NativeLength peer_length = sizeof(peer);
     bool readShut = false;
     const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
-        peer_length = sizeof(peer);
-        const NativeSocket result = ::accept(listener.native->value,
-            addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        NativeSocket result;
+        do {
+            peer_length = sizeof(peer);
+            result = ::accept(listener.native->value,
+                addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -1975,10 +2004,8 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
         connection.native->ipOptions.sendLowWater = listener.native->ipOptions.sendLowWater;
         connection.native->ipOptions.receiveLowWater = listener.native->ipOptions.receiveLowWater;
     }
-#ifdef _WIN32
     connection.native->receiveTimeout = listener.native->receiveTimeout.load();
     connection.native->sendTimeout = listener.native->sendTimeout.load();
-#endif
     {
         std::lock_guard lk(g_mutex);
         const auto it = g_socks.find(s);
@@ -2135,6 +2162,13 @@ static void end_connect(int s, const Sock& socket, bool pending) {
     errno = saved;
 }
 
+static bool connect_still_waits(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current != g_socks.end() && current->second.native == socket.native && !current->second.aborted &&
+        !socket.native->nonblock.load() && socket.native->shutdownFlags.load() == 0;
+}
+
 static bool send_before_connect(int s, const Sock& snapshot) {
     if (const auto hook = g_sendStartForTests.load()) hook(s);
     for (;;) {
@@ -2274,7 +2308,15 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
 #endif
-    if (::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) == 0) {
+    int connected = ::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length);
+#ifdef __linux__
+    if (began && connected != 0 && errno == EINPROGRESS) {
+        while (connected != 0 && (errno == EINPROGRESS || errno == EALREADY) && connect_still_waits(s, socket))
+            connected = ::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length);
+        if (connected != 0 && errno == EALREADY) errno = EINPROGRESS;
+    }
+#endif
+    if (connected == 0) {
 #ifdef _WIN32
         if (socket.type == NET_SOCK_STREAM) note_connect_pending(s, socket, false);
 #elif defined(__linux__)
@@ -2972,6 +3014,15 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
             socket.family, socket.type, optname, optval, optlen);
         return error == 0 ? 0 : fail(error);
     }
+    if (optname == NET_SO_OPTION_1202) {
+        const bool stream = socket.family == NET_AF_INET && socket.guestType == NET_SOCK_STREAM;
+        const bool datagram = socket.family == NET_AF_INET && socket.guestType == NET_SOCK_DGRAM;
+        const std::size_t shortest = stream ? 1 : sizeof(int);
+        int ignored = 0;
+        if (optlen < shortest) return fail(NET_EINVAL);
+        if (!GuestCopyIn_nid_no_patch(&ignored, optval, shortest)) return fail(NET_EFAULT);
+        return stream || datagram ? 0 : fail(NET_EOPNOTSUPP);
+    }
     optname = timeout_option(optname);
     if (!optval || optlen < sizeof(int)) return fail(NET_EINVAL);
     if (optname == NET_SO_LINGER) {
@@ -3036,7 +3087,8 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
     } else if (optname == NET_SO_ONESBCAST) {
     } else if ((optname == NET_SO_USECRYPTO || optname == NET_SO_USESIGNATURE) && IsPeerSocket(socket)) {
     } else {
-        return fail(NET_EOPNOTSUPP);
+        const int error = IgnoredSocketOptionError(socket.family, socket.guestType, optname, value);
+        return error == 0 ? 0 : fail(error);
     }
     std::lock_guard lk(g_mutex);
     auto it = g_socks.find(s);
@@ -4128,7 +4180,7 @@ HostLookup resolve_host_delivering(std::string hostname, int family) {
     const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
     auto found = task->get_future();
     try {
-        std::thread([task] { (*task)(); }).detach();
+        Libc::StartDetachedHostThread([task] { (*task)(); });
     } catch (const std::system_error&) {
         (*task)();
     }
@@ -4208,9 +4260,22 @@ int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr
 static_assert(sizeof(NetResolverRecord) == 32 && offsetof(NetResolverRecord, family) == 16);
 static_assert(sizeof(NetResolverInfo) == 384 && offsetof(NetResolverInfo, count) == 320 && offsetof(NetResolverInfo, count4) == 324);
 
-int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int flags, const char* func) {
-    if (flags != 0) throw std::runtime_error(std::string(func) + ": flags " + std::to_string(flags) + " are not supported");
+bool is_address_literal(const char* hostname) {
+    std::string name;
+    if (CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, name) != 0 || name.empty() || !initialize_sockets()) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo* results = nullptr;
+    if (::getaddrinfo(name.c_str(), nullptr, &hints, &results) != 0) return false;
+    ::freeaddrinfo(results);
+    return true;
+}
+
+int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int flags, int supportedFlags, const char* func) {
+    if ((flags & ~supportedFlags) != 0) throw std::runtime_error(std::string(func) + ": flags " + std::to_string(flags) + " are not supported");
     if (!hostname || !info) return fail(NET_EINVAL);
+    if (flags != 0 && is_address_literal(hostname)) throw std::runtime_error(std::string(func) + ": an IP address literal with flags " + std::to_string(flags) + " is not supported");
     std::vector<std::uint32_t> addresses;
     if (const int error = lookup_ipv4(rid, hostname, func, addresses)) return error;
     NetResolverInfo output{};
@@ -4227,14 +4292,14 @@ int APS5_VABI sceNetResolverStartNtoaMultipleRecords(int rid, const char* hostna
     int retry, int flags) {
     (void)timeout;
     (void)retry;
-    return lookup_records(rid, hostname, info, flags, __func__);
+    return lookup_records(rid, hostname, info, flags, NET_RESOLVER_START_NTOA_DISABLE_IPADDRESS, __func__);
 }
 
 int APS5_VABI sceNetResolverStartNtoaMultipleRecordsEx(int rid, const char* hostname, NetResolverInfo* info, int timeout,
     int retry, int flags) {
     (void)timeout;
     (void)retry;
-    return lookup_records(rid, hostname, info, flags, __func__);
+    return lookup_records(rid, hostname, info, flags, 0, __func__);
 }
 
 int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength, char* hostname, int len, const char* func) {
@@ -4422,6 +4487,18 @@ struct ResolverConnectionState {
     std::int32_t activeSocket{-1};
 };
 
+void CancelResolverConnectionState(ResolverConnectionState& state, bool markDestroyed) {
+    std::int32_t activeSock = -1;
+    {
+        std::lock_guard lk(state.mutex);
+        if (markDestroyed) state.destroyed = true;
+        state.aborted.store(true);
+        activeSock = std::exchange(state.activeSocket, -1);
+    }
+    state.cv.notify_all();
+    if (activeSock >= 0) sceNetSocketClose(activeSock);
+}
+
 std::mutex g_resolverConnMutex;
 std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>> g_resolverConnections;
 
@@ -4430,26 +4507,19 @@ std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnect
 int APS5_VABI sceNetResolverConnectAbort(NetResolverConnection* connection, std::uint32_t flags) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr || flags > 1) return fail(NET_EINVAL);
-    std::uint8_t createdFlags = 0;
-    if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((createdFlags & 1) == 0) return fail(NET_EBADF);
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t createdFlags = 0;
+        if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((createdFlags & 1) == 0) return fail(NET_EBADF);
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) state = it->second;
     }
     if (!state) return fail(NET_EBADF);
-    std::int32_t activeSock = -1;
-    {
-        std::lock_guard lk(state->mutex);
-        state->aborted.store(true);
-        activeSock = std::exchange(state->activeSocket, -1);
-    }
-    state->cv.notify_all();
-    if (activeSock >= 0) sceNetSocketClose(activeSock);
+    CancelResolverConnectionState(*state, false);
     return 0;
 }
 
@@ -4462,27 +4532,51 @@ int APS5_VABI sceNetResolverConnectCreate(const char* name, std::int32_t socketT
     }
     std::array<std::uint8_t, NET_RESOLVER_CONNECTION_SIZE> zeroBuf{};
     zeroBuf[NET_RESOLVER_CONNECTION_FLAGS] = 1;
-    if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) return fail(NET_EFAULT);
+    if (!GuestWritable_nid_no_patch(connection, zeroBuf.size())) return fail(NET_EFAULT);
     auto state = std::make_shared<ResolverConnectionState>();
     state->socketType = socketType;
+    std::shared_ptr<ResolverConnectionState> previous;
     {
         std::lock_guard lk(g_resolverConnMutex);
-        g_resolverConnections[connection] = std::move(state);
+        auto [it, inserted] = g_resolverConnections.emplace(connection, state);
+        if (!inserted) {
+            previous = std::move(it->second);
+            it->second = state;
+        }
+        bool committed = false;
+        struct CreateRollback {
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>& map;
+            std::unordered_map<const NetResolverConnection*, std::shared_ptr<ResolverConnectionState>>::iterator it;
+            bool inserted;
+            std::shared_ptr<ResolverConnectionState>& previous;
+            bool& committed;
+            ~CreateRollback() {
+                if (committed) return;
+                if (inserted) {
+                    map.erase(it);
+                } else {
+                    it->second = std::move(previous);
+                }
+            }
+        } rollback{g_resolverConnections, it, inserted, previous, committed};
+        if (!GuestCopyOut_nid_no_patch(connection, zeroBuf.data(), zeroBuf.size())) return fail(NET_EFAULT);
+        committed = true;
     }
+    if (previous) CancelResolverConnectionState(*previous, true);
     return 0;
 }
 
 int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const char* hostname, std::uint16_t port, const NetResolverConnectOption* option) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr || hostname == nullptr) return fail(NET_EINVAL);
-    std::uint8_t createdFlags = 0;
-    if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((createdFlags & 1) == 0) return fail(NET_EBADF);
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t createdFlags = 0;
+        if (!GuestCopyIn_nid_no_patch(&createdFlags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(createdFlags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((createdFlags & 1) == 0) return fail(NET_EBADF);
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) state = it->second;
     }
@@ -4526,7 +4620,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     auto resolveRes = std::make_shared<ResolveResult>();
     int sockType = state->socketType;
     std::string portStr = std::to_string(port);
-    std::thread([resolveRes, hostStr, portStr, sockType, state]() {
+    Libc::StartDetachedHostThread([resolveRes, hostStr, portStr, sockType, state]() {
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
@@ -4546,7 +4640,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         }
         if (freeNow && list != nullptr) freeaddrinfo(list);
         state->cv.notify_all();
-    }).detach();
+    });
     {
         std::unique_lock lk(state->mutex);
         state->cv.wait(lk, [&]() {
@@ -4648,35 +4742,26 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
 int APS5_VABI sceNetResolverConnectDestroy(NetResolverConnection* connection) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (connection == nullptr) return fail(NET_EINVAL);
-    std::uint8_t flags = 0;
-    if (!GuestCopyIn_nid_no_patch(&flags, reinterpret_cast<const std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, sizeof(flags))) {
-        return fail(NET_EFAULT);
-    }
-    if ((flags & 1) == 0) return fail(NET_EBADF);
-    flags &= ~std::uint8_t{1};
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS, &flags, sizeof(flags))) {
-        return fail(NET_EFAULT);
-    }
     std::shared_ptr<ResolverConnectionState> state;
     {
         std::lock_guard lk(g_resolverConnMutex);
+        std::uint8_t flags = 0;
+        auto* flagsPtr = reinterpret_cast<std::uint8_t*>(connection) + NET_RESOLVER_CONNECTION_FLAGS;
+        if (!GuestCopyIn_nid_no_patch(&flags, flagsPtr, sizeof(flags))) {
+            return fail(NET_EFAULT);
+        }
+        if ((flags & 1) == 0) return fail(NET_EBADF);
+        flags &= ~std::uint8_t{1};
+        if (!GuestCopyOut_nid_no_patch(flagsPtr, &flags, sizeof(flags))) {
+            return fail(NET_EFAULT);
+        }
         auto it = g_resolverConnections.find(connection);
         if (it != g_resolverConnections.end()) {
             state = std::move(it->second);
             g_resolverConnections.erase(it);
         }
     }
-    if (state) {
-        std::int32_t activeSock = -1;
-        {
-            std::lock_guard lk(state->mutex);
-            state->destroyed = true;
-            state->aborted.store(true);
-            activeSock = std::exchange(state->activeSocket, -1);
-        }
-        state->cv.notify_all();
-        if (activeSock >= 0) sceNetSocketClose(activeSock);
-    }
+    if (state) CancelResolverConnectionState(*state, true);
     return 0;
 }
 

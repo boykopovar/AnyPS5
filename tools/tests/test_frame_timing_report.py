@@ -38,6 +38,48 @@ OUTLIER_LOG = [
 
 
 class FrameTimingReportTest(unittest.TestCase):
+    def test_select_one_output_for_stage_counts_and_outliers(self):
+        records = [
+            frame(1000, [('Other', '(1,700,700)')], number=1, output=7, interval=300),
+            frame(1125, [('Draw', '(4,10,5)')], number=2, output=0, interval=70),
+            frame(1150, [('Other', '(2,600,300)')], number=3, output=7, interval=200),
+            frame(1200, [], number=4, output=0),
+            frame(1250, [('Other', '(2,40,20)')], number=5, interval=100),
+        ]
+        all_outputs = frame_timing_report.summarize(records)
+        self.assertEqual(all_outputs['frames'], 5)
+        self.assertNotIn('output', all_outputs)
+        result = frame_timing_report.summarize(records, 0.125, 0.25, output_handle=0, outlier_limit=2)
+        self.assertEqual(result['output'], 0)
+        self.assertEqual(result['frames'], 2)
+        self.assertEqual([stage['stage'] for stage in result['stages']], ['Draw'])
+        self.assertEqual(result['stages'][0]['ms_per_frame'], 5.0)
+        self.assertEqual(result['stages'][0]['calls_per_frame'], 2.0)
+        self.assertEqual(result['stages'][0]['us_per_call'], 2500.0)
+        self.assertEqual([(r['frame'], r['output'], r['line'], r['offset_s']) for r in result['outliers']],
+                         [(2, 0, 2, 0.125)])
+
+    def test_cli_output_handle_keeps_the_log_time_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(frame(1000, [], output=1) + frame(1500, [], output=4294967295), encoding='utf-8')
+            args = [str(path), '--from', '0.5', '--to', '0.5', '--output-handle']
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([*args, '4294967295'])
+            self.assertEqual(status, 0)
+            self.assertIn('1 frames', output.getvalue())
+            self.assertIn('output 4294967295', output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([*args, '1', '--json', '--outliers', '1'])
+            self.assertEqual(status, 1)
+            self.assertEqual(json.loads(output.getvalue()), {'output': 1, 'frames': 0, 'stages': [], 'outliers': []})
+            for invalid in ('-1', '4294967296', '1.2'):
+                with self.subTest(value=invalid), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as caught:
+                        frame_timing_report.main([*args, invalid])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn('--output-handle', errors.getvalue())
+
     def test_sums_per_frame_in_window(self):
         report = frame_timing_report.summarize(LOG, 0.0, 1.0)
         self.assertEqual(report['frames'], 2)
