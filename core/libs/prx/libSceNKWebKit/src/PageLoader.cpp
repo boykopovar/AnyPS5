@@ -285,6 +285,7 @@
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
@@ -425,6 +426,10 @@ void AskForInitializationUserData(const ProcessPool& pool) {
     if (userData) WKRelease(userData);
 }
 
+void ThrowOnMainRunLoop(const FirstError& error) {
+    if (error) DispatchOnMainRunLoop([error] { error.Throw(); });
+}
+
 }  // namespace
 
 void WebProcess::DidAnswerSynchronousMessage() {
@@ -434,6 +439,12 @@ void WebProcess::DidAnswerSynchronousMessage() {
         waitingMessages.pop_front();
         deliver();
     }
+}
+
+WebProcess::~WebProcess() {
+    FirstError error;
+    error.Keep([this] { AnswerOpenQuestions(); });
+    ThrowOnMainRunLoop(error);
 }
 
 std::uint64_t WebProcess::Ask(Answer answer) {
@@ -448,12 +459,14 @@ void WebProcess::AnswerQuestion(std::uint64_t question) {
 
 void WebProcess::End() {
     running = false;
-    if (identifier != 0) answerOpenQuestions();
+    if (identifier != 0) AnswerOpenQuestions();
 }
 
-void WebProcess::answerOpenQuestions() {
+void WebProcess::AnswerOpenQuestions() {
     const auto questions = std::exchange(openQuestions, {});
-    for (const auto& [question, answer] : questions) answer(false);
+    FirstError error;
+    for (const auto& question : questions) error.Keep([&question] { question.second(false); });
+    error.Throw();
 }
 
 PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
@@ -471,9 +484,11 @@ PageLoader::~PageLoader() {
     pageLoadState.SetClient({});
     if (activeListener) activeListener->completionHandler = nullptr;
     activeListener = nullptr;
-    if (!page.isClosed) Close();
+    FirstError error;
+    if (!page.isClosed) error.Keep([this] { Close(); });
     std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
     process = std::make_shared<WebProcess>();
+    ThrowOnMainRunLoop(error);
 }
 
 PageLoader& PageLoader::Of(const void* pageRef, const char* function) {
@@ -642,7 +657,8 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
-    endQuestions();
+    FirstError error;
+    error.Keep([this] { endQuestions(); });
     loaderClient.reset();
     navigationClient = {};
     policyClient.reset();
@@ -658,6 +674,7 @@ void PageLoader::Close() {
     });
     leaveProcess();
     if (page.configuration) page.configuration->relatedPage = nullptr;
+    error.Throw();
 }
 
 void PageLoader::Terminate() {
@@ -671,15 +688,17 @@ void PageLoader::Terminate() {
     std::vector<Retained<Page>> pages;
     for (auto* attached : ended->pages) pages.push_back(Retained<Page>::Share(attached));
 
-    ended->End();
-    for (const auto& attached : pages) attached->loader->disconnectFrame();
+    FirstError error;
+    error.Keep([&ended] { ended->End(); });
+    for (const auto& attached : pages) error.Keep([&attached] { attached->loader->disconnectFrame(); });
     if (ProgramWebKitVersion() == WebKitVersion::V610) {
-        for (const auto& attached : pages) resetPagesAndDispatchTermination({&attached, 1}, [&attached] { attached->loader->dispatchProcessDidTerminate(); });
-        return;
+        for (const auto& attached : pages) resetPagesAndDispatchTermination({&attached, 1}, [&attached] { attached->loader->dispatchProcessDidTerminate(); }, error);
+        return error.Throw();
     }
     resetPagesAndDispatchTermination(pages, [&pages] {
         for (const auto& attached : pages) attached->loader->dispatchProcessDidTerminate();
-    });
+    }, error);
+    error.Throw();
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -793,7 +812,9 @@ void PageLoader::answerQuestion(std::uint64_t question, bool isFromWebPage) {
 
 void PageLoader::endQuestions() {
     const auto ended = std::exchange(openQuestions, {});
-    for (const auto& question : ended) question.answer(false);
+    FirstError error;
+    for (const auto& question : ended) error.Keep([&question] { question.answer(false); });
+    error.Throw();
 }
 
 void PageLoader::endQuestionsWithCommit() {
@@ -801,7 +822,9 @@ void PageLoader::endQuestionsWithCommit() {
     for (const auto& question : openQuestions) {
         if (question.endsWithCommit) ending.push_back(question.identifier);
     }
-    for (const auto question : ending) answerQuestion(question, false);
+    FirstError error;
+    for (const auto question : ending) error.Keep([this, question] { answerQuestion(question, false); });
+    error.Throw();
 }
 
 void PageLoader::launchProcess(const char* function) {
@@ -837,6 +860,7 @@ void PageLoader::launchProcess(const char* function) {
     isAttachedToProcess = true;
     if (!hasJoined) InitializeWebPage();
     page.inspector->page = &page;
+    if (previous.use_count() == 1) previous->AnswerOpenQuestions();
     previous = nullptr;
     pageLoadState.DidSwapWebProcesses();
 }
@@ -871,16 +895,20 @@ void PageLoader::resetStateAfterProcessExited() {
     currentItem = nullptr;
     webPageReloads = false;
     webPageScaleFactor = 1.0f;
-    endQuestions();
+    FirstError error;
+    error.Keep([this] { endQuestions(); });
     pageLoadState.Reset();
+    error.Throw();
 }
 
-void PageLoader::resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch) {
-    if (pages.empty()) return dispatch();
+void PageLoader::resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error) {
+    if (pages.empty()) return error.Keep(dispatch);
     auto& loader = *pages.back()->loader;
-    const PageLoadState::Transaction transaction(loader.pageLoadState);
-    loader.resetStateAfterProcessExited();
-    resetPagesAndDispatchTermination(pages.first(pages.size() - 1), dispatch);
+    error.Keep([&] {
+        const PageLoadState::Transaction transaction(loader.pageLoadState);
+        error.Keep([&loader] { loader.resetStateAfterProcessExited(); });
+        resetPagesAndDispatchTermination(pages.first(pages.size() - 1), dispatch, error);
+    });
 }
 
 void PageLoader::dispatchProcessDidTerminate() {
@@ -1060,7 +1088,8 @@ void PageLoader::didCommitLoad(const Load& load) {
     const auto certificateInfo = ProgramWebKitVersion() == WebKitVersion::V616 ? nullptr : Make<CertificateInfo>();
     pageLoadState.DidCommitLoad(certificateInfo);
     const auto frame = page.mainFrame;
-    endQuestionsWithCommit();
+    FirstError error;
+    error.Keep([this] { endQuestionsWithCommit(); });
     frame->loadState = kFrameCommitted;
     frame->certificateInfo = certificateInfo;
     frame->url = std::exchange(frame->provisionalURL, nullptr);
@@ -1070,6 +1099,7 @@ void PageLoader::didCommitLoad(const Load& load) {
     const bool keepsPageScale = ProgramWebKitVersion() == WebKitVersion::V610 && (load->reloadsCurrentItem || load->targetItem);
     if (frame->page && !keepsPageScale) page.pageScaleFactor = 1.0;
 
+    error.Throw();
     pageLoadState.CommitChanges();
     if (loaderClient) callLoaderClient(&WKPageLoaderClientV0::didCommitLoadForFrame, frame);
     else callNavigationClient(&WKPageNavigationClientV0::didCommitNavigation, load);
