@@ -794,20 +794,32 @@ class Check:
                 if path == doc:
                     if line.startswith("-"):
                         dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
-                elif line.startswith("+"):
+                elif line.startswith("+") and PurePosixPath(path).suffix != ".py":
                     number += 1
                     for reader, match in env_reference.line_reads(line[1:]):
                         if reader != "SwitchOn":
                             added.setdefault(match.group("name"), (path, number))
-                elif line.startswith("-"):
+                elif line.startswith("-") and PurePosixPath(path).suffix != ".py":
                     removed.update(match.group("name") for reader, match in env_reference.line_reads(line[1:])
                                    if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
         changed_cpp = {path for path in self.status.keys() | self.renamed_from
                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
-        if changed_cpp:
+        changed_python = {path for path in self.status.keys() | self.renamed_from
+                          if (path.startswith("core/") or (path.startswith("tools/") and not path.startswith("tools/tests/")))
+                          and PurePosixPath(path).suffix == ".py"}
+        if changed_cpp or changed_python:
             base_paths = set(git("ls-tree", "-r", "--full-tree", "--name-only", self.base).splitlines())
+            for source in sorted(changed_python):
+                old_reads = (env_reference.reads_from_sources([(PurePosixPath(source), git("show", f"{self.base}:{source}"))])
+                             if source in base_paths else {})
+                new_reads = (env_reference.reads_from_sources([(PurePosixPath(source), self.show(source))])
+                             if source in self.tree else {})
+                for name, sites in new_reads.items():
+                    if name not in old_reads and sites:
+                        added.setdefault(name, (source, sites[0][1]))
+                removed.update(old_reads.keys() - new_reads.keys())
             for source in sorted(changed_cpp):
                 old_reads = self.multiline_getenv_reads(git("show", f"{self.base}:{source}")) if source in base_paths else []
                 new_reads = self.multiline_getenv_reads(self.show(source)) if source in self.objects else []
@@ -848,9 +860,11 @@ class Check:
             paths = self.environment_source_paths(self.head, tokens, ENV_CPP | {".py"})
             self.read(paths)
             for source in paths:
-                strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
-                text = strip_comments(self.show(source))
-                reads.update(match.group("name") for _, match in env_reference.line_reads(text))
+                if PurePosixPath(source).suffix == ".py":
+                    reads.update(env_reference.reads_from_sources([(PurePosixPath(source), self.show(source))]))
+                else:
+                    text = env_reference.cpp_reads(self.show(source))
+                    reads.update(match.group("name") for _, match in env_reference.line_reads(text))
         if set(need_reads) - reads:
             readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS, ENV_CPP)
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
