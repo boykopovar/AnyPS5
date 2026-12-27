@@ -458,7 +458,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     auto load = std::make_shared<DocumentLoad>();
     load->url = request.text;
     load->mimeType = mimeType;
-    load->source = {data, encoding ? *encoding : std::u16string(), request.url, isMarkup};
+    load->source = {data, encoding ? *encoding : std::u16string(), request.url, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
     load->settings = documentSettings();
     load->content = ReadDocument(load->source, load->settings, function);
     if (!load->content.decoded.usesDefaultEncoding) RequireEncoding(*load, function);
@@ -536,7 +536,9 @@ void PageLoader::Terminate() {
 DocumentSettings PageLoader::documentSettings() const {
     const auto& preferences = static_cast<const Preferences&>(*page.preferences);
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
-        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled")};
+        preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
+        {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
+            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {

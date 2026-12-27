@@ -291,6 +291,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -794,6 +795,11 @@ const Document& RequireDocument(const Document& document) {
 
 const ParserEnvironment& ParserEnvironmentOf(const Document& document) {
     return static_cast<const DocumentStorage&>(RequireDocument(document)).environment;
+}
+
+const LoadedPage* LoadedPageOf(const Document& document) {
+    const std::optional<LoadedPage>& page = ParserEnvironmentOf(document).page;
+    return page ? &*page : nullptr;
 }
 
 UnsupportedState& UnsupportedStateOf(Document& document) {

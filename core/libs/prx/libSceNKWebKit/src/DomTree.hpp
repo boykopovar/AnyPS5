@@ -6,6 +6,7 @@
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -77,15 +78,33 @@ private:
     TNode* node{nullptr};
 };
 
+struct OriginSettings {
+    bool isWebSecurityEnabled{true};
+    bool allowsUniversalAccessFromFiles{};
+    bool allowsFileAccessFromFiles{};
+    bool needsStorageAccessFromFilesQuirk{true};
+    WebCoreAbi::StorageBlockingPolicy storageBlockingPolicy{};
+
+    bool operator==(const OriginSettings&) const = default;
+};
+
+struct LoadedPage {
+    String mimeType;
+    String encoding;
+    OriginSettings originSettings;
+};
+
 struct ParserEnvironment {
     bool hasBrowsingContext{true};
     bool isScriptingEnabled{false};
     std::string caller;
+    std::optional<LoadedPage> page{};
 };
 
 struct UnsupportedState {
     bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
+    bool isOriginUnknown{};
     bool hasWheelEventHandler{};
 };
 
@@ -93,6 +112,7 @@ NodeType TypeOf(const Node& node);
 Document& RequireDocument(Document& document);
 const Document& RequireDocument(const Document& document);
 const ParserEnvironment& ParserEnvironmentOf(const Document& document);
+const LoadedPage* LoadedPageOf(const Document& document);
 UnsupportedState& UnsupportedStateOf(Document& document);
 const UnsupportedState& UnsupportedStateOf(const Document& document);
 bool IsHtmlDocument(const Document& document);

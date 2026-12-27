@@ -30,6 +30,7 @@
 
 #include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <utility>
@@ -70,11 +71,12 @@ std::optional<std::u16string> TitleOf(const Dom::Document& document) {
 LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, const std::string& caller) {
     LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
     if (!result.decoded.text) return result;
+    const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(result.decoded.knownEncoding), settings.origin};
     if (!source.isMarkup) {
-        result.document = Html::ParseTextDocument(*result.decoded.text, source.url);
+        result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page}, source.url);
         return result;
     }
-    result.document = Html::ParseDocument(*result.decoded.text, {true, settings.isScriptingEnabled, caller}, source.url);
+    result.document = Html::ParseDocument(*result.decoded.text, {true, settings.isScriptingEnabled, caller, page}, source.url);
     CheckDocument(*result.document, settings, caller);
     result.title = TitleOf(*result.document);
     return result;
