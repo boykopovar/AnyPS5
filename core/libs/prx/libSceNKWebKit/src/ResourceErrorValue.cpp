@@ -79,9 +79,8 @@
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
 
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
-#include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
+#include "prx/libSceNKWebKit/src/ResourceErrorLayout.hpp"
 
-#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -89,10 +88,9 @@
 
 namespace {
 
-using NKWebKit::NetworkAbi::LegacyResourceError;
+using NKWebKit::NetworkAbi::ConstructProgramError;
 using NKWebKit::NetworkAbi::ResourceError;
 using NKWebKit::NetworkAbi::ResourceError616;
-using NKWebKit::NetworkAbi::ResourceErrorSdk400;
 using NKWebKit::WebCoreAbi::ResourceErrorType;
 using NKWebKit::WtfAbi::String;
 
@@ -107,9 +105,7 @@ String Text(std::string_view text) {
 }
 
 template<typename Error>
-void IsolatedCopy(void* result, const void* self) {
-    const auto& source = Checked(static_cast<const Error*>(self));
-    auto& copy = *std::construct_at(&Checked(static_cast<Error*>(result)));
+void CopyIsolated(Error& copy, const Error& source) {
     copy.domain = _ZNKR3WTF6String12isolatedCopyEv(&source.domain);
     copy.errorCode = source.errorCode;
     String failingURL = _ZNKR3WTF6String12isolatedCopyEv(reinterpret_cast<const String*>(&source.failingURL));
@@ -127,17 +123,11 @@ void IsolatedCopy(void* result, const void* self) {
 }
 
 template<typename Error>
-void BadResponseError(void* result) {
-    auto& error = *std::construct_at(&Checked(static_cast<Error*>(result)));
+void SetBadResponse(Error& error) {
     if constexpr (std::is_same_v<Error, ResourceError616>) return;
     error.domain = Text("CURL");
     error.localizedDescription = Text("Bad Server Response");
     error.type = ResourceErrorType::General;
-}
-
-template<typename Operation>
-void WithProgramError(Operation operation) {
-    NKWebKit::NetworkAbi::WithNetworkLayout<LegacyResourceError, ResourceErrorSdk400, ResourceError, ResourceError616>(operation);
 }
 
 }  // namespace
@@ -145,8 +135,7 @@ void WithProgramError(Operation operation) {
 extern "C" {
 
 void* APS5_VABI _ZNK7WebCore17ResourceErrorBase12isolatedCopyEv(void* result, const void* self) {
-    WithProgramError([=]<typename Error>(std::type_identity<Error>) { IsolatedCopy<Error>(result, self); });
-    return result;
+    return ConstructProgramError(result, [=]<typename Error>(Error& copy) { CopyIsolated(copy, Checked(static_cast<const Error*>(self))); });
 }
 
 void APS5_VABI _ZN7WebCore17ResourceErrorBase7setTypeENS0_4TypeE(ResourceError* self, ResourceErrorType type) {
@@ -154,8 +143,7 @@ void APS5_VABI _ZN7WebCore17ResourceErrorBase7setTypeENS0_4TypeE(ResourceError* 
 }
 
 void* APS5_VABI _ZN7WebCore23SynchronousLoaderClient24platformBadResponseErrorEv(void* result) {
-    WithProgramError([=]<typename Error>(std::type_identity<Error>) { BadResponseError<Error>(result); });
-    return result;
+    return ConstructProgramError(result, [](auto& error) { SetBadResponse(error); });
 }
 
 }
