@@ -1441,9 +1441,17 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
     if pad:
+        recording = prepare_pad_recording(work, env)
+        target = recording[0].resolve()
+        conflict = target == pad_file.resolve()
+        if not conflict and target.name.casefold() == pad_file.name and target.parent.is_dir() and target.parent.samefile(work):
+            with tempfile.NamedTemporaryFile(dir=work, prefix="pad-") as probe:
+                path = Path(probe.name)
+                conflict = path.with_name(path.name.upper()).exists()
+        if conflict:
+            raise SystemExit(f"APS5_PAD_RECORD conflicts with the timeline command file {pad_file}")
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
-        recording = prepare_pad_recording(work, env)
     with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr, \
             running([str(executable)], work, env, stdout, stderr, owned=work) as session:
         started = time.monotonic()
