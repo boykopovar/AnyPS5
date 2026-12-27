@@ -47,6 +47,13 @@ bool CopyOutPreservingErrno(void* destination, const void* source, std::size_t s
     return copied;
 }
 
+bool ReadablePreservingErrno(const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool readable = GuestReadable_nid_no_patch(source, size);
+    errno = savedErrno;
+    return readable;
+}
+
 constexpr std::int32_t SCE_PNG_DEC_ERROR_INVALID_ADDR = static_cast<std::int32_t>(0x80690001);
 constexpr std::int32_t SCE_PNG_DEC_ERROR_INVALID_SIZE = static_cast<std::int32_t>(0x80690002);
 constexpr std::int32_t SCE_PNG_DEC_ERROR_INVALID_PARAM = static_cast<std::int32_t>(0x80690003);
@@ -819,10 +826,15 @@ int32_t APS5_VABI scePngDecDecode(void* handle, const PngDecDecodeParam* param, 
     if (localParam.pixel_format != PIXEL_FORMAT_R8G8B8A8 && localParam.pixel_format != PIXEL_FORMAT_B8G8R8A8
         && localParam.pixel_format != PIXEL_FORMAT_CLUT) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
     if (localParam.alpha_value > 0xFF) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
+    if (!ReadablePreservingErrno(localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
 
-    const auto pngBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.png_mem_size);
-    if (!CopyInPreservingErrno(pngBytes.get(), localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    return decodePngBytes(localContext, localParam, std::span<const std::uint8_t>(pngBytes.get(), localParam.png_mem_size), imageInfo);
+    try {
+        const auto pngBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.png_mem_size);
+        if (!CopyInPreservingErrno(pngBytes.get(), localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+        return decodePngBytes(localContext, localParam, std::span<const std::uint8_t>(pngBytes.get(), localParam.png_mem_size), imageInfo);
+    } catch (const std::bad_alloc&) {
+        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
+    }
 }
 
 int32_t APS5_VABI scePngDecDelete(void* handle) {
@@ -842,16 +854,21 @@ int32_t APS5_VABI scePngDecParseHeader(const PngDecParseParam* param, PngDecImag
     if (localParam.png_mem_size == 0) return SCE_PNG_DEC_ERROR_INVALID_SIZE;
     if (localParam.reserved0 != 0) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
     if (!imageInfo) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    std::vector<std::uint8_t> pngBytes(localParam.png_mem_size);
-    if (!CopyInPreservingErrno(pngBytes.data(), localParam.png_mem_addr, pngBytes.size())) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    const ChunkScan scan = scanChunks(pngBytes);
-    if (scan.headerResult != 0) return scan.headerResult;
-    const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader(scan.png);
-    if (!header) return SCE_PNG_DEC_ERROR_INVALID_DATA;
-    PngDecImageInfo localInfo{};
-    fillImageInfo(*header, &localInfo);
-    if (!CopyOutPreservingErrno(imageInfo, &localInfo, sizeof(localInfo))) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    return 0;
+    if (!ReadablePreservingErrno(localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    try {
+        std::vector<std::uint8_t> pngBytes(localParam.png_mem_size);
+        if (!CopyInPreservingErrno(pngBytes.data(), localParam.png_mem_addr, pngBytes.size())) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+        const ChunkScan scan = scanChunks(pngBytes);
+        if (scan.headerResult != 0) return scan.headerResult;
+        const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader(scan.png);
+        if (!header) return SCE_PNG_DEC_ERROR_INVALID_DATA;
+        PngDecImageInfo localInfo{};
+        fillImageInfo(*header, &localInfo);
+        if (!CopyOutPreservingErrno(imageInfo, &localInfo, sizeof(localInfo))) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
+    }
 }
 
 int32_t APS5_VABI scePngDecQueryMemorySize(const PngDecCreateParam* param) {

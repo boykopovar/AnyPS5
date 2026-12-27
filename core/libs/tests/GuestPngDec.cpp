@@ -4,7 +4,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "Decoder/Png.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,11 +17,20 @@
 #include <source_location>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -42,6 +53,58 @@ static void Require(bool value, std::source_location location = std::source_loca
     if (value) return;
     std::fprintf(stderr, "%s:%u: PNG decoder assertion failed\n", location.file_name(), location.line());
     std::abort();
+}
+
+static std::size_t ResidentBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0);
+    return static_cast<std::size_t>(counters.WorkingSetSize);
+#elif defined(__APPLE__)
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    Require(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS);
+    return static_cast<std::size_t>(info.resident_size);
+#else
+    std::FILE* statm = std::fopen("/proc/self/statm", "r");
+    Require(statm != nullptr);
+    unsigned long pages = 0;
+    unsigned long resident = 0;
+    Require(std::fscanf(statm, "%lu %lu", &pages, &resident) == 2);
+    Require(std::fclose(statm) == 0);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    return static_cast<std::size_t>(resident) * static_cast<std::size_t>(pageSize);
+#endif
+}
+
+template <typename Call>
+static std::int32_t CallWithoutHugeAllocation(Call call) {
+    const std::size_t before = ResidentBytes();
+    std::atomic<bool> sampling{true};
+    std::atomic<std::size_t> peak{before};
+    std::thread sampler([&] {
+        while (sampling.load()) {
+            const std::size_t now = ResidentBytes();
+            std::size_t current = peak.load();
+            while (now > current && !peak.compare_exchange_weak(current, now)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::int32_t result = 0;
+    bool threw = false;
+    try {
+        result = call();
+    } catch (...) {
+        threw = true;
+    }
+    sampling.store(false);
+    sampler.join();
+    Require(!threw);
+    Require(peak.load() < before + (256ull << 20));
+    return result;
 }
 
 struct StreamFeed {
@@ -985,6 +1048,12 @@ int main() {
     PngDecParseParam parseBadPng = parse;
     parseBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecParseHeader(&parseBadPng, &info) == invalidAddr);
+    PngDecParseParam parseHugeUnmapped = parse;
+    parseHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    parseHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecParseHeader(&parseHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     const PngDecParseParam parseNull{nullptr, 16, 0};
     Require(scePngDecParseHeader(&parseNull, &info) == invalidAddr);
     const PngDecParseParam parseEmpty{rgbPng.data(), 0, 0};
@@ -1009,6 +1078,12 @@ int main() {
     PngDecDecodeParam decodeBadPng = decode;
     decodeBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadPng, &info) == invalidAddr);
+    PngDecDecodeParam decodeHugeUnmapped = decode;
+    decodeHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    decodeHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecDecode(handle, &decodeHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     PngDecDecodeParam decodeBadImage = decode;
     decodeBadImage.image_mem_addr = reinterpret_cast<void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadImage, &info) == invalidAddr);
