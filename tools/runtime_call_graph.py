@@ -137,6 +137,49 @@ def report(graph, limit=None, consumer=None, provider=None, library=None, unreso
     return "\n".join(lines) + "\n"
 
 
+def provider_breakdown(graph, limit=None):
+    groups = {}
+    for edge in graph["edges"]:
+        provider = edge["provider"]
+        provider_key = ((provider["module"], provider["offset"], None) if provider["module"] is not None
+                        else (None, None, provider["address"]))
+        imported = edge["import"]
+        key = (imported["library"], imported["name"], *provider_key)
+        if key not in groups:
+            groups[key] = {"calls": 0, "consumer_sites": set(),
+                           "import": {"library": imported["library"], "name": imported["name"]},
+                           "provider": {"module": provider_key[0], "offset": provider_key[1]}}
+            if provider_key[0] is None:
+                groups[key]["provider"]["address"] = provider_key[2]
+        group = groups[key]
+        group["calls"] += edge["calls"]
+        consumer = edge["consumer"]
+        group["consumer_sites"].add((consumer["module"], consumer["offset"], consumer["address"]))
+    ordered = sorted(groups.values(), key=lambda group: (-group["calls"], group["import"]["library"],
+                     group["import"]["name"], group["provider"]["module"] or "",
+                     group["provider"]["offset"] or "", group["provider"].get("address", "")))
+    if limit is not None:
+        ordered = ordered[:limit]
+    for group in ordered:
+        group["consumer_sites"] = len(group["consumer_sites"])
+    return {"version": graph["version"], "total_calls": graph["total_calls"],
+            "dropped_callsite_events": graph["dropped_callsite_events"], "providers": ordered}
+
+
+def provider_breakdown_report(result):
+    groups = result["providers"]
+    calls = sum(group["calls"] for group in groups)
+    lines = ["# Runtime import provider breakdown", "",
+             f"{calls} calls across {len(groups)} shown import/provider groups; "
+             f"{result['dropped_callsite_events']} callsite events were not recorded.", "",
+             "| Calls | Consumer sites | Import | Provider |", "| ---: | ---: | --- | --- |"]
+    for group in groups:
+        imported = group["import"]["library"] + " / " + group["import"]["name"]
+        lines.append("| " + str(group["calls"]) + " | " + str(group["consumer_sites"]) + " | " +
+                     _cell(imported) + " | " + _cell(_image_label(group["provider"])) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -148,13 +191,21 @@ def main(argv=None):
     parser.add_argument("--library", help="keep imports from this guest library")
     parser.add_argument("--limit", type=int, help="show at most this many edges")
     parser.add_argument("--unresolved", action="store_true", help="show edges with an unresolved consumer or provider image")
+    parser.add_argument("--provider-breakdown", action="store_true",
+                        help="group calls and distinct consumer sites by import and observed provider")
     parser.add_argument("--json", action="store_true", help="write the validated, aggregated graph as JSON")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
     try:
-        graph = load_graph(args.graph, limit=args.limit, consumer=args.consumer, provider=args.provider,
+        graph = load_graph(args.graph, limit=None if args.provider_breakdown else args.limit,
+                           consumer=args.consumer, provider=args.provider,
                            library=args.library, unresolved_only=args.unresolved)
+        if args.provider_breakdown:
+            result = provider_breakdown(graph, limit=args.limit)
+            sys.stdout.write((json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+                             if args.json else provider_breakdown_report(result))
+            return 0
         if args.json:
             sys.stdout.write(json.dumps(graph, ensure_ascii=False, indent=2) + "\n")
         else:
