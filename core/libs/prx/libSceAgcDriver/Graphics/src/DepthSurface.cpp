@@ -5682,6 +5682,14 @@ void claimTargetPlanes(const DepthTarget& target) {
 
 bool shaderClearsNoted = false;
 
+bool sharesShaderClear(const DepthSurface& surface, const DepthTarget& bound) {
+    if (!shaderClearsNoted || bound.htileAddress == 0u || bound.samples != 1u) return false;
+    return std::ranges::any_of(surfaces(), [&](const auto& other) {
+        const auto& htile = other->htileTarget;
+        return other.get() != &surface && other->shaderCleared && (other->MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && other->context.device == surface.context.device && htile.htileAddress == bound.htileAddress && HtileFillCovers(bound, htile.htileAddress, static_cast<std::size_t>(DepthHtileBytes(htile)));
+    });
+}
+
 void endShaderClears(const DepthSurface& surface, const DepthTarget& bound) {
     if (!shaderClearsNoted || bound.htileAddress == 0u) return;
     shaderClearsNoted = false;
@@ -5717,11 +5725,13 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     surface->clearDepth = target.clearDepth;
     surface->clearStencil = target.clearStencil;
     if (target.samples == 1u) bindHtile(*surface, target);
-    endShaderClears(*surface, target);
+    cleared = cleared || (!surface->shaderCleared && sharesShaderClear(*surface, target));
+    const bool takesClear = cleared || surface->shaderCleared || (htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     takePlanes(*surface, created, clearAspects);
+    if (takesClear) endShaderClears(*surface, target);
     if (cleared || htileCleared != 0u) surface->expanded = false;
     if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
     if (cleared && (!created || inherits)) {
