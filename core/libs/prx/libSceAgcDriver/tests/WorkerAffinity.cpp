@@ -277,6 +277,8 @@ int main(int argc, char** argv) {
         if (committerShared) {
             const auto sibling = std::ranges::find_if(sets, [&](const auto& set) { return set.group == committerCore->group && set.core == committerCore->core && set.id != committerCore->id; });
             if (sibling != sets.end()) Require(Contains(worker, static_cast<int>(sibling->id)), "a queue worker may not run on the draw committer's sibling processor");
+        } else {
+            Require(!onCoreOf(worker, *committerCore), "a queue worker kept a processor of the draw committer's core when sharing is off");
         }
         const auto third = CpuTopology::ChooseReservedCore(Sets(), {*committerCore, *finisherCore}, std::nullopt);
         if (third.has_value() || !graphics.empty()) {
@@ -322,6 +324,12 @@ int main(int argc, char** argv) {
             for (const auto& set : sets) {
                 if (set.group == expected->chosen.group && set.core == expected->chosen.core && set.id != expected->chosen.id)
                     Require(Contains(worker, static_cast<int>(set.id)), "a queue worker may not run on the draw committer's sibling processor");
+            }
+        }
+        if (!committerShared) {
+            for (const auto& set : sets) {
+                if (set.group == expected->chosen.group && set.core == expected->chosen.core)
+                    Require(!Contains(worker, static_cast<int>(set.id)), "a queue worker kept a processor of the draw committer's core when sharing is off");
             }
         }
         const auto third = CpuTopology::ChooseReservedCore(sets, {expected->chosen, second->chosen}, std::nullopt);
