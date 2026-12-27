@@ -562,6 +562,14 @@ void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+std::atomic<std::uint64_t> notedCopy{0};
+std::atomic<std::size_t> notedCopyBytes{0};
+
+void NoteCopyWhileRead(std::uint64_t address, std::size_t bytes) {
+    const auto copy = notedCopy.load();
+    if (copy != 0u && address < copy + notedCopyBytes.load() && copy < address + bytes) NoteCopyDestination(notedCopy.exchange(0), notedCopyBytes.load());
+}
+
 void TestReplacedCopyWordsClear(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -592,6 +600,48 @@ void TestReplacedCopyWordsClear(const Context& context) {
     NoteCopyDestination(htile, words.size() * sizeof(std::uint32_t));
     std::ranges::fill(surfaceWords, 0u);
     Require(!clears(), "clear words that a later copy wrote fast-cleared the depth surface");
+    std::ranges::fill(surfaceWords, 0xfffc000fu);
+    Require(!clears(), "depth-only expanded words over a copy fast-cleared a depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(clears(), "clear words stored after the depth-only expanded words did not fast-clear the depth surface");
+    NoteCopyDestination(htile, bytes);
+    std::ranges::fill(surfaceWords, expanded);
+    notedCopyBytes = bytes;
+    notedCopy = htile;
+    AgcDriver::GuestMemory::SetFlushHook(&NoteCopyWhileRead);
+    const bool clearedByRead = clears();
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    Require(!clearedByRead && notedCopy == 0u, "the bind over expanded words must read them and find no clear");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words of a copy noted while a bind read the words before it fast-cleared the depth surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCopiedStencilClearWords(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::uint32_t clearsStencil = 0x0000000fu;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0xc0800000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&](bool stencil) {
+        target.htileStencil = stencil;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, target);
+        return std::ranges::find(clearedImages, lastImage) != clearedImages.end();
+    };
+    clears(false);
+    NoteCopyDestination(htile, bytes);
+    std::ranges::fill(words, clearsStencil);
+    Require(!clears(false), "copied words that clear only the stencil cleared a surface whose HTILE holds no stencil");
+    Require(!clears(true), "copied words that a bind without stencil in the HTILE read first cleared the stencil in a bind with it");
+    std::ranges::fill(words, 0xffffffffu);
+    Require(!clears(true), "words without a clear over a copy cleared the stencil");
+    std::ranges::fill(words, clearsStencil);
+    Require(clears(true), "stencil clear words stored after the copied words were gone did not clear the stencil");
     ClearDepthSurfaces(context.device);
 }
 
@@ -1844,6 +1894,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
     TestReplacedCopyWordsClear(context);
+    TestCopiedStencilClearWords(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
     TestRetiredMultisampleHtileReplacement(context);

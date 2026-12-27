@@ -4871,11 +4871,11 @@ void forgetPendingFillSpan(std::uint64_t id) {
     std::erase_if(pendingFillSpans(), [&](const PendingFillSpan& span) { return span.id == id; });
 }
 
-std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end, bool markHoles) {
+std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end, std::uint64_t notAfter, bool markHoles) {
     std::vector<CopyDestination> kept;
     kept.reserve(ranges.size() + 1u);
     for (const auto& range : ranges) {
-        if (range.second <= address || end <= range.first) {
+        if (range.serial > notAfter || range.second <= address || end <= range.first) {
             kept.push_back(range);
             continue;
         }
@@ -4886,30 +4886,32 @@ std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& range
     return kept;
 }
 
-void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
-    std::lock_guard lock(copyDestinationsMutex());
-    copyDestinations() = cutCopies(copyDestinations(), address, end, false);
-    auto evicted = cutCopies(evictedCopyDestinations(), address, end, true);
+void cutLockedCopies(std::uint64_t address, std::uint64_t end, std::uint64_t notAfter) {
+    copyDestinations() = cutCopies(copyDestinations(), address, end, notAfter, false);
+    auto evicted = cutCopies(evictedCopyDestinations(), address, end, notAfter, true);
     std::ranges::sort(evicted, {}, &CopyDestination::first);
     compactEvictedCopies(evicted);
     evictedCopyDestinations() = std::move(evicted);
 }
 
-void forgetCopiesWithoutClears(std::uint64_t address, std::span<const std::uint32_t> words, const auto& clears) {
+void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
+    std::lock_guard lock(copyDestinationsMutex());
+    cutLockedCopies(address, end, std::numeric_limits<std::uint64_t>::max());
+}
+
+void forgetCopiesWithoutClears(std::uint64_t address, std::span<const std::uint32_t> words, bool expanded, std::uint64_t notAfter) {
     const auto end = address + words.size_bytes();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
-    {
-        std::lock_guard lock(copyDestinationsMutex());
-        for (const auto& range : copyDestinations()) {
-            const auto first = std::max(range.first, address);
-            const auto last = std::min(range.second, end);
-            if (last <= first) continue;
-            const auto begin = static_cast<std::size_t>((first - address) / 4u);
-            const auto count = static_cast<std::size_t>((last - address + 3u) / 4u) - begin;
-            if (std::ranges::all_of(words.subspan(begin, count), [&](std::uint32_t word) { return clears(word) == 0; })) replaced.emplace_back(first, last);
-        }
+    std::lock_guard lock(copyDestinationsMutex());
+    for (const auto& range : copyDestinations()) {
+        const auto first = std::max(range.first, address);
+        const auto last = std::min(range.second, end);
+        if (range.serial > notAfter || last <= first) continue;
+        const auto begin = static_cast<std::size_t>((first - address) / 4u);
+        const auto count = static_cast<std::size_t>((last - address + 3u) / 4u) - begin;
+        if (expanded || std::ranges::all_of(words.subspan(begin, count), [](std::uint32_t word) { return HtileFillClears(word, true) == 0; })) replaced.emplace_back(first, last);
     }
-    for (const auto& [first, last] : replaced) forgetReplacedCopies(first, last);
+    for (const auto& [first, last] : replaced) cutLockedCopies(first, last, notAfter);
 }
 
 bool readAsDepthOnlyExpanded(std::uint64_t address, std::size_t bytes) {
@@ -4924,6 +4926,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true)) return 0;
     auto* recorder = RecorderFor(context);
     const bool pending = recorder != nullptr && recorder->PendingWriteOverlaps(target.htileAddress, bytes);
+    const auto copiesBefore = newestCopyDestination();
     const bool copied = copiedOver(target.htileAddress, bytes);
     if (copied && pending) return 0;
     const auto collected = GuestMemory::CollectWrites(target.htileAddress, bytes);
@@ -4974,17 +4977,15 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     GuestMemory::Read(target.htileAddress, std::as_writable_bytes(std::span(words)), 4);
     VkImageAspectFlags cleared = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
     for (const auto word : words) cleared &= clears(word);
-    if (copied) {
-        forgetCopiesWithoutClears(target.htileAddress, words, clears);
-        cleared = 0;
-    }
+    if (copied) cleared = 0;
     auto generation = collected;
     if (cleared != 0) {
         for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared, target.htileVrsEncoding == 1u);
         GuestMemory::Write(target.htileAddress, std::as_bytes(std::span(words)), 4);
         generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
     }
-    const bool expanded = std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
+    const bool expanded = (depthOnlyExpanded || !target.htileStencil) && std::ranges::all_of(words, [](std::uint32_t word) { return word == DepthOnlyExpandedHtile; });
+    if (copied) forgetCopiesWithoutClears(target.htileAddress, words, expanded, copiesBefore);
     std::lock_guard lock(htileReadsMutex());
     htileReads()[target.htileAddress] = {bytes, generation, target.htileStencil || cleared != 0 || expanded, expanded};
     if (cleared == 0 && untracked) untrackedHtileScans()[target.htileAddress] = {bytes, target.htileStencil, *untracked};
