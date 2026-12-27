@@ -4759,6 +4759,26 @@ static void CheckLgammaNanFlags() {
     _mm_setcsr(_mm_getcsr() & ~0x3fu);
 }
 
+static void CheckTrueGammaPoles() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto value, auto expected) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(value);
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == EDOM);
+        Require(_mm_getcsr() == 0x1f85);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    for (const double value : {-1.0, -2.0, -171.0, -0x1p53, -0x1p1023}) {
+        check(tgamma_nid_postfix, value, 0xfff8000000000000ull);
+    }
+    for (const float value : {-1.0f, -2.0f, -171.0f, -0x1p24f, -0x1p127f}) {
+        check(tgammaf_nid_postfix, value, 0xffc00000u);
+    }
+}
+
 static void CheckTrueGammaRounding() {
     struct Case {
         std::uint64_t argument;
@@ -5857,6 +5877,7 @@ int main() {
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
     CheckLgammaNanFlags();
+    CheckTrueGammaPoles();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
     Require(std::abs(tgamma_nid_postfix(0.5) - 1.7724538509055160) < 1e-15);
