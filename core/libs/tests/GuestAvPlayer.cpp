@@ -1337,6 +1337,36 @@ void TestChangeStream() {
     Check(allocations.blocks.empty(), "allocations leaked");
 }
 
+void TestSeekDuringStreamChange() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "stream change seek init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "stream change seek source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "stream change seek ready missing");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "stream change seek audio failed");
+    AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, true);
+    Check(sceAvPlayerStart(player) == 0, "stream change seek start failed");
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] {
+        if (AvPlayer::AvPlayerAudioEofHeldForTest_nid_no_patch(player)) return true;
+        if (AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1 && sceAvPlayerGetAudioData(player, &sound)) CheckEnglishAudio(sound);
+        return false;
+    }), "stream change seek decoder did not reach eof");
+    Check(AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0, "no English audio queued before the change");
+    Check(sceAvPlayerChangeStream(player, EnglishAudioStream, FrenchAudioStream) == 0, "French stream change failed");
+    Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) == 0; }), "stream change did not clear the old audio");
+    Check(sceAvPlayerJumpToTime(player, 300) == 0, "seek during stream change failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "seek during stream change did not complete");
+    AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no audio after seeking during stream change");
+    Check(sound.timestamp >= 300, "audio before the seek target");
+    CheckAudioFrame(sound, 1, "fra");
+    Check(sceAvPlayerClose(player) == 0, "stream change seek close failed");
+    std::lock_guard lock(allocations.mutex);
+    Check(allocations.blocks.empty(), "stream change seek allocations leaked");
+}
+
 void TestExtendedExports() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -3222,6 +3252,7 @@ int main(int argc, char** argv) {
         TestPlayback();
         TestVp9OpusPlayback();
         TestChangeStream();
+        TestSeekDuringStreamChange();
         TestExtendedExports();
         TestSampleAspect();
         TestFullRangeVideo();

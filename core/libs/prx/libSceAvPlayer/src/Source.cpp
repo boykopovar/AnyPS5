@@ -934,7 +934,10 @@ private:
                     loopWarning.reset();
                     for (auto* decoder : {&video, &audio}) {
                         if (decoder->stream < 0) continue;
-                        for (auto& item : decoder->packets) av_packet_free(&item.packet);
+                        for (auto& item : decoder->packets) {
+                            if (item.kind == PacketKind::Reopen && decoder->switchTo < 0) decoder->switchTo = item.stream;
+                            av_packet_free(&item.packet);
+                        }
                         decoder->packets.clear();
                         decoder->queuedBytes = 0;
                         while (!decoder->frames.empty()) recycleFront(*decoder);
