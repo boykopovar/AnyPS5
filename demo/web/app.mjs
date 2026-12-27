@@ -87,7 +87,15 @@ function updateLocaleLabels() {
   }
 }
 
-function renderSelection() {
+function itemBlockingReasons(summary, target) {
+  const reasons = [];
+  const selectedBytes = target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes;
+  if (target === "windows" && summary.windowsIconTooLarge) reasons.push({ key: "iconTooLargeHint" });
+  if (selectedBytes > CONVERSION_LIMIT) reasons.push({ key: "conversionTooLargeHint", values: { target } });
+  return reasons;
+}
+
+function renderSelection(target = document.querySelector('input[name="target"]:checked').value, blockers = summaries.map(summary => itemBlockingReasons(summary, target))) {
   const multi = selectedInputs.length > 1;
   const nameCounts = new Map();
   for (const input of selectedInputs) nameCounts.set(input.name, (nameCounts.get(input.name) ?? 0) + 1);
@@ -107,6 +115,12 @@ function renderSelection() {
       moduleCount: (summary.pendingModules ? "≥ " : "") + pluralCount(locale, "module", summary.modules)
     });
     item.append(name, details);
+    if (blockers[index].length) {
+      const reason = document.createElement("span");
+      reason.className = "app-blocker";
+      reason.textContent = blockers[index].map(({ key, values }) => translate(locale, key, values)).join(" · ");
+      item.append(reason);
+    }
     return item;
   }));
   $("app-list").hidden = !multi;
@@ -138,6 +152,8 @@ function update() {
   const target = document.querySelector('input[name="target"]:checked').value;
   const multi = selectedInputs.length > 1;
   const inspected = inspectionComplete && summaries.length === selectedInputs.length;
+  const blockers = inspected ? summaries.map(summary => itemBlockingReasons(summary, target)) : [];
+  if (inspected) renderSelection(target, blockers);
   $("patch-options").hidden = !inspected || multi;
   $("patch").disabled = working || !inspected || multi;
   $("remove-patch").hidden = !inspected || multi || !$("patch").files?.length;
@@ -152,8 +168,8 @@ function update() {
   const libraryBytes = release?.platforms[target]?.expandedBytes;
   const minimum = inspected && summaries.some(summary => summary.pendingSelf) ? "≥ " : "";
   const selectedBytes = inspected ? sum(summaries.map(summary => target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)) : null;
-  const conversionTooLarge = inspected && summaries.some(summary => (target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes) > CONVERSION_LIMIT);
-  const iconTooLarge = target === "windows" && inspected && summaries.some(summary => summary.windowsIconTooLarge);
+  const conversionTooLarge = blockers.some(reasons => reasons.some(reason => reason.key === "conversionTooLargeHint"));
+  const iconTooLarge = blockers.some(reasons => reasons.some(reason => reason.key === "iconTooLargeHint"));
   const conversionBlocked = conversionTooLarge || iconTooLarge;
   let estimate = null;
   let estimateOverflow = false;
