@@ -453,8 +453,12 @@ export class DirectoryWriter {
       const output = await this.destination.file(name);
       const writer = output.getWriter();
       try {
+        let completed = 0;
         for (let offset = 0; offset < source.size; offset += 65536) {
-          await writer.write(await source.readUint8Array(offset, Math.min(65536, source.size - offset)));
+          const chunk = await source.readUint8Array(offset, Math.min(65536, source.size - offset));
+          await writer.write(chunk);
+          completed += chunk.length;
+          options.onprogress?.(completed);
         }
         await writer.close();
       } catch (error) {
@@ -524,13 +528,23 @@ export async function packageArchive(archive, converted, outputName, libraryFile
       }
     }
     const binary = { versionMadeBy: 0x31e, externalFileAttributes: (0o100755 << 16) >>> 0 };
-    await writer.add(outputPath(outputName), new Uint8ArrayReader(converted.executable), binary);
+    const executablePath = outputPath(outputName);
+    await writer.add(executablePath, new Uint8ArrayReader(converted.executable), {
+      ...binary,
+      ...(writer instanceof DirectoryWriter ? { onprogress: completed => report({ phase: translate(locale, "phaseWritingFiles"), phaseKey: "phaseWritingFiles", input: executablePath, completed, total: converted.executable.length }) } : {})
+    });
     if (options.receipt) {
       const receipt = new TextEncoder().encode(JSON.stringify(options.receipt, null, 2) + "\n");
       await writer.add(outputPath(receiptName), new Uint8ArrayReader(receipt));
     }
     if (converted.diagnostics) await writer.add(outputPath("windows-diagnostics-imports.txt"), new Uint8ArrayReader(new TextEncoder().encode(converted.diagnostics)));
-    for (const module of converted.modules) await writer.add(outputPath(module.name), new Uint8ArrayReader(module.bytes), binary);
+    for (const module of converted.modules) {
+      const modulePath = outputPath(module.name);
+      await writer.add(modulePath, new Uint8ArrayReader(module.bytes), {
+        ...binary,
+        ...(writer instanceof DirectoryWriter ? { onprogress: completed => report({ phase: translate(locale, "phaseWritingFiles"), phaseKey: "phaseWritingFiles", input: modulePath, completed, total: module.bytes.length }) } : {})
+      });
+    }
     for (const entry of libraryEntries) {
       if (entry.directory) await writer.add(outputPath(entry.filename), undefined, { directory: true });
       else await appendEntry(writer, outputPath(entry.filename), entry, report, locale);
