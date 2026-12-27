@@ -2973,7 +2973,7 @@ float APS5_VABI sinf_nid_no_patch(float x) {
         return TrigfKernelSin(x + (hx > 0 ? -s4pio2 : s4pio2));
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3011,7 +3011,7 @@ float APS5_VABI cosf_nid_no_patch(float x) {
         return hx > 0 ? TrigfKernelSin(x - TrigfPio2[3]) : TrigfKernelSin(-TrigfPio2[3] - x);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3060,7 +3060,7 @@ float APS5_VABI tanf_nid_no_patch(float x) {
         return TrigfKernelTan(x + (hx > 0 ? -TrigfPio2[4] : TrigfPio2[4]), 1);
     }
     if (ix >= 0x7f800000) {
-        if (ix == 0x7f800000) errno = EDOM;
+        if (ix == 0x7f800000) _Feraise_nid_postfix(0x01);
         return x - x;
     }
     const int n = TrigfRemPio2(x, &y);
@@ -3959,7 +3959,7 @@ double APS5_VABI sin_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -3998,7 +3998,7 @@ double APS5_VABI cos_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4036,7 +4036,7 @@ double APS5_VABI tan_nid_no_patch(double x) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         return x - x;
     }
@@ -4404,7 +4404,7 @@ static void SincosHost(double x, double& sine, double& cosine) {
     }
     if (ix >= 0x7ff00000) {
         if (ix == 0x7ff00000) {
-            errno = EDOM;
+            _Feraise_nid_postfix(0x01);
         }
         sine = x - x;
         cosine = x - x;
