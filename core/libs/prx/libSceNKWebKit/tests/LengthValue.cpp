@@ -96,7 +96,7 @@ static void TestBlend() {
     Require(BlendLength(fixed, automatic, {0.25}) == fixed && BlendLength(fixed, automatic, {0.5}).IsAuto());
     Require(BlendLength(fixed, percent, {1}) == percent);
     const Length mixed = BlendLength(fixed, percent, {0.25});
-    Require(mixed.IsCalculated() && FloatValueForLength(mixed, 200) == 32.5f && Text(mixed) == "calc(blend(10px, 50%, 0.25))");
+    Require(mixed.IsCalculated() && FloatValueForLength(mixed, 200) == 32.5f && IsRefused([&] { Text(mixed); }));
     const Length nested = BlendLength(mixed, fixed, {0.5});
     Require(FloatValueForLength(nested, 200) == 10 && !(nested == mixed) && nested == Length(nested));
     const Length sum = BlendLength(fixed, percent, {1, false, CompositeOperation::Add});
@@ -130,8 +130,10 @@ static void TestBlendBefore6() {
     Require(text(mixed, Length(0, LengthType::Fixed), 0.5) == "calc(blend(10px, 0px, 0.50))");
     Require(Length().IsZero());
     ProgramSdkVersion::Set(0x06000000);
-    Require(text(ten, Length(0, LengthType::Percent), 0.5) == "calc(blend(10px, 0%, 0.50))" && text(undefined, ten, 0.2) == "undefined" && !Length().IsZero());
-    Require(text(Length(30, LengthType::Fixed), percent, 1.1) == "calc(blend(30px, 40%, 1.10))");
+    const Length towardsZero = BlendLength(ten, Length(0, LengthType::Percent), {0.5});
+    const Length beyond = BlendLength(Length(30, LengthType::Fixed), percent, {1.1});
+    Require(towardsZero.IsCalculated() && FloatValueForLength(towardsZero, 200) == 5 && text(undefined, ten, 0.2) == "undefined" && !Length().IsZero());
+    Require(beyond.IsCalculated() && std::fabs(FloatValueForLength(beyond, 200) - 85) < 1e-4f);
 }
 
 template<typename TProgress>
@@ -142,7 +144,9 @@ static void TestBlendMembers(std::uint32_t sdkVersion, TProgress progress, float
     const Length to(30, LengthType::Percent);
     FillFreedMemory();
     const Length blended = BlendLength(from, to, {0.1});
-    Require(FloatValueForLength(blended, 100) == value && Text(blended) == "calc(blend(7px, 30%, 0.10))");
+    Require(FloatValueForLength(blended, 100) == value);
+    if (sdkVersion < 0x06000000) Require(Text(blended) == "calc(blend(7px, 30%, 0.10))");
+    else Require(IsRefused([&] { Text(blended); }));
     const auto* const expression = reinterpret_cast<const char*>(&blended.Calculation().Expression());
     const auto holds = [expression](std::size_t offset, const auto& expected) { return !std::memcmp(expression + offset, &expected, sizeof(expected)); };
     Require(holds(8, std::uint8_t{6}) && holds(12, from.Storage().m_intValue) && holds(20, to.Storage().m_intValue) && holds(sizeof(TProgress) == 4 ? 28 : 32, progress));

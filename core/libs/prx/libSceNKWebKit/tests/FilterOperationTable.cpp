@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/Returned.hpp"
 
 #include <array>
 #include <cmath>
@@ -318,7 +319,7 @@ static void TestInvertLightness() {
 }
 
 static void TestTable() {
-    const auto create = &_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE;
+    const auto create = [](std::uint32_t type) { return Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, type); };
     FillFreedMemory();
     auto operation = create(300);
     WebCore::FilterOperation* result = nullptr;

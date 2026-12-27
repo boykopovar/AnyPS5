@@ -27,6 +27,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/LengthValue.hpp"
 #include "prx/libSceNKWebKit/src/TransformationMatrixBlend.hpp"
 
@@ -112,6 +113,7 @@ public:
     OperationRef(OperationRef&& other) : m_operation(std::exchange(other.m_operation, nullptr)) {}
     ~OperationRef() noexcept(false);
 
+    Operation* Get() const { return m_operation; }
     Operation* Leak() { return std::exchange(m_operation, nullptr); }
 
 private:
@@ -145,6 +147,13 @@ static_assert(sizeof(Operation) == sizeof(WebCore::TransformOperation));
 
 inline OperationRef::~OperationRef() noexcept(false) {
     if (m_operation) m_operation->Deref();
+}
+
+template<typename TObject>
+TObject** Return(TObject** result, OperationRef operation, const char* function) {
+    StoreGuest(result, reinterpret_cast<TObject*>(operation.Get()), function);
+    operation.Leak();
+    return result;
 }
 
 }  // namespace NKWebKit::Transforms

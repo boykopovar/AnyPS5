@@ -526,7 +526,6 @@ struct TransformOperationRef {
 
     TransformOperationRef() = default;
     TransformOperationRef(TransformOperation* ptr) : m_ptr(ptr) {}
-    ~TransformOperationRef() {}
 };
 
 static_assert(sizeof(TransformOperation) == 16);
@@ -534,7 +533,7 @@ static_assert(offsetof(TransformOperation, m_refCount) == 8);
 static_assert(offsetof(TransformOperation, m_type) == 12);
 static_assert(sizeof(TranslateTransformOperation) == 40);
 static_assert(sizeof(TransformOperationRef) == 8);
-static_assert(!std::is_trivially_copyable_v<TransformOperationRef>);
+static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
 
 class RegionStorage {
 public:

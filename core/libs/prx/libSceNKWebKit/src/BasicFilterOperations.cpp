@@ -372,6 +372,34 @@ bool APS5_VABI TransformComponentTransferColor613(const WebCore::FilterOperation
     return TransformComponentTransferColor(self, color, true, "WebCore::FilterOperation::transformColor(SRGBA<float>&) const");
 }
 
+const void* ColorMatrixSlots();
+const void* ComponentTransferSlots();
+
+void ConstructBasicFilterOperation(void* self, const void* vptr, double amount, std::uint32_t type, const char* caller) {
+    const RawBasicFilterOperation state{vptr, 1u, type, amount};
+    WriteGuest(self, state, caller);
+}
+
+template<typename TOperation, auto Slots>
+WebCore::BasicFilterOperationRef<TOperation> Create(double amount, std::uint32_t type, const char* caller) {
+    auto* allocated = static_cast<TOperation*>(_ZN3WTF10fastMallocEm(sizeof(TOperation)));
+    if (!allocated)
+        throw std::bad_alloc();
+    ConstructBasicFilterOperation(allocated, Slots(), amount, type, caller);
+    return WebCore::BasicFilterOperationRef<TOperation>(allocated);
+}
+
+constexpr auto* CreateColorMatrix = &Create<WebCore::BasicColorMatrixFilterOperation, &ColorMatrixSlots>;
+constexpr auto* CreateComponentTransfer = &Create<WebCore::BasicComponentTransferFilterOperation, &ComponentTransferSlots>;
+
+template<typename TResult, typename TOperation>
+TResult** Return(TResult** result, WebCore::BasicFilterOperationRef<TOperation> operation, const char* caller) {
+    TResult* const returned = operation.get();
+    WriteGuest(result, returned, caller);
+    static_cast<void>(operation.leakRef());
+    return result;
+}
+
 template<auto Create>
 WebCore::BasicFilterOperationRef<WebCore::FilterOperation> Blend(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const BlendingContext& context, bool blendToPassthrough, const char* caller) {
     const auto state = ReadBasicFilterOperation(self, caller);
@@ -384,24 +412,24 @@ WebCore::BasicFilterOperationRef<WebCore::FilterOperation> Blend(WebCore::Filter
     const double toAmount = blendToPassthrough ? passthroughAmount : state.amount;
     const double blendedAmount = NKWebKit::Transforms::Blend(fromAmount, toAmount, context);
     const bool isClamped = !blendToPassthrough || ProgramWebKitVersion() == WebKitVersion::V616;
-    auto created = Create(isClamped ? ClampAmount(state.type, blendedAmount) : blendedAmount, state.type);
+    auto created = Create(isClamped ? ClampAmount(state.type, blendedAmount) : blendedAmount, state.type, caller);
     return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(created.leakRef());
 }
 
 template<auto Create>
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI Blend613(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const BlendingContext* context, bool blendToPassthrough) {
+WebCore::FilterOperation** APS5_VABI Blend613(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const BlendingContext* context, bool blendToPassthrough) {
     constexpr const char* caller = "WebCore::FilterOperation::blend(FilterOperation const*, BlendingContext const&, bool)";
     BlendingContext localContext;
     ReadGuest(context, localContext, caller);
-    return Blend<Create>(self, from, localContext, blendToPassthrough, caller);
+    return Return(result, Blend<Create>(self, from, localContext, blendToPassthrough, caller), caller);
 }
 
 template<auto Create>
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI Blend616(WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const BlendingContext616* context, bool blendToPassthrough) {
+WebCore::FilterOperation** APS5_VABI Blend616(WebCore::FilterOperation** result, WebCore::FilterOperation* self, const WebCore::FilterOperation* from, const BlendingContext616* context, bool blendToPassthrough) {
     constexpr const char* caller = "WebCore::FilterOperation::blend with a composite operation";
     BlendingContext616 localContext;
     ReadGuest(context, localContext, caller);
-    return Blend<Create>(self, from, localContext.RequireReplace(caller), blendToPassthrough, caller);
+    return Return(result, Blend<Create>(self, from, localContext.RequireReplace(caller), blendToPassthrough, caller), caller);
 }
 
 template<auto Create, auto Clone, auto IsEqual, auto Blend610, auto TransformColor610, auto TransformColor613, auto AffectsOpacity>
@@ -425,24 +453,17 @@ const void* ProgramSlots() {
 }
 
 const void* ColorMatrixSlots() {
-    return ProgramSlots<&_ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE,
-        &_ZNK7WebCore31BasicColorMatrixFilterOperation5cloneEv, &_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE,
+    return ProgramSlots<CreateColorMatrix, &_ZNK7WebCore31BasicColorMatrixFilterOperation5cloneEv, &_ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE,
         &_ZN7WebCore31BasicColorMatrixFilterOperation5blendEPKNS_15FilterOperationEdb,
         &_ZNK7WebCore31BasicColorMatrixFilterOperation14transformColorERNS_5SRGBAIfEE, &TransformColorMatrixColor613,
         &BasicFilterOperationReturnFalse>();
 }
 
 const void* ComponentTransferSlots() {
-    return ProgramSlots<&_ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE,
-        &_ZNK7WebCore37BasicComponentTransferFilterOperation5cloneEv, &_ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15FilterOperationE,
+    return ProgramSlots<CreateComponentTransfer, &_ZNK7WebCore37BasicComponentTransferFilterOperation5cloneEv, &_ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15FilterOperationE,
         &_ZN7WebCore37BasicComponentTransferFilterOperation5blendEPKNS_15FilterOperationEdb,
         &_ZNK7WebCore37BasicComponentTransferFilterOperation14transformColorERNS_5SRGBAIfEE, &TransformComponentTransferColor613,
         &_ZNK7WebCore37BasicComponentTransferFilterOperation14affectsOpacityEv>();
-}
-
-void ConstructBasicFilterOperation(void* self, const void* vptr, double amount, std::uint32_t type, const char* caller) {
-    const RawBasicFilterOperation state{vptr, 1u, type, amount};
-    WriteGuest(self, state, caller);
 }
 
 } // namespace
@@ -459,15 +480,10 @@ void APS5_VABI _ZN7WebCore31BasicColorMatrixFilterOperationC2EdNS_15FilterOperat
     ConstructBasicFilterOperation(self, ColorMatrixSlots(), amount, type, __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::BasicColorMatrixFilterOperation> APS5_VABI
+WebCore::BasicColorMatrixFilterOperation** APS5_VABI
 _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-    double amount, std::uint32_t type) {
-    auto* allocated = static_cast<WebCore::BasicColorMatrixFilterOperation*>(
-        _ZN3WTF10fastMallocEm(sizeof(WebCore::BasicColorMatrixFilterOperation)));
-    if (!allocated)
-        throw std::bad_alloc();
-    ConstructBasicFilterOperation(allocated, ColorMatrixSlots(), amount, type, __func__);
-    return WebCore::BasicFilterOperationRef<WebCore::BasicColorMatrixFilterOperation>(allocated);
+    WebCore::BasicColorMatrixFilterOperation** result, double amount, std::uint32_t type) {
+    return Return(result, CreateColorMatrix(amount, type, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperation14transformColorERNS_5SRGBAIfEE(
@@ -475,9 +491,9 @@ bool APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperation14transformColorERNS
     return TransformColorMatrixColor(self, color, false, __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI
+WebCore::FilterOperation** APS5_VABI
 _ZN7WebCore31BasicColorMatrixFilterOperation5blendEPKNS_15FilterOperationEdb(
-    WebCore::BasicColorMatrixFilterOperation* self, const WebCore::FilterOperation* from,
+    WebCore::FilterOperation** result, WebCore::BasicColorMatrixFilterOperation* self, const WebCore::FilterOperation* from,
     double progress, bool blendToPassthrough) {
     const auto state = ReadBasicFilterOperation(self, __func__);
 
@@ -485,7 +501,7 @@ _ZN7WebCore31BasicColorMatrixFilterOperation5blendEPKNS_15FilterOperationEdb(
     if (from) {
         if (ReadType(from, __func__) != state.type) {
             RetainGuest(self, __func__);
-            return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(self);
+            return Return(result, WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(self), __func__);
         }
         if (!blendToPassthrough) {
             fromAmount = ReadBasicFilterOperation(from, __func__).amount;
@@ -495,17 +511,13 @@ _ZN7WebCore31BasicColorMatrixFilterOperation5blendEPKNS_15FilterOperationEdb(
     const double blendedAmount = blendToPassthrough
         ? BlendDouble(state.amount, ColorMatrixPassthroughAmount(state.type), progress)
         : BlendDouble(fromAmount, state.amount, progress);
-    auto created = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-        blendedAmount, state.type);
-    return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(created.leakRef());
+    return Return(result, CreateColorMatrix(blendedAmount, state.type, __func__), __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperation5cloneEv(
-    const WebCore::BasicColorMatrixFilterOperation* self) {
+WebCore::FilterOperation** APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperation5cloneEv(
+    WebCore::FilterOperation** result, const WebCore::BasicColorMatrixFilterOperation* self) {
     const auto state = ReadBasicFilterOperation(self, __func__);
-    auto created = _ZN7WebCore31BasicColorMatrixFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-        state.amount, state.type);
-    return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(created.leakRef());
+    return Return(result, CreateColorMatrix(state.amount, state.type, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore31BasicColorMatrixFilterOperationeqERKNS_15FilterOperationE(
@@ -535,15 +547,10 @@ void APS5_VABI _ZN7WebCore37BasicComponentTransferFilterOperationC2EdNS_15Filter
     ConstructBasicFilterOperation(self, ComponentTransferSlots(), amount, type, __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::BasicComponentTransferFilterOperation> APS5_VABI
+WebCore::BasicComponentTransferFilterOperation** APS5_VABI
 _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-    double amount, std::uint32_t type) {
-    auto* allocated = static_cast<WebCore::BasicComponentTransferFilterOperation*>(
-        _ZN3WTF10fastMallocEm(sizeof(WebCore::BasicComponentTransferFilterOperation)));
-    if (!allocated)
-        throw std::bad_alloc();
-    ConstructBasicFilterOperation(allocated, ComponentTransferSlots(), amount, type, __func__);
-    return WebCore::BasicFilterOperationRef<WebCore::BasicComponentTransferFilterOperation>(allocated);
+    WebCore::BasicComponentTransferFilterOperation** result, double amount, std::uint32_t type) {
+    return Return(result, CreateComponentTransfer(amount, type, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperation14transformColorERNS_5SRGBAIfEE(
@@ -551,9 +558,9 @@ bool APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperation14transformCol
     return TransformComponentTransferColor(self, color, false, __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI
+WebCore::FilterOperation** APS5_VABI
 _ZN7WebCore37BasicComponentTransferFilterOperation5blendEPKNS_15FilterOperationEdb(
-    WebCore::BasicComponentTransferFilterOperation* self, const WebCore::FilterOperation* from,
+    WebCore::FilterOperation** result, WebCore::BasicComponentTransferFilterOperation* self, const WebCore::FilterOperation* from,
     double progress, bool blendToPassthrough) {
     const auto state = ReadBasicFilterOperation(self, __func__);
 
@@ -561,7 +568,7 @@ _ZN7WebCore37BasicComponentTransferFilterOperation5blendEPKNS_15FilterOperationE
     if (from) {
         if (ReadType(from, __func__) != state.type) {
             RetainGuest(self, __func__);
-            return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(self);
+            return Return(result, WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(self), __func__);
         }
         if (!blendToPassthrough) {
             fromAmount = ReadBasicFilterOperation(from, __func__).amount;
@@ -571,17 +578,13 @@ _ZN7WebCore37BasicComponentTransferFilterOperation5blendEPKNS_15FilterOperationE
     const double blendedAmount = blendToPassthrough
         ? BlendDouble(state.amount, ComponentTransferPassthroughAmount(state.type), progress)
         : BlendDouble(fromAmount, state.amount, progress);
-    auto created = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-        blendedAmount, state.type);
-    return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(created.leakRef());
+    return Return(result, CreateComponentTransfer(blendedAmount, state.type, __func__), __func__);
 }
 
-WebCore::BasicFilterOperationRef<WebCore::FilterOperation> APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperation5cloneEv(
-    const WebCore::BasicComponentTransferFilterOperation* self) {
+WebCore::FilterOperation** APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperation5cloneEv(
+    WebCore::FilterOperation** result, const WebCore::BasicComponentTransferFilterOperation* self) {
     const auto state = ReadBasicFilterOperation(self, __func__);
-    auto created = _ZN7WebCore37BasicComponentTransferFilterOperation6createEdNS_15FilterOperation13OperationTypeE(
-        state.amount, state.type);
-    return WebCore::BasicFilterOperationRef<WebCore::FilterOperation>(created.leakRef());
+    return Return(result, CreateComponentTransfer(state.amount, state.type, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore37BasicComponentTransferFilterOperationeqERKNS_15FilterOperationE(

@@ -54,6 +54,7 @@
 #include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
 #include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
 
 #include <cstddef>
@@ -71,12 +72,14 @@ using NKWebKit::Transforms::BlendingContext;
 using NKWebKit::Transforms::BlendingContext616;
 using NKWebKit::Transforms::FirstSlot;
 using NKWebKit::Transforms::MakeOperationTable;
+using NKWebKit::Transforms::Operation;
+using NKWebKit::Transforms::OperationRef;
 using NKWebKit::Transforms::OperationType;
 using NKWebKit::Transforms::ProgramOperationType;
+using NKWebKit::Transforms::Return;
 using NKWebKit::WtfAbi::TextStream;
 using WebCore::Length;
 using WebCore::TransformOperation;
-using WebCore::TransformOperationRef;
 using WebCore::TranslateTransformOperation;
 using OwnedLength = NKWebKit::Lengths::Length;
 
@@ -182,12 +185,12 @@ void Construct(TranslateTransformOperation* self, TranslateLengths lengths, Prog
     lengths.Release();
 }
 
-TransformOperationRef Create(TranslateLengths lengths, ProgramOperationType type, const char* function) {
+OperationRef Create(TranslateLengths lengths, ProgramOperationType type, const char* function) {
     RequireTranslate(type, function);
     auto* const operation = static_cast<TranslateTransformOperation*>(_ZN3WTF10fastMallocEm(sizeof(TranslateTransformOperation)));
     *operation = lengths.Borrow(type);
     lengths.Release();
-    return TransformOperationRef(operation);
+    return OperationRef(reinterpret_cast<Operation*>(operation));
 }
 
 Length* ReturnLength(Length* result, const Length& length, const char* function) {
@@ -212,19 +215,19 @@ OperationType PrimitiveType(const TranslateTransformOperation& operation) {
     return Owned(operation.m_z).IsZero() ? OperationType::Translate : OperationType::Translate3D;
 }
 
-TransformOperationRef ReturnSelf(TranslateTransformOperation* self, const char* function) {
+OperationRef ReturnSelf(TranslateTransformOperation* self, const char* function) {
     PublishGuestValue(&self->m_refCount, ReadGuestValue(&self->m_refCount, function) + 1, function);
-    return TransformOperationRef(self);
+    return OperationRef(reinterpret_cast<Operation*>(self));
 }
 
-TransformOperationRef Blend(const TranslateTransformOperation& start, const TranslateTransformOperation& end, const BlendingContext& context, ProgramOperationType type, const char* function) {
+OperationRef Blend(const TranslateTransformOperation& start, const TranslateTransformOperation& end, const BlendingContext& context, ProgramOperationType type, const char* function) {
     const OwnedLength x = BlendLength(Owned(start.m_x), Owned(end.m_x), context);
     const OwnedLength y = BlendLength(Owned(start.m_y), Owned(end.m_y), context);
     const OwnedLength z = BlendLength(Owned(start.m_z), Owned(end.m_z), context);
     return Create({x, y, z}, type, function);
 }
 
-TransformOperationRef BlendPrimitives(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
+OperationRef BlendPrimitives(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
     RequirePointer(self, "blend", "this");
     const auto local = ReadOperation(self, __func__);
     const ProgramOperationType type = ProgramType(local);
@@ -238,7 +241,7 @@ TransformOperationRef BlendPrimitives(TranslateTransformOperation* self, const T
     return Blend(source, local, context, isFlat ? OperationType::Translate : OperationType::Translate3D, __func__);
 }
 
-TransformOperationRef BlendSameType(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
+OperationRef BlendSameType(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
     RequirePointer(self, "blend", "this");
     const auto local = ReadOperation(self, __func__);
     const ProgramOperationType type = ProgramType(local);
@@ -248,23 +251,23 @@ TransformOperationRef BlendSameType(TranslateTransformOperation* self, const Tra
     return Blend(source, local, context, type, __func__);
 }
 
-TransformOperationRef APS5_VABI Blend613(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
-    return BlendSameType(self, from, ReadGuestValue(&context, __func__), blendToIdentity);
+TransformOperation** APS5_VABI Blend613(TransformOperation** result, TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext& context, bool blendToIdentity) {
+    return Return(result, BlendSameType(self, from, ReadGuestValue(&context, __func__), blendToIdentity), __func__);
 }
 
-TransformOperationRef APS5_VABI Blend616(TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext616& context, bool blendToIdentity) {
+TransformOperation** APS5_VABI Blend616(TransformOperation** result, TranslateTransformOperation* self, const TransformOperation* from, const BlendingContext616& context, bool blendToIdentity) {
     const auto localContext = ReadGuestValue(&context, __func__).RequireReplace("WebCore::TranslateTransformOperation::blend with a composite operation");
-    return BlendPrimitives(self, from, localContext, blendToIdentity);
+    return Return(result, BlendPrimitives(self, from, localContext, blendToIdentity), __func__);
 }
 
-TransformOperationRef APS5_VABI SelfOrCopyWithResolvedCalculatedValues(TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
+TransformOperation** APS5_VABI SelfOrCopyWithResolvedCalculatedValues(TransformOperation** result, TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
     RequirePointer(self, "selfOrCopyWithResolvedCalculatedValues", "this");
     const auto local = ReadOperation(self, __func__);
-    if (!local.m_x.isCalculated() && !local.m_y.isCalculated() && !local.m_z.isCalculated()) return ReturnSelf(self, __func__);
+    if (!local.m_x.isCalculated() && !local.m_y.isCalculated() && !local.m_z.isCalculated()) return Return(result, ReturnSelf(self, __func__), __func__);
     const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
     const OwnedLength x(LengthFor(local.m_x, box.m_width), WebCore::LengthType::Fixed);
     const OwnedLength y(LengthFor(local.m_y, box.m_height), WebCore::LengthType::Fixed);
-    return Create({x, y, Owned(local.m_z)}, ProgramType(local), __func__);
+    return Return(result, Create({x, y, Owned(local.m_z)}, ProgramType(local), __func__), __func__);
 }
 
 std::uint8_t APS5_VABI PrimitiveTypeForProgram(const TranslateTransformOperation* self) {
@@ -312,17 +315,17 @@ void WebCore::TransformOperation::deref() const {
 
 extern "C" {
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(const WebCore::Length& tx, const WebCore::Length& ty, WebCore::TransformOperation::Type type) {
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, const WebCore::Length& tx, const WebCore::Length& ty, WebCore::TransformOperation::Type type) {
     const auto localX = ReadLength(&tx, __func__);
     const auto localY = ReadLength(&ty, __func__);
-    return Create({Owned(localX), Owned(localY), Owned(ZeroLength)}, ProgramOperationType(static_cast<std::uint32_t>(type)), __func__);
+    return Return(result, Create({Owned(localX), Owned(localY), Owned(ZeroLength)}, ProgramOperationType(static_cast<std::uint32_t>(type)), __func__), __func__);
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(const WebCore::Length& tx, const WebCore::Length& ty, const WebCore::Length& tz, WebCore::TransformOperation::Type type) {
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, const WebCore::Length& tx, const WebCore::Length& ty, const WebCore::Length& tz, WebCore::TransformOperation::Type type) {
     const auto localX = ReadLength(&tx, __func__);
     const auto localY = ReadLength(&ty, __func__);
     const auto localZ = ReadLength(&tz, __func__);
-    return Create({Owned(localX), Owned(localY), Owned(localZ)}, ProgramOperationType(static_cast<std::uint32_t>(type)), __func__);
+    return Return(result, Create({Owned(localX), Owned(localY), Owned(localZ)}, ProgramOperationType(static_cast<std::uint32_t>(type)), __func__), __func__);
 }
 
 void APS5_VABI _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(WebCore::TranslateTransformOperation* self, const WebCore::Length& tx, const WebCore::Length& ty, const WebCore::Length& tz, WebCore::TransformOperation::Type type) {
@@ -350,10 +353,10 @@ void APS5_VABI _ZN7WebCore27TranslateTransformOperationD2Ev(WebCore::TranslateTr
     Destroy(self, __func__);
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZNK7WebCore27TranslateTransformOperation5cloneEv(const WebCore::TranslateTransformOperation* self) {
+WebCore::TransformOperation** APS5_VABI _ZNK7WebCore27TranslateTransformOperation5cloneEv(WebCore::TransformOperation** result, const WebCore::TranslateTransformOperation* self) {
     RequirePointer(self, "clone", "this");
     const auto local = ReadOperation(self, __func__);
-    return Create({Owned(local.m_x), Owned(local.m_y), Owned(local.m_z)}, ProgramType(local), __func__);
+    return Return(result, Create({Owned(local.m_x), Owned(local.m_y), Owned(local.m_z)}, ProgramType(local), __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOperationE(const WebCore::TranslateTransformOperation* self, const WebCore::TransformOperation& other) {
@@ -383,9 +386,9 @@ bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation5applyERNS_20Transformat
     return Owned(local.m_x).IsPercent() || Owned(local.m_y).IsPercent();
 }
 
-WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(WebCore::TranslateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
+WebCore::TransformOperation** APS5_VABI _ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(WebCore::TransformOperation** result, WebCore::TranslateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
     const bool isPromoted = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
-    return isPromoted ? BlendPrimitives(self, from, {progress}, blendToIdentity) : BlendSameType(self, from, {progress}, blendToIdentity);
+    return Return(result, isPromoted ? BlendPrimitives(self, from, {progress}, blendToIdentity) : BlendSameType(self, from, {progress}, blendToIdentity), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation19isRepresentableIn2DEv(const WebCore::TranslateTransformOperation* self) {
@@ -397,6 +400,7 @@ bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation19isRepresentableIn2DEv(
 void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TranslateTransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
     RequirePointer(self, "dump", "this");
     const auto local = ReadOperation(self, __func__);
+    if (local.m_x.isCalculated() || local.m_y.isCalculated() || local.m_z.isCalculated()) NKWebKit::RequireWebKit610(__func__);
     RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
     NKWebKit::Lengths::Write(stream, NKWebKit::Transforms::TypeName(NKWebKit::Transforms::TypeFromProgram(ProgramType(local).number)));
     NKWebKit::Lengths::Write(stream, "(");

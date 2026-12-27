@@ -27,6 +27,7 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/LengthValue.hpp"
 #include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
 
@@ -51,6 +52,7 @@ public:
     FilterRef(FilterRef&& other) : m_filter(std::exchange(other.m_filter, nullptr)) {}
     ~FilterRef() noexcept(false);
 
+    Filter* Get() const { return m_filter; }
     Filter* Leak() { return std::exchange(m_filter, nullptr); }
 
 private:
@@ -63,9 +65,6 @@ class Filter : public WtfAbi::FastAllocated {
 public:
     Filter(const void* slots, FilterOperationType type, std::uint8_t represented = 0) : m_slots(slots), m_type(type), m_represented(represented) {}
 
-    FilterRef Blend(const Filter*, const BlendingContext&, bool) { return FilterRef(nullptr); }
-    bool TransformColor(ColorValue&) const { return false; }
-    bool InverseTransformColor(ColorValue&) const { return false; }
     bool IsIdentity() const { return false; }
     Outsets GetOutsets() const { return {}; }
     bool AffectsOpacity() const { return false; }
@@ -99,6 +98,13 @@ static_assert(sizeof(Filter) == sizeof(WebCore::FilterOperation));
 
 inline FilterRef::~FilterRef() noexcept(false) {
     if (m_filter) m_filter->Deref();
+}
+
+template<typename TObject>
+TObject** Return(TObject** result, FilterRef filter, const char* function) {
+    StoreGuest(result, reinterpret_cast<TObject*>(filter.Get()), function);
+    filter.Leak();
+    return result;
 }
 
 inline float Resolved(float component) {

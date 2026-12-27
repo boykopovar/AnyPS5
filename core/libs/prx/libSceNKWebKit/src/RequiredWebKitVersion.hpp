@@ -5,6 +5,10 @@
 
 namespace NKWebKit {
 
+inline void RequireWebKit610(const char* name) {
+    if (ProgramWebKitVersion() != WebKitVersion::V610) NotImplemented_nid_no_patch(name);
+}
+
 inline void RequireWebKitAfter610(const char* name) {
     if (ProgramWebKitVersion() == WebKitVersion::V610) NotImplemented_nid_no_patch(name);
 }

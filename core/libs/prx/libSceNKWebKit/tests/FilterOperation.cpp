@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/TransformOperationAbi.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/Returned.hpp"
 
 #include <array>
 #include <cmath>
@@ -98,7 +99,7 @@ void RequireNoIdentity(const TTable& vtable, const void* object) {
 
 template<typename TTable>
 void TestDefaultCreate() {
-    auto operation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(
+    auto operation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE,
         static_cast<std::uint32_t>(WebCore::FilterOperationType::Blur));
     auto* blur = operation.get();
     Require(blur != nullptr);
@@ -133,7 +134,7 @@ void TestDefaultRepresentedTypes() {
         300,
     };
     for (std::uint32_t type : types) {
-        auto operation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(type);
+        auto operation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, type);
         auto* operationPtr = operation.get();
         Require(operationPtr != nullptr);
         Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(operationPtr) == type);
@@ -190,13 +191,13 @@ WebCore::InvertLightnessFilterOperation* FakeInvertLightness() {
 
 void TestInvertLightnessBlend() {
     auto* self = FakeInvertLightness();
-    auto defaultOperation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(
+    auto defaultOperation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE,
         static_cast<std::uint32_t>(WebCore::FilterOperationType::Grayscale));
     auto* defaultOperationPtr = defaultOperation.get();
     auto* other = FakeInvertLightness();
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, nullptr, 0.5, false);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, nullptr, 0.5, false);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -204,7 +205,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, self, 0.0, true);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, self, 0.0, true);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -212,7 +213,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, other, 1.0, false);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, other, 1.0, false);
         Require(blended.get() != nullptr);
         Require(blended.get() != self);
         Require(blended->m_type == WebCore::FilterOperationType::AppleInvertLightness);
@@ -220,7 +221,7 @@ void TestInvertLightnessBlend() {
     }
 
     {
-        auto blended = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, defaultOperationPtr, 0.25, true);
+        auto blended = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, defaultOperationPtr, 0.25, true);
         Require(blended.get() == self);
         Require(self->m_refCount.load() == 2);
     }
@@ -228,14 +229,14 @@ void TestInvertLightnessBlend() {
 
     bool threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(nullptr, nullptr, 0.0, false);
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, nullptr, nullptr, 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
     Require(threw);
     threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb,
             reinterpret_cast<WebCore::InvertLightnessFilterOperation*>(std::uintptr_t{0x10}), nullptr, 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
@@ -243,7 +244,7 @@ void TestInvertLightnessBlend() {
     Require(threw);
     threw = false;
     try {
-        _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(
+        Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb,
             self, reinterpret_cast<const WebCore::FilterOperation*>(std::uintptr_t{0x10}), 0.0, false);
     } catch (const std::invalid_argument&) {
         threw = true;
@@ -339,7 +340,7 @@ void TestInvertLightnessInverseTransformColor() {
 template<typename TTable>
 void TestInvertLightnessVtable() {
     auto* self = FakeInvertLightness();
-    auto blendedHolder = _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(self, nullptr, 0.5, false);
+    auto blendedHolder = Returned(_ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb, self, nullptr, 0.5, false);
     auto* blended = blendedHolder.get();
     Require(blended != nullptr);
     Require(blended->m_vptr != nullptr);
@@ -370,7 +371,7 @@ void TestInvertLightnessVtable() {
         Require(fromNull->m_refCount.load() == 1);
     }
     {
-        auto defaultOperation = _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(0);
+        auto defaultOperation = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, 0);
         auto returnedThis = vtable.blend(blended, defaultOperation.get(), TTable::Halfway, false);
         Require(returnedThis.get() == blended);
         Require(blended->m_refCount.load() == 2);

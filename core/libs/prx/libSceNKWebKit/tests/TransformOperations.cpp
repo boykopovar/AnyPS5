@@ -145,18 +145,32 @@ static TransformationMatrix Applied(const Operation* operation, FloatSize box = 
     return matrix;
 }
 
+static TransformationMatrix MatrixOf(const TransformOperation* operation) {
+    TransformationMatrix matrix;
+    Require(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv(&matrix, operation) == &matrix);
+    return matrix;
+}
+
 static void TestIdentity() {
     alignas(8) unsigned char storage[sizeof(TransformOperation)];
     std::memset(storage, 0xAB, sizeof(storage));
     auto* operation = reinterpret_cast<TransformOperation*>(storage);
     _ZN7WebCore26IdentityTransformOperationC1Ev(operation);
     Require(static_cast<std::uint32_t>(operation->m_type) == Number(OperationType::Identity) && _ZNK7WebCore26IdentityTransformOperation10isIdentityEv(operation));
-    Require(DumpedText([&](TextStream& stream) { reinterpret_cast<Operation*>(operation)->Dump(stream); }) == "identity");
     _ZN7WebCore26IdentityTransformOperationD1Ev(operation);
     Operation* const created = Make([](auto result) { _ZN7WebCore26IdentityTransformOperation6createEv(result); });
     Require(created->IsType(OperationType::Identity) && Blend(created, nullptr, {0.5}, true) == created);
     created->Deref();
     created->Deref();
+}
+
+static bool StopsBlendBefore6(Operation* operation, const Operation* from, bool toIdentity) {
+    try {
+        operation->BlendBefore6(from, 0.5, toIdentity);
+    } catch (const std::runtime_error& error) {
+        return error.what() == std::string("WebCore::TransformOperation::blend(TransformOperation const*, double, bool) not implemented");
+    }
+    return false;
 }
 
 static void TestTable() {
@@ -172,8 +186,6 @@ static void TestTable() {
     Require(reinterpret_cast<bool (APS5_VABI*)(const TransformOperation*)>(table[7])(created));
     Require(reinterpret_cast<bool (APS5_VABI*)(const TransformOperation*)>(table[8])(created));
     Require(!reinterpret_cast<bool (APS5_VABI*)(const TransformOperation*)>(table[4])(created));
-    const auto dump = reinterpret_cast<void (APS5_VABI*)(const TransformOperation*, TextStream&)>(table[9]);
-    Require(DumpedText([&](TextStream& stream) { dump(created, stream); }) == "(3, 0, 0, 1, 0, 0)");
     for (TransformOperation* item : {created, blended}) reinterpret_cast<void (APS5_VABI*)(TransformOperation*)>(table[1])(item);
 }
 
@@ -183,7 +195,6 @@ static void TestMatrix() {
     Require(!operation->IsIdentity() && operation->IsAffectedByTransformOrigin() && operation->IsRepresentableIn2D());
     const TransformationMatrix matrix = Applied(operation);
     Require(matrix.m_matrix[0][1] == 3 && matrix.m_matrix[1][0] == 4 && matrix.m_matrix[3][1] == 7.5 && matrix.m_matrix[2][2] == 1);
-    Require(DumpedText([&](TextStream& stream) { operation->Dump(stream); }) == "(2, 3, 4, 5, 6, 7.50)");
 
     Operation* const shift = Make([](auto result) { _ZN7WebCore24MatrixTransformOperation6createEdddddd(result, 1, 0, 0, 1, 10, 20); });
     Operation* const halfway = Blend(shift, nullptr, {0.25}, false);
@@ -206,17 +217,12 @@ static void TestMatrix() {
     auto* const spatial = reinterpret_cast<Operation*>(matrix3d);
     Require(spatial->IsType(OperationType::Matrix3D) && !_ZNK7WebCore26Matrix3DTransformOperation19isRepresentableIn2DEv(matrix3d));
     auto* const third = reinterpret_cast<TransformOperation*>(Blend(spatial, nullptr, {1.0 / 3}, false));
-    const TransformationMatrix read = _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(third);
+    const TransformationMatrix read = MatrixOf(third);
     Require(Near(read.m_matrix[3][2], 3) && read.m_matrix[0][0] == 1);
     _ZN7WebCore26Matrix3DTransformOperationD0Ev(third);
     auto* const rest = reinterpret_cast<TransformOperation*>(Blend(spatial, nullptr, {1.0 / 3}, true));
-    Require(Near(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv(rest).m_matrix[3][2], 6));
+    Require(Near(MatrixOf(rest).m_matrix[3][2], 6));
     _ZN7WebCore26Matrix3DTransformOperationD0Ev(rest);
-    const std::string text = DumpedText([&](TextStream& stream) {
-        stream.multiLineMode = true;
-        _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(matrix3d, stream);
-    });
-    Require(text == "matrix3d(\n  [1.00 0.00 0.00 0.00]\n  [0.00 1.00 0.00 0.00]\n  [0.00 0.00 1.00 0.00]\n  [0.00 0.00 9.00 1.00])");
     _ZN7WebCore26Matrix3DTransformOperationD2Ev(matrix3d);
 }
 
@@ -243,7 +249,7 @@ static void TestMatrixBlendAtBothEnds() {
     _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(from, source);
     _ZN7WebCore26Matrix3DTransformOperationC1ERKNS_20TransformationMatrixE(to, target);
     Operation* const exact = Blend(reinterpret_cast<Operation*>(to), reinterpret_cast<Operation*>(from), {1}, false);
-    Require(_ZNK7WebCore26Matrix3DTransformOperation6matrixEv(reinterpret_cast<TransformOperation*>(exact)).m_matrix[3][2] == 8);
+    Require(MatrixOf(reinterpret_cast<TransformOperation*>(exact)).m_matrix[3][2] == 8);
     delete exact;
     _ZN7WebCore26Matrix3DTransformOperationD1Ev(from);
     _ZN7WebCore26Matrix3DTransformOperationD1Ev(to);
@@ -253,14 +259,46 @@ static Operation* MakeRotate(double x, double y, double z, double angle, Operati
     return Make([&](auto result) { _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(result, x, y, z, angle, static_cast<std::uint32_t>(type)); });
 }
 
+static Operation* MakeScale(double x, double y, double z, OperationType type) {
+    return Make([&](auto result) { _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(result, x, y, z, static_cast<std::uint32_t>(type)); });
+}
+
+static Operation* MakeSkew(double angleX, double angleY, OperationType type) {
+    return Make([&](auto result) { _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(result, angleX, angleY, static_cast<std::uint32_t>(type)); });
+}
+
+static void TestDumps() {
+    TransformationMatrix source;
+    source.m_matrix[3][2] = 9;
+    const struct {
+        Operation* operation;
+        const char* text;
+    } dumps[] = {
+        {Make([](auto result) { _ZN7WebCore26IdentityTransformOperation6createEv(result); }), "identity"},
+        {Make([](auto result) { _ZN7WebCore24MatrixTransformOperation6createEdddddd(result, 2, 3, 4, 5, 6, 7.5); }), "(2, 3, 4, 5, 6, 7.50)"},
+        {Make([&](auto result) { _ZN7WebCore26Matrix3DTransformOperation6createERKNS_20TransformationMatrixE(result, source); }),
+            "matrix3d(\n  [1.00 0.00 0.00 0.00]\n  [0.00 1.00 0.00 0.00]\n  [0.00 0.00 1.00 0.00]\n  [0.00 0.00 9.00 1.00])"},
+        {MakeRotate(0, 0, 1, 90, OperationType::Rotate), "rotate(0, 0, 1, 90deg)"},
+        {MakeRotate(1, 0, 0, 30, OperationType::RotateX), "rotateX(1, 0, 0, 30deg)"},
+        {MakeRotate(0, 1, 0, 30, OperationType::RotateY), "rotateY(0, 1, 0, 30deg)"},
+        {MakeScale(1, 1, 0.5, OperationType::ScaleZ), "scaleX(1, 1, 0.50)"},
+        {MakeSkew(45, 0, OperationType::SkewX), "skewX(45deg, 0deg)"},
+        {MakeSkew(0, 45, OperationType::SkewY), "skewY(0deg, 45deg)"},
+    };
+    for (const auto& [operation, text] : dumps) {
+        const std::string dumped = DumpedText([&](TextStream& stream) {
+            stream.multiLineMode = true;
+            operation->Dump(stream);
+        });
+        Require(dumped == text);
+        delete operation;
+    }
+}
+
 static void TestRotate() {
     Operation* const plain = Make([](auto result) { _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(result, 90, static_cast<std::uint32_t>(OperationType::Rotate)); });
     Require(Holds(plain, OperationType::Rotate, {0, 0, 1, 90}) && plain->IsRepresentableIn2D());
     Require(Near(Applied(plain).m_matrix[0][1], 1) && Near(Applied(plain).m_matrix[1][0], -1));
-    Require(DumpedText([&](TextStream& stream) { plain->Dump(stream); }) == "rotate(0, 0, 1, 90deg)");
-    Operation* const aroundX = MakeRotate(1, 0, 0, 30, OperationType::RotateX);
-    Operation* const aroundY = MakeRotate(0, 1, 0, 30, OperationType::RotateY);
-    Require(DumpedText([&](TextStream& stream) { aroundX->Dump(stream); aroundY->Dump(stream); }) == "rotateX(1, 0, 0, 30deg)rotateY(0, 1, 0, 30deg)");
     Operation* const third = Blend(plain, nullptr, {1.0 / 3}, false);
     Require(Holds(third, OperationType::Rotate, {0, 0, 1, 30}));
     Operation* const fading = Blend(plain, nullptr, {1.0 / 3}, true);
@@ -295,7 +333,7 @@ static void TestRotate() {
     Operation* const unrelated = Blend(plain, axis, {0.5}, false);
     Require(unrelated == plain);
     plain->Deref();
-    for (Operation* item : {plain, aroundX, aroundY, third, fading, axis, other, target, general, summed, quarterTurn, tilted, fromRest, resting, unturned}) delete item;
+    for (Operation* item : {plain, third, fading, axis, other, target, general, summed, quarterTurn, tilted, fromRest, resting, unturned}) delete item;
 }
 
 static void TestScaleAndSkew() {
@@ -306,18 +344,17 @@ static void TestScaleAndSkew() {
     Require(Holds(half, OperationType::Scale, {2, 3, 1}));
     Operation* const quarter = Blend(scale, half, {0.25}, true);
     Require(Holds(quarter, OperationType::Scale, {2.5, 4, 1}));
-    Operation* const depth = Make([](auto result) { _ZN7WebCore23ScaleTransformOperation6createEdddNS_18TransformOperation13OperationTypeE(result, 1, 1, 0.5, static_cast<std::uint32_t>(OperationType::ScaleZ)); });
-    Require(!depth->IsRepresentableIn2D() && DumpedText([&](TextStream& stream) { depth->Dump(stream); }) == "scaleX(1, 1, 0.50)");
+    Operation* const depth = MakeScale(1, 1, 0.5, OperationType::ScaleZ);
+    Require(!depth->IsRepresentableIn2D());
 
-    Operation* const skew = Make([](auto result) { _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(result, 45, 0, static_cast<std::uint32_t>(OperationType::SkewX)); });
+    Operation* const skew = MakeSkew(45, 0, OperationType::SkewX);
     Require(Near(Applied(skew).m_matrix[1][0], 1) && Applied(skew).m_matrix[0][1] == 0 && skew->IsRepresentableIn2D());
     Operation* const third = Blend(skew, nullptr, {0.2}, false);
     Require(Holds(third, OperationType::SkewX, {9, 0}));
     Operation* const rest = Blend(skew, third, {0.2}, true);
     Require(Holds(rest, OperationType::SkewX, {36, 0}) && !skew->IsEqual(*rest) && !skew->IsEqual(*scale));
-    Require(DumpedText([&](TextStream& stream) { skew->Dump(stream); }) == "skewX(45deg, 0deg)");
-    Operation* const vertical = Make([](auto result) { _ZN7WebCore22SkewTransformOperation6createEddNS_18TransformOperation13OperationTypeE(result, 0, 45, static_cast<std::uint32_t>(OperationType::SkewY)); });
-    Require(Near(Applied(vertical).m_matrix[0][1], 1) && DumpedText([&](TextStream& stream) { vertical->Dump(stream); }) == "skewY(0deg, 45deg)");
+    Operation* const vertical = MakeSkew(0, 45, OperationType::SkewY);
+    Require(Near(Applied(vertical).m_matrix[0][1], 1));
     Operation* const product = Blend(scale, half, {1, false, CompositeOperation::Add}, false);
     Require(Holds(product, OperationType::Scale, {6, 15, 1}));
     Operation* const accumulated = Blend(scale, half, {1, false, CompositeOperation::Accumulate}, false);
@@ -350,7 +387,6 @@ static void TestVersion(std::uint32_t version) {
     Require(Applied(shift).m_matrix[3][0] == 30 && Applied(shift).m_matrix[3][1] == 40 && Applied(depth).m_matrix[3][2] == 9 && Applied(identity).m_matrix[3][0] == 0);
     Require(!identity->IsAffectedByTransformOrigin() && shift->IsAffectedByTransformOrigin() && depth->IsAffectedByTransformOrigin());
     Require(identity->IsRepresentableIn2D() && shift->IsRepresentableIn2D() && !depth->IsRepresentableIn2D());
-    Require(DumpedText([&](TextStream& stream) { identity->Dump(stream); shift->Dump(stream); }) == "identity(1, 0, 0, 1, 30, 40)");
     for (Operation* item : {identity, shift, depth}) {
         Operation* const copy = item->Clone();
         Require(copy != item && copy->table == item->table && copy->IsEqual(*item) && (version != Version9 || HasFormOf616(item)));
@@ -359,7 +395,7 @@ static void TestVersion(std::uint32_t version) {
     Require(!shift->IsEqual(*identity));
     if (version == Version5) {
         Require(identity->BlendBefore6(nullptr, 0.5, false) == identity);
-        for (Operation* item : {shift, depth}) Require(Stops([&] { item->BlendBefore6(nullptr, 0.5, false); }));
+        for (Operation* item : {shift, depth}) Require(StopsBlendBefore6(item, nullptr, false));
     } else {
         Require(version == Version9 ? identity->Blend(nullptr, BlendingContext616{0.5}, false) == identity : Blend(identity, nullptr, {0.5}, false) == identity);
         Operation* const half = version == Version9 ? shift->Blend(nullptr, BlendingContext616{0.5}, false) : Blend(shift, nullptr, {0.5}, false);
@@ -389,7 +425,7 @@ static void TestTurnsOfVersion(std::uint32_t version) {
     for (Operation* item : operations) {
         Operation* const copy = item->Clone();
         Require(copy->type == item->type && copy->IsEqual(*item) && !copy->IsIdentity());
-        if (version == Version5) Require(Stops([&] { item->BlendBefore6(nullptr, 0.5, false); }) && Stops([&] { item->BlendBefore6(copy, 0.5, true); }));
+        if (version == Version5) Require(StopsBlendBefore6(item, nullptr, false) && StopsBlendBefore6(item, copy, true));
         delete copy;
         delete item;
     }
@@ -400,6 +436,8 @@ int main() {
         TestVersion(version);
         TestTurnsOfVersion(version);
     }
+    SetVersion(Version5);
+    TestDumps();
     SetVersion(Version8);
     TestTable();
     TestIdentity();

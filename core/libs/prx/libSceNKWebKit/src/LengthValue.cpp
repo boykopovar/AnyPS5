@@ -108,6 +108,7 @@
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 
 #include <cmath>
@@ -141,6 +142,10 @@ CalculationEntry& FindCalculation(unsigned handle, const char* caller) {
     return entry->second;
 }
 
+void RequireDumpStream() {
+    RequireWebKit610("WebCore::CalcExpressionNode::dump(WTF::TextStream&) const");
+}
+
 class CalcExpressionLength final : public CalcExpressionNode {
 public:
     APS5_VABI ~CalcExpressionLength() override = default;
@@ -150,7 +155,10 @@ public:
     bool APS5_VABI IsEqual(const CalcExpressionNode& other) const override {
         return other.Type() == CalcExpressionNodeType::Length && m_length == static_cast<const CalcExpressionLength&>(other).m_length;
     }
-    void APS5_VABI Dump(TextStream& stream) const override { DumpLength(stream, m_length); }
+    void APS5_VABI Dump(TextStream& stream) const override {
+        RequireDumpStream();
+        DumpLength(stream, m_length);
+    }
 
 private:
     Length m_length;
@@ -175,6 +183,7 @@ public:
         return m_progress == blend.m_progress && m_from == blend.m_from && m_to == blend.m_to;
     }
     void APS5_VABI Dump(TextStream& stream) const override {
+        RequireDumpStream();
         Write(stream, "blend(");
         DumpLength(stream, m_from);
         Write(stream, ", ");
@@ -225,6 +234,7 @@ public:
         return true;
     }
     void APS5_VABI Dump(TextStream& stream) const override {
+        RequireDumpStream();
         _ZN3WTF10TextStreamlsEPKv(&stream, m_children[0].get());
         Write(stream, " + ");
         _ZN3WTF10TextStreamlsEPKv(&stream, m_children[1].get());
@@ -403,7 +413,10 @@ using NKWebKit::Lengths::CalculationValue;
 extern "C" {
 
 CalculationValue** APS5_VABI _ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(CalculationValue** result, std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode>& expression, NKWebKit::Lengths::ValueRange range) {
-    auto value = std::make_unique<CalculationValue>(std::move(expression), range);
+    auto** const argument = reinterpret_cast<NKWebKit::Lengths::CalcExpressionNode**>(&expression);
+    auto* const node = NKWebKit::LoadGuest(argument, __func__);
+    NKWebKit::StoreGuest(argument, static_cast<NKWebKit::Lengths::CalcExpressionNode*>(nullptr), __func__);
+    auto value = std::make_unique<CalculationValue>(std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode>(node), range);
     NKWebKit::StoreGuest(result, value.get(), __func__);
     value.release();
     return result;

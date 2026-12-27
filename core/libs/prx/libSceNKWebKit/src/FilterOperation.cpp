@@ -163,6 +163,7 @@
 #include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/ColorAbi.hpp"
 #include "prx/libSceNKWebKit/src/FilterOperationAbi.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
@@ -202,18 +203,12 @@ struct ColorComponents {
     const float& operator[](std::size_t index) const { return components[index]; }
 };
 
-static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::FilterOperation>>);
-
 static_assert(offsetof(WebCore::FilterOperation, m_vptr) == 0);
 static_assert(offsetof(WebCore::FilterOperation, m_refCount) == 8);
 static_assert(offsetof(WebCore::FilterOperation, m_type) == 12);
 static_assert(sizeof(WebCore::FilterOperation) == 16);
 static_assert(sizeof(WebCore::DefaultFilterOperation) == 24);
 static_assert(sizeof(WebCore::InvertLightnessFilterOperation) == 16);
-static_assert(sizeof(WTF::Ref<WebCore::DefaultFilterOperation>) == 8);
-static_assert(sizeof(WTF::RefPtr<WebCore::FilterOperation>) == 8);
-static_assert(!std::is_trivially_destructible_v<WTF::Ref<WebCore::DefaultFilterOperation>>);
-static_assert(!std::is_trivially_destructible_v<WTF::RefPtr<WebCore::FilterOperation>>);
 
 WebCore::DefaultFilterOperation* Checked(WebCore::DefaultFilterOperation* self) {
     if (!self) throw std::invalid_argument("WebCore::DefaultFilterOperation: null this");
@@ -227,6 +222,10 @@ const WebCore::InvertLightnessFilterOperation* Checked(const WebCore::InvertLigh
 
 using namespace NKWebKit::Filters;
 
+using NKWebKit::ConstructGuest;
+using NKWebKit::LoadedGuest;
+using NKWebKit::LoadGuest;
+using NKWebKit::StoreGuest;
 using NKWebKit::ColorAbi::Color;
 using NKWebKit::ColorAbi::ValidInlineColor;
 using NKWebKit::Lengths::Length;
@@ -368,9 +367,7 @@ public:
     }
 
     FilterRef Clone() const { return FilterRef(new DefaultFilter(RepresentedType())); }
-    bool IsEqual(const Filter& other) const {
-        return IsSameType(other) && RepresentedType() == static_cast<const DefaultFilter&>(other).RepresentedType();
-    }
+    bool HasSameValue(const DefaultFilter& other) const { return RepresentedType() == other.RepresentedType(); }
 
 private:
     std::uint32_t RepresentedType() const { return IsWebKit616() ? RepresentedInHeader() : m_representedType; }
@@ -383,18 +380,10 @@ public:
     InvertLightnessFilter() : Filter(ProgramSlots<InvertLightnessFilter>(), FilterOperationType::AppleInvertLightness) {}
 
     FilterRef Clone() const { return FilterRef(new InvertLightnessFilter); }
-    bool IsEqual(const Filter& other) const { return IsSameType(other); }
-    FilterRef Blend(const Filter* from, const BlendingContext&, bool) {
-        return from && !from->IsSameType(*this) ? Self() : FilterRef(new InvertLightnessFilter);
-    }
-    bool TransformColor(ColorValue& color) const {
-        color = Clamped(ApplyMatrix(ToDarkModeMatrix, RotateHue(Resolved(color))));
-        return true;
-    }
-    bool InverseTransformColor(ColorValue& color) const {
-        color = Clamped(RotateHue(ApplyMatrix(ToLightModeMatrix, Resolved(color))));
-        return true;
-    }
+    bool HasSameValue(const InvertLightnessFilter&) const { return true; }
+    FilterRef Blend(const InvertLightnessFilter*, const BlendingContext&, bool) const { return Clone(); }
+    static ColorValue TransformedColor(const ColorValue& color) { return Clamped(ApplyMatrix(ToDarkModeMatrix, RotateHue(Resolved(color)))); }
+    static ColorValue InverseTransformedColor(const ColorValue& color) { return Clamped(RotateHue(ApplyMatrix(ToLightModeMatrix, Resolved(color)))); }
 };
 
 int BlurOutset(float stdDeviation) {
@@ -415,14 +404,11 @@ public:
     }
 
     FilterRef Clone() const { return FilterRef(new BlurFilter(StdDeviation())); }
-    bool IsEqual(const Filter& other) const {
-        return IsSameType(other) && StdDeviation() == static_cast<const BlurFilter&>(other).StdDeviation();
-    }
-    FilterRef Blend(const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
-        if (from && !from->IsSameType(*this)) return Self();
+    bool HasSameValue(const BlurFilter& other) const { return StdDeviation() == other.StdDeviation(); }
+    FilterRef Blend(const BlurFilter* from, const BlendingContext& context, bool blendToPassthrough) const {
         const Length target = StdDeviation();
         if (blendToPassthrough) return FilterRef(new BlurFilter(NKWebKit::Lengths::BlendLength(target, Length(target.LengthType()), context)));
-        const Length source = from ? static_cast<const BlurFilter*>(from)->StdDeviation() : Length(target.LengthType());
+        const Length source = from ? from->StdDeviation() : Length(target.LengthType());
         return FilterRef(new BlurFilter(NKWebKit::Lengths::BlendNonNegativeLength(source, target, context)));
     }
     bool IsIdentity() const { return NKWebKit::Lengths::FloatValueForLength(StdDeviation(), 0) <= 0; }
@@ -432,6 +418,14 @@ public:
     }
     bool AffectsOpacity() const { return true; }
     bool MovesPixels() const { return true; }
+
+    static Length TakeArgument(WebCore::Length& argument, const char* function) {
+        NKWebKit::RequireWritableGuest(&argument, sizeof(argument), function);
+        WebCore::Length stored = LoadGuest(&argument, function);
+        Length taken = TakeProgramLength(stored);
+        StoreGuest(&argument, stored, function);
+        return taken;
+    }
 
     static Length TakeProgramLength(WebCore::Length& stored) {
         WebCore::Length taken = WebCore::FromProgramLength(stored);
@@ -455,16 +449,13 @@ public:
         : Filter(ProgramSlots<DropShadowFilter>(), FilterOperationType::DropShadow), m_location(location), m_stdDeviation(stdDeviation), m_color(color) {}
 
     FilterRef Clone() const { return FilterRef(new DropShadowFilter(m_location, m_stdDeviation, m_color)); }
-    bool IsEqual(const Filter& other) const {
-        if (!IsSameType(other)) return false;
-        const auto& shadow = static_cast<const DropShadowFilter&>(other);
+    bool HasSameValue(const DropShadowFilter& shadow) const {
         return m_location.m_x == shadow.m_location.m_x && m_location.m_y == shadow.m_location.m_y && m_stdDeviation == shadow.m_stdDeviation
             && m_color == shadow.m_color;
     }
-    FilterRef Blend(const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
-        if (from && !from->IsSameType(*this)) return Self();
+    FilterRef Blend(const DropShadowFilter* from, const BlendingContext& context, bool blendToPassthrough) const {
         const DropShadowFilter none({}, 0, Color(ValidInlineColor));
-        const DropShadowFilter& source = blendToPassthrough ? *this : from ? static_cast<const DropShadowFilter&>(*from) : none;
+        const DropShadowFilter& source = blendToPassthrough ? *this : from ? *from : none;
         const DropShadowFilter& target = blendToPassthrough ? none : *this;
         const int stdDeviation = BlendInt(source.m_stdDeviation, target.m_stdDeviation, context);
         return FilterRef(new DropShadowFilter(BlendPoint(source.m_location, target.m_location, context), blendToPassthrough ? stdDeviation : std::max(stdDeviation, 0),
@@ -491,34 +482,84 @@ private:
 };
 
 template<typename TFilter>
+std::size_t FilterSize() {
+    const bool isHeaderOnly = std::is_same_v<TFilter, DefaultFilter> && IsWebKit616();
+    return isHeaderOnly ? sizeof(Filter) : sizeof(TFilter);
+}
+
+template<typename TFilter>
+LoadedGuest<TFilter> LoadFilter(const void* filter, const char* function) {
+    return {filter, function, FilterSize<TFilter>()};
+}
+
+void ConstructDefaultFilter(WebCore::DefaultFilterOperation* self, std::uint32_t representedType, const char* function) {
+    const DefaultFilter filter(representedType);
+    if (!GuestCopyOut_nid_no_patch(Checked(self), &filter, FilterSize<DefaultFilter>())) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template<typename TFilter>
+bool IsEqual(const TFilter& filter, const void* other, const char* function) {
+    return filter.IsSameType(*LoadedGuest<Filter>(other, function)) && filter.HasSameValue(*LoadFilter<TFilter>(other, function));
+}
+
+template<typename TFilter>
+FilterRef BlendFilter(TFilter& filter, const Filter* from, const BlendingContext& context, bool blendToPassthrough, const char* function) {
+    if (!from) return filter.Blend(nullptr, context, blendToPassthrough);
+    if (!filter.IsSameType(*LoadedGuest<Filter>(from, function))) return filter.Self();
+    return filter.Blend(&*LoadFilter<TFilter>(from, function), context, blendToPassthrough);
+}
+
+bool ReplaceColor(ColorValue& color, ColorValue (*transform)(const ColorValue&), const char* function) {
+    StoreGuest(&color, transform(LoadGuest(&color, function)), function);
+    return true;
+}
+
+template<typename TFilter>
 struct Slots {
+    static constexpr bool IsDefault = std::is_same_v<TFilter, DefaultFilter>;
+    static constexpr bool IsInvertLightness = std::is_same_v<TFilter, InvertLightnessFilter>;
+    static constexpr const char* BlendName = "WebCore::FilterOperation::blend";
+    static constexpr const char* TransformColorName = "WebCore::FilterOperation::transformColor(SRGBA<float>&) const";
+    static constexpr const char* InverseTransformColorName = "WebCore::FilterOperation::inverseTransformColor(SRGBA<float>&) const";
+
     static void APS5_VABI Destroy(TFilter* self) { self->~TFilter(); }
     static void APS5_VABI DestroyAndFree(TFilter* self) { delete self; }
-    static FilterRef APS5_VABI Clone(const TFilter* self) { return self->Clone(); }
-    static bool APS5_VABI IsEqual(const TFilter* self, const Filter& other) { return self->IsEqual(other); }
-    static FilterRef APS5_VABI Blend610(TFilter* self, const Filter* from, double progress, bool blendToPassthrough) {
-        constexpr bool isStopped = std::is_same_v<TFilter, BlurFilter> || std::is_same_v<TFilter, DropShadowFilter>;
-        if constexpr (isStopped) NotImplemented_nid_no_patch("WebCore::FilterOperation::blend(FilterOperation const*, double, bool)");
-        else return self->Blend(from, {progress}, blendToPassthrough);
+    static Filter** APS5_VABI Clone(Filter** result, const TFilter* self) { return Return(result, self->Clone(), "WebCore::FilterOperation::clone() const"); }
+    static bool APS5_VABI IsEqual(const TFilter* self, const Filter& other) { return ::IsEqual(*self, &other, "WebCore::FilterOperation::operator== const"); }
+    static Filter** APS5_VABI Blend610(Filter** result, TFilter* self, const Filter* from, double progress, bool blendToPassthrough) {
+        if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
+        else if constexpr (IsInvertLightness) return Return(result, BlendFilter(*self, from, {progress}, blendToPassthrough, BlendName), BlendName);
+        else NotImplemented_nid_no_patch("WebCore::FilterOperation::blend(FilterOperation const*, double, bool)");
     }
-    static FilterRef APS5_VABI Blend613(TFilter* self, const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
-        return self->Blend(from, context, blendToPassthrough);
+    static Filter** APS5_VABI Blend613(Filter** result, TFilter* self, const Filter* from, const BlendingContext& context, bool blendToPassthrough) {
+        if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
+        else return Return(result, BlendFilter(*self, from, LoadGuest(&context, BlendName), blendToPassthrough, BlendName), BlendName);
     }
-    static FilterRef APS5_VABI Blend616(TFilter* self, const Filter* from, const NKWebKit::Transforms::BlendingContext616& context, bool blendToPassthrough) {
-        if constexpr (std::is_same_v<TFilter, DropShadowFilter>) NotImplemented_nid_no_patch("WebCore::DropShadowFilterOperation::blend of WebKit 616");
-        else if constexpr (std::is_same_v<TFilter, BlurFilter>) return self->Blend(from, context.RequireReplace("WebCore::BlurFilterOperation::blend with a composite operation"), blendToPassthrough);
-        else return self->Blend(from, {}, blendToPassthrough);
+    static Filter** APS5_VABI Blend616(Filter** result, TFilter* self, const Filter* from, const NKWebKit::Transforms::BlendingContext616& context, bool blendToPassthrough) {
+        if constexpr (IsDefault) return Return(result, FilterRef(nullptr), BlendName);
+        else if constexpr (IsInvertLightness) return Return(result, BlendFilter(*self, from, {}, blendToPassthrough, BlendName), BlendName);
+        else if constexpr (std::is_same_v<TFilter, DropShadowFilter>) NotImplemented_nid_no_patch("WebCore::DropShadowFilterOperation::blend of WebKit 616");
+        else {
+            const auto replacing = LoadGuest(&context, BlendName).RequireReplace("WebCore::BlurFilterOperation::blend with a composite operation");
+            return Return(result, BlendFilter(*self, from, replacing, blendToPassthrough, BlendName), BlendName);
+        }
     }
     static bool APS5_VABI TransformColor610(const TFilter*, ColorValue& color) {
-        if constexpr (std::is_same_v<TFilter, InvertLightnessFilter>) color = InvertLightness(color);
-        return std::is_same_v<TFilter, InvertLightnessFilter>;
+        if constexpr (IsInvertLightness) return ReplaceColor(color, &InvertLightness, TransformColorName);
+        else return false;
     }
     static bool APS5_VABI InverseTransformColor610(const TFilter*, ColorValue& color) {
-        if constexpr (std::is_same_v<TFilter, InvertLightnessFilter>) color = RestoreLightness(color);
-        return std::is_same_v<TFilter, InvertLightnessFilter>;
+        if constexpr (IsInvertLightness) return ReplaceColor(color, &RestoreLightness, InverseTransformColorName);
+        else return false;
     }
-    static bool APS5_VABI TransformColor(const TFilter* self, ColorValue& color) { return self->TransformColor(color); }
-    static bool APS5_VABI InverseTransformColor(const TFilter* self, ColorValue& color) { return self->InverseTransformColor(color); }
+    static bool APS5_VABI TransformColor(const TFilter*, ColorValue& color) {
+        if constexpr (IsInvertLightness) return ReplaceColor(color, &TFilter::TransformedColor, TransformColorName);
+        else return false;
+    }
+    static bool APS5_VABI InverseTransformColor(const TFilter*, ColorValue& color) {
+        if constexpr (IsInvertLightness) return ReplaceColor(color, &TFilter::InverseTransformedColor, InverseTransformColorName);
+        else return false;
+    }
     static bool APS5_VABI IsIdentity(const TFilter* self) { return self->IsIdentity(); }
     static Outsets APS5_VABI GetOutsets(const TFilter* self) { return self->GetOutsets(); }
     static bool APS5_VABI AffectsOpacity(const TFilter* self) { return self->AffectsOpacity(); }
@@ -550,19 +591,10 @@ static_assert(sizeof(InvertLightnessFilter) == sizeof(WebCore::InvertLightnessFi
 static_assert(sizeof(BlurFilter) == sizeof(WebCore::BlurFilterOperation));
 static_assert(sizeof(DropShadowFilter) == sizeof(WebCore::DropShadowFilterOperation));
 
-template<typename T>
-T& As(void* object) {
-    return *static_cast<T*>(object);
-}
-
-template<typename T>
-const T& As(const void* object) {
-    return *static_cast<const T*>(object);
-}
-
-WebCore::FilterOperation** Return(WebCore::FilterOperation** result, Filter* filter) {
-    *result = reinterpret_cast<WebCore::FilterOperation*>(filter);
-    return result;
+template<typename TFilter>
+void DestroyFilter(void* self, const char* function) {
+    LoadedGuest<TFilter> filter(self, function);
+    filter->~TFilter();
 }
 
 }
@@ -570,118 +602,120 @@ WebCore::FilterOperation** Return(WebCore::FilterOperation** result, Filter* fil
 extern "C" {
 
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore22DefaultFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self) {
-    return Return(result, As<DefaultFilter>(self).Clone().Leak());
+    return Return(result, LoadFilter<DefaultFilter>(self, __func__)->Clone(), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore22DefaultFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other) {
-    return As<DefaultFilter>(self).IsEqual(As<Filter>(&other));
+    return IsEqual(*LoadFilter<DefaultFilter>(self, __func__), &other, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore30InvertLightnessFilterOperation6createEv(WebCore::FilterOperation** result) {
-    return Return(result, new InvertLightnessFilter);
+    return Return(result, FilterRef(new InvertLightnessFilter), __func__);
 }
 
 void APS5_VABI _ZN7WebCore30InvertLightnessFilterOperationC1Ev(WebCore::FilterOperation* self) {
-    new (self) InvertLightnessFilter;
+    ConstructGuest<InvertLightnessFilter>(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore30InvertLightnessFilterOperationC2Ev(WebCore::FilterOperation* self) {
-    new (self) InvertLightnessFilter;
+    ConstructGuest<InvertLightnessFilter>(self, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self) {
-    return Return(result, As<InvertLightnessFilter>(self).Clone().Leak());
+    return Return(result, LoadFilter<InvertLightnessFilter>(self, __func__)->Clone(), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other) {
-    return As<InvertLightnessFilter>(self).IsEqual(As<Filter>(&other));
+    return IsEqual(*LoadFilter<InvertLightnessFilter>(self, __func__), &other, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore19BlurFilterOperation6createENS_6LengthE(WebCore::FilterOperation** result, WebCore::Length& stdDeviation) {
-    return Return(result, new BlurFilter(BlurFilter::TakeProgramLength(stdDeviation)));
+    return Return(result, FilterRef(new BlurFilter(BlurFilter::TakeArgument(stdDeviation, __func__))), __func__);
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationC1ENS_6LengthE(WebCore::FilterOperation* self, WebCore::Length& stdDeviation) {
-    new (self) BlurFilter(BlurFilter::TakeProgramLength(stdDeviation));
+    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(stdDeviation, __func__));
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationC2ENS_6LengthE(WebCore::FilterOperation* self, WebCore::Length& stdDeviation) {
-    new (self) BlurFilter(BlurFilter::TakeProgramLength(stdDeviation));
+    ConstructGuest<BlurFilter>(self, __func__, BlurFilter::TakeArgument(stdDeviation, __func__));
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationD0Ev(WebCore::FilterOperation* self) {
-    delete &As<BlurFilter>(self);
+    DestroyFilter<BlurFilter>(self, __func__);
+    _ZN3WTF8fastFreeEPv(self);
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationD1Ev(WebCore::FilterOperation* self) {
-    As<BlurFilter>(self).~BlurFilter();
+    DestroyFilter<BlurFilter>(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore19BlurFilterOperationD2Ev(WebCore::FilterOperation* self) {
-    As<BlurFilter>(self).~BlurFilter();
+    DestroyFilter<BlurFilter>(self, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore19BlurFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self) {
-    return Return(result, As<BlurFilter>(self).Clone().Leak());
+    return Return(result, LoadFilter<BlurFilter>(self, __func__)->Clone(), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore19BlurFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other) {
-    return As<BlurFilter>(self).IsEqual(As<Filter>(&other));
+    return IsEqual(*LoadFilter<BlurFilter>(self, __func__), &other, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation** result, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    return Return(result, new DropShadowFilter(location, stdDeviation, As<Color>(&color)));
+    return Return(result, FilterRef(new DropShadowFilter(LoadGuest(&location, __func__), stdDeviation, *LoadedGuest<Color>(&color, __func__))), __func__);
 }
 
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationC1ERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation* self, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    new (self) DropShadowFilter(location, stdDeviation, As<Color>(&color));
+    ConstructGuest<DropShadowFilter>(self, __func__, LoadGuest(&location, __func__), stdDeviation, *LoadedGuest<Color>(&color, __func__));
 }
 
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationC2ERKNS_8IntPointEiRKNS_5ColorE(WebCore::FilterOperation* self, const WebCore::IntPoint& location, int stdDeviation, const WebCore::Color& color) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    new (self) DropShadowFilter(location, stdDeviation, As<Color>(&color));
+    ConstructGuest<DropShadowFilter>(self, __func__, LoadGuest(&location, __func__), stdDeviation, *LoadedGuest<Color>(&color, __func__));
 }
 
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationD0Ev(WebCore::FilterOperation* self) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    delete &As<DropShadowFilter>(self);
+    DestroyFilter<DropShadowFilter>(self, __func__);
+    _ZN3WTF8fastFreeEPv(self);
 }
 
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationD1Ev(WebCore::FilterOperation* self) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    As<DropShadowFilter>(self).~DropShadowFilter();
+    DestroyFilter<DropShadowFilter>(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore25DropShadowFilterOperationD2Ev(WebCore::FilterOperation* self) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    As<DropShadowFilter>(self).~DropShadowFilter();
+    DestroyFilter<DropShadowFilter>(self, __func__);
 }
 
 WebCore::FilterOperation** APS5_VABI _ZNK7WebCore25DropShadowFilterOperation5cloneEv(WebCore::FilterOperation** result, const WebCore::FilterOperation* self) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    return Return(result, As<DropShadowFilter>(self).Clone().Leak());
+    return Return(result, LoadFilter<DropShadowFilter>(self, __func__)->Clone(), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore25DropShadowFilterOperationeqERKNS_15FilterOperationE(const WebCore::FilterOperation* self, const WebCore::FilterOperation& other) {
     NKWebKit::RequireWebKitAfter610(__func__);
-    return As<DropShadowFilter>(self).IsEqual(As<Filter>(&other));
+    return IsEqual(*LoadFilter<DropShadowFilter>(self, __func__), &other, __func__);
 }
 
-WTF::Ref<WebCore::DefaultFilterOperation> APS5_VABI _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(std::uint32_t representedType) {
-    return WTF::adoptRef(*reinterpret_cast<WebCore::DefaultFilterOperation*>(new DefaultFilter(representedType)));
+WebCore::DefaultFilterOperation** APS5_VABI _ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE(WebCore::DefaultFilterOperation** result, std::uint32_t representedType) {
+    return Return(result, FilterRef(new DefaultFilter(representedType)), __func__);
 }
 
 void APS5_VABI _ZN7WebCore22DefaultFilterOperationC1ENS_15FilterOperation13OperationTypeE(WebCore::DefaultFilterOperation* self, std::uint32_t representedType) {
-    new (Checked(self)) DefaultFilter(representedType);
+    ConstructDefaultFilter(self, representedType, __func__);
 }
 
 void APS5_VABI _ZN7WebCore22DefaultFilterOperationC2ENS_15FilterOperation13OperationTypeE(WebCore::DefaultFilterOperation* self, std::uint32_t representedType) {
-    new (Checked(self)) DefaultFilter(representedType);
+    ConstructDefaultFilter(self, representedType, __func__);
 }
 
-WTF::RefPtr<WebCore::FilterOperation> APS5_VABI _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::InvertLightnessFilterOperation* self, const WebCore::FilterOperation* from, double, bool) {
+WebCore::FilterOperation** APS5_VABI _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::FilterOperation** result, WebCore::InvertLightnessFilterOperation* self, const WebCore::FilterOperation* from, double, bool) {
     Checked(self);
     WebCore::FilterOperationType selfType = WebCore::FilterOperationType::Default;
     if (!ReadBytes(&selfType, reinterpret_cast<const std::uint8_t*>(self) + offsetof(WebCore::FilterOperation, m_type), sizeof(selfType)))
@@ -691,22 +725,20 @@ WTF::RefPtr<WebCore::FilterOperation> APS5_VABI _ZN7WebCore30InvertLightnessFilt
         if (!ReadBytes(&fromType, reinterpret_cast<const std::uint8_t*>(from) + offsetof(WebCore::FilterOperation, m_type), sizeof(fromType)))
             throw std::invalid_argument("WebCore::InvertLightnessFilterOperation::blend: unreadable from");
         if (fromType != selfType)
-            return WTF::RefPtr<WebCore::FilterOperation>(self);
+            return Return(result, reinterpret_cast<Filter*>(self)->Self(), __func__);
     }
 
-    return WTF::RefPtr<WebCore::FilterOperation>(*reinterpret_cast<WebCore::FilterOperation*>(new InvertLightnessFilter), WTF::AdoptRef);
+    return Return(result, FilterRef(new InvertLightnessFilter), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperation14transformColorERNS_5SRGBAIfEE(const WebCore::InvertLightnessFilterOperation* self, WebCore::SRGBA<float>& color) {
     Checked(self);
-    color = InvertLightness(color);
-    return true;
+    return ReplaceColor(color, &InvertLightness, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore30InvertLightnessFilterOperation21inverseTransformColorERNS_5SRGBAIfEE(const WebCore::InvertLightnessFilterOperation* self, WebCore::SRGBA<float>& color) {
     Checked(self);
-    color = RestoreLightness(color);
-    return true;
+    return ReplaceColor(color, &RestoreLightness, __func__);
 }
 
 }

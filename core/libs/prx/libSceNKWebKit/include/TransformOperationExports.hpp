@@ -43,7 +43,7 @@ bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation5applyERNS_20Transformati
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation27isAffectedByTransformOriginEv(const WebCore::TransformOperation* self);
 bool APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation19isRepresentableIn2DEv(const WebCore::TransformOperation* self);
 void APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TransformOperation* self, NKWebKit::WtfAbi::TextStream& stream);
-WebCore::TransformationMatrix APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(const WebCore::TransformOperation* self);
+WebCore::TransformationMatrix* APS5_VABI _ZNK7WebCore26Matrix3DTransformOperation6matrixEv(WebCore::TransformationMatrix* result, const WebCore::TransformOperation* self);
 WebCore::TransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEdNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double angle, std::uint32_t type);
 WebCore::TransformOperation** APS5_VABI _ZN7WebCore24RotateTransformOperation6createEddddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation** result, double x, double y, double z, double angle, std::uint32_t type);
 void APS5_VABI _ZN7WebCore24RotateTransformOperationC1EddddNS_18TransformOperation13OperationTypeE(WebCore::TransformOperation* self, double x, double y, double z, double angle, std::uint32_t type);
