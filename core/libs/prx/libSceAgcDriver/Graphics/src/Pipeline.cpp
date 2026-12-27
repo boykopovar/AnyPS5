@@ -72,7 +72,13 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_UINT:
         case VK_FORMAT_R32_SINT:
         case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32A32_SINT: return true;
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: return true;
         default: return false;
     }
 }
@@ -549,7 +555,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!merged.UnclampedBlend()) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -917,6 +923,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, KeyedPushOffset(shader));
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
+        if (shader.stage == Stage::Fragment) appendKey(key, !state.countsSamples && ShadersCountSamples(std::span<const CompiledShader>(&shader, 1u)));
         if (resources.split) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
             for (const auto& binding : shader.program->bindings) {
@@ -1114,7 +1121,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             stages[i].pName = "main";
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
+            specializations.emplace_back(shader, context.atomicLockTable, context.shaderSampleCounter != nullptr && (state.countsSamples || !fragment) ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount);
             stages[i].pSpecializationInfo = specializations.back().Info();
         }
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
@@ -1322,7 +1329,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!merged.UnclampedBlend()) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1761,6 +1768,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, state.meshLayerBase);
     append(key, state.meshLayerCount);
+    append(key, !state.countsSamples && ShadersCountSamples(shaders));
     append(key, DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh));
     append(key, BindlessHeapStages(shaders));
     append(key, input.bindings.size());

@@ -14199,6 +14199,39 @@ void verifyAnisotropicUnnormalizedSampler() {
     require(!scaledFlag(populate(plane, planeDescriptor, implicitOffset, mirroredAnisotropic)), "unnormalized anisotropic samplers: a mirrored implicit-LOD sample with a texel offset was scaled, which applies the offset after the mirror");
 }
 
+void verifyScaledAndSliceFilteredSamplers() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    ImageResource volume = plane;
+    volume.dimension = RdnaImageDimension::Dim3D;
+    SamplerResource sampler{};
+    sampler.uses = SamplerUseExplicitLod | SamplerUseImplicitLod;
+    ShaderInfo info;
+    info.images = {plane, volume};
+    info.samplers = {sampler, sampler};
+    info.sampledPairs.push_back({0u, 0u, 0u});
+    info.sampledPairs.push_back({1u, 1u, 0u});
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(volume));
+    ResourceSnapshot snapshot;
+    snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}, DescriptorValue{{0x00001000u, 0x03800000u, 0x0000c000u, 0xa0000facu, 3u, 0u, 0u, 0u}, 8u}};
+    snapshot.samplers = {DescriptorValue{{0x00008892u, 0x00fff000u, 0x05f00000u, 0u}, 4u}, DescriptorValue{{0x00000092u, 0x00fff000u, 0x05500000u, 0u}, 4u}};
+    BindingAllocationResult allocation;
+    allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+    allocation.layout.descriptors.push_back({DescriptorBindingForImage(volume), {1u}});
+    allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u, 1u}});
+    DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+    std::map<std::uint32_t, std::uint32_t> constants;
+    for (const auto& constant : allocation.specialization) require(constants.emplace(constant.id, constant.value).second, "scaled and slice filtered samplers: a specialization constant was set twice");
+    const auto valueOf = [&](std::uint32_t id) { const auto found = constants.find(id); return found == constants.end() ? 0u : found->second; };
+    require(valueOf(PipelineSpecialization::ScaleUnnormalizedBase) == 1u && valueOf(PipelineSpecialization::ScaleUnnormalizedBase + 1u) == 0u, "scaled and slice filtered samplers: only the 2D image's sampler has to scale its coordinates");
+    require((valueOf(PipelineSpecialization::VolumeFilterBase + 1u) & VolumeFilter::NearestSlice) != 0u && valueOf(PipelineSpecialization::VolumeFilterBase) == 0u, "scaled and slice filtered samplers: only the 3D image's sampler has to filter slices");
+}
+
 void verifyNullVolumeUnnormalizedSampler() {
     using namespace ShaderRecompiler;
     ImageResource volume{};
@@ -18246,6 +18279,7 @@ int main(int argc, char** argv) {
         verifyUnusedUnnormalizedSampler();
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
+        verifyScaledAndSliceFilteredSamplers();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();
