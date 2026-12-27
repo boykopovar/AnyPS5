@@ -22,6 +22,19 @@ static void Status(int actual, int expected, const std::string& message) {
 static void Invalid(std::string_view api, uintptr_t handle) {
     alignas(16) std::array<unsigned char, 128> output;
     output.fill(0xa5);
+    if (api == "query") {
+        bool faulted = false;
+        try {
+            sceNgs2VoiceQueryInfo(handle, 0x4001u, output.data(), sizeof(Ngs2VoiceChannelsInfo));
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            faulted = message.find("sceNgs2VoiceQueryInfo") != std::string::npos &&
+                message.find("faults on") != std::string::npos;
+        }
+        if (!faulted) throw std::runtime_error("query did not guest-fault for an invalid voice");
+        Require(std::all_of(output.begin(), output.end(), [](auto byte) { return byte == 0xa5; }));
+        return;
+    }
     const Ngs2VoiceEventParam event{{sizeof(Ngs2VoiceEventParam), 0, SCE_NGS2_VOICE_PARAM_EVENT}, SCE_NGS2_VOICE_EVENT_STOP_IMM};
     const Ngs2VoiceCommand command{2, 0, 4, 0, {.u = SCE_NGS2_VOICE_EVENT_STOP_IMM}};
     int result = 0;
@@ -29,7 +42,6 @@ static void Invalid(std::string_view api, uintptr_t handle) {
     else if (api == "commands") result = sceNgs2VoiceRunCommands(handle, &command, 1);
     else if (api == "state") result = sceNgs2VoiceGetState(handle, reinterpret_cast<Ngs2VoiceState*>(output.data()), sizeof(Ngs2SamplerVoiceState));
     else if (api == "port") result = sceNgs2VoiceGetPortInfo(handle, 0, reinterpret_cast<Ngs2VoicePortInfo*>(output.data()), sizeof(Ngs2VoicePortInfo));
-    else if (api == "query") result = sceNgs2VoiceQueryInfo(handle, SCE_NGS2_VOICE_INFO_CHANNELS, output.data(), sizeof(Ngs2VoiceChannelsInfo));
     else if (api == "flags") result = sceNgs2VoiceGetStateFlags(handle, reinterpret_cast<std::uint32_t*>(output.data()));
     else if (api == "owner") result = sceNgs2VoiceGetOwner(handle, reinterpret_cast<uintptr_t*>(output.data()), reinterpret_cast<std::uint32_t*>(output.data() + 16));
     else throw std::runtime_error("unknown voice API test selection");
