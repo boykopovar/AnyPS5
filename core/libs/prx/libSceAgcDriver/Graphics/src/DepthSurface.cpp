@@ -4886,17 +4886,21 @@ std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& range
     return kept;
 }
 
-void cutLockedCopies(std::uint64_t address, std::uint64_t end, std::uint64_t notAfter) {
-    copyDestinations() = cutCopies(copyDestinations(), address, end, notAfter, false);
-    auto evicted = cutCopies(evictedCopyDestinations(), address, end, notAfter, true);
+void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
+    constexpr auto every = std::numeric_limits<std::uint64_t>::max();
+    std::lock_guard lock(copyDestinationsMutex());
+    copyDestinations() = cutCopies(copyDestinations(), address, end, every, false);
+    auto evicted = cutCopies(evictedCopyDestinations(), address, end, every, true);
     std::ranges::sort(evicted, {}, &CopyDestination::first);
     compactEvictedCopies(evicted);
     evictedCopyDestinations() = std::move(evicted);
 }
 
-void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
-    std::lock_guard lock(copyDestinationsMutex());
-    cutLockedCopies(address, end, std::numeric_limits<std::uint64_t>::max());
+void evictLockedCopies(std::uint64_t address, std::uint64_t end, std::uint64_t notAfter) {
+    for (const auto& range : copyDestinations()) {
+        if (range.serial <= notAfter && address < range.second && range.first < end) keepEvictedCopy({std::max(range.first, address), std::min(range.second, end), range.serial});
+    }
+    copyDestinations() = cutCopies(copyDestinations(), address, end, notAfter, false);
 }
 
 bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool depthOnly, std::uint64_t notAfter) {
@@ -4924,7 +4928,7 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
     }
     if (expanded) replaced = {{address, end}};
     std::lock_guard lock(copyDestinationsMutex());
-    for (const auto& [first, last] : replaced) cutLockedCopies(first, last, notAfter);
+    for (const auto& [first, last] : replaced) evictLockedCopies(first, last, notAfter);
     return expanded;
 }
 
@@ -6772,10 +6776,10 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
     coverCopyHoles(address, address + bytes);
     std::erase_if(evictedCopyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
-    while (ranges.size() > 256u) {
-        keepEvictedCopy(ranges.front());
-        ranges.erase(ranges.begin());
-    }
+    std::size_t copies = 0u;
+    for (std::uint64_t previous = 0u; const auto& range : ranges) copies += std::exchange(previous, range.serial) != range.serial ? 1u : 0u;
+    if (copies <= 256u) return;
+    for (const auto oldest = ranges.front().serial; ranges.front().serial == oldest; ranges.erase(ranges.begin())) keepEvictedCopy(ranges.front());
 }
 
 bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes) {

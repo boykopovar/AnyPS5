@@ -1,5 +1,6 @@
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -614,6 +615,59 @@ void TestReplacedCopyWordsClear(const Context& context) {
     Require(!clearedByRead && notedCopy == 0u, "the bind over expanded words must read them and find no clear");
     std::ranges::fill(surfaceWords, 0u);
     Require(!clears(), "clear words of a copy noted while a bind read the words before it fast-cleared the depth surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSplitCopyNoteEvictsNoOther(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t liveCopies = 256u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes, 0xfffffff3u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget copied{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    copied.htileAddress = htile;
+    auto splitting = copied;
+    splitting.address = 0xc1000000;
+    splitting.htileAddress = htile + 2u * bytes;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, copied);
+    const auto image = lastImage;
+    std::uint64_t elsewhere = 0x7000000000;
+    const auto copyElsewhere = [&](std::size_t count) {
+        for (std::size_t index = 0; index < count; ++index, elsewhere += 0x20000u) NoteCopyDestination(elsewhere, 0x10000u);
+    };
+    copyElsewhere(liveCopies);
+    std::fill_n(words.begin(), bytes / sizeof(std::uint32_t), 0u);
+    NoteCopyDestination(htile, bytes);
+    copyElsewhere(liveCopies - 3u);
+    NoteCopyDestination(htile + bytes, 3u * bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, splitting);
+    copyElsewhere(1u);
+    clearedImages.clear();
+    DepthSurfaceView(context, copied);
+    Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "words that one of the last 256 copies wrote into an HTILE cleared its depth surface after a bind had split the note of another copy");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSamplerKeepsCopyNoteAfterBind(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xfffffff3u);
+    std::fill_n(words.begin(), words.size() / 2u, 0u);
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+    auto sampled = DecodeTextureResource(tsharp({target.address, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccAddress = target.htileAddress;
+    sampled.dccPipeAligned = true;
+    const auto keys = [&] { return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u); };
+    NoteCopyDestination(target.htileAddress + bytes / 2u, bytes / 2u);
+    Require(keys() == DccKeys::Uncompressed, "the fixture needs a copied HTILE that is sampled as stored");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    Require(keys() == DccKeys::Uncompressed, "a bind over a copied HTILE turned its clear words into DCC keys for the sampler");
     ClearDepthSurfaces(context.device);
 }
 
@@ -1960,6 +2014,8 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
     TestReplacedCopyWordsClear(context);
+    TestSplitCopyNoteEvictsNoOther(context);
+    TestSamplerKeepsCopyNoteAfterBind(context);
     TestCopiedStencilClearWords(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
