@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string_view>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -170,6 +171,8 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].controller = gc;
     slots[slot].instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
     slots[slot].state = {};
+    readBindings(slot);
+    readHost(slot);
     slots[slot].outputSequence = 0;
     slots[slot].outputState = {};
     slots[slot].outputPending = true;
@@ -486,6 +489,92 @@ void PadInput::showMouseModeStatus() const {
     AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
 }
 
+void PadInput::readHost(int slot) {
+    auto& host = slots[slot];
+    for (std::size_t index = 0; index < host.hostButtons.size(); ++index) host.hostButtons[index] = SDL_GameControllerGetButton(host.controller, static_cast<SDL_GameControllerButton>(index)) != 0;
+    for (std::size_t index = 0; index < host.hostAxes.size(); ++index) host.hostAxes[index] = SDL_GameControllerGetAxis(host.controller, static_cast<SDL_GameControllerAxis>(index));
+}
+
+struct HostBinding {
+    std::string_view output;
+    std::string_view input;
+    char half = '\0';
+};
+
+static std::vector<HostBinding> HostBindings(std::string_view mapping) {
+    constexpr int identityFields = 2;
+    std::vector<HostBinding> bindings;
+    for (int field = 0; !mapping.empty(); ++field) {
+        const auto end = std::min(mapping.find(','), mapping.size());
+        const auto text = mapping.substr(0, end);
+        mapping.remove_prefix(std::min(end + 1, mapping.size()));
+        const auto separator = text.find(':');
+        if (field < identityFields || separator == std::string_view::npos) continue;
+        const auto sign = [](std::string_view& name) {
+            const char half = !name.empty() && (name.front() == '+' || name.front() == '-') ? name.front() : '\0';
+            if (half != '\0') name.remove_prefix(1);
+            return half;
+        };
+        HostBinding binding{text.substr(0, separator), text.substr(separator + 1)};
+        sign(binding.output);
+        binding.half = sign(binding.input);
+        if (binding.input.ends_with('~')) binding.input.remove_suffix(1);
+        bindings.push_back(binding);
+    }
+    return bindings;
+}
+
+static const char* OutputName(std::size_t output) {
+    if (output < SDL_CONTROLLER_BUTTON_MAX) return SDL_GameControllerGetStringForButton(static_cast<SDL_GameControllerButton>(output));
+    return SDL_GameControllerGetStringForAxis(static_cast<SDL_GameControllerAxis>(output - SDL_CONTROLLER_BUTTON_MAX));
+}
+
+static bool Drives(const HostBinding& binding, const char* output) {
+    const std::string_view name(output == nullptr ? "" : output);
+    return !name.empty() && binding.output.size() == name.size() && SDL_strncasecmp(binding.output.data(), name.data(), name.size()) == 0;
+}
+
+static bool SharesInput(const std::vector<HostBinding>& bindings, const char* output, const char* other) {
+    return std::ranges::any_of(bindings, [&](const HostBinding& own) {
+        return Drives(own, output) && std::ranges::any_of(bindings, [&](const HostBinding& candidate) {
+            return Drives(candidate, other) && candidate.input == own.input && (candidate.half == own.half || candidate.half == '\0' || own.half == '\0');
+        });
+    });
+}
+
+static std::uint32_t OutputsReadTogether(const std::vector<HostBinding>& bindings, std::size_t output) {
+    const auto* name = OutputName(output);
+    const auto drives = [name](const HostBinding& binding) { return Drives(binding, name); };
+    const auto own = std::ranges::find_if(bindings, drives);
+    if (own == bindings.end()) return 0;
+    std::uint32_t sharing = 0;
+    for (std::size_t other = 0; other < PadInput::HostOutputs; ++other) {
+        if (other != output && SharesInput(bindings, name, OutputName(other))) sharing |= 1u << other;
+    }
+    const bool stick = output >= SDL_CONTROLLER_BUTTON_MAX && output < SDL_CONTROLLER_BUTTON_MAX + SDL_CONTROLLER_AXIS_TRIGGERLEFT;
+    const bool followsEvents = sharing == 0 && std::ranges::count_if(bindings, drives) == 1 && (!stick || own->input.starts_with('a'));
+    return followsEvents ? 0u : sharing | (1u << output);
+}
+
+void PadInput::readBindings(int slot) {
+    auto& host = slots[slot];
+    const std::unique_ptr<char, decltype(&SDL_free)> text(SDL_GameControllerMapping(host.controller), SDL_free);
+    std::string mapping(text != nullptr ? text.get() : "");
+    std::erase(mapping, ' ');
+    const auto bindings = HostBindings(mapping);
+    for (std::size_t output = 0; output < host.readTogether.size(); ++output) host.readTogether[output] = OutputsReadTogether(bindings, output);
+}
+
+void PadInput::readPolled(int slot, std::uint32_t outputs) {
+    auto& host = slots[slot];
+    for (std::size_t index = 0; index < host.hostButtons.size(); ++index) {
+        if ((outputs >> index & 1u) != 0) host.hostButtons[index] = SDL_GameControllerGetButton(host.controller, static_cast<SDL_GameControllerButton>(index)) != 0;
+    }
+    for (std::size_t index = 0; index < host.hostAxes.size(); ++index) {
+        if ((outputs >> (SDL_CONTROLLER_BUTTON_MAX + index) & 1u) != 0) host.hostAxes[index] = SDL_GameControllerGetAxis(host.controller, static_cast<SDL_GameControllerAxis>(index));
+    }
+}
+
 PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
@@ -500,7 +589,7 @@ PadInputState PadInput::sampleController(int slot) {
         const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
-        if (button == Pad::PadButton::None || SDL_GameControllerGetButton(controller, source) == 0) continue;
+        if (button == Pad::PadButton::None || !slots[slot].hostButtons[index]) continue;
         result.buttons |= static_cast<std::uint32_t>(button);
         touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
     }
@@ -509,9 +598,8 @@ PadInputState PadInput::sampleController(int slot) {
     std::uint8_t analogL2 = 0;
     std::uint8_t analogR2 = 0;
     for (std::size_t index = 0; index < DefaultControllerAxes.size(); ++index) {
-        const auto axis = static_cast<SDL_GameControllerAxis>(index);
         const auto target = appliedMapping->ControllerAxis(slot, index).value_or(DefaultControllerAxes[index]);
-        const int value = SDL_GameControllerGetAxis(controller, axis);
+        const int value = slots[slot].hostAxes[index];
         if (target.stick) {
             auto& current = stickAxes[static_cast<std::size_t>(*target.stick)];
             const int directed = target.inverted ? std::min(-value, 32767) : value;
@@ -598,6 +686,17 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
+                if (event.type == SDL_CONTROLLERDEVICEREMAPPED) {
+                    readBindings(slot);
+                } else if (event.type == SDL_CONTROLLERAXISMOTION) {
+                    const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
+                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis] != 0) readPolled(slot, slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis]);
+                    else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
+                } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
+                    const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
+                    if (slots[slot].readTogether[button] != 0) readPolled(slot, slots[slot].readTogether[button]);
+                    else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
+                }
                 slots[slot].state = sampleController(slot);
                 const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
                     (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
@@ -670,14 +769,6 @@ void PadInput::Update(const DisplayWindow& window) {
         HostVolume volume;
         if (HostVolumeFocus_nid_no_patch(SDL_GetKeyboardFocus() == window.Handle(), &volume)) APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
     }
-    bool anyController = false;
-    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
-        if (slots[slot].controller != nullptr) {
-            anyController = true;
-            break;
-        }
-    }
-    if (anyController) SDL_GameControllerUpdate();
     for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
         if (slots[slot].controller != nullptr) pollStatus(slot);
     }
@@ -686,6 +777,7 @@ void PadInput::Update(const DisplayWindow& window) {
     applyOutput();
     for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
         if (slots[slot].controller != nullptr) {
+            readHost(slot);
             slots[slot].state = sampleController(slot);
         }
     }

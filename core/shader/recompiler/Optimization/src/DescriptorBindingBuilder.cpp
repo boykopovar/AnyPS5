@@ -44,7 +44,8 @@ static_assert(PipelineSpecialization::MirrorUnnormalizedBase + ShaderInfo::MaxSa
 static_assert(PipelineSpecialization::SamplerLodBiasBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::GatherLodBiasBase);
 static_assert(PipelineSpecialization::GatherLodBiasBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::HalfBorderUnnormalizedBase);
 static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedScaledBase);
-static_assert(PipelineSpecialization::UnnormalizedScaledBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
+static_assert(PipelineSpecialization::UnnormalizedScaledBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::PackedGatherClampBase);
+static_assert(PipelineSpecialization::PackedGatherClampBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::RectListCullNan);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
@@ -733,6 +734,17 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         if (ScalesIfUnnormalized(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::ScaleUnnormalizedBase + index, unnormalized.anisotropicSamplers[index] ? 1u : 0u});
         if (info.samplers[index].table != NoTable) continue;
         if (const auto filter = volumeFilterState(info, snapshot, index)) plan.specialization.push_back({PipelineSpecialization::VolumeFilterBase + index, *filter});
+        if ((info.samplers[index].uses & SamplerUsePackedGather) != 0u) {
+            const auto& words = snapshot.samplers.at(index).dwords;
+            const bool border = std::ranges::any_of(info.sampledPairs, [&](const auto& pair) {
+                if (pair.sampler != index || !pair.packedGather) return false;
+                const auto dimension = info.images.at(pair.image).dimension;
+                const bool rows = dimension != RdnaImageDimension::Dim1D && dimension != RdnaImageDimension::Dim1DArray;
+                return (words[0] & 7u) == 6u || (rows && ((words[0] >> 3u) & 7u) == 6u) || (dimension == RdnaImageDimension::Dim3D && ((words[0] >> 6u) & 7u) >= 6u);
+            });
+            if (border && (words[3] >> 30u) == 3u) fail("a packed horizontal gather through a border color table is not implemented");
+            plan.specialization.push_back({PipelineSpecialization::PackedGatherClampBase + index, words[0] & 0x1ffu});
+        }
         const auto bias = unnormalized.samplers[index] ? 0.0f : static_cast<float>(static_cast<std::int32_t>((snapshot.samplers.at(index).dwords[2] & 0x3fffu) ^ 0x2000u) - 0x2000) / 256.0f;
         const bool beyondThreshold = bias < -PipelineSpecialization::SamplerLodBiasShaderThreshold || bias > PipelineSpecialization::SamplerLodBiasShaderThreshold;
         if (beyondThreshold && (!AppliesLodBiasInShader(info.samplers[index]) || (info.samplers[index].uses & (SamplerUseQueryLod | SamplerUseAdjust)) != 0u)) fail("a guest sampler LOD bias beyond the sampler limit reaches a shader use that cannot apply it, which is not implemented");
@@ -996,6 +1008,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
                 physical.samplerAnisotropyScaled.push_back(live && unnormalized.anisotropicSamplers.at(resource));
                 const auto mode = 1u << (originals[element] & 1u);
                 physical.samplerIntegerBorder.push_back(live && (samplerIntegerModes.at(resource) & mode) != 0u && (samplerFloatModes.at(resource) & mode) == 0u);
+                if (live && (info.samplers.at(resource).uses & SamplerUseGather) != 0u) entry.samplerGatherElements.push_back(element);
                 const auto& words = snapshot.samplers.at(resource).dwords;
                 const bool tablePointOnly = (directSamplerModes.at(resource) & 2u) == 0u;
                 if ((originals[element] & 1u) != 0u && !inactive[element] && !(tablePointOnly && ReducesBetweenTexels(words[0], words[2]))) entry.samplerFilterElements.push_back(element);
@@ -1116,6 +1129,10 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             for (const auto element : entry.samplerFilterElements) {
                 auto& filter = physical.guestDescriptor.at(element * 4u + 2u);
                 filter = PointFilteredSamplerWord(physical.guestDescriptor.at(element * 4u), filter);
+            }
+            for (const auto element : entry.samplerGatherElements) {
+                auto& word = physical.guestDescriptor.at(element * 4u);
+                word = BorderKeepingSamplerWord(word);
             }
             break;
         case DescriptorRole::ImageTable:

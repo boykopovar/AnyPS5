@@ -110,6 +110,7 @@ VkComponentSwizzle ComponentSwizzleFor(std::uint8_t dstSel) {
 
 VkComponentMapping ViewComponents(const GuestTextureResource& resource) {
     if (IsConvertedTextureFormat(resource.format) && !IsRepackedTextureFormat(resource.format) && resource.format != static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    if (resource.dimension == TextureDimension::k2DMsaa && resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float)) return {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     const auto channel = [&](std::uint8_t dstSel) { return TextureComponentChannel(resource.format, ComponentSwizzleFor(dstSel)); };
     return {channel(resource.dstSelX), channel(resource.dstSelY), channel(resource.dstSelZ), channel(resource.dstSelW)};
 }
@@ -10391,26 +10392,8 @@ std::string describeDccKeyWriter(const CompiledShader* compute, std::span<const 
 }
 
 void traceDccKeyWriters(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, const CompiledShader* compute, std::span<const CompiledShader> drawShaders) {
-    const auto hits = StorageTexture::DccKeyWriterHits(writes);
-    if (hits.empty()) return;
     const auto source = describeDccKeyWriter(compute, drawShaders);
-    const auto packet = GuestMemory::CurrentPacket();
-    for (const auto& hit : hits) {
-        std::fprintf(stderr,
-            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
-            source.c_str(),
-            static_cast<unsigned long long>(hit.surfaceAddress),
-            static_cast<unsigned long long>(hit.surfaceBytes),
-            DccKeysName(hit.uploadedKeys),
-            static_cast<unsigned long long>(hit.keysAddress),
-            static_cast<unsigned long long>(hit.keysBytes),
-            static_cast<unsigned long long>(hit.writeBegin),
-            static_cast<unsigned long long>(hit.writeEnd),
-            static_cast<unsigned long long>(hit.hitBegin),
-            static_cast<unsigned long long>(hit.hitEnd),
-            packet.opcode,
-            packet.queue);
-    }
+    StorageTexture::TraceDccKeyWriters(source.c_str(), writes);
 }
 
 }
@@ -10456,7 +10439,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
@@ -10474,8 +10458,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
-    guestMemory.MarkDirectWrites(recorder);
-    guestMemory.NoteCarriedShadows(recorder, reachable);
+    guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
+    guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
     guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
