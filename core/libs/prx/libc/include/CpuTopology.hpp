@@ -324,10 +324,14 @@ inline void PinHelperThread(const char* role) {
 #if defined(_WIN32) || defined(__linux__)
     static_cast<void>(ThreadName::SetCurrent(role));
 #endif
-#ifdef __linux__
-    if (const auto unreserved = UnreservedMask().load(std::memory_order_acquire); unreserved != 0) Pin(nullptr, unreserved);
-#endif
     static const std::uint64_t mask = MaskFromEnvironment("APS5_HELPER_AFFINITY_MASK");
+#ifdef __linux__
+    if (const auto unreserved = UnreservedMask().load(std::memory_order_acquire); unreserved != 0) {
+        Pin(nullptr, unreserved);
+        if (const auto allowed = mask & unreserved; allowed != 0) PinTraced(role, nullptr, allowed);
+        return;
+    }
+#endif
     if (mask != 0) PinTraced(role, nullptr, mask);
 }
 

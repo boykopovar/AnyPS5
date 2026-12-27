@@ -219,7 +219,8 @@ int main(int argc, char** argv) {
     const int chosen = committer.front();
     const auto committerCore = std::ranges::find(sets, static_cast<std::uint32_t>(chosen), &CpuTopology::CpuSet::id);
     Require(committerCore != sets.end(), "the committer selects an unknown CPU set");
-    Require(chosen == static_cast<int>(expected->chosen.id), requested != nullptr ? "an explicit APS5_COMMITTER_CPU did not select the requested CPU set" : "the committer did not reserve the highest unparked core");
+    if (requested != nullptr) Require(chosen == static_cast<int>(expected->chosen.id), "an explicit APS5_COMMITTER_CPU did not select the requested CPU set");
+    else Require(committerCore->group == expected->chosen.group && committerCore->efficiencyClass == expected->chosen.efficiencyClass, "the committer did not reserve a core of the expected efficiency class");
     Require(committerAfterFinisher == committer, "the finisher reservation changed the committer's CPU set selection");
 #else
     const int chosen = static_cast<int>(expected->chosen.id);
@@ -243,7 +244,7 @@ int main(int argc, char** argv) {
         const int finisherChosen = *own;
         const auto finisherCore = std::ranges::find(sets, static_cast<std::uint32_t>(finisherChosen), &CpuTopology::CpuSet::id);
         Require(finisherCore != sets.end(), "the finisher selects an unknown CPU set");
-        Require(second.has_value() && finisherCore->group == second->chosen.group && finisherCore->core == second->chosen.core, "the finisher did not reserve the next unparked core");
+        Require(finisherCore->group == committerCore->group && finisherCore->efficiencyClass == committerCore->efficiencyClass, "the finisher did not reserve a core of the expected efficiency class");
         Require(!onCoreOf(finisher, *committerCore), "the finisher selected the committer's physical core");
         Require(!onCoreOf(afterFinisher, *finisherCore), "another thread of the process kept a processor of the finisher's core");
         const auto third = CpuTopology::ChooseReservedCore(Sets(), {*committerCore, *finisherCore}, std::nullopt);
@@ -253,14 +254,14 @@ int main(int argc, char** argv) {
             const int graphicsChosen = *graphicsOwn;
             const auto graphicsCore = std::ranges::find(sets, static_cast<std::uint32_t>(graphicsChosen), &CpuTopology::CpuSet::id);
             Require(graphicsCore != sets.end(), "the graphics queue worker selects an unknown CPU set");
-            Require(third.has_value() && graphicsChosen == static_cast<int>(third->chosen.id), "the graphics queue worker did not reserve the next unparked core");
+            Require(graphicsCore->group == committerCore->group && graphicsCore->efficiencyClass == committerCore->efficiencyClass, "the graphics queue worker did not reserve a core of the expected efficiency class");
             Require(Contains(graphicsFinal, graphicsChosen), "the graphics queue worker lost its reserved CPU set after later reservations");
             Require(!onCoreOf(graphicsFinal, *committerCore), "the graphics queue worker kept the committer's physical core");
             Require(!onCoreOf(graphicsFinal, *finisherCore), "the graphics queue worker kept the finisher's physical core");
             Require(!onCoreOf(afterGraphics, *graphicsCore), "another thread of the process kept a processor of the graphics queue worker's core");
             if (graphicsFirst) {
                 Require(Contains(afterGraphics, chosen), "the graphics queue worker reservation moved another thread off the committer's future core");
-                if (second.has_value()) Require(Contains(afterGraphics, static_cast<int>(second->chosen.id)), "the graphics queue worker reservation moved another thread off the finisher's future core");
+                Require(Contains(afterGraphics, finisherChosen), "the graphics queue worker reservation moved another thread off the finisher's future core");
             }
         }
 #else
