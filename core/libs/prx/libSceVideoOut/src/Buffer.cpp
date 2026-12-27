@@ -349,17 +349,9 @@ int APS5_VABI sceVideoOutSubmitChangeBufferAttribute2(int handle, int setIndex, 
 }
 
 int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
-    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX || !VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
-    if (setIndex < 0) {
-        return VIDEO_OUT_ERROR_INVALID_VALUE;
-    }
-    if (setIndex >= VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_INDEX");
-    }
+    if (setIndex < 0 || setIndex >= VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_VALUE;
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     if (cfg->closing) {
