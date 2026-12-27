@@ -254,7 +254,9 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
     fixture.Write(0u, 203u);
     const bool again = mode.starts_with("leaves_watch_again");
     const bool complement = mode == "leaves_watch_cpu_complement";
-    if (mode == "leaves_watch_cpu_before" || complement) store();
+    const bool takenBack = mode == "leaves_watch_cpu_taken_back";
+    const bool handedOn = mode == "leaves_watch_cpu_handed_on" || takenBack;
+    if (mode == "leaves_watch_cpu_before" || complement || handedOn) store();
     AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
     if (again) {
@@ -263,6 +265,19 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
         AgcDriver::GuestMemory::Rewatch(plane);
         Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane is not write-watched again");
         AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    }
+    if (handedOn) {
+        if (takenBack) fixture.Write(1u, 91u);
+        const std::uint8_t newest = takenBack ? 91u : 5u;
+        const auto tested = fixture.Draw(fixture.Surface(takenBack ? 0u : 2u), Fixture::Options(newest, false));
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
+        fixture.device.WaitIdle();
+        std::vector<std::byte> held(Block);
+        AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), held);
+        const auto right = std::ranges::count(held, static_cast<std::byte>(newest));
+        const std::string what = takenBack ? "a draw of a second surface, taken back by the first one," : "a CPU store over a drawn stencil plane, handed on to another surface,";
+        Require(tested == Texels && right == static_cast<std::ptrdiff_t>(Block), what + " is seen by " + std::to_string(tested) + " of " + std::to_string(Texels) + " samples and " + std::to_string(right) + " of " + std::to_string(Block) + " bytes in memory");
+        return;
     }
     if (mode == "leaves_watch_cpu_after") store();
     if (complement) {
@@ -323,6 +338,10 @@ int main(int argc, char** argv) {
         else if (mode == "cpu" || mode == "cpu_fresh" || mode.starts_with("leaves_watch")) {
             if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
                 std::puts("skipped, guest write watch unavailable");
+                return VulkanTestSkipped;
+            }
+            if (mode.starts_with("leaves_watch_again") && !AgcDriver::GuestMemory::RewatchSupported()) {
+                std::puts("skipped, the guest write watch cannot take a range back");
                 return VulkanTestSkipped;
             }
             if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
