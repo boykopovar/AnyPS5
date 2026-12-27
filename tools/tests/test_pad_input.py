@@ -570,5 +570,49 @@ class ClosedPipeTests(unittest.TestCase):
             pad_input.sys.stdout = original
 
 
+class CliFileErrorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "command"
+        self.original = b"2000 16384 300\n"
+        self.path.write_bytes(self.original)
+
+    def run_cli(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = pad_input.cli([str(self.path), "cross"])
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_reports_read_failure_without_traceback_and_preserves_file(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_cli_reports_replace_failure_and_cleans_temporary_file(self):
+        with mock.patch.object(pad_input, "replace_command", side_effect=PermissionError("replace denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_main_keeps_direct_file_errors_for_callers(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            with self.assertRaisesRegex(PermissionError, "read denied"):
+                pad_input.main([str(self.path), "cross"])
+
+
 if __name__ == "__main__":
     unittest.main()
