@@ -3220,6 +3220,8 @@ class RedZoneReportingTests(unittest.TestCase):
         self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=True), ["--windows", "--frame-red-zone"])
         self.assertEqual(title_run.relink_args({"relink": ["--frame-red-zone"]}, "windows", frame_red_zone=True),
                          ["--windows", "--frame-red-zone"])
+        self.assertEqual(title_run.relink_args({"relink": ["--to-intel", "--"]}, "windows", frame_red_zone=True),
+                         ["--windows", "--to-intel", "--frame-red-zone", "--"])
         self.assertEqual(title_run.relink_args({}, "linux", frame_red_zone=True), [])
         self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=False), ["--windows"])
 

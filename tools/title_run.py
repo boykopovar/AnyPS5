@@ -280,7 +280,10 @@ def relink_args(entry, platform, intel_host=False, frame_red_zone=False):
     if platform == "macos" and "--macos" not in args:
         args.insert(0, "--macos")
     if platform == "windows" and frame_red_zone and "--frame-red-zone" not in args:
-        args.append("--frame-red-zone")
+        if "--" in args:
+            args.insert(args.index("--"), "--frame-red-zone")
+        else:
+            args.append("--frame-red-zone")
     if not any(flag in args for flag in ("--to-intel", "--to-rosetta", "--to-avx")):
         if intel_host:
             args.append("--to-intel")
