@@ -1581,13 +1581,16 @@ int APS5_VABI sceKernelHasTrinityMode(void) {
 }
 
 void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
+    constexpr int invalidMode = -1;
+    if (!mode || !GuestWritable_nid_no_patch(mode, sizeof(invalidMode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &invalidMode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
+    if (!submode || !GuestWritable_nid_no_patch(submode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
     constexpr int guestMode = 2;
     constexpr int guestSubmode = 0;
-    if (!mode || !submode ||
-        !GuestWritable_nid_no_patch(mode, sizeof(guestMode)) ||
-        !GuestWritable_nid_no_patch(submode, sizeof(guestSubmode)) ||
-        !GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)) ||
-        !GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)))
+    if (!GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)))
         GuestFault_nid_no_patch(__func__);
 }
 
