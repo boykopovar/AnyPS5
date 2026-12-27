@@ -38,6 +38,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
@@ -1143,7 +1144,7 @@ bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureR
     }
     if (!IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
     if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return false;
-    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || StorageDimension(descriptor) != StorageDimension(from) || descriptor.tileMode != from.tileMode || descriptor.depthOrLastArray != from.depthOrLastArray || descriptor.mipCount > from.mipCount) return false;
+    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || StorageDimension(descriptor) != StorageDimension(from) || descriptor.tileMode != from.tileMode || descriptor.depthOrLastArray != from.depthOrLastArray || !LevelsLieAsInChain(descriptor, from)) return false;
     for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
         const auto width = std::max(descriptor.width >> level, 1u);
         const auto height = std::max(descriptor.height >> level, 1u);
@@ -1156,7 +1157,7 @@ bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureR
 bool Texture::CanRepackCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor) {
     const auto& from = source.Descriptor();
     if (!IsRepackedTextureFormat(descriptor.format) || descriptor.dimension == TextureDimension::k3D || ResolveTextureFormat(from.format) != ResolveTextureFormat(descriptor.format)) return false;
-    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.width != from.width || descriptor.height != from.height || !ArrayLayersServeView(from, descriptor) || descriptor.tileMode != from.tileMode || descriptor.mipCount > from.mipCount) return false;
+    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.width != from.width || descriptor.height != from.height || !ArrayLayersServeView(from, descriptor) || descriptor.tileMode != from.tileMode || !LevelsLieAsInChain(descriptor, from)) return false;
     const auto geometry = DescribeSurface(descriptor);
     return geometry.imageDepth == 1 && source.ImageDepth() == 1 && source.ImageLayers() >= geometry.imageLayers;
 }
@@ -1581,7 +1582,7 @@ bool Texture::CanCopyFrom(const StorageTexture& source, const GuestTextureResour
     // Same memory, same layout, same texel size: the GPU copy reinterprets the texels exactly as a
     // guest read through the sampled descriptor would.
     if (IsRepackedTextureFormat(descriptor.format) || IsUnpackedDepthStencilFormat(descriptor.format)) return false;
-    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && descriptor.mipCount <= from.mipCount && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
+    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && LevelsLieAsInChain(descriptor, from) && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
 }
 
 Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components) : context(context), storageSource(source) {
@@ -6021,6 +6022,12 @@ void StorageTexture::listPending() {
     pending.textures.push_back(this);
 }
 
+bool StorageTexture::HasUnstoredResults() const {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return dirty || holdsSlot;
+}
+
 bool StorageTexture::Dirty() const {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
@@ -7148,6 +7155,7 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
                 const auto& context = texture->context;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     Check(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device), "private image readback wait");
                 }
                 Buffer host(context, static_cast<std::size_t>(texture->sliceLinearBytes * texture->arrayLayers), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -9046,7 +9054,7 @@ std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice devi
 bool StorageTexture::SameSurfaceShape(const StorageTexture& other) const {
     const auto& mine = descriptor;
     const auto& theirs = other.descriptor;
-    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && SameSurfaceLayout(mine, theirs) && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
+    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && SameSurfaceLayout(mine, theirs) && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
 }
 
 bool StorageTexture::ImageCoversGuestBytes() const {
@@ -9493,7 +9501,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         const auto layered = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::kCube; };
         const bool layerViews = layered(mine) && layered(theirs) && mine.pipeBankXor == theirs.pipeBankXor;
         const bool sameDimension = mine.dimension == theirs.dimension || (oneSlice(mine) && oneSlice(theirs)) || layerViews;
-        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && (layerViews || mine.baseArray == theirs.baseArray) && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
+        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && (layerViews || mine.baseArray == theirs.baseArray) && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
         if (candidate->guestBytes == guestBytes) {
             if (sameShape && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
             continue;

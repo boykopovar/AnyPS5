@@ -56,9 +56,11 @@ struct DeviceQueuePlan {
     std::uint32_t sparseIndex = 0;
     bool present = false;
     std::uint32_t presentIndex = 0;
+    bool headset = false;
+    std::uint32_t headsetIndex = 0;
 };
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents);
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool headset = false);
 
 enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 
@@ -167,6 +169,7 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    void EndHeadsetSession();
     void PrepareForReplacement();
     void DropGraphicsPipelines();
     void startJournalReplay();
@@ -310,7 +313,7 @@ public:
     };
     static ColdIndirectCheck ColdIndirectCounts();
     struct DispatchMoveCount {
-        std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
+        std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace, recipeMoved;
     };
     static DispatchMoveCount DispatchMoveCounts();
     void ResolveMemory(std::uint64_t address, std::size_t bytes, bool writable);
@@ -454,6 +457,8 @@ public:
     Graphics::PreparedDrawPtr PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const;
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after

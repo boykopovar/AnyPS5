@@ -598,8 +598,9 @@ def report_module(module, console_nids, provided, db):
 
 
 def normalize_module(name):
-    if name.lower().endswith(".prx") and len(name) > 4:
-        return name[: -len(".prx")]
+    for suffix in (".prx", ".sprx"):
+        if name.lower().endswith(suffix) and len(name) > len(suffix):
+            return name[:-len(suffix)]
     return name
 
 
@@ -639,7 +640,7 @@ def main(argv=None):
     parser.add_argument("--db", default=None, help="NID name database file; the pinned database is used by default")
     args = parser.parse_args(argv)
     try:
-        modules = [normalize_module(name) for name in args.module]
+        modules = list(dict.fromkeys(normalize_module(name) for name in args.module))
         if not modules:
             raise GapError("--module is required")
         if sum(source is not None for source in (args.export_table, args.nids, args.elf)) != 1:
@@ -669,6 +670,10 @@ def main(argv=None):
         for module in modules:
             module_dir = PRX / module
             texts = source_texts(module_dir)
+            if args.out is not None:
+                for source, _ in texts:
+                    if same_file(args.out, source):
+                        raise GapError(f"output {args.out!r} would overwrite input {source!r}")
             provided = _collect_provided_from_texts(module_dir, texts)
             missing, _, _, lines = report_module(module, console[module], provided, db)
             missing_names = {nid: name for nid, name in missing}
