@@ -173,5 +173,42 @@ class PrerequisiteHistoryTests(HistoryTests):
         self.assertEqual(pr["added_exports"], {})
 
 
+class BatchDiffTests(HistoryTests):
+    EXPORT = "core/libs/prx/libSceFoo/Export.cpp"
+
+    @classmethod
+    def create_history(cls):
+        run("init", "-q")
+        write("shared.txt", "one\n")
+        write(cls.EXPORT, "int sceFooA() { return 0; }\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "root")
+        root = run("rev-parse", "HEAD")
+        run("branch", "base", root)
+        commit(root, "edit", {"shared.txt": "two\f\n" + "0" * 40 + "\n", "0" * 40: "hex name\n",
+                              cls.EXPORT: "int sceFooA() { return 0; }\nint sceFooB() { return 1; }\n"})
+        run("branch", "edit")
+        run("checkout", "-q", "--detach", root)
+        Path(cls.EXPORT).unlink()
+        write("core/libs/prx/libSceBar/Export.cpp", "int sceFooA() { return 0; }\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "move")
+        run("branch", "move")
+        run("branch", "same", root)
+
+    def test_one_batched_call_returns_each_pair_diff(self):
+        pairs = [("base", "edit"), ("base", "same"), ("base", "move"), (run("rev-parse", "edit"), "base")]
+        cases = [(("--name-status", "--no-renames", "-z"), ("--name-status", "--no-renames", "-z")),
+                 (("-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *pr_overlap.EXPORT_PATHS),
+                  ("--find-renames", "-l1000", "-U0", "--no-color"))]
+        for batch, single in cases:
+            with self.subTest(batch=batch[0]):
+                separate = [pr_overlap.git("diff", *single, old, new, *batch[batch.index("--"):] if "--" in batch else ())
+                            for old, new in pairs]
+                self.assertEqual(pr_overlap.diff_many(pairs, *batch), separate)
+                self.assertTrue(all(separate[index] for index in (0, 2, 3)))
+                self.assertEqual(separate[1], "")
+
+
 if __name__ == "__main__":
     unittest.main()
