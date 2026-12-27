@@ -388,6 +388,19 @@ class RejectionTests(ReportTests):
         document["run"]["stage"] = "unknown"
         self.assertRejected(document)
 
+    def test_stage_matches_furthest_observed_milestone(self):
+        stages = (("loads", "loaded"), ("starts", "started"), ("first-draw", "firstDraw"), ("presents", "firstPresent"))
+        for index, (stage, milestone) in enumerate(stages):
+            document = load("stop-none" if stage == "presents" else "zero-present")
+            run = document["run"]
+            run.update(stage=stage, milestones={milestone: 1.0})
+            with self.subTest(stage=stage):
+                self.assertEqual(self.errors(document), [])
+            for earlier, key in stages[:index]:
+                with self.subTest(stage=earlier, furthest=milestone):
+                    run.update(stage=earlier, milestones={key: 0.0, milestone: 1.0})
+                    self.assertRejected(document)
+
     def test_a_section_with_coverage_off_cannot_list_entries(self):
         for flag, change in (("missing", lambda d: d["missing"].update(functions=[{"library": None, "name": "f", "calls": 1}])),
                              ("unsupported", lambda d: d["shaders"].update(unsupported=[{"encoding": None, "opcode": None, "opcodeValue": None, "modifiers": None, "count": 1}])),

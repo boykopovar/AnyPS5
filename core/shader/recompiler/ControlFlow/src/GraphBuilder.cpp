@@ -11,6 +11,8 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -283,6 +285,11 @@ bool writesScalar(const RdnaInstruction& instruction, std::uint32_t index, std::
             break;
         case RdnaInstructionFamily::SMEM:
             if (instruction.op == RdnaOpcode::SMemtime || instruction.op == RdnaOpcode::SMemrealtime) count = 2u;
+            if (IsScalarMemoryStoreOpcode(instruction.op)) return false;
+            if (IsScalarMemoryAtomicOpcode(instruction.op)) {
+                if (!instruction.glc) return false;
+                count = ScalarMemoryAtomicReturnDwords(instruction.op);
+            }
             break;
         case RdnaInstructionFamily::VOP1:
         case RdnaInstructionFamily::VOP2:
@@ -393,14 +400,10 @@ bool readsLinkRegister(const RdnaInstruction& instruction, std::uint32_t linkReg
     std::uint32_t source0Count = 1u, source1Count = 1u, source2Count = 1u;
     switch (instruction.family) {
         case RdnaInstructionFamily::SMEM:
-            source0Count = 2u;
-            switch (instruction.op) {
-                case RdnaOpcode::SBufferLoadDword:
-                case RdnaOpcode::SBufferLoadDwordx2:
-                case RdnaOpcode::SBufferLoadDwordx4:
-                case RdnaOpcode::SBufferLoadDwordx8:
-                case RdnaOpcode::SBufferLoadDwordx16: source0Count = 4u; break;
-                default: break;
+            source0Count = IsScalarBufferMemoryOpcode(instruction.op) ? 4u : 2u;
+            if ((IsScalarMemoryStoreOpcode(instruction.op) || IsScalarMemoryAtomicOpcode(instruction.op)) &&
+                pairOverlapsRegister(instruction.destination, linkRegister, ScalarMemoryDataDwords(instruction.op))) {
+                return true;
             }
             break;
         case RdnaInstructionFamily::MUBUF:
@@ -490,7 +493,10 @@ bool overwritesScalar(const RdnaInstruction& instruction, std::uint32_t reg, std
     const auto first = scalarIndex(instruction.destination);
     switch (instruction.family) {
         case RdnaInstructionFamily::SMEM:
-            return isScalarLoad(instruction.op) && first != NoScalarRegister && reg >= first && reg - first < instruction.dataDwordCount;
+        {
+            const std::uint32_t written = isScalarLoad(instruction.op) ? instruction.dataDwordCount : instruction.glc ? ScalarMemoryAtomicReturnDwords(instruction.op) : 0u;
+            return first != NoScalarRegister && reg >= first && reg - first < written;
+        }
         case RdnaInstructionFamily::SOP1:
             switch (instruction.op) {
                 case RdnaOpcode::SMovreldB32:
@@ -636,13 +642,9 @@ bool readsScalarDword(const RdnaInstruction& instruction, std::uint32_t reg, std
     std::uint32_t source0Count = 1u, source1Count = 1u, source2Count = 1u, source3Count = 1u;
     switch (instruction.family) {
         case RdnaInstructionFamily::SMEM:
-            switch (instruction.op) {
-                case RdnaOpcode::SBufferLoadDword:
-                case RdnaOpcode::SBufferLoadDwordx2:
-                case RdnaOpcode::SBufferLoadDwordx4:
-                case RdnaOpcode::SBufferLoadDwordx8:
-                case RdnaOpcode::SBufferLoadDwordx16: source0Count = 4u; break;
-                default: source0Count = 2u; break;
+            source0Count = IsScalarBufferMemoryOpcode(instruction.op) ? 4u : 2u;
+            if ((IsScalarMemoryStoreOpcode(instruction.op) || IsScalarMemoryAtomicOpcode(instruction.op)) && overlaps(instruction.destination, ScalarMemoryDataDwords(instruction.op))) {
+                return true;
             }
             break;
         case RdnaInstructionFamily::MUBUF:
@@ -1468,6 +1470,7 @@ std::uint32_t branchWord(std::uint32_t opcode, std::size_t from, std::size_t to,
 }
 
 std::vector<std::uint32_t> expandProgramCounterReads(std::span<const std::uint32_t> code, std::uint64_t address, std::vector<std::uint32_t>& literals) {
+    if (std::ranges::none_of(code, [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe801f00u; })) return {code.begin(), code.end()};
     constexpr auto Inside = std::numeric_limits<std::size_t>::max();
     std::vector<RdnaInstruction> instructions;
     std::vector<std::size_t> moved(code.size() + 1u, Inside);
@@ -2197,7 +2200,12 @@ bool repeatsVisibly(const RdnaInstruction& instruction) {
     }
 }
 
-std::optional<std::string> splitCalleeRefusal(const TableCallee& callee, const TableCall& call, SplitRegisters& written, SplitVectors& vectors) {
+std::uint64_t hashSplitWords(std::uint64_t hash, std::span<const std::uint32_t> words) {
+    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
+    return hash;
+}
+
+std::optional<std::string> decodeSplitCalleeRefusal(const TableCallee& callee, const TableCall& call, SplitRegisters& written, SplitVectors& vectors) {
     const auto at = "callee " + toHexString(callee.target);
     if (callee.code.empty()) return at + " has no code";
     std::vector<RdnaInstruction> instructions;
@@ -2217,6 +2225,62 @@ std::optional<std::string> splitCalleeRefusal(const TableCallee& callee, const T
         if (last && (instruction.op != RdnaOpcode::SSetpcB64 || instruction.source0.kind != RdnaOperandKind::ScalarRegister || instruction.source0.reg != call.linkRegister)) return at + " does not end with s_setpc_b64 to its link register";
         written |= splitWrites(instruction);
         splitVectorWrites(instruction, vectors);
+    }
+    return std::nullopt;
+}
+
+template <typename Value>
+class SplitCalleeAnalyses {
+public:
+    using Owner = std::array<std::uint64_t, 6>;
+
+    explicit SplitCalleeAnalyses(const Owner& owner) {
+        std::lock_guard lock(mutex);
+        slot = &lists[owner];
+        previous = *slot;
+    }
+    SplitCalleeAnalyses(const SplitCalleeAnalyses&) = delete;
+    SplitCalleeAnalyses& operator=(const SplitCalleeAnalyses&) = delete;
+    ~SplitCalleeAnalyses() {
+        std::lock_guard lock(mutex);
+        slot->swap(current);
+    }
+
+    template <typename Analyze>
+    const Value& Get(const TableCallee& callee, Analyze&& analyze) {
+        const std::array<std::uint64_t, 3> key{callee.target, hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size()};
+        if (previous) {
+            if (const auto found = previous->find(key); found != previous->end()) return *current->insert(*found).first->second;
+        }
+        return *current->emplace(key, std::make_shared<const Value>(analyze())).first->second;
+    }
+
+private:
+    using List = std::map<std::array<std::uint64_t, 3>, std::shared_ptr<const Value>>;
+    inline static std::mutex mutex;
+    inline static std::map<Owner, std::shared_ptr<List>> lists;
+    std::shared_ptr<List>* slot = nullptr;
+    std::shared_ptr<const List> previous;
+    std::shared_ptr<List> current = std::make_shared<List>();
+};
+
+struct SplitCalleeVerdict {
+    std::optional<std::string> refusal;
+    SplitRegisters written;
+    SplitVectors vectors;
+};
+
+std::optional<std::string> splitCalleesRefusal(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, SplitRegisters& written, SplitVectors& vectors) {
+    SplitCalleeAnalyses<SplitCalleeVerdict> verdicts({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), call.programCounter, call.linkRegister});
+    for (const auto& callee : callees) {
+        const auto& verdict = verdicts.Get(callee, [&] {
+            SplitCalleeVerdict result;
+            result.refusal = decodeSplitCalleeRefusal(callee, call, result.written, result.vectors);
+            return result;
+        });
+        if (verdict.refusal) return verdict.refusal;
+        written |= verdict.written;
+        vectors |= verdict.vectors;
     }
     return std::nullopt;
 }
@@ -2335,9 +2399,7 @@ std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const T
     if (callees.empty()) return refuse("the call table holds no callee");
     SplitRegisters written;
     SplitVectors vectors;
-    for (const auto& callee : callees) {
-        if (auto reason = splitCalleeRefusal(callee, call, written, vectors)) return refuse(std::move(*reason));
-    }
+    if (auto reason = splitCalleesRefusal(program, call, callees, written, vectors)) return refuse(std::move(*reason));
     for (auto index = loopIndex; index <= *backIndex; ++index) splitVectorWrites(program.instructions[index], vectors);
     const auto exitIndex = *backIndex + 1u;
     const auto loopProgramCounter = program.instructions[loopIndex].programCounter;
@@ -2787,7 +2849,20 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
             return std::nullopt;
         })[0];
     };
-    const auto calleeLiveness = std::pair{liveFrom(SplitRegisters{}), liveFrom(SplitRegisters{}.set())};
+    const auto calleeLiveness = [&] {
+        static std::mutex mutex;
+        static std::map<std::array<std::uint64_t, 3>, std::pair<SplitRegisters, SplitRegisters>> cache;
+        const std::array<std::uint64_t, 3> key{hashSplitWords(0xcbf29ce484222325ull, callee.code), callee.code.size(), split.waveSize};
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = cache.find(key); found != cache.end()) return found->second;
+        }
+        const auto result = std::pair{liveFrom(SplitRegisters{}), liveFrom(SplitRegisters{}.set())};
+        std::lock_guard lock(mutex);
+        if (cache.size() >= 16384u) cache.clear();
+        cache.emplace(key, result);
+        return result;
+    }();
     if (calleeLiveness.first[saved] || calleeLiveness.first[saved + 1u]) return std::nullopt;
     const auto calleeIn = [&](const SplitRegisters& leaving) {
         return calleeLiveness.first | (leaving & calleeLiveness.second);
@@ -2906,8 +2981,9 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
     std::uint32_t sharedVectors = 0;
     std::optional<std::uint32_t> marker;
     std::optional<std::uint32_t> pickVector;
+    SplitCalleeAnalyses<std::optional<SharedSplitCallee>> analyses({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), static_cast<std::uint64_t>(split.loopProgramCounter) << 32u | split.callProgramCounter, static_cast<std::uint64_t>(split.exitProgramCounter) << 32u | call.programCounter, static_cast<std::uint64_t>(call.targetRegister) << 32u | call.linkRegister, split.waveSize});
     for (const auto& callee : callees) {
-        shared.push_back(sharedSplitCallee(program, call, callee, split));
+        shared.push_back(analyses.Get(callee, [&] { return sharedSplitCallee(program, call, callee, split); }));
         if (!shared.back()) continue;
         sharedVectors = std::max(sharedVectors, shared.back()->vectors);
         if (shared.back()->marker) marker = shared.back()->marker;
@@ -3087,9 +3163,7 @@ std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& progra
     }
     SplitRegisters calleeWritten;
     SplitVectors vectors;
-    for (const auto& callee : callees) {
-        if (auto reason = splitCalleeRefusal(callee, call, calleeWritten, vectors)) return refuse(std::move(*reason));
-    }
+    if (auto reason = splitCalleesRefusal(program, call, callees, calleeWritten, vectors)) return refuse(std::move(*reason));
     SplitRegisters callerWritten;
     for (auto index = low; index < program.instructions.size(); ++index) {
         callerWritten |= splitWrites(program.instructions[index]);
