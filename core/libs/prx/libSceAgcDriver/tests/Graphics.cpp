@@ -19260,6 +19260,27 @@ void tracedStageHandoffTests() {
         Require(infos.stages.size() == handed.size(), kind + " described " + std::to_string(infos.stages.size()) + " stages, but handed Vulkan " + std::to_string(handed.size()));
     }
     ClearPipelineLibraries(context.device);
+    {
+        const std::array<ShaderRecompiler::PipelineSpecializationConstant, 3> counterConstants{{{S::PushDataOffset, 16u}, {S::SampleCounterBase, 0u}, {S::SampleCounterBase + 1u, 0u}}};
+        const auto counting = specializedTraceShader(counterConstants);
+        const std::array<CompiledShader, 2> counted{{shaders[0], {ShaderRecompiler::ShaderStage::Fragment, &counting, PipelinePushSlotBytes}}};
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        context.bufferDeviceAddress = true;
+        Buffer first(context, sizeof(std::uint64_t), usage);
+        Buffer second(context, sizeof(std::uint64_t), usage);
+        Require(first.DeviceAddress() != 0u && second.DeviceAddress() != 0u && first.DeviceAddress() != second.DeviceAddress(), "the traced sample counters have no distinct device addresses");
+        const auto traced = [&](Buffer* counter, bool counts) {
+            auto drawn = state;
+            drawn.countsSamples = counts;
+            context.shaderSampleCounter = counter;
+            return TracedGraphicsStages(context, drawn, counted);
+        };
+        const auto on = traced(&first, true);
+        Require(on == traced(&second, true), "the traced pixel stage changed with the sample counter's address: \"" + on + "\"");
+        const auto off = traced(&first, false);
+        Require(on != off && off == traced(nullptr, true), "the traced pixel stage does not tell a counting draw from one that counts no samples: \"" + on + "\", then \"" + off + "\"");
+        context.shaderSampleCounter = nullptr;
+    }
     Require(mock.live == 0, "traced stage handoff tests leaked Vulkan objects");
 }
 

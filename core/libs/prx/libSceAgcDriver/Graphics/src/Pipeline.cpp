@@ -2062,12 +2062,18 @@ std::uint64_t tracedSpecialization(const VkSpecializationInfo* info) {
     if (info == nullptr) return 0;
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto* data = static_cast<const std::byte*>(info->pData);
+    bool counts = false;
     for (std::uint32_t index = 0; index < info->mapEntryCount; ++index) {
         const auto& entry = info->pMapEntries[index];
         std::uint32_t value = 0;
         if (!ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(entry.constantID)) std::memcpy(&value, data + entry.offset, std::min<std::size_t>(entry.size, sizeof(value)));
+        if (ShaderRecompiler::PipelineSpecialization::IsSampleCounter(entry.constantID)) {
+            counts |= value != 0u;
+            continue;
+        }
         for (const std::uint64_t word : {std::uint64_t{entry.constantID}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
     }
+    if (counts) hash = (hash ^ ShaderRecompiler::PipelineSpecialization::SampleCounterBase) * 0x100000001b3ull;
     return hash;
 }
 
