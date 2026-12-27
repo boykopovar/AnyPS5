@@ -1106,7 +1106,7 @@ int main() {
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
         CheckAwaitedBackgroundUsesTheReserveAlone();
-    CheckRefusedBuildDoesNotRaiseTheEstimate();
+        CheckRefusedBuildDoesNotRaiseTheEstimate();
         CheckBackgroundLeavesTheReserve();
         CheckBackgroundBesideForegroundLeavesTheReserve();
         CheckForegroundIsNeverHeld();
