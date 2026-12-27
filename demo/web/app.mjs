@@ -177,6 +177,7 @@ function update() {
       : conversionTooLarge ? translate(locale, "conversionTooLargeHint", { target })
       : memoryBlocked ? translate(locale, "readyMemoryRequired")
       : release && needsAcknowledgement ? translate(locale, "readyWarnings")
+      : patchRead?.pending && patchRead.source === patch ? translate(locale, "readyReadingPatch", { name: patch.name })
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
@@ -203,7 +204,8 @@ function clearProgress() {
 function renderProgress() {
   if (!progressState) return;
   const { fileKey, fileValues } = progressState;
-  $("phase").textContent = progressPhase(progressState);
+  const phase = progressPhase(progressState);
+  if ($("phase").textContent !== phase) $("phase").textContent = phase;
   if (fileKey) $("current-file").textContent = translate(locale, fileKey, fileValues);
 }
 
