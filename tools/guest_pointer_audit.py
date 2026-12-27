@@ -72,6 +72,12 @@ _SCOPE_EDGE = re.compile(r"[{};]")
 _SCOPE_HEAD = re.compile(r"\b(?:namespace|class|struct|union|extern)\b[^()\[\]]*$")
 _ACCESS_LABEL = re.compile(r"\b(?:public|protected|private)\s*:(?!:)")
 _DECLARATION_EXTRAS = re.compile(rf"^[ \t]*#.*$|\[\[[^\]]*\]\]|\b(?:alignas|decltype|sizeof|__attribute__|__declspec)\s*\((?:[^()]|\([^()]*\))*\)|->\s*(?:class|struct|union)\b|\btemplate\s*{CAST_TYPE}", re.MULTILINE)
+_SAFE_FIELD_TAIL = re.compile(r"\s*\w+(?:\s*\.\s*\w+)*\s*\)*$")
+_SAFE_NULL_COMPARE_LEFT = re.compile(r"\b(?:nullptr|NULL|0)\s*(?:==|!=)\s*$")
+_SAFE_NULL_COMPARE_RIGHT = re.compile(r"^\s*(?:==|!=)\s*(?:nullptr|NULL|0)\b")
+_SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!?\s*|\breturn\s+!?\s*)$")
+_SAFE_BOOL_AFTER = re.compile(r"^\s*(?:\)|&&|\|\||;)")
+_WORD_BOUNDARY_CACHE = {}
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
 
@@ -623,15 +629,200 @@ def helper_definitions(text, source=None, header=False):
                      signature, text[start:progress.body_end(text, start) + 1])
 
 
+def _safe_wrapper_addressed_access(argument, name, index, kind):
+    if not _addressed_access(argument, name, index, kind):
+        return False
+    if kind == "member":
+        return _SAFE_FIELD_TAIL.fullmatch(argument[index + 1:]) is not None
+    if kind == "index":
+        end = argument.find("]", index + 1)
+        return end != -1 and _SAFE_FIELD_TAIL.fullmatch(" x" + argument[end + 1:]) is not None and not re.search(rf"\b{re.escape(name)}\b", argument[index + 1:end])
+    return False
+
+
+def _word_pattern(name):
+    pattern = _WORD_BOUNDARY_CACHE.get(name)
+    if pattern is None:
+        pattern = re.compile(rf"(?<![.>:])\b{re.escape(name)}\b")
+        _WORD_BOUNDARY_CACHE[name] = pattern
+    return pattern
+
+
+def _passes_plain_pointer(argument, name):
+    argument = _strip_leading_casts(argument)
+    match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", argument)
+    if match is None:
+        return False
+    tail = argument[match.end():]
+    if not tail:
+        return True
+    if tail[0] == "+" or (tail[0] == "-" and tail[1:2] != ">"):
+        return _word_pattern(name).search(tail[1:]) is None and "->" not in tail[1:] and "*" not in tail[1:]
+    return False
+
+
+def _is_safe_null_check(text, start, end):
+    before = text[max(0, start - 32):start]
+    after = text[end:end + 32]
+    if _SAFE_NULL_COMPARE_RIGHT.match(after) or _SAFE_NULL_COMPARE_LEFT.search(before):
+        return True
+    if _SAFE_BOOL_BEFORE.search(before) and _SAFE_BOOL_AFTER.match(after):
+        return True
+    return False
+
+
+def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source):
+    found_by_name = {name: set() for name in names}
+    if helpers is None or "&" not in evaluated_body or ("->" not in evaluated_body and "[" not in evaluated_body):
+        return found_by_name
+    for match in _HELPER_NAME.finditer(evaluated_body):
+        called = match.group(1)
+        if called in _NOT_HELPERS or called not in helpers.by_name:
+            continue
+        before = text_before(evaluated_body, match.start())
+        if before.endswith((".", "->", "::")):
+            continue
+        open_paren = match.end(2)
+        inside = evaluated_body[open_paren + 1:closing(evaluated_body, open_paren)]
+        if "&" not in inside:
+            continue
+        arguments = split_arguments(inside) if inside.strip() else []
+        safe_positions = helpers.safe_positions_for_call(called, len(arguments), source)
+        if not safe_positions:
+            continue
+        for position in safe_positions:
+            if position < len(arguments):
+                offset, argument = arguments[position]
+                if "&" not in argument:
+                    continue
+                active = {name for name in names if name in argument}
+                if not active:
+                    continue
+                cleaned = quiet(argument)
+                per_arg = _all_accesses(cleaned, active)
+                base = open_paren + 1 + offset
+                for name, hits in per_arg.items():
+                    for index, kind in hits:
+                        if _safe_wrapper_addressed_access(cleaned, name, index, kind):
+                            found_by_name[name].add((base + index, kind))
+    return found_by_name
+
+
 class Helpers:
     def __init__(self, definitions):
         self.by_name = {}
         self.defaults = {}
         self.steps = {}
         self.chains = {}
+        self._safe_param_ids = None
         for definition in definitions:
             by_name = self.defaults if isinstance(definition, Defaults) else self.by_name
             by_name.setdefault(definition.name, []).append(definition)
+
+    def _safe_positions_from(self, called, count, source, safe_ids, caller=None):
+        if called in SAFE:
+            return SAFE[called]
+        candidates = self.candidates(called, count, source, caller)
+        if not candidates:
+            return ()
+        common = None
+        for candidate in candidates:
+            positions = safe_ids.get(id(candidate), ())
+            if not positions:
+                return ()
+            common = set(positions) if common is None else common & set(positions)
+            if not common:
+                return ()
+        return tuple(sorted(common))
+
+    def _compute_safe_params(self):
+        if self._safe_param_ids is not None:
+            return self._safe_param_ids
+        safe_ids = {}
+        pending = []
+        for helpers in self.by_name.values():
+            for helper in helpers:
+                if helper.exported or not helper.pointers:
+                    continue
+                if "Guest" not in helper.body and not any(
+                    called in self.by_name for called, _ in _HELPER_NAME.findall(helper.body)
+                ):
+                    continue
+                active = {position: name for position, name in enumerate(helper.pointers) if name is not None and name in helper.body}
+                if not active:
+                    continue
+                uneval = quiet(helper.body, safe=False)
+                unchecked = quiet(helper.body)
+                active_names = set(active.values())
+                direct = _all_accesses(unchecked, active_names)
+                checked = _all_checked_argument_accesses(uneval, active_names)
+                active = {
+                    position: name for position, name in active.items()
+                    if not direct[name] and not checked[name]
+                }
+                if not active:
+                    continue
+                calls = []
+                for match in _HELPER_NAME.finditer(uneval):
+                    called = match.group(1)
+                    if called in UNEVALUATED or (called in _NOT_HELPERS and called not in SAFE):
+                        continue
+                    if called not in SAFE and called not in self.by_name:
+                        continue
+                    if text_before(uneval, match.start()).endswith((".", "->", "::")):
+                        continue
+                    open_paren = match.end(2)
+                    inside = uneval[open_paren + 1:closing(uneval, open_paren)]
+                    if not inside.strip():
+                        continue
+                    arguments = split_arguments(inside)
+                    calls.append((called, open_paren + 1, arguments))
+                if not calls:
+                    continue
+                for position, name in active.items():
+                    word = _word_pattern(name)
+                    matches = list(word.finditer(uneval))
+                    if not matches:
+                        continue
+                    call_args = []
+                    for called, base, arguments in calls:
+                        for arg_pos, (offset, argument) in enumerate(arguments):
+                            if name in argument and word.search(argument) and _passes_plain_pointer(argument, name):
+                                call_args.append((called, len(arguments), arg_pos, base + offset, base + offset + len(argument)))
+                    if not call_args:
+                        continue
+                    if all(
+                        any(start <= m.start() and m.end() <= end for _, _, _, start, end in call_args)
+                        or _is_safe_null_check(uneval, m.start(), m.end())
+                        for m in matches
+                    ):
+                        pending.append((helper, position, uneval, matches, call_args))
+        changed = True
+        while changed:
+            changed = False
+            remaining = []
+            for item in pending:
+                helper, position, uneval, matches, call_args = item
+                allowed = []
+                for called, count, arg_pos, start, end in call_args:
+                    if arg_pos in self._safe_positions_from(called, count, helper.source, safe_ids, helper):
+                        allowed.append((start, end))
+                if allowed and all(
+                    any(start <= m.start() and m.end() <= end for start, end in allowed)
+                    or _is_safe_null_check(uneval, m.start(), m.end())
+                    for m in matches
+                ):
+                    safe_ids.setdefault(id(helper), set()).add(position)
+                    changed = True
+                else:
+                    remaining.append(item)
+            pending = remaining
+        self._safe_param_ids = safe_ids
+        return safe_ids
+
+    def safe_positions_for_call(self, called, count, source, caller=None):
+        safe_ids = self._compute_safe_params()
+        return self._safe_positions_from(called, count, source, safe_ids, caller)
 
     def accepts(self, helper, count, source):
         if count > len(helper.pointers):
@@ -736,7 +927,7 @@ def passes_pointer(argument, name):
     return match is not None and (match.end() == len(argument) or argument[match.end()] == "+" or argument[match.end()] == "-" and argument[match.end() + 1:match.end() + 2] != ">")
 
 
-def audit_text(text, helpers=None, source=None):
+def audit_text(text, helpers=None, source=None, follow_helpers=True):
     results = []
     spans = anonymous_spans(text)
     line_pos = 0
@@ -757,14 +948,22 @@ def audit_text(text, helpers=None, source=None):
         active_set = set(active)
         body = quiet(original_body)
         by_param = _all_accesses(body, active_set)
+        evaluated_body = None
         if "Guest" in original_body and _SAFE_CALL.search(original_body) is not None:
             evaluated_body = quiet(original_body, safe=False)
             checked = _all_checked_argument_accesses(evaluated_body, active_set)
         else:
             checked = None
+        if helpers is not None and "&" in original_body and ("->" in original_body or "[" in original_body):
+            if evaluated_body is None:
+                evaluated_body = quiet(original_body, safe=False)
+            suppressed = _safe_wrapper_addressed_accesses(evaluated_body, active_set, helpers, source)
+            for parameter in active:
+                if suppressed[parameter]:
+                    by_param[parameter] = [hit for hit in by_param[parameter] if hit not in suppressed[parameter]]
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
-        through = helpers.calls(original_body, active_set, source) if helpers is not None else {}
+        through = helpers.calls(original_body, active_set, source) if (helpers is not None and follow_helpers) else {}
         for parameter in active:
             hits = by_param[parameter]
             passed = sorted(through.get(parameter, ()))
@@ -803,16 +1002,37 @@ def library_helpers(library):
     return Helpers(definitions)
 
 
+class _LazyHelpers:
+    def __init__(self, library):
+        self._library = library
+        self._helpers = None
+
+    def _load(self):
+        if self._helpers is None:
+            self._helpers = library_helpers(self._library)
+        return self._helpers
+
+    @property
+    def by_name(self):
+        return self._load().by_name
+
+    def safe_positions_for_call(self, called, count, source, caller=None):
+        return self._load().safe_positions_for_call(called, count, source, caller)
+
+    def calls(self, body, names, source):
+        return self._load().calls(body, names, source)
+
+
 def audit(libraries, follow_helpers=False):
     report = []
     for library in libraries:
-        helpers = library_helpers(library) if follow_helpers else None
+        helpers = library_helpers(library) if follow_helpers else _LazyHelpers(library)
         for source in _library_sources(library):
             raw = source.read_text(encoding="utf-8", errors="ignore")
             if "APS5_VABI" not in raw and "\\\n" not in raw and "\\\r\n" not in raw:
                 continue
             text = source_code(raw)
-            for entry in audit_text(text, helpers, source):
+            for entry in audit_text(text, helpers, source, follow_helpers=follow_helpers):
                 report.append({"library": library.name, "file": source.relative_to(ROOT).as_posix(), **entry})
     return report
 
