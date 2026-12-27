@@ -177,6 +177,8 @@ def convert(relinker, source, output, extra, windows, flags=()):
     if windows:
         command.append("--windows")
     command += [flag for flag in RELINKER_FLAGS if flag in flags]
+    if not extra and not any((source / name).exists() for name in STANDARD_DIRECTORIES):
+        command.append("--skip-sce-module")
     for relative in extra:
         command += ["--module-dir", relative]
     command += [str(source / "eboot.elf"), str(output)]

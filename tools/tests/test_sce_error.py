@@ -199,6 +199,44 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertNotIn("SignMask", names)
         self.assertNotIn("SetOwnerRequest", names)
 
+    def test_scan_declarations_with_trailing_line_comments(self):
+        path = self.root / "libSceAlpha" / "Commented.hpp"
+        path.write_text("constexpr int SAVE_DATA_ERROR_ALREADY_INITIALIZED = -2137063419;  // 0x809F0005\n"
+                        "#define SCE_ALPHA_ERROR_OTHER 0x80AA0004 // explanation\n"
+                        "SCE_ALPHA_ERROR_ENUM = 0x80AA0005, // explanation\n"
+                        "// constexpr int SCE_ALPHA_ERROR_DISABLED = 0x80AA0006;\n", encoding="utf-8")
+        codes = {item.name: item.code for item in sce_error.scan_definitions(self.root)}
+        self.assertEqual(codes["SAVE_DATA_ERROR_ALREADY_INITIALIZED"], 0x809F0005)
+        self.assertEqual(codes["SCE_ALPHA_ERROR_OTHER"], 0x80AA0004)
+        self.assertEqual(codes["SCE_ALPHA_ERROR_ENUM"], 0x80AA0005)
+        self.assertNotIn("SCE_ALPHA_ERROR_DISABLED", codes)
+
+    def test_scan_finds_signed_constants_whose_names_do_not_say_error(self):
+        path = self.root / "libSceAlpha" / "Results.cpp"
+        path.write_text("constexpr int AlreadySent = static_cast<int>(0x80AA0010);\n"
+                        "inline constexpr std::int32_t InvalidHandle = static_cast<std::int32_t>(0x80AA0011);\n"
+                        "static constexpr int32_t TIMED_OUT = static_cast<int32_t>(0x80AA0012u);\n"
+                        "constexpr auto notSupported = static_cast<int>(0x80AA0013);\n"
+                        "const int errorParameter = (int)0x80AA0014;\n", encoding="utf-8")
+        codes = {item.name: item.code for item in sce_error.scan_definitions(self.root)}
+        for name, code in (("AlreadySent", 0x80AA0010), ("InvalidHandle", 0x80AA0011), ("TIMED_OUT", 0x80AA0012),
+                           ("notSupported", 0x80AA0013), ("errorParameter", 0x80AA0014)):
+            with self.subTest(name=name):
+                self.assertEqual(codes.get(name), code)
+        self.assertIn("AlreadySent  [libSceAlpha]", self.run_cli("0x80AA0010"))
+
+    def test_scan_skips_unsigned_constants_whose_names_do_not_say_error(self):
+        path = self.root / "libSceAlpha" / "Requests.cpp"
+        path.write_text("constexpr std::uint32_t NonblockingRequest = 0x8004667e;\n"
+                        "constexpr uint32_t ModuleRtc = 0x80000020;\n"
+                        "constexpr unsigned int WaitOptions = 0x8000003f;\n"
+                        "constexpr auto FocusCommand = static_cast<std::uint32_t>(0x80184808);\n"
+                        "#define SETTING_COMMAND 0x80104850\n", encoding="utf-8")
+        names = {item.name for item in sce_error.scan_definitions(self.root)}
+        for name in ("NonblockingRequest", "ModuleRtc", "WaitOptions", "FocusCommand", "SETTING_COMMAND"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, names)
+
     def test_cli_decodes_hex_and_signed_negative_code(self):
         raw = self.run_cli("--json", "0x80AA0001", "-2136342527")
         payload = json.loads(raw)

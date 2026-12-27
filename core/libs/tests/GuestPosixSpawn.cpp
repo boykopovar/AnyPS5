@@ -4,6 +4,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -57,6 +58,17 @@ static bool ThrowsInvalidArgument(TCall call) {
 }
 
 template<typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+template<typename TCall>
 static bool ReportsNotImplemented(TCall call, const std::string& message) {
     try {
         call();
@@ -102,10 +114,28 @@ static void CheckAttributes() {
 
     PosixSpawnAttributes* uninitialized = nullptr;
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_getflags_nid_postfix(&uninitialized, &flags); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_getpgroup_nid_postfix(&attributes, nullptr); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setpgroup_nid_postfix(&uninitialized, 1); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setschedparam_nid_postfix(&attributes, nullptr); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigmask_nid_postfix(&attributes, nullptr); }));
+    errno = 71;
+    Check(Faults([&] { posix_spawnattr_getflags_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getflags"));
+    Check(Faults([&] { posix_spawnattr_getpgroup_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getpgroup"));
+    Check(Faults([&] { posix_spawnattr_getschedparam_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getschedparam"));
+    Check(Faults([&] { posix_spawnattr_getschedpolicy_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_getsigdefault_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getsigdefault"));
+    Check(Faults([&] { posix_spawnattr_getsigmask_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getsigmask"));
+    Check(Faults([&] { posix_spawnattr_setschedparam_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_setschedparam"));
+    Check(Faults([&] { posix_spawnattr_setsigmask_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_setsigmask"));
+    Check(Faults([&] { posix_spawnattr_getflags_nid_postfix(nullptr, &flags); }, "posix_spawnattr_getflags"));
+    Check(Faults([&] { posix_spawnattr_getpgroup_nid_postfix(nullptr, &value); }, "posix_spawnattr_getpgroup"));
+    Check(Faults([&] { posix_spawnattr_getschedparam_nid_postfix(nullptr, &value); }, "posix_spawnattr_getschedparam"));
+    Check(Faults([&] { posix_spawnattr_getschedpolicy_nid_postfix(nullptr, &value); }, "posix_spawnattr_getschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_getsigdefault_nid_postfix(nullptr, &read); }, "posix_spawnattr_getsigdefault"));
+    Check(Faults([&] { posix_spawnattr_getsigmask_nid_postfix(nullptr, &read); }, "posix_spawnattr_getsigmask"));
+    Check(Faults([&] { posix_spawnattr_setpgroup_nid_postfix(nullptr, 1); }, "posix_spawnattr_setpgroup"));
+    Check(Faults([&] { posix_spawnattr_setschedparam_nid_postfix(nullptr, &priority); }, "posix_spawnattr_setschedparam"));
+    Check(Faults([&] { posix_spawnattr_setschedpolicy_nid_postfix(nullptr, 1); }, "posix_spawnattr_setschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_setsigmask_nid_postfix(nullptr, &mask); }, "posix_spawnattr_setsigmask"));
+    Check(errno == 71);
+    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setflags_nid_postfix(nullptr, 1); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setflags_nid_postfix(&uninitialized, 1); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigdefault_nid_postfix(&uninitialized, &defaults); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigdefault_nid_postfix(&attributes, nullptr); }));

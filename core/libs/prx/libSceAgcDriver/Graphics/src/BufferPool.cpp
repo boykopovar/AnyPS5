@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -210,6 +211,15 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &spill, nullptr, &memory);
             ++attempts;
+            if (exhausted(result)) {
+                const auto freed = trim(memoryProperties.memoryTypes[type].heapIndex);
+                reclaimed += freed;
+                if (freed != 0) {
+                    memory = VK_NULL_HANDLE;
+                    result = allocateMemory(device, &spill, nullptr, &memory);
+                    ++attempts;
+                }
+            }
             if (result == VK_SUCCESS) {
                 if (allocatedType != nullptr) *allocatedType = type;
                 MemoryAccounting::Record(device, memory, spill, memoryProperties, operation);
@@ -461,7 +471,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
         if (block.free.empty()) slab.available.erase(std::find(slab.available.begin(), slab.available.end(), &block));
         const auto offset = static_cast<VkDeviceSize>(index) * block.slotBytes;
         MemoryAccounting::RetainPart(device, block.memory, block.slotBytes, false);
-        return SlabSlot{block.memory, offset, block.mapping != nullptr ? block.mapping + offset : nullptr};
+        return SlabSlot{block.memory, offset, block.mapping != nullptr ? block.mapping + offset : nullptr, block.memoryType};
     };
     {
         std::lock_guard lock(slabMutex);
@@ -475,15 +485,17 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     };
     std::unique_ptr<SlabBlock, decltype(release)> block(new SlabBlock, release);
     block->slotBytes = capacity;
-    block->slab = key;
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
     if (addressable) allocation.pNext = &flags;
     allocation.allocationSize = blockBytes;
     allocation.memoryTypeIndex = memoryType;
-    block->memory = AllocateMemory(allocation, "vkAllocateMemory buffer slab", std::nullopt, nullptr, false, spillTypes);
+    std::uint32_t allocatedType = memoryType;
+    block->memory = AllocateMemory(allocation, "vkAllocateMemory buffer slab", std::nullopt, &allocatedType, false, spillTypes);
+    block->slab = key;
+    block->memoryType = allocatedType;
     PerformanceTrace::Allocated(AllocationPool::BufferPool, blockBytes);
-    if ((context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+    if ((context.memory.memoryTypes[allocatedType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
         void* mapping = nullptr;
         const auto mapped = mapMemory(device, block->memory, 0, VK_WHOLE_SIZE, 0, &mapping);
         Check(mapped, "vkMapMemory buffer slab");
@@ -683,6 +695,10 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
     if (imageOrder.empty()) return false;
     evictImageSlot(imageOrder.begin(), evicted);
     return true;
+}
+
+VkDeviceSize ReleaseRetainedImageMemory(const Context& context, VkDeviceSize bytes) {
+    return context.bufferPool != nullptr ? context.bufferPool->ReleaseRetainedImages(bytes) : 0;
 }
 
 VkDeviceSize BufferPool::RetainedFloor() {
@@ -923,7 +939,7 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
         {
             std::lock_guard lock(slabMutex);
             const auto empty = [](const auto& entry) { return entry.second->used == 0; };
-            const auto onHeap = [&](const auto& entry) { return typeOnHeap(static_cast<std::uint32_t>(entry.second->slab >> 40u)); };
+            const auto onHeap = [&](const auto& entry) { return typeOnHeap(entry.second->memoryType); };
             const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && onHeap(entry); });
             if (found == slabBlocks.end()) {
                 if (kept != nullptr && std::any_of(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && !onHeap(entry); })) *kept = true;
@@ -1111,7 +1127,7 @@ ImageAllocation BufferPool::AllocateImage(const Context& context, VkImage image,
     Require(pool.get() == this, "an image allocation must use its context's buffer pool");
     const bool separate = dedicated.requiresDedicatedAllocation != VK_FALSE || dedicated.prefersDedicatedAllocation != VK_FALSE;
     static const bool disabled = [] {
-        const char* requested = std::getenv("APS5_IMAGE_SLABS");
+        const char* requested = ProfileOr("APS5_IMAGE_SLABS", std::getenv("APS5_IMAGE_SLABS"));
         return requested == nullptr || *requested == '\0' || std::strcmp(requested, "0") == 0 || std::getenv("APS5_NO_IMAGE_SLABS") != nullptr;
     }();
     const bool eligible = !disabled && !separate && imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && imageInfo.pNext == nullptr && needed.size <= (VkDeviceSize{1} << 20u) && needed.alignment < imageBlockBytes;

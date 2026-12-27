@@ -75,6 +75,8 @@ void Driver::deferCompletion(const Submission& submission) {
         std::lock_guard lock(mutex);
         if (queue0Executing != 0) received = std::min(received, queue0Executing);
         queue0Uncommitted.push_back(received);
+        queue0Deferred.insert(submission.serial);
+        queue0ExecutingSerial = 0;
     }
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
@@ -130,6 +132,7 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
             bool notify = true;
             {
                 std::lock_guard lock(driver.mutex);
+                driver.queue0Deferred.erase(serial);
                 driver.markCompleted(serial);
                 driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
@@ -366,6 +369,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 if (QueueCensusEnabled()) worker.census = censusSegment(submission);
                 if (APS5_ENABLE_TIMING_LOG) submission.dequeuedAt = std::chrono::steady_clock::now();
                 if (id == 0) queue0Executing = submission.suspend ? 0 : submission.received;
+                if (id == 0) queue0ExecutingSerial = submission.serial;
                 struct OrderHold {
                     std::atomic<std::uint32_t>& holders;
                     explicit OrderHold(std::atomic<std::uint32_t>& holders) : holders(holders) { holders.fetch_add(1, std::memory_order_acq_rel); }
@@ -403,7 +407,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 if (profile && submission.enqueuedAt != std::chrono::steady_clock::time_point{}) costs.dequeueNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - submission.enqueuedAt).count());
             }
             retireLabelTakes(id, submission.received);
-            execute(submission);
+            if (!executeRewrittenRoot(submission)) execute(submission);
             if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress, SubmitCause::EndOfSubmission);
             if (traceGpu) std::fprintf(stderr, "[gpu] %.1f done serial=%llu queue=0x%x\n", TraceMs(), static_cast<unsigned long long>(submission.serial), id);
             const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -428,6 +432,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 workers.at(id).executing = false;
                 if (id == 0) queue0Executing = 0;
                 if (QueueCensusEnabled()) workers.at(id).census = {};
+                if (id == 0) queue0ExecutingSerial = 0;
                 if (id != 0) {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;

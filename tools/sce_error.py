@@ -30,6 +30,11 @@ ENUM_DECL = re.compile(
     rf"^\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*{VALUE_EXPR}\s*,?\s*$"
 )
 
+SIGNED_DECL = re.compile(
+    r"^\s*(?:(?:inline|static|constexpr|const)\s+)+"
+    r"(?:(?:std::)?int(?:32_t)?\s|auto\s[^=]*=\s*(?:static_cast<\s*(?:std::)?int(?:32_t)?\s*>|\(\s*(?:std::)?int(?:32_t)?\s*\)))"
+)
+
 ERROR_NAME_TOKEN = re.compile(
     r"(?:^|_)ERR(?:OR|NO)?(?:_|$)|(?:^|[a-z0-9])Err(?:or|no)?(?:[A-Z0-9_]|$)"
 )
@@ -153,6 +158,7 @@ def scan_file(path, prx_root, repo_root):
     results = []
     kernel = {}
     for line_no, line in enumerate(text.splitlines(), 1):
+        line = line.partition("//")[0]
         if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
         match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
@@ -175,7 +181,7 @@ def scan_file(path, prx_root, repo_root):
             continue
         if name.startswith("SCE_KERNEL_ERROR_"):
             kernel[name] = code
-        if not is_error_identifier(name):
+        if not is_error_identifier(name) and SIGNED_DECL.match(line) is None:
             continue
         results.append(ErrorDefinition(code, name, library, rel_path, line_no))
     return results

@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 #include "libatrac9.h"
 #include <opus.h>
+#include <opus_multistream.h>
 extern "C" {
 #include "atrac9_dec.h"
 #include <libavcodec/avcodec.h>
@@ -27,6 +28,7 @@ extern "C" {
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -66,7 +68,7 @@ constexpr std::uint32_t CODEC_SRC = 19;
 constexpr std::uint32_t CODEC_PCM = 23;
 constexpr std::uint32_t CODEC_OPUS = 24;
 constexpr std::uint32_t REGISTERABLE_CODECS = 0x1C0701F;
-constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER);
+constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER) | (1u << AJM_CODEC_DTS_ENCODER);
 
 constexpr std::uint32_t M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
@@ -76,6 +78,7 @@ constexpr std::uint64_t M4AAC_SURROUND_INTERLEAVE_ORDERS = 3ull << 34;
 constexpr std::uint32_t M4AAC_DELAY_FRAMES = 2;
 
 constexpr std::uint64_t INSTANCE_RESERVED_FLAGS = 0xF0000000FFFFC000ull;
+constexpr std::uint64_t INSTANCE_AT9_PARSE_RIFF_HEADER = 0x100000000ull;
 
 // APS5_TRACE_AJM=1 logs every job the title submits and what the library writes back.
 bool TraceEnabled() {
@@ -174,12 +177,13 @@ struct Instance {
     std::uint64_t totalDecodedSamples = 0;
     std::uint64_t segmentSamples = 0;
     SidebandGaplessDecode gapless{};
+    bool gaplessFromHeader = false;
     bool flagsReported = false;
     AVCodecContext* mp3 = nullptr;
     std::uint32_t mp3Channels = 0;
     std::uint32_t mp3SampleRate = 0;
     std::uint32_t mp3Bitrate = 0;
-    AVCodecContext* opus = nullptr;
+    OpusMSDecoder* opus = nullptr;
     std::uint32_t opusChannels = 0;
     std::uint32_t opusMappingFamily = 0;
     std::uint32_t opusStreams = 0;
@@ -213,7 +217,7 @@ struct Instance {
         atrac9_free(vibrationDecoder);
         for (void* channelDecoder : channelDecoders) Atrac9ReleaseHandle(channelDecoder);
         if (mp3) avcodec_free_context(&mp3);
-        if (opus) avcodec_free_context(&opus);
+        if (opus) opus_multistream_decoder_destroy(opus);
         if (aac) avcodec_free_context(&aac);
         if (srcSwr) swr_free(&srcSwr);
         avcodec_free_context(&ac3Encoder);
@@ -710,6 +714,77 @@ std::size_t RiffDataOffset(const JobInput& input, std::size_t start) {
     return 0;
 }
 
+struct At9RiffHeader {
+    std::array<std::uint8_t, ATRAC9_CONFIG_DATA_SIZE> config{};
+    Atrac9CodecInfo info{};
+    std::optional<SidebandGaplessDecode> gapless;
+    std::unique_ptr<Instance> opened;
+    std::size_t bytes = 0;
+};
+
+std::optional<At9RiffHeader> ReadAt9RiffHeader(const Instance& instance, const JobInput& input, std::size_t start) {
+    if ((instance.flags & INSTANCE_AT9_PARSE_RIFF_HEADER) == 0) return std::nullopt;
+    static constexpr std::array<std::uint8_t, 16> At9Guid{0xD2, 0x42, 0xE1, 0x47, 0xBA, 0x36, 0x8D, 0x4D, 0x88, 0xFC, 0x61, 0x65, 0x4F, 0x8C, 0x83, 0x6C};
+    std::array<std::uint8_t, 12> riff{};
+    if (input.size() - start < riff.size()) return std::nullopt;
+    input.Copy(start, riff.data(), riff.size());
+    if (std::memcmp(riff.data(), "RIFF", 4) != 0 || std::memcmp(riff.data() + 8, "WAVE", 4) != 0) return std::nullopt;
+    At9RiffHeader header;
+    bool configured = false;
+    for (std::size_t cursor = start + riff.size();;) {
+        std::array<std::uint8_t, 8> chunk{};
+        if (cursor > input.size() || input.size() - cursor < chunk.size()) return std::nullopt;
+        input.Copy(cursor, chunk.data(), chunk.size());
+        std::uint32_t chunkBytes = 0;
+        std::memcpy(&chunkBytes, chunk.data() + 4, sizeof(chunkBytes));
+        const std::size_t body = cursor + chunk.size();
+        if (std::memcmp(chunk.data(), "data", 4) == 0) {
+            header.bytes = body - start;
+            break;
+        }
+        if (chunkBytes > input.size() - body) return std::nullopt;
+        if (std::memcmp(chunk.data(), "fmt ", 4) == 0 && chunkBytes >= 48) {
+            std::array<std::uint8_t, 48> format{};
+            input.Copy(body, format.data(), format.size());
+            configured = format[0] == 0xFE && format[1] == 0xFF && std::memcmp(format.data() + 24, At9Guid.data(), At9Guid.size()) == 0;
+            std::memcpy(header.config.data(), format.data() + 44, header.config.size());
+        } else if (std::memcmp(chunk.data(), "fact", 4) == 0 && chunkBytes >= 12) {
+            std::array<std::uint32_t, 3> samples{};
+            input.Copy(body, samples.data(), sizeof(samples));
+            header.gapless = SidebandGaplessDecode{samples[0], static_cast<std::uint16_t>(samples[2]), 0};
+        }
+        cursor = body + static_cast<std::size_t>(chunkBytes) + (chunkBytes & 1u);
+    }
+    if (!configured || !DescribeAt9Config(header.config.data(), header.info)) return std::nullopt;
+    header.opened = std::make_unique<Instance>();
+    header.opened->info = header.info;
+    if (!ResetDecoder(*header.opened)) return std::nullopt;
+    return header;
+}
+
+bool SameAt9Format(const Instance& instance, const At9RiffHeader& header) {
+    return instance.info.channels == header.info.channels && instance.info.samplingRate == header.info.samplingRate;
+}
+
+void InitializeFromRiff(Instance& instance, const At9RiffHeader& header) {
+    if (!SameAt9Format(instance, header)) ClearResampler(instance);
+    std::swap(instance.decoder, header.opened->decoder);
+    std::swap(instance.vibrationDecoder, header.opened->vibrationDecoder);
+    std::swap(instance.channelDecoders, header.opened->channelDecoders);
+    std::swap(instance.channelBytes, header.opened->channelBytes);
+    instance.info = header.info;
+    instance.superframeRemaining = 0;
+    instance.frameInSuperframe = 0;
+    instance.initialized = true;
+    instance.totalDecodedSamples = 0;
+    if (header.gapless || instance.gaplessFromHeader) {
+        instance.gapless = header.gapless.value_or(SidebandGaplessDecode{});
+        instance.gaplessFromHeader = header.gapless.has_value();
+        instance.segmentSamples = 0;
+    }
+    AJM_TRACE("[ajm] ATRAC9 RIFF header: config %02x %02x %02x %02x, %d channels, %d Hz, gapless total %u skip %u\n", header.config[0], header.config[1], header.config[2], header.config[3], instance.info.channels, instance.info.samplingRate, instance.gapless.totalSamples, instance.gapless.skipSamples);
+}
+
 // Whether this is the instance's first run since it was (re)initialized; used to report its flags once.
 bool consumedFirstRun(Instance& instance) {
     if (instance.flagsReported) return false;
@@ -971,12 +1046,21 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const JobInput input(job, inputs);
     PcmOutputs pcmOutputs(outputs, job.outputCount);
 
-    const auto channels = static_cast<std::size_t>(instance.info.channels);
-    const auto frameSamples = static_cast<std::size_t>(instance.info.frameSamples);
     const auto encoding = PcmEncoding(instance);
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    const std::size_t frameBytes = frameSamples * channels * sampleBytes;
-    std::vector<std::uint8_t> pcm(frameBytes);
+    std::size_t channels = 0;
+    std::size_t frameSamples = 0;
+    std::size_t superframeSize = 0;
+    std::uint32_t framesInSuperframe = 0;
+    std::vector<std::uint8_t> pcm;
+    const auto readConfiguration = [&] {
+        channels = static_cast<std::size_t>(instance.info.channels);
+        frameSamples = static_cast<std::size_t>(instance.info.frameSamples);
+        superframeSize = static_cast<std::size_t>(instance.info.superframeSize);
+        framesInSuperframe = static_cast<std::uint32_t>(std::max(1, instance.info.framesInSuperframe));
+        pcm.assign(frameSamples * channels * sampleBytes, 0);
+    };
+    readConfiguration();
     std::vector<std::uint8_t> superframe;
     static const bool traceFlags = std::getenv("APS5_TRACE_AJM") != nullptr;
     if (traceFlags && instance.totalDecodedSamples == 0 && consumedFirstRun(instance)) std::fprintf(stderr, "[ajm] instance %u flags 0x%llx (encoding %u)\n", job.instance, static_cast<unsigned long long>(instance.flags), encoding);
@@ -992,12 +1076,21 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     // it and the padding is skipped after the last frame. Like the console's decoder, a superframe is
     // decoded only once it is wholly present: a trailing partial superframe stays unconsumed and is
     // reported as partial input, and the title resubmits it from the consumed offset.
-    const auto superframeSize = static_cast<std::size_t>(instance.info.superframeSize);
-    const auto framesInSuperframe = static_cast<std::uint32_t>(std::max(1, instance.info.framesInSuperframe));
     if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     const auto segmentEnded = [&] { return instance.gapless.totalSamples != 0 && instance.segmentSamples >= instance.gapless.totalSamples; };
     for (;;) {
-        if (instance.superframeRemaining == 0) consumed += RiffDataOffset(input, consumed);
+        const auto header = instance.superframeRemaining == 0 || consumed == 0 ? ReadAt9RiffHeader(instance, input, consumed) : std::nullopt;
+        if (header) {
+            if (!SameAt9Format(instance, *header) && (pcmOutputs.produced != 0 || ResamplerReady(instance, channels))) {
+                if (pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+                break;
+            }
+            InitializeFromRiff(instance, *header);
+            readConfiguration();
+            consumed += header->bytes;
+        } else if (instance.superframeRemaining == 0) {
+            consumed += RiffDataOffset(input, consumed);
+        }
         const std::size_t needed = instance.superframeRemaining == 0 ? superframeSize : instance.superframeRemaining;
         const bool roomForFrame = segmentEnded() || (Resampling(instance) ? pcmOutputs.Room() >= channels * sampleBytes : pcmOutputs.Room() >= EmittedSamples(instance, frameSamples) * channels * sampleBytes);
         // A PS4 reports which side ran out (probe runs of a title's ATRAC9 stream through libSceAjm's
@@ -1347,55 +1440,31 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, CurrentFormat(instance));
 }
 void OpenOpus(Instance& instance) {
-    static const bool quiet = (av_log_set_level(TraceEnabled() ? AV_LOG_WARNING : AV_LOG_QUIET), true);
-    (void)quiet;
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_OPUS);
-    if (instance.opus) avcodec_free_context(&instance.opus);
-    instance.opus = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!instance.opus) throw std::runtime_error("AJM: cannot allocate the FFmpeg Opus decoder");
-    av_channel_layout_default(&instance.opus->ch_layout, static_cast<int>(instance.opusChannels));
-    instance.opus->sample_rate = 48000;
-    if (instance.opusMappingFamily == 255 && instance.opusChannels > 1) {
-        instance.opus->extradata_size = static_cast<int>(21 + instance.opusChannels);
-        instance.opus->extradata = static_cast<std::uint8_t*>(av_mallocz(instance.opus->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE));
-        if (!instance.opus->extradata) throw std::bad_alloc();
-        auto* header = instance.opus->extradata;
-        std::memcpy(header, "OpusHead", 8);
-        header[8] = 1;
-        header[9] = static_cast<std::uint8_t>(instance.opusChannels);
-        header[12] = 0x80;
-        header[13] = 0xbb;
-        header[18] = 255;
-        header[19] = static_cast<std::uint8_t>(instance.opusStreams);
-        header[20] = static_cast<std::uint8_t>(instance.opusCoupled);
-        for (std::uint32_t channel = 0; channel < instance.opusChannels; ++channel) header[21 + channel] = static_cast<std::uint8_t>(channel);
+    static constexpr std::uint8_t surroundStreams[8] = {1, 1, 2, 2, 3, 4, 4, 5};
+    static constexpr std::uint8_t surroundCoupled[8] = {0, 1, 1, 2, 2, 2, 3, 3};
+    static constexpr std::uint8_t surroundMapping[8][8] = {
+        {0}, {0, 1}, {0, 1, 2}, {0, 1, 2, 3},
+        {0, 1, 4, 2, 3}, {0, 1, 4, 5, 2, 3},
+        {0, 1, 4, 6, 5, 2, 3}, {0, 1, 6, 7, 4, 5, 2, 3}
+    };
+    static constexpr std::uint8_t identityMapping[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::uint32_t channels = instance.opusChannels;
+    std::uint32_t streams = 1;
+    std::uint32_t coupled = channels - 1;
+    const std::uint8_t* mapping = identityMapping;
+    if (instance.opusMappingFamily == 255 && channels > 1) {
+        streams = instance.opusStreams;
+        coupled = instance.opusCoupled;
+    } else if (instance.opusMappingFamily == 1) {
+        streams = surroundStreams[channels - 1];
+        coupled = surroundCoupled[channels - 1];
+        mapping = surroundMapping[channels - 1];
     }
-    if (instance.opusMappingFamily == 1) {
-        static constexpr std::uint8_t streams[8] = {1, 1, 2, 2, 3, 4, 4, 5};
-        static constexpr std::uint8_t coupled[8] = {0, 1, 1, 2, 2, 2, 3, 3};
-        static constexpr std::uint8_t mapping[8][8] = {
-            {0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3},
-            {0, 4, 1, 2, 3}, {0, 4, 1, 2, 3, 5},
-            {0, 4, 1, 2, 3, 5, 6}, {0, 6, 1, 2, 3, 4, 5, 7}
-        };
-        const std::size_t index = instance.opusChannels - 1;
-        instance.opus->extradata_size = static_cast<int>(21 + instance.opusChannels);
-        instance.opus->extradata = static_cast<std::uint8_t*>(av_mallocz(instance.opus->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE));
-        if (!instance.opus->extradata) throw std::bad_alloc();
-        auto* header = instance.opus->extradata;
-        std::memcpy(header, "OpusHead", 8);
-        header[8] = 1;
-        header[9] = static_cast<std::uint8_t>(instance.opusChannels);
-        header[12] = 0x80;
-        header[13] = 0xbb;
-        header[18] = 1;
-        header[19] = streams[index];
-        header[20] = coupled[index];
-        std::memcpy(header + 21, mapping[index], instance.opusChannels);
-    }
-    if (avcodec_open2(instance.opus, codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg Opus decoder");
+    if (instance.opus) opus_multistream_decoder_destroy(instance.opus);
+    int error = OPUS_OK;
+    instance.opus = opus_multistream_decoder_create(48000, static_cast<int>(channels), static_cast<int>(streams), static_cast<int>(coupled), mapping, &error);
+    if (!instance.opus) throw std::runtime_error(std::string("AJM: cannot create the libopus decoder: ") + opus_strerror(error));
 }
-
 std::size_t OpusPacketSamples(const std::uint8_t* packet, std::size_t size) {
     if (size < 1) return 0;
     const std::uint32_t config = packet[0] >> 3u;
@@ -1536,10 +1605,8 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
     const auto encoding = PcmEncoding(instance);
     if (encoding > 2) throw std::runtime_error("AJM Opus: PCM encoding " + std::to_string(encoding) + " is not implemented");
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    std::unique_ptr<AVPacket, void (*)(AVPacket*)> packet(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
-    std::unique_ptr<AVFrame, void (*)(AVFrame*)> decoded(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
-    if (!packet || !decoded) throw std::bad_alloc();
     std::vector<std::uint8_t> packetBytes;
+    std::vector<float> decoded;
     std::vector<std::uint8_t> pcm;
     const std::size_t channels = instance.opusChannels;
 
@@ -1587,7 +1654,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         }
         const auto* data = packetBytes.data();
         const std::size_t samples = OpusPacketSamples(data, bytes);
-        if (bytes == 0 || samples == 0) {
+        if (bytes == 0 || samples == 0 || samples > 5760) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
@@ -1596,70 +1663,48 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             break;
         }
         if (instance.opusLayoutPending) OpenOpusFromPacket(instance, data, bytes);
-        packet->data = const_cast<std::uint8_t*>(data);
-        packet->size = static_cast<int>(bytes);
-        if (avcodec_send_packet(instance.opus, packet.get()) < 0) {
+        decoded.resize(samples * channels);
+        const int decodedSamples = opus_multistream_decode_float(instance.opus, data, static_cast<opus_int32>(bytes), decoded.data(), static_cast<int>(samples), 0);
+        if (decodedSamples < 0) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
         consumed += 2 + bytes;
         ++frames;
-        int status = 0;
-        while ((status = avcodec_receive_frame(instance.opus, decoded.get())) == 0) {
-            const auto format = static_cast<AVSampleFormat>(decoded->format);
-            if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_FLT) throw std::runtime_error("AJM Opus: FFmpeg sample format " + std::to_string(decoded->format) + " is not converted");
-            const auto frameChannels = static_cast<std::size_t>(decoded->ch_layout.nb_channels);
-            const auto frameSamples = static_cast<std::size_t>(decoded->nb_samples);
-            if (encoding == 0) {
-                if (av_frame_make_writable(decoded.get()) < 0) throw std::bad_alloc();
-                instance.opusSoftClipMemory.resize(frameChannels);
-                if (format == AV_SAMPLE_FMT_FLTP) {
-                    for (std::size_t channel = 0; channel < frameChannels; ++channel)
-                        opus_pcm_soft_clip(reinterpret_cast<float*>(decoded->extended_data[channel]), decoded->nb_samples, 1, &instance.opusSoftClipMemory[channel]);
-                } else {
-                    opus_pcm_soft_clip(reinterpret_cast<float*>(decoded->data[0]), decoded->nb_samples, decoded->ch_layout.nb_channels, instance.opusSoftClipMemory.data());
-                }
-            }
-            const auto value = [&](std::size_t sample, std::size_t channel) {
-                const std::size_t sourceChannel = std::min(channel, frameChannels - 1);
-                return format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(decoded->extended_data[sourceChannel])[sample]
-                                                    : reinterpret_cast<const float*>(decoded->data[0])[sample * frameChannels + sourceChannel];
-            };
-            std::size_t first = 0;
-            std::size_t count = frameSamples;
-            if (instance.gapless.skippedSamples < instance.gapless.skipSamples) {
-                const std::size_t skip = std::min<std::size_t>(count, instance.gapless.skipSamples - instance.gapless.skippedSamples);
-                instance.gapless.skippedSamples = static_cast<std::uint16_t>(instance.gapless.skippedSamples + skip);
-                first += skip;
-                count -= skip;
-            }
-            if (instance.gapless.totalSamples != 0) {
-                const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
-                count = static_cast<std::size_t>(std::min<std::uint64_t>(count, remaining));
-            }
-            instance.segmentSamples += count;
-            instance.totalDecodedSamples += count;
-            if (Resampling(instance)) {
-                std::vector<double> values(count * channels);
-                for (std::size_t sample = 0; sample < count; ++sample) {
-                    for (std::size_t channel = 0; channel < channels; ++channel) values[sample * channels + channel] = value(first + sample, channel);
-                }
-                ResamplerPush(instance, values.data(), count, channels);
-                ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
-            } else {
-                pcm.assign(count * frameBytes, 0);
-                for (std::size_t sample = 0; sample < count; ++sample) {
-                    for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(value(first + sample, channel), pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
-                }
-                const std::size_t fits = std::min(pcm.size(), pcmOutputs.Room() / frameBytes * frameBytes);
-                pcmOutputs.Emit(pcm.data(), fits);
-                instance.opusPending.insert(instance.opusPending.end(), pcm.begin() + static_cast<std::ptrdiff_t>(fits), pcm.end());
-            }
-            av_frame_unref(decoded.get());
+        if (encoding == 0) {
+            instance.opusSoftClipMemory.resize(channels);
+            opus_pcm_soft_clip(decoded.data(), decodedSamples, static_cast<int>(channels), instance.opusSoftClipMemory.data());
         }
-        if (status != AVERROR(EAGAIN)) {
-            result |= AJM_RESULT_INVALID_DATA;
-            break;
+        const auto value = [&](std::size_t sample, std::size_t channel) { return decoded[sample * channels + channel]; };
+        std::size_t first = 0;
+        std::size_t count = static_cast<std::size_t>(decodedSamples);
+        if (instance.gapless.skippedSamples < instance.gapless.skipSamples) {
+            const std::size_t skip = std::min<std::size_t>(count, instance.gapless.skipSamples - instance.gapless.skippedSamples);
+            instance.gapless.skippedSamples = static_cast<std::uint16_t>(instance.gapless.skippedSamples + skip);
+            first += skip;
+            count -= skip;
+        }
+        if (instance.gapless.totalSamples != 0) {
+            const std::uint64_t remaining = instance.gapless.totalSamples > instance.segmentSamples ? instance.gapless.totalSamples - instance.segmentSamples : 0;
+            count = static_cast<std::size_t>(std::min<std::uint64_t>(count, remaining));
+        }
+        instance.segmentSamples += count;
+        instance.totalDecodedSamples += count;
+        if (Resampling(instance)) {
+            std::vector<double> values(count * channels);
+            for (std::size_t sample = 0; sample < count; ++sample) {
+                for (std::size_t channel = 0; channel < channels; ++channel) values[sample * channels + channel] = value(first + sample, channel);
+            }
+            ResamplerPush(instance, values.data(), count, channels);
+            ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
+        } else {
+            pcm.assign(count * frameBytes, 0);
+            for (std::size_t sample = 0; sample < count; ++sample) {
+                for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(value(first + sample, channel), pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
+            }
+            const std::size_t fits = std::min(pcm.size(), pcmOutputs.Room() / frameBytes * frameBytes);
+            pcmOutputs.Emit(pcm.data(), fits);
+            instance.opusPending.insert(instance.opusPending.end(), pcm.begin() + static_cast<std::ptrdiff_t>(fits), pcm.end());
         }
         if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
@@ -1962,7 +2007,7 @@ std::int32_t ClearContext(Instance& instance) {
     instance.gapless.skippedSamples = 0;
     if (HasAt9Decoder(instance) && instance.initialized) ResetDecoder(instance);
     if (instance.mp3) avcodec_flush_buffers(instance.mp3);
-    if (instance.opus) avcodec_flush_buffers(instance.opus);
+    if (instance.opus) opus_multistream_decoder_ctl(instance.opus, OPUS_RESET_STATE);
     if (instance.aac) {
         avcodec_flush_buffers(instance.aac);
         instance.aacDelayFrames = AacDelayFrames(instance);
@@ -2032,11 +2077,34 @@ SidebandResult SetupAc3Encoder(Instance& instance, const JobHeader& job, const A
     return {};
 }
 
+SidebandResult SetupDtsEncoder(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
+    if (job.flags != AJM_DTS_ENCODER_SETUP_FLAGS || job.inputCount != 1 ||
+        inputs[0].size != sizeof(AjmDtsEncoderSetup) || job.sidebandSize != sizeof(SidebandResult)) {
+        NotImplemented_nid_no_patch("AJM DTS encoder control job other than the setup job");
+    }
+
+    AjmDtsEncoderSetup setup{};
+    CopyBatchIn(&setup, inputs[0].ptr, sizeof(setup), "AJM DTS setup record is unreadable");
+    if (setup.channels != 6 || setup.sampleRate != 48000 || (setup.mode != 0 && setup.mode != 2) ||
+        setup.reserved != 0 || instance.flags != (0x31u | (setup.mode << 7))) {
+        NotImplemented_nid_no_patch("AJM DTS encoder setup parameters");
+    }
+
+    constexpr auto Failed = AJM_RESULT_CODEC_ERROR | AJM_RESULT_FATAL;
+    return {Failed, AVERROR_ENCODER_NOT_FOUND};
+}
+
 void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) {
     if (instance.codec == AJM_CODEC_AC3_ENCODER) {
         const SidebandResult status = SetupAc3Encoder(instance, job, inputs);
         AJM_TRACE("[ajm] instance %u AC-3 setup: result 0x%x, codec result %d\n", job.instance, static_cast<unsigned>(status.result), status.internalResult);
         CopyBatchOut(job.sideband, &status, sizeof(status), "AJM AC-3 setup status is unwritable");
+        return;
+    }
+    if (instance.codec == AJM_CODEC_DTS_ENCODER) {
+        const SidebandResult status = SetupDtsEncoder(instance, job, inputs);
+        AJM_TRACE("[ajm] instance %u DTS setup: result 0x%x, codec result %d\n", job.instance, static_cast<unsigned>(status.result), status.internalResult);
+        CopyBatchOut(job.sideband, &status, sizeof(status), "AJM DTS setup status is unwritable");
         return;
     }
     const std::size_t inputSize = job.inputCount ? inputs[0].size : 0;
@@ -2065,6 +2133,7 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
         std::memcpy(&gapless, input, sizeof(gapless));
         instance.gapless.totalSamples = gapless.totalSamples;
         instance.gapless.skipSamples = gapless.skipSamples;
+        instance.gaplessFromHeader = false;
     }
     AJM_TRACE("[ajm] instance %u control flags 0x%llx: %zu sideband input bytes -> result 0x%x, gapless total %u skip %u skipped %u\n", job.instance, static_cast<unsigned long long>(job.flags), inputSize, static_cast<unsigned>(result), instance.gapless.totalSamples, instance.gapless.skipSamples, instance.gapless.skippedSamples);
     WriteResult(job.sideband, job.sidebandSize, result);
@@ -2098,8 +2167,8 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
         return;
     }
-    if (instance->codec == AJM_CODEC_AC3_ENCODER && job.kind != JobKind::Control) {
-        NotImplemented_nid_no_patch("AJM AC-3 encoder job other than setup");
+    if ((instance->codec == AJM_CODEC_AC3_ENCODER || instance->codec == AJM_CODEC_DTS_ENCODER) && job.kind != JobKind::Control) {
+        NotImplemented_nid_no_patch("AJM encoder job other than setup");
     }
 
     switch (job.kind) {
@@ -2119,6 +2188,7 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         AJM_TRACE("[ajm] instance %u set gapless decode: total %u, skip %u, reset %llu (sideband %llu bytes)\n", job.instance, gapless.totalSamples, gapless.skipSamples, static_cast<unsigned long long>(job.flags), static_cast<unsigned long long>(job.sidebandSize));
         instance->gapless.totalSamples = gapless.totalSamples;
         instance->gapless.skipSamples = gapless.skipSamples;
+        instance->gaplessFromHeader = false;
         if (job.flags) {
             instance->gapless.skippedSamples = 0;
             instance->segmentSamples = 0;
@@ -2146,6 +2216,9 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
     }
     case JobKind::RunSingleFrame:
     case JobKind::Run:
+        if (instance->codec == CODEC_AT9 && !instance->initialized && (instance->flags & INSTANCE_AT9_PARSE_RIFF_HEADER) != 0 && job.inputCount != 0) {
+            if (const auto header = ReadAt9RiffHeader(*instance, JobInput(job, inputs), 0)) InitializeFromRiff(*instance, *header);
+        }
         if (!instance->initialized) {
             AJM_TRACE("[ajm] instance %u run before initialize\n", job.instance);
             WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_NOT_INITIALIZED);

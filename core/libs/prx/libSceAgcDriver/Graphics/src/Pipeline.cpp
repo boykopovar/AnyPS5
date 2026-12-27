@@ -18,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <deque>
 #include <list>
 #include <mutex>
+#include <set>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
@@ -68,7 +70,16 @@ bool LogicOpFormat(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_UINT:
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32B32A32_UINT: return true;
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: return true;
         default: return false;
     }
 }
@@ -83,14 +94,15 @@ bool PipelineBuildStartLogging() {
 namespace {
 
 std::string buildStartStage(std::uint32_t stage, const ShaderRecompiler::RecompileResult& shader) {
+    const auto words = shader.spirv.Words();
     std::uint64_t fingerprint = 0xcbf29ce484222325ull;
-    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(shader.spirv.data(), shader.spirv.size()))) {
+    for (const auto byte : std::as_bytes(std::span<const std::uint32_t>(words))) {
         fingerprint ^= static_cast<std::uint8_t>(byte);
         fingerprint *= 0x100000001b3ull;
     }
     const auto identity = DescribedPipelineIdentity(shader);
     char text[160];
-    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), static_cast<std::size_t>(shader.spirv.size()), static_cast<unsigned long long>(fingerprint));
+    std::snprintf(text, sizeof(text), " stage %u module %016llx%016llx spirv %zu words fnv %016llx", static_cast<unsigned>(stage), static_cast<unsigned long long>(identity.high), static_cast<unsigned long long>(identity.low), words.size(), static_cast<unsigned long long>(fingerprint));
     return text;
 }
 
@@ -217,8 +229,8 @@ bool BarycentricPatches(const State& state, std::span<const CompiledShader> shad
     return !state.rectList && state.stages.path == ShaderPath::Vertex && std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::TessellationControl; });
 }
 
-bool ForwardsVertexLayer(const State& state, std::span<const CompiledShader> shaders) {
-    return state.rectList || BarycentricPatches(state, shaders);
+bool GeneratedAfterVertex(const State& state, std::span<const CompiledShader> shaders) {
+    return state.rectList || BarycentricPatches(state, shaders) || (state.stages.path == ShaderPath::Vertex && std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; }));
 }
 
 bool FragmentInterlock(std::span<const CompiledShader> shaders) {
@@ -322,6 +334,13 @@ bool LastVertexPatches(const State& state, std::span<const CompiledShader> shade
     return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
 }
 
+bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast) {
+    if (!provokingVertexLast || state.provokingVertexMode != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT || state.rectList || state.stages.path != ShaderPath::Vertex) return false;
+    if (state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) return false;
+    if (shaders.size() != 2u || shaders[1].stage != ShaderRecompiler::ShaderStage::Fragment || shaders[0].program == nullptr || shaders[1].program == nullptr) return false;
+    return std::ranges::any_of(shaders[1].program->fragmentParameters, [](const ShaderRecompiler::FragmentParameter& parameter) { return parameter.flat && parameter.custom; });
+}
+
 bool BarycentricGeometryRoute(const ShaderRecompiler::RecompileResult& vertex, bool lastVertexPatches, bool geometryShaders, bool tessellation) {
     if (lastVertexPatches || (!geometryShaders && tessellation)) return false;
     return !tessellation || !ShaderRecompiler::FindVertexLayerOutput(vertex.spirv.Words());
@@ -397,6 +416,17 @@ void ValidateLineWidth(const Context& context, float width) {
     Require(width >= low && width <= high, "a line polygon mode needs a width the device supports: " + describe() + " is outside the range");
     const auto steps = granularity > 0.0f ? (width - low) / granularity : 0.0f;
     Require(granularity > 0.0f ? std::abs(steps - std::round(steps)) <= 1.0e-3f : width == low, "a line polygon mode needs a width the device supports: " + describe() + " is not a whole number of granularity steps from the range's low end");
+}
+
+float LinePrimitiveWidth(const Context& context, float width) {
+    if (width == 1.0f || !context.wideLines) return 1.0f;
+    const auto low = context.limits.lineWidthRange[0];
+    const auto high = context.limits.lineWidthRange[1];
+    const auto granularity = context.limits.lineWidthGranularity;
+    if (!(granularity > 0.0f)) return low;
+    const auto lastStep = std::floor((high - low) / granularity + 1.0e-3f);
+    const auto step = std::min(std::round((std::clamp(width, low, high) - low) / granularity), lastStep);
+    return std::min(low + step * granularity, high);
 }
 
 void ValidateViewport(const Context& context, const VkViewport& viewport) {
@@ -507,6 +537,10 @@ constexpr VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT PixelWave32Subg
 
 using ColorWriteMasks = std::array<VkColorComponentFlags, MaxColorWriteMasks>;
 
+bool blendsAlternateTarget(const State& state, std::size_t exportIndex) {
+    return state.blends[exportIndex].blendEnable && std::any_of(state.colors.begin(), state.colors.end(), [&](const ColorTarget& color) { return color.exportIndex == exportIndex && color.componentMapping == 0xecu; });
+}
+
 ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipelineColorBlendAttachmentState> blends, bool secondChannel) {
     Require(blends.size() == state.blends.size() && blends.size() <= MaxColorWriteMasks, "color write masks disagree with the color attachments");
     ColorWriteMasks masks{};
@@ -514,7 +548,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
     for (std::size_t index = 0; index < blends.size(); ++index) {
         auto mask = blends[index].colorWriteMask;
         if (alternateAlpha) {
-            const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
+            const bool split = blendsAlternateTarget(state, index);
             const VkColorComponentFlags green = VK_COLOR_COMPONENT_G_BIT;
             if (!split) mask = secondChannel ? 0u : mask;
             else mask &= secondChannel ? green : ~green;
@@ -522,7 +556,7 @@ ColorWriteMasks channelWriteMasks(const State& state, std::span<const VkPipeline
         masks[index] = mask;
     }
     for (const auto& merged : state.colors) {
-        if (merged.partialWriteMask != UnclampedBlendMask) continue;
+        if (!merged.UnclampedBlend()) continue;
         Require(merged.exportIndex < state.blends.size(), "color export without a blend attachment");
         masks[merged.exportIndex] = 0;
     }
@@ -577,8 +611,7 @@ std::pair<float, float> HostDepthBounds(const Context& context, const State& sta
     return {minBound, maxBound};
 }
 
-std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader) {
-    const auto words = shader.program->spirv.Words();
+std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader, std::span<const std::uint32_t> words) {
     Require(words.size() >= 5 && words[0] == spv::MagicNumber && words[3] != 0, "invalid fragment SPIR-V header");
     std::uint32_t glslStd450Id = 0;
     std::uint32_t entryPointId = 0;
@@ -858,6 +891,7 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
+    if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) return Path::FunctionLdsBuffer;
@@ -890,6 +924,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, KeyedPushOffset(shader));
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
+        if (shader.stage == Stage::Fragment) appendKey(key, !state.countsSamples && ShadersCountSamples(std::span<const CompiledShader>(&shader, 1u)));
         if (resources.split) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
             for (const auto& binding : shader.program->bindings) {
@@ -1045,7 +1080,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     ValidateProvokingVertex(context, state, shaders);
     if (state.rectList) Require(context.tessellationShader && context.limits.maxTessellationPatchSize >= 4, "rect-list requires tessellation with four output control points");
     const bool barycentricPatches = BarycentricPatches(state, shaders);
-    const bool forwardsLayer = ForwardsVertexLayer(state, shaders);
+    const bool generatedAfterVertex = GeneratedAfterVertex(state, shaders);
     if (barycentricPatches) Require(context.tessellationShader && ((state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !context.primitiveListRestart)) || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP), "emulated barycentrics through tessellation require a triangle list or strip, with primitive restart in a list only on a device without VK_EXT_primitive_topology_list_restart");
     if (std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; })) Require(context.geometryShader, "device does not support geometry shaders");
     if (state.stages.tessellation) {
@@ -1075,8 +1110,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
-            const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
+            const auto leased = shader.spirv.Words();
+            const auto patched = generatedAfterVertex && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexOutputs(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
+            const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
             (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
             const auto stage = VulkanStage(shaders[i].stage);
@@ -1086,7 +1122,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             stages[i].pName = "main";
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
-            specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
+            specializations.emplace_back(shader, context.atomicLockTable, context.shaderSampleCounter != nullptr && (state.countsSamples || !fragment) ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount);
             stages[i].pSpecializationInfo = specializations.back().Info();
         }
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->stencilReferences.empty(); })) {
@@ -1223,7 +1259,13 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         Require(state.polygonMode == VK_POLYGON_MODE_FILL || context.fillModeNonSolid, "a point or line polygon mode needs the fillModeNonSolid feature");
         Require(state.polygonMode != VK_POLYGON_MODE_POINT || context.maintenance5, "a point polygon mode needs VK_KHR_maintenance5 for its one-pixel point size");
-        ValidateLineWidth(context, state.lineWidth);
+        const bool linePrimitives = DrawsLinePrimitives(state);
+        const auto lineWidth = linePrimitives ? LinePrimitiveWidth(context, state.lineWidth) : state.lineWidth;
+        if (!linePrimitives) ValidateLineWidth(context, state.lineWidth);
+        if (std::abs(lineWidth - state.lineWidth) > 1.0e-3f) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::fprintf(stderr, "[gpu] lines of %g pixels are drawn %g pixels wide, the nearest width the device supports\n", state.lineWidth, lineWidth);
+        }
         raster.polygonMode = state.polygonMode;
         raster.rasterizerDiscardEnable = state.rasterizerDiscard ? VK_TRUE : VK_FALSE;
         if (renderOverride.forceWireframe) {
@@ -1244,7 +1286,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
         raster.depthBiasEnable = depthBias;
-        raster.lineWidth = state.lineWidth;
+        raster.lineWidth = lineWidth;
         VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
         conservative.conservativeRasterizationMode = state.conservativeRasterization;
         if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
@@ -1288,7 +1330,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
-            if (merged.partialWriteMask != UnclampedBlendMask) continue;
+            if (!merged.UnclampedBlend()) continue;
             for (auto* channels : {&firstChannels, &secondChannels}) channels->at(merged.exportIndex) = {};
         }
         if (alternateAlpha) {
@@ -1296,8 +1338,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             Require(!(state.depth && (state.depthWrite || (state.stencilTest && (!keepsStencil(state.stencilFront) || !keepsStencil(state.stencilBack))))) && !state.depthBiasPerFace, "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw that writes depth or stencil is not implemented");
             Require(!ShadersWriteMemory(shaders), "blending into a two-channel color target with the alternate component order and a separate alpha blend from a draw whose shaders write memory is not implemented");
             for (std::size_t index = 0; index < secondChannels.size(); ++index) {
-                const bool split = index < state.colors.size() && state.colors[index].componentMapping == 0xecu && state.blends[index].blendEnable;
-                if (!split) continue;
+                if (!blendsAlternateTarget(state, index)) continue;
                 secondChannels[index].srcColorBlendFactor = state.blends[index].srcAlphaBlendFactor;
                 secondChannels[index].dstColorBlendFactor = state.blends[index].dstAlphaBlendFactor;
                 secondChannels[index].colorBlendOp = state.blends[index].alphaBlendOp;
@@ -1565,7 +1606,10 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         setLibraryState(recording, state);
         return;
     }
-    if (depthBias) recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant), state.depthBiasClamp, state.depthBiasSlope);
+    if (depthBias) {
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
+    }
     if (!depthBounds) return;
     const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1576,7 +1620,8 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
     recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
@@ -1639,7 +1684,8 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    recording.SetDepthBias(context, HostDepthBiasConstant(context, state.depth->format, state.backDepthBiasConstant), state.depthBiasClamp, state.backDepthBiasSlope);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
         recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1723,6 +1769,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, state.meshLayerBase);
     append(key, state.meshLayerCount);
+    append(key, !state.countsSamples && ShadersCountSamples(shaders));
     append(key, DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh));
     append(key, BindlessHeapStages(shaders));
     append(key, input.bindings.size());
@@ -1845,12 +1892,18 @@ struct PipelineStore {
         std::uint64_t hash;
         std::vector<std::byte> key;
         std::shared_ptr<Pipeline> pipeline;
+        PipelineIdText id{};
+        bool firstUseTraced = false;
+    };
+    struct BuildClaim {
+        std::mutex mutex;
+        PipelineIdText id{};
     };
     AgcDriver::Mutex mutex;
     // Least recently used first.
     std::list<Entry> entries;
     std::unordered_map<std::uint64_t, std::list<Entry>::iterator> index;
-    std::unordered_map<std::vector<std::byte>, std::weak_ptr<std::mutex>, KeyHash> builds;
+    std::unordered_map<std::vector<std::byte>, std::weak_ptr<BuildClaim>, KeyHash> builds;
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
     std::uint64_t uncached = 0;
@@ -1941,21 +1994,101 @@ void reportPipelines(PipelineStore& store) {
     store.hits = store.misses = store.uncached = store.evicted = 0;
 }
 
+constexpr std::size_t TracedFirstUses = 65536;
+
+struct PipelineIdUses {
+    std::mutex mutex;
+    std::unordered_set<std::string> ids;
+    bool full = false;
+};
+
+thread_local bool deferredBuildWorker = false;
+std::atomic<PipelineIdUses*> createdPipelineIdUses{nullptr};
+
+PipelineIdUses& pipelineIdUses() {
+    static auto* uses = [] {
+        auto* created = new PipelineIdUses;
+        createdPipelineIdUses.store(created, std::memory_order_release);
+        return created;
+    }();
+    return *uses;
+}
+
+void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) noexcept {
+    if (deferredBuildWorker) return;
+    try {
+        auto& uses = pipelineIdUses();
+        std::lock_guard lock(uses.mutex);
+        if (uses.ids.size() >= TracedFirstUses) {
+            if (uses.full) return;
+            uses.full = true;
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "(%zu graphics IDs tracked; later first uses are not traced)", TracedFirstUses);
+            TracePipelineId("first-use", "unknown", "untracked", detail);
+            return;
+        }
+        if (uses.ids.insert(std::string(id.data())).second) TracePipelineId("first-use", id.data(), result);
+    } catch (...) {
+    }
+}
+
 }
 
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
     return CachedPipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout);
 }
 
-std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, bool* created, std::uint64_t* storeHash) {
+std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, bool* created, std::uint64_t* storeHash, PipelineStoreDisposition* disposition) {
     ValidateProvokingVertex(context, state, shaders);
     static const bool disabled = std::getenv("APS5_NO_PIPELINE_CACHE") != nullptr;
     if (created != nullptr) *created = false;
     if (storeHash != nullptr) *storeHash = 0;
-    if (disabled) return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (disposition != nullptr) *disposition = PipelineStoreDisposition::Private;
+    const auto report = [&](PipelineStoreDisposition value) {
+        if (disposition != nullptr) *disposition = value;
+    };
+    const bool traced = PipelineIdsTraced() && !PipelineJournalReplaying();
+    std::optional<GraphicsPipelineRecipe> recipe;
+    const auto recipeId = [&]() noexcept {
+        try {
+            if (!recipe.has_value()) recipe = MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout);
+            return GraphicsPipelineId(*recipe);
+        } catch (...) {
+            return PipelineIdText{};
+        }
+    };
+    const auto traceUse = [&](const char* firstUse, const char* how, double milliseconds) noexcept {
+        try {
+            const auto id = recipeId();
+            if (id[0] == '\0') return;
+            if (firstUse != nullptr) traceFirstGraphicsUse(id, firstUse);
+            if (how == nullptr) return;
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "(in game, %s%s, %.0f ms)", deferredBuildWorker ? "deferred worker, " : "", how, milliseconds);
+            TracePipelineId("create", id.data(), "built", detail);
+        } catch (...) {
+        }
+    };
+    const auto since = [](std::chrono::steady_clock::time_point started) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    };
+    if (disabled) {
+        if (traced) traceUse("create", nullptr, 0.0);
+        const auto started = std::chrono::steady_clock::now();
+        auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+        if (traced) traceUse(nullptr, "store off", since(started));
+        return pipeline;
+    }
     auto& store = Pipelines();
     struct PipelineKeyStorage {};
     auto& storage = HostThreadLocal<std::vector<std::byte>, PipelineKeyStorage>();
+    const auto buildPrivate = [&](const char* how) {
+        if (traced) traceUse("create", nullptr, 0.0);
+        const auto started = std::chrono::steady_clock::now();
+        auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+        if (traced) traceUse(nullptr, how, since(started));
+        return pipeline;
+    };
     const bool narrowLibraryKeys = narrowLibraryKeysNow();
     const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeys);
     const std::span<const std::byte> key(storage.data(), length);
@@ -1965,11 +2098,12 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.uncached;
             ++store.totals.uncached;
         }
-        return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+        return buildPrivate("uncached");
     }
     const auto hash = hashKey(key);
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
     // collision (another configuration owns the hash, so this one stays private).
+    PipelineIdText residentId{};
     const auto lookup = [&](bool& collision) -> std::shared_ptr<Pipeline> {
         collision = false;
         const auto found = store.index.find(hash);
@@ -1983,13 +2117,20 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         // this one was destroyed without ClearCachedPipelines: such an entry is a miss.
         if (alive(*it, context)) {
             store.entries.splice(store.entries.end(), store.entries, it);
+            if (traced && !deferredBuildWorker && !it->firstUseTraced) {
+                it->firstUseTraced = true;
+                residentId = it->id;
+            }
             return it->pipeline;
         }
         abandon(store, it);
         return nullptr;
     };
+    std::shared_ptr<Pipeline> resident;
     std::vector<std::byte> buildKey;
-    std::shared_ptr<std::mutex> buildMutex;
+    std::shared_ptr<PipelineStore::BuildClaim> buildClaim;
+    PipelineIdText joinedId{};
+    bool joined = false;
     bool collision = false;
     {
         std::lock_guard lock(store.mutex);
@@ -1998,49 +2139,68 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
-        }
-        if (collision) {
+            resident = std::move(pipeline);
+        } else if (collision) {
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
         } else {
             buildKey.assign(key.begin(), key.end());
-            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
-            if (!buildMutex) {
-                buildMutex = std::make_shared<std::mutex>();
-                store.builds.insert_or_assign(buildKey, buildMutex);
+            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildClaim = found->second.lock();
+            joined = buildClaim != nullptr;
+            if (joined) {
+                joinedId = buildClaim->id;
+            } else {
+                buildClaim = std::make_shared<PipelineStore::BuildClaim>();
+                if (PipelineIdsTraced()) buildClaim->id = recipeId();
+                store.builds.insert_or_assign(buildKey, buildClaim);
             }
         }
     }
-    if (collision) return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (collision) return buildPrivate("private");
+    const auto serveResident = [&] {
+        report(PipelineStoreDisposition::Resident);
+        if (residentId[0] != '\0') traceFirstGraphicsUse(residentId, "hit");
+        return resident;
+    };
+    if (resident != nullptr) return serveResident();
     struct PipelineBuild {
         PipelineStore& store;
         const std::vector<std::byte>& key;
-        std::shared_ptr<std::mutex> mutex;
+        std::shared_ptr<PipelineStore::BuildClaim> claim;
         std::unique_lock<std::mutex> lock;
         ~PipelineBuild() {
             std::lock_guard guard(store.mutex);
-            if (mutex.use_count() == 1) store.builds.erase(key);
+            if (claim.use_count() == 1) store.builds.erase(key);
         }
-    } build{store, buildKey, std::move(buildMutex), {}};
-    build.lock = std::unique_lock(*build.mutex);
+    } build{store, buildKey, std::move(buildClaim), {}};
+    if (joined && traced && !deferredBuildWorker) {
+        const auto waited = joinedId[0] != '\0' ? joinedId : recipeId();
+        if (waited[0] != '\0') traceFirstGraphicsUse(waited, "wait");
+    }
+    build.lock = std::unique_lock(build.claim->mutex);
     {
         std::lock_guard lock(store.mutex);
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
+            resident = std::move(pipeline);
+        } else {
+            ++store.misses;
+            ++store.totals.misses;
+            noteStoreReturn(store, hash);
         }
-        ++store.misses;
-        ++store.totals.misses;
-        noteStoreReturn(store, hash);
     }
+    if (resident != nullptr) return serveResident();
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
+    if (traced) traceUse("create", nullptr, 0.0);
+    const auto started = std::chrono::steady_clock::now();
     auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (traced) traceUse(nullptr, "store miss", since(started));
+    const auto createdId = PipelineIdsTraced() ? recipeId() : PipelineIdText{};
     const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
@@ -2051,6 +2211,8 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         }
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
+            report(PipelineStoreDisposition::Resident);
+            if (residentId[0] != '\0') traceFirstGraphicsUse(residentId, "hit");
             return raced;
         }
         if (collision) {
@@ -2066,14 +2228,17 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         // A replayed pipeline enters at the least recently used end and never displaces a draw's:
         // the title's own pipelines evict it first, and a full store takes none.
         if (replaying && store.entries.size() >= storeBound(store)) {
-            if (store.fixedCapacity || store.capacity >= PipelineStore::MaximumEntries) return pipeline;
+            if (store.fixedCapacity || store.capacity >= PipelineStore::MaximumEntries) {
+                report(PipelineStoreDisposition::Full);
+                return pipeline;
+            }
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId});
             store.index[hash] = store.entries.begin();
         } else {
-            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {
@@ -2090,6 +2255,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     }
     if (created != nullptr) *created = true;
     if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+    report(PipelineStoreDisposition::Created);
     return pipeline;
 }
 
@@ -2151,7 +2317,7 @@ struct DeferredPipelineBuilds {
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
-    std::unordered_set<std::uint64_t> pending;
+    std::unordered_map<std::uint64_t, PipelineIdText> pending;
     std::unordered_set<std::uint64_t> failed;
     std::vector<DeferredPipelineBuild*> active;
     unsigned running = 0;
@@ -2182,6 +2348,7 @@ std::size_t deferredPipelineWords() {
 }
 
 void runDeferredBuilds() {
+    deferredBuildWorker = true;
     auto& builds = deferredBuilds();
     for (;;) {
         std::unique_ptr<DeferredPipelineBuild> job;
@@ -2273,10 +2440,27 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         const auto found = store.index.find(hash);
         synchronous = found != store.index.end() && (found->second->key.size() != key.size() || std::memcmp(found->second->key.data(), key.data(), key.size()) != 0 || alive(*found->second, context));
     }
+    const bool tracedDeferred = PipelineIdsTraced() && !PipelineJournalReplaying() && !deferredBuildWorker;
+    const auto requestedId = [&]() noexcept {
+        try {
+            return GraphicsPipelineId(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout));
+        } catch (...) {
+            return PipelineIdText{};
+        }
+    };
+    const auto traceDeferredUse = [&](const PipelineIdText& id, const char* result) noexcept {
+        if (tracedDeferred && id[0] != '\0') traceFirstGraphicsUse(id, result);
+    };
+    const auto traceQueuedWait = [&](const PipelineIdText& queued) noexcept {
+        if (tracedDeferred) traceDeferredUse(queued[0] != '\0' ? queued : requestedId(), "wait");
+    };
     auto& builds = deferredBuilds();
     if (!synchronous) {
         std::lock_guard lock(builds.mutex);
-        if (builds.pending.contains(hash)) return nullptr;
+        if (const auto queued = builds.pending.find(hash); queued != builds.pending.end()) {
+            traceQueuedWait(queued->second);
+            return nullptr;
+        }
         synchronous = builds.failed.erase(hash) != 0;
     }
     if (synchronous) return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
@@ -2297,10 +2481,15 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (shader.registeredImageViews != nullptr) copy.registeredImageViews = &job->views.emplace_back(*shader.registeredImageViews);
         job->shaders.push_back(copy);
     }
+    const auto queuedId = PipelineIdsTraced() ? requestedId() : PipelineIdText{};
     {
         std::lock_guard lock(builds.mutex);
-        if (!builds.pending.insert(hash).second) return nullptr;
+        if (const auto [queued, inserted] = builds.pending.try_emplace(hash, queuedId); !inserted) {
+            traceQueuedWait(queued->second);
+            return nullptr;
+        }
         builds.queue.push_back(std::move(job));
+        traceDeferredUse(queuedId, "create");
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
@@ -2357,6 +2546,11 @@ void ClearCachedPipelines(VkDevice device) {
     ClearPipelineLibraries(device);
     ReleasePixelFunctionLds(device);
     ReleaseMeshWindow(device);
+    if (auto* uses = createdPipelineIdUses.load(std::memory_order_acquire)) {
+        std::lock_guard usesLock(uses->mutex);
+        uses->ids.clear();
+        uses->full = false;
+    }
 }
 
 }

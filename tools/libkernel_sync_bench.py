@@ -1,6 +1,7 @@
 import argparse
 import errno
 import io
+import math
 import os
 import statistics
 import subprocess
@@ -18,11 +19,23 @@ def run(executable, affinity, scale, select):
     if completed.returncode or "guest_kernel_sync_contention: ok" not in completed.stdout:
         raise RuntimeError(f"{command}: {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
     rows = {}
-    for line in completed.stdout.splitlines():
+    for line_number, line in enumerate(completed.stdout.splitlines(), 1):
         words = line.split()
         if len(words) < 2 or "=" not in words[1]:
             continue
-        rows[words[0]] = {key: float(value) for key, value in (word.split("=", 1) for word in words[1:])}
+        metrics = {}
+        for word in words[1:]:
+            key, separator, raw = word.partition("=")
+            if not separator or not key:
+                raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}")
+            try:
+                value = float(raw)
+            except ValueError:
+                raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}") from None
+            if not math.isfinite(value):
+                raise ValueError(f"{executable}: non-finite benchmark metric on line {line_number}: {line}")
+            metrics[key] = value
+        rows[words[0]] = metrics
     if not rows:
         raise ValueError(f"{executable}: no benchmark scenarios matched {select!r}")
     return rows
@@ -88,7 +101,9 @@ def main():
             samples[arm].append(rows)
             print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
     names = list(samples["base"][0])
-    cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
+    cpu = next((key for key in samples["base"][0][names[0]] if key.startswith("cpu_")), None)
+    if cpu is None:
+        parser.exit(2, f"benchmark output does not report a cpu_* metric for scenario {names[0]!r}\n")
     write_stdout(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}\n")
     for name in names:
         for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
