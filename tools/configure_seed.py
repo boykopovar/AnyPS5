@@ -38,12 +38,16 @@ def checks(cache, *, for_seed=True):
                 else:
                     found.pop(name, None)
             doc = []
-    architecture_sizes = {name for name, (value, doc) in found.items()
+    return seedable(found) if for_seed else found
+
+
+def seedable(results):
+    architecture_sizes = {name for name, (value, doc) in results.items()
                           if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
-    if for_seed and architecture_sizes:
-        return {name: entry for name, entry in found.items()
+    if architecture_sizes:
+        return {name: entry for name, entry in results.items()
                 if name not in architecture_sizes and not entry[1].startswith("Result of TRY_COMPILE")}
-    return found
+    return results
 
 
 def quote(value):
@@ -79,6 +83,41 @@ def selected(results, include, exclude):
     return {name: entry for name, entry in results.items()
             if (not include or any(fnmatch.fnmatchcase(name, pattern) for pattern in include))
             and not any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)}
+
+
+def omission_reasons(results, include, exclude):
+    architecture_sizes = {name for name, (value, doc) in results.items()
+                          if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
+    reasons = {}
+    if architecture_sizes:
+        for name, (_, doc) in results.items():
+            if name in architecture_sizes:
+                reasons[name] = "architecture-dependent type-size result"
+            elif doc.startswith("Result of TRY_COMPILE"):
+                reasons[name] = "TRY_COMPILE result omitted because architecture-dependent sizes are not reusable"
+    for name in sorted(results.keys() - reasons.keys()):
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude):
+            reasons[name] = "matched an --exclude pattern"
+        elif include and not any(fnmatch.fnmatchcase(name, pattern) for pattern in include):
+            reasons[name] = "matched no --include pattern"
+    return reasons
+
+
+def prepare_seed(cache, include, exclude, explain):
+    results = checks(cache, for_seed=not explain)
+    reasons = omission_reasons(results, include, exclude) if explain else {}
+    if explain:
+        results = seedable(results)
+    found = selected(results, include, exclude)
+    for name, (_, doc) in results.items():
+        if doc.startswith("CHECK_TYPE_SIZE: ") and name not in found:
+            guard = f"HAVE_{name}"
+            if guard in found and found[guard][1].startswith("Result of TRY_COMPILE"):
+                found.pop(guard)
+                reasons[guard] = f"matching type-size result {name} was omitted"
+    for name, reason in sorted(reasons.items()):
+        print(f"omitted {name}: {reason}", file=sys.stderr)
+    return found
 
 
 def render(found):
@@ -123,18 +162,20 @@ def main(argv=None):
                         help="seed matching check names only; repeat to include several patterns")
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                         help="omit matching check names after inclusion; patterns are case-sensitive")
+    parser.add_argument("--explain-omitted", action="store_true",
+                        help="write reasons for omitted check names to stderr")
     parser.add_argument("--stdout", action="store_true", help="write CMake seed text to stdout instead of a file")
     args = parser.parse_args(argv)
     if args.stdout == (args.seed is not None):
         parser.error("provide either a seed file or --stdout")
     if args.stdout:
         try:
-            results = checks(Path(args.cache))
+            found = prepare_seed(Path(args.cache), args.include, args.exclude, args.explain_omitted)
         except (OSError, UnicodeDecodeError) as error:
             parser.error(f"{args.cache}: {error}")
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(newline="\n")
-        write_stdout(render(selected(results, args.include, args.exclude)))
+        write_stdout(render(found))
         return 0
     cache, seed = Path(args.cache), Path(args.seed)
     try:
@@ -144,10 +185,9 @@ def main(argv=None):
     if same_seed:
         parser.error("seed output would overwrite the input cache")
     try:
-        results = checks(cache)
+        found = prepare_seed(cache, args.include, args.exclude, args.explain_omitted)
     except (OSError, UnicodeDecodeError) as error:
         parser.error(f"{cache}: {error}")
-    found = selected(results, args.include, args.exclude)
     try:
         write_seed(seed, render(found))
     except OSError as error:

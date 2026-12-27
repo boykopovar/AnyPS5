@@ -110,6 +110,45 @@ class ConfigureSeedStdoutTests(unittest.TestCase):
                     self.assertEqual(cache.read_bytes(), original)
                     self.assertEqual(list(root.iterdir()), [cache])
 
+    def test_explain_omitted_reports_architecture_and_filter_reasons_to_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "CMakeCache.txt"
+            cache.write_text("//CHECK_TYPE_SIZE: sizeof(size_t)\nSIZE:INTERNAL=0\n"
+                             "//Result of TRY_COMPILE\nFEATURE:INTERNAL=TRUE\n"
+                             "//Test STILL\nSTILL:INTERNAL=1\n"
+                             "//Test DROP\nDROP:INTERNAL=2\n", encoding="utf-8")
+            cases = (
+                (("--stdout", "--explain-omitted"),
+                 'set("DROP" "2" CACHE INTERNAL "Test DROP")\n'
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted SIZE: architecture-dependent type-size result",
+                  "omitted FEATURE: TRY_COMPILE result omitted because architecture-dependent sizes are not reusable")),
+                (("--stdout", "--explain-omitted", "--include", "STILL"),
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted DROP: matched no --include pattern",)),
+                (("--stdout", "--explain-omitted", "--exclude", "DROP"),
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted DROP: matched an --exclude pattern",)),
+            )
+            for arguments, expected_seed, explanations in cases:
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run([sys.executable, str(TOOL), str(cache), *arguments],
+                                            capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected_seed)
+                    for explanation in explanations:
+                        self.assertIn(explanation, result.stderr)
+                    self.assertNotIn("set(", result.stderr)
+                    self.assertNotIn("omitted ", result.stdout)
+            seed = root / "seed.cmake"
+            result = subprocess.run([sys.executable, str(TOOL), str(cache), str(seed), "--explain-omitted"],
+                                    capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "2 check results\n")
+            self.assertIn("omitted SIZE:", result.stderr)
+            self.assertEqual(seed.read_text(encoding="utf-8"), cases[0][1])
+
 
 class ConfigureSeedPathTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
@@ -390,6 +429,34 @@ class ConfigureSeedTests(ConfigureSeedProject):
         subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
                         "--include", "no_match_*"], check=True, capture_output=True)
         self.assertEqual(seed.read_text(encoding="utf-8"), "")
+
+    def test_filtered_type_size_results_drop_their_orphaned_guards(self):
+        cache = self.root / "fresh" / "CMakeCache.txt"
+        original = configure_seed.checks(cache)
+        self.assertIn("MINI_SIZEOF_INT", original)
+        self.assertIn("HAVE_MINI_SIZEOF_INT", original)
+        unrestricted = self.root / "unrestricted.cmake"
+        subprocess.run([sys.executable, str(TOOL), str(cache), str(unrestricted)],
+                       check=True, capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("MINI_SIZEOF_INT", unrestricted.read_text(encoding="utf-8"))
+        self.assertIn("HAVE_MINI_SIZEOF_INT", unrestricted.read_text(encoding="utf-8"))
+
+        cases = (
+            ("exclude-size", ("--exclude", "MINI_SIZEOF_INT")),
+            ("include-guard", ("--include", "HAVE_*")),
+        )
+        for name, options in cases:
+            with self.subTest(options=options):
+                seed = self.root / f"{name}.cmake"
+                subprocess.run([sys.executable, str(TOOL), str(cache), str(seed), *options],
+                               check=True, capture_output=True, text=True, encoding="utf-8")
+                self.assertNotIn("HAVE_MINI_SIZEOF_INT", seed.read_text(encoding="utf-8"))
+                stdout = subprocess.run([sys.executable, str(TOOL), str(cache), "--stdout", *options],
+                                        check=True, capture_output=True, text=True, encoding="utf-8")
+                self.assertNotIn("HAVE_MINI_SIZEOF_INT", stdout.stdout)
+                self.configure(f"{name}-configured", "-C", str(seed))
+                configured = configure_seed.checks(self.root / f"{name}-configured" / "CMakeCache.txt")
+                self.assertEqual(configured["MINI_SIZEOF_INT"], original["MINI_SIZEOF_INT"])
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
