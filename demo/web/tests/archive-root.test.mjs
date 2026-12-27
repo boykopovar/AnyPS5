@@ -188,6 +188,8 @@ for (const directories of [[], ["Title/", "Title/sce_module/", "__MACOSX/", "__M
     assert.equal(summary.modules, 1);
     assert.equal(summary.selectedBytes, 8);
     assert.equal(summary.totalBytes, 8 + metadata.length * 3);
+    assert.equal(summary.retainedBytes, 8);
+    assert.equal(summary.retainedEntryCount, archive.files.length);
     assert(!archive.files.some(item => item.name.includes("__MACOSX")));
     for (const target of ["linux", "windows"]) {
       const input = await archive.conversionInput(target, false, () => {});
