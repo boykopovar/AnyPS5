@@ -37,6 +37,13 @@ class ReplayExecutableTests(unittest.TestCase):
                 findings, summary = self.replay(f"a\tlibc.sprx\t{OVERFLOW}\t{field}")
                 self.assertEqual((findings["a"][0], summary), ("badspec", "compared 0 mismatched 0 skipped 1"))
 
+    def test_an_unreadable_number_is_refused(self):
+        for spec in ("s:7,null,i:bad", "s:7,null,i:99999999999999999999", "out:bad,null,i:10", "s:7,null,i:10,i:0,i:0,i:0,i:bad"):
+            with self.subTest(spec=spec):
+                findings, summary = self.replay(f"a\tlibc.sprx\t{OVERFLOW}", f"b\tlibc.sprx\tstrtol\t{spec}\tr64\tok\t0x7\t-", f"c\tlibc.sprx\t{OVERFLOW}")
+                self.assertEqual({case: kind for case, (kind, _) in findings.items()}, {"b": "badspec"})
+                self.assertEqual(summary, "compared 2 mismatched 0 skipped 1")
+
     def test_a_setup_call_runs_without_a_comparison(self):
         copy = "strcpy\tout:4,s:42\tsetup\tok\t0x0\t-"
         read = "atoi\tref:copy.0\tret\tok\t0x2a\t-"

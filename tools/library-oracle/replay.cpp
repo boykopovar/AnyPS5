@@ -339,7 +339,13 @@ int main(int argc, char** argv) {
             std::uint64_t values[MaximumArguments] {};
             const auto tokens = spec == "-" ? std::vector<std::string>{} : Split(spec, ',');
             std::string expectedError;
-            if (tokens.size() > MaximumArguments || !Build(tokens, ran, *arguments, values) || !ExpectedError(columns, expectedError)) {
+            bool readable = false;
+            try {
+                readable = tokens.size() <= MaximumArguments && Build(tokens, ran, *arguments, values) && ExpectedError(columns, expectedError);
+            } catch (const std::exception&) {
+                readable = false;
+            }
+            if (!readable) {
                 std::printf("BADSPEC\t%s\t%s\n", id.c_str(), spec.c_str());
                 ++skipped;
                 continue;
