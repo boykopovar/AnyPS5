@@ -33,7 +33,6 @@ FILE_ROOTS = ("app0", "data", "download0", "_sd")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
 PAD_AFTER_SECONDS = 5
-MACOS_PC_CASE_SENSITIVE = 11
 REPORT_FILE = "anyps5-report.json"
 FRAME_PERCENTILES = ("p50", "p90", "p99")
 SHADER_COUNTS = ("compiled", "failed", "cacheHits")
@@ -115,19 +114,35 @@ def check_pad(pad):
 
 
 def pad_paths_match(source, target, resetting=None):
-    first, second = Path(os.path.abspath(source)), Path(os.path.abspath(target))
+    first, second = comparison_path(source, missing=resetting), comparison_path(target, missing=resetting)
+    if first.parts == second.parts:
+        return True
     if resetting is None or not (first.is_relative_to(resetting) or second.is_relative_to(resetting)):
         try:
-            return source.samefile(target)
+            return first.samefile(second)
         except FileNotFoundError:
-            first, second = comparison_path(source), comparison_path(target)
-    if first == second:
-        return True
-    if sys.platform != "darwin" or str(first).casefold() != str(second).casefold():
+            pass
+    if str(first).casefold() != str(second).casefold():
         return False
+    from stubgen import case_insensitive_directory
     destination = resetting if resetting is not None and second.is_relative_to(resetting) else second
-    parent = next(directory for directory in destination.parents if directory.is_dir())
-    return os.pathconf(parent, MACOS_PC_CASE_SENSITIVE) == 0
+    return case_insensitive_directory(destination.parent)
+
+
+def pad_directories(work, executable, resetting):
+    directories = {work}
+    pending = [work]
+    while pending:
+        image = pending.pop() / executable
+        resolved = comparison_path(image, missing=resetting)
+        if (resetting is not None and resolved.is_relative_to(resetting)) or not resolved.is_file():
+            continue
+        for directory in (comparison_path(image.parent, missing=resetting), resolved.parent):
+            if directory not in directories:
+                directories.add(directory)
+                if not executable.is_absolute():
+                    pending.append(directory)
+    return directories
 
 
 def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
@@ -146,22 +161,13 @@ def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
     if not replay:
         return
     work = work.resolve()
+    resetting = work if before_reset else None
     directories = {work}
     targets = [("pad-input.txt", work / "pad-input.txt")]
     for key, value in child.items():
         name = key.upper() if os.name == "nt" else key
         if name == "APS5_EBOOT" and value:
-            executable = work / value
-            while True:
-                directory = Path(os.path.abspath(executable.parent)) if before_reset else executable.parent.resolve()
-                if directory in directories:
-                    break
-                directories.add(directory)
-                if before_reset or Path(value).is_absolute():
-                    break
-                executable = directory / value
-                if not executable.is_file():
-                    break
+            directories.update(pad_directories(work, Path(value), resetting))
         if name == "APS5_PAD_RECORD" and value:
             targets.append((name, Path(value)))
     if not child.get("APS5_PAD_RECORD") and "APS5_TRACE_DIR" in child:
@@ -171,7 +177,7 @@ def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
     for source in sources:
         for name, path in outputs:
             try:
-                if pad_paths_match(source, path, work if before_reset else None):
+                if pad_paths_match(source, path, resetting):
                     raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
             except (OSError, RuntimeError) as error:
                 raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error

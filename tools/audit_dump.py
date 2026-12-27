@@ -185,8 +185,11 @@ def convert(relinker, source, output, extra, windows, flags=()):
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
-def comparison_path(path, links=frozenset()):
+def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
+        if prefix == missing:
+            normalized = Path(os.path.abspath(path))
+            return normalized if normalized.is_relative_to(missing) else comparison_path(normalized, links, missing)
         if not prefix.is_symlink():
             continue
         identity = (prefix.parent.resolve() / prefix.name).parts
@@ -194,8 +197,8 @@ def comparison_path(path, links=frozenset()):
             raise RuntimeError("symbolic link cycle")
         target = prefix.readlink()
         destination = target if target.is_absolute() else prefix.parent / target
-        resolved_target = comparison_path(destination, links | {identity})
-        return comparison_path(resolved_target / path.relative_to(prefix), links)
+        resolved_target = comparison_path(destination, links | {identity}, missing)
+        return comparison_path(resolved_target / path.relative_to(prefix), links, missing)
     resolved = path.resolve()
     drive = resolved.drive
     if drive.casefold().startswith("\\\\?\\unc\\"):
