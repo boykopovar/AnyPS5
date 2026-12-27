@@ -348,7 +348,10 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         session.text = *filtered;
         NormalizeCaret(session);
     }
-    if (session.text == oldText) return true;
+    if (session.text == oldText) {
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        return true;
+    }
     if (!SyncBuffers(session)) {
         RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
@@ -1308,7 +1311,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             const bool accepted = RunTextFilter(filter, filterText, filterMaxLength, filterMultiline, &filtered);
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
-                if (g_session->revision == sessionRevision) {
+                if (g_session->revision == sessionRevision && g_session->committedRevision == sessionCommittedRevision) {
                     if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
                                             filterTentativeCaret)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
@@ -1321,7 +1324,9 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
                     }
-                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
+                    const bool nestedCommit = g_session->revision == sessionRevision;
+                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch,
+                                          nestedCommit && g_session->text != filterOldText);
                 }
                 RefreshProjectedAfterMutation(*g_session);
             }

@@ -39,19 +39,22 @@ enum class Stage : std::uint32_t { Main, Fragment, TessellationControl, Tessella
 inline constexpr std::uint32_t UserDataCapacity = 128u;
 inline constexpr std::uint32_t BufferCapacity = 128u;
 inline constexpr std::uint32_t ImageCapacity = 256u;
-inline constexpr std::uint32_t SampledHeapCapacity = 64u;
+inline constexpr std::uint32_t SampledHeapCapacity = 128u;
 inline constexpr std::uint32_t BindlessTableSlots = 16u;
 inline constexpr std::uint32_t StorageMipSlots = 16u;
-inline constexpr std::uint32_t StorageHeapCapacity = 64u;
+inline constexpr std::uint32_t StorageHeapCapacity = 256u;
 inline constexpr std::uint32_t SamplerHeapCapacity = 64u;
 inline constexpr std::uint32_t AtomicLockCount = 1u << 20u;
 inline constexpr std::uint32_t StateExportMappings = 0u;
 inline constexpr std::uint32_t StateDwords = 2u;
+inline constexpr std::uint32_t StateQuadPixelMaskDwords = 1u;
 inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;
 inline constexpr std::uint32_t CompareStateShift = 9u;
 inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
+
+inline constexpr std::uint32_t SampledImageComponentShift = 12u;
 
 struct ResourceMetadata {
     std::uint32_t binding;

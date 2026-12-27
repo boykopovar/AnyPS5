@@ -48,6 +48,23 @@ class Tests(unittest.TestCase):
                 self.assertIn(str(path), result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_non_utf8_inputs_name_the_file(self):
+        db = self.root / "compile_commands.json"
+        db.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(db), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        db.write_text("[]", encoding="utf-8")
+        log = self.root / ".ninja_log"
+        log.write_bytes(b"\xff\xfe")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(log), result.stderr)
+        self.assertIn("utf-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_groups_raw_variants_without_commands_or_writes(self):
         path=self.root/"编译.json"
         items=[{"directory":"dir","file":"b.cpp","arguments":["missing-tool","-D名字=1","b.cpp"]},
@@ -222,6 +239,39 @@ class Tests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["units"][0]["records"][0]["ninja_duration_ms"], 1)
         self.assertEqual(report["ninja_timings"]["matched_compile_outputs"], 1)
+
+    def test_explicit_posix_ninja_root_keeps_mixed_compile_path_families_separate(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        db.write_text(json.dumps([
+            {"directory": "/build", "file": "upper.c", "command": "cc upper.c", "output": "obj/A.o"},
+            {"directory": "/build", "file": "lower.c", "command": "cc lower.c", "output": "obj/a.o"},
+            {"directory": "D:/win", "file": "win.c", "command": "cc win.c", "output": "obj/z.obj"},
+        ]), encoding="utf-8")
+        log.write_text("# ninja log v7\n"
+                       "0\t10\t1\tobj/A.o\tupper\n"
+                       "0\t20\t1\tobj/a.o\tlower\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log, "--ninja-build-dir", "/build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        records = {record["file"]: record["records"][0].get("ninja_duration_ms") for record in report["units"]}
+        self.assertEqual(records, {"lower.c": 20, "upper.c": 10, "win.c": None})
+        self.assertEqual(report["ninja_timings"]["compile_outputs"], 3)
+        self.assertEqual(report["ninja_timings"]["matched_compile_outputs"], 2)
+        self.assertEqual(report["ninja_timings"]["summed_compile_duration_ms"], 30)
+
+    def test_mixed_compile_path_families_require_an_explicit_ninja_root(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        db.write_text(json.dumps([
+            {"directory": "/build", "file": "posix.c", "command": "cc posix.c", "output": "posix.o"},
+            {"directory": "D:/win", "file": "win.c", "command": "cc win.c", "output": "win.obj"},
+        ]), encoding="utf-8")
+        log.write_text("# ninja log v7\n0\t10\t1\tposix.o\tposix\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mix Windows and POSIX paths", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_invalid_ninja_logs_leave_stdout_empty(self):
         db = self.root / "compile_commands.json"

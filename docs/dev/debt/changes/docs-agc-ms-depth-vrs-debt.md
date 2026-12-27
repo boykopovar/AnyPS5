@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Native multisampled depth sampling]
+
+- [Native multisampled depth sampling](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) throws for other formats, sample counts, arrays, mips, raw bits, storage, arbitrary guest depth, other metadata, a mixed-word non-pipe-aligned HTILE, VRS on a depth-only HTILE, and four-bit VRS, which overloads SR1 (two-bit VRS elsewhere follows PAL `Gfx9Htile::GetInitialValue`). Eligibility is fixed before the first host clear: every HTILE word must prove one clear of 0 or 1 and, with the stencil in HTILE, SMem 0; with a depth-only HTILE the stencil is the plane's own bytes, and an uneven plane throws without the no-HTILE import features or on PS4. Guest or external GPU writes, partial or unproven HTILE fills and clears, HTILE mask clears with stencil and, where host imports are compared (Windows, some Linux), queued fills over 64 KiB refuse sampling. Recompression after an observed expand is missed. HTILE clear words, the guest-read retire and PS5 equivalence are unmeasured.

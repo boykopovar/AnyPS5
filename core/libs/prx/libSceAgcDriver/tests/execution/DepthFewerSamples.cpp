@@ -833,11 +833,11 @@ int main(int argc, char** argv) {
         }
         const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
         if (stencilWriting && !SampleRateShading) {
-            std::puts("skipped, the stencil-writing color test needs sampleRateShading");
+            std::puts("skipped, the device lacks sampleRateShading, which the stencil-writing color test needs");
             return VulkanTestSkipped;
         }
         if (stencilWriting && !Placed(StandardFourSampleLocations, 2u) && !(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u)) && !(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u))) {
-            std::puts("skipped, the stencil-writing color test needs VK_EXT_sample_locations at the sample counts of at least one of its cases");
+            std::puts("skipped, the device lacks VK_EXT_sample_locations at the sample counts of every stencil-writing color case");
             return VulkanTestSkipped;
         }
 #ifndef _WIN32

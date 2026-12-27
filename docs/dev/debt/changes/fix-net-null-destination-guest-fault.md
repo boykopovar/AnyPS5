@@ -1,0 +1,9 @@
+# libSceNet
+
+## change [sceNetInetNtopWithScopeId and sceNetInetPtonWithScopeId]
+
+- [sceNetInetNtopWithScopeId and sceNetInetPtonWithScopeId](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - console behaviour from the module; slot-to-host-index mapping is ours. A zone name maps to a host index (`lo0` the loopback, `eth0` the first up interface with an address, the others a host interface of that name); a name with no host interface does not convert, and ntop prints the first name, in sceNetGetIfName's order, with the scope's index. A null pton destination calls `GuestFault_nid_no_patch`, since the module faults there. Not measured: ntop for a scope that matches no interface (throws), exact name comparison, the 0 written to the scope for a plain address, and the order of the family and null checks. Module: rooklz's [reading](https://github.com/boykopovar/AnyPS5/pull/9578#issuecomment-6549946559) of `libSceNet.sprx`, FUN_00006be0 (FUN_000065e0) and FUN_000072d0 (FUN_00006ee0), names through FUN_00005d40, FUN_00005ea0 and FUN_00005f20.
+
+## change DEFAULT_ROUTE
+
+- [sceNetConfigGetDefaultRoute](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - the route is the host's: the IPv4 gateway of the interface sceNetCtlGetInfo describes (`DEFAULT_ROUTE`), in network byte order, stands for the kernel record's dword at 0x84. A null output with a route calls `GuestFault_nid_no_patch`, since the module faults there. Not measured: that the dword is the gateway in that order, whether `0x8041130C` sets errno (unchanged here), and the getter's other negative results, which have no host source. Module: rooklz's [reading](https://github.com/boykopovar/AnyPS5/pull/9578#issuecomment-6565097123) of `libSceNet.sprx` (NID `lFJb+BlPK1c`, wrapper 0x153f0, route-table getter 0xc70): `0x804101C8` with errno 200 before initialization, `0x8041130C` with the output untouched without a route, and 1 after storing the dword; no null check.
