@@ -1397,6 +1397,7 @@ void TestSampledHtileClearReplacedByAFill(const Context& context) {
 
 void TestSampledHtileClearBesideAStaleRead(const Context& context) {
     SampledHtilePlane plane(context);
+    plane.FillExpanded();
     plane.StoreClear();
     plane.WhileAnotherThreadTakesTheClear([&] {
         plane.FillExpanded();
