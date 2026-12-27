@@ -188,6 +188,43 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         return output.getvalue()
 
+    def test_scan_resolves_aliases_from_earlier_direct_local_includes(self):
+        library = self.root / "libSceAlpha"
+        header = library / "Errors.hpp"
+        source = library / "Export.cpp"
+        header.write_text("constexpr int SCE_KERNEL_ERROR_A = 0x80020001;\n", encoding="utf-8")
+        source.write_text('#include "Errors.hpp"\nconstexpr int SCE_ALPHA_ERROR_ALIAS = SCE_KERNEL_ERROR_A;\n',
+                          encoding="utf-8")
+        definitions = sce_error.scan_definitions(self.root)
+        alias = next(item for item in definitions if item.name == "SCE_ALPHA_ERROR_ALIAS")
+        self.assertEqual(alias.code, 0x80020001)
+        self.assertEqual(alias.path, source.relative_to(self.root).as_posix())
+        self.assertEqual(alias.line, 2)
+
+        source.write_text('constexpr int SCE_ALPHA_ERROR_ALIAS = SCE_KERNEL_ERROR_A;\n#include "Errors.hpp"\n',
+                          encoding="utf-8")
+        self.assertFalse(any(item.name == "SCE_ALPHA_ERROR_ALIAS" for item in sce_error.scan_definitions(self.root)))
+
+        source.write_text('#include "Errors.hpp"\n#include "OtherErrors.hpp"\n'
+                          'constexpr int SCE_ALPHA_ERROR_ALIAS = SCE_KERNEL_ERROR_A;\n', encoding="utf-8")
+        (library / "OtherErrors.hpp").write_text("constexpr int SCE_KERNEL_ERROR_A = 0x80020002;\n", encoding="utf-8")
+        self.assertFalse(any(item.name == "SCE_ALPHA_ERROR_ALIAS" for item in sce_error.scan_definitions(self.root)))
+
+        (library / "OtherErrors.hpp").unlink()
+        source.write_text('#include "Errors.hpp"\n'
+                          'constexpr int SCE_KERNEL_ERROR_A = 0x80020003;\n'
+                          'constexpr int SCE_ALPHA_ERROR_ALIAS = SCE_KERNEL_ERROR_A;\n', encoding="utf-8")
+        definitions = sce_error.scan_definitions(self.root)
+        alias = next(item for item in definitions if item.name == "SCE_ALPHA_ERROR_ALIAS")
+        self.assertEqual(alias.code, 0x80020003)
+
+        outside = self.root / "libSceBeta" / "ExternalErrors.hpp"
+        outside.write_text("constexpr int SCE_KERNEL_ERROR_EXTERNAL = 0x80020004;\n", encoding="utf-8")
+        source.write_text('#include "../libSceBeta/ExternalErrors.hpp"\n'
+                          'constexpr int SCE_ALPHA_ERROR_EXTERNAL = SCE_KERNEL_ERROR_EXTERNAL;\n', encoding="utf-8")
+        self.assertFalse(any(item.name == "SCE_ALPHA_ERROR_EXTERNAL"
+                             for item in sce_error.scan_definitions(self.root)))
+
     def test_scan_skips_tests_and_non_error_constants(self):
         defs = sce_error.scan_definitions(self.root)
         names = [item.name for item in defs]
