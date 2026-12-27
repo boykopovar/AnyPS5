@@ -178,7 +178,10 @@ public:
     explicit Server(Handler action, const char* address = "127.0.0.1") : handler(std::move(action)) {
         mbedtls_net_init(&listener);
         available = mbedtls_net_bind(&listener, address, "0", MBEDTLS_NET_PROTO_TCP) == 0;
-        if (!available) return;
+        if (!available) {
+            Check(std::strcmp(address, "::1") == 0, std::string("cannot listen on ") + address);
+            return;
+        }
         sockaddr_storage bound{};
         socklen_t size = sizeof(bound);
         Check(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&bound), &size) == 0, "listener has no port");
