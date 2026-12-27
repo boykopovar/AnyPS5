@@ -252,19 +252,33 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
     };
     fixture.Write(0u, 203u);
-    if (mode == "leaves_watch_cpu_before") store();
+    const bool again = mode.starts_with("leaves_watch_again");
+    const bool complement = mode == "leaves_watch_cpu_complement";
+    if (mode == "leaves_watch_cpu_before" || complement) store();
     AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
+    if (again) {
+        if (mode == "leaves_watch_again_cpu") store();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
+        AgcDriver::GuestMemory::Rewatch(plane);
+        Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane is not write-watched again");
+        AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    }
     if (mode == "leaves_watch_cpu_after") store();
+    if (complement) {
+        *reinterpret_cast<std::uint8_t*>(fixture.Stencil()) = 0xfau;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
     fixture.device.WaitIdle();
     std::vector<std::byte> bytes(Block);
     AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
-    const auto expected = mode == "leaves_watch" ? std::byte{203} : std::byte{5};
+    const auto expected = mode == "leaves_watch" || mode == "leaves_watch_again" ? std::byte{203} : std::byte{5};
+    const std::uint32_t replaced = complement ? 1u : 0u;
     const auto kept = std::ranges::count(bytes, expected);
-    Require(kept == Block, std::to_string(kept) + " of " + std::to_string(Block) + (expected == std::byte{5} ? " bytes the CPU stored over a drawn stencil plane that leaves the write watch are kept" : " bytes of a drawn stencil plane that left the write watch reached memory"));
+    Require(kept == static_cast<std::ptrdiff_t>(Block - replaced), std::to_string(kept) + " of " + std::to_string(Block) + (expected == std::byte{5} ? " bytes the CPU stored over a drawn stencil plane that leaves the write watch are kept" : " bytes of a drawn stencil plane that left the write watch reached memory"));
     const auto drawn = fixture.Draw(fixture.Surface(0u), Fixture::Options(static_cast<std::uint8_t>(expected), false));
-    Require(drawn == Texels, std::to_string(drawn) + " of " + std::to_string(Texels) + " samples of a stencil plane that left the write watch are tested against the newest value");
+    Require(drawn == Texels - replaced, std::to_string(drawn) + " of " + std::to_string(Texels - replaced) + " samples of a stencil plane that left the write watch are tested against the newest value");
 }
 
 void PendingClear(Fixture& fixture) {
