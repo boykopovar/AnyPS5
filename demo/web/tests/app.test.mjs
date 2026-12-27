@@ -2054,6 +2054,53 @@ for (const [key, otherWarnings] of [
   });
 }
 
+test("successful conversion retires inspection warnings and requires fresh acknowledgement", async t => {
+  const { get, workers } = await setup(t, "completed-warning-reset");
+  let target = "windows";
+  document.querySelector = () => ({ value: target });
+  const setTarget = value => {
+    target = value;
+    get("target").listeners.get("change")();
+  };
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  let worker = workers[0];
+  await inspect(worker, 1, [{ key: "warnIconMissing" }]);
+  assert.equal(get("warnings").hidden, false);
+  assert.equal(get("acknowledge").checked, false);
+  assert.equal(get("convert").disabled, true);
+
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  await get("convert").onclick();
+  await worker.onmessage({ data: {
+    type: "complete", mode: "memory", blob: new Blob(["windows output"]),
+    outputName: "main.elf", size: 14, release: "v1-test", apps: 1
+  } });
+  assert.equal(get("done").hidden, false);
+  assert.equal(get("download").hidden, false);
+  assert.equal(get("download").download, "app-windows.zip");
+
+  setTarget("linux");
+  selectLanguage(get, "de");
+  assert.equal(get("warnings").hidden, true);
+  assert.equal(get("warning-list").children.length, 0);
+  assert.equal(get("acknowledge").checked, false);
+  assert.equal(get("download").hidden, false);
+  assert.equal(get("download").download, "app-windows.zip");
+
+  get("change").onclick();
+  setTarget("windows");
+  get("file").files = [{ name: "app.zip" }];
+  get("file").onchange();
+  worker = workers.at(-1);
+  await inspect(worker, 1, [{ key: "warnIconMissing" }]);
+  assert.equal(get("warnings").hidden, false);
+  assert.equal(get("warning-list").children.length, 1);
+  assert.equal(get("acknowledge").checked, false);
+  assert.equal(get("convert").disabled, true);
+});
+
 test("inspection warnings follow the selected language without losing their app label", async t => {
   const { get, workers } = await setup(t, "locale-inspection-warnings");
   get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
@@ -2074,8 +2121,12 @@ test("inspection warnings follow the selected language without losing their app 
   await get("convert").onclick();
   await worker.onmessage({ data: { type: "complete", mode: "memory", outputName: "anyps5-apps", size: 5, release: "v1-test", apps: 2 } });
   assert.equal(get("done").hidden, false);
+  assert.equal(get("warnings").hidden, true);
+  assert.equal(get("warning-list").children.length, 0);
+  assert.equal(get("acknowledge").checked, false);
   selectLanguage(get, "ar");
-  assert.equal(get("warning-list").children[0].textContent, expected("ar"));
+  assert.equal(get("warnings").hidden, true);
+  assert.equal(get("warning-list").children.length, 0);
 });
 
 test("same-named batch archives use matching localized row numbers in warnings", async t => {
