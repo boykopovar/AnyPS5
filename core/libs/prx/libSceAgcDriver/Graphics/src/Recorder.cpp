@@ -4554,7 +4554,7 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.emplace(owner, bytes).second) open->keptBytes += bytes;
+    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
 }
 
 void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
