@@ -7,13 +7,21 @@
 #include <malloc.h>
 #endif
 
-#ifdef __SANITIZE_ADDRESS__
-#include <sanitizer/allocator_interface.h>
+#if defined(__SANITIZE_ADDRESS__)
+#define HEAP_USE_ADDRESS_SANITIZER
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HEAP_USE_ADDRESS_SANITIZER
+#endif
+#endif
+
+#ifdef HEAP_USE_ADDRESS_SANITIZER
+std::size_t SanitizerHeapBytes() asm("__sanitizer_get_current_allocated_bytes");
 #endif
 
 inline std::size_t LiveHeapBytes() {
-#if defined(__SANITIZE_ADDRESS__)
-    return __sanitizer_get_current_allocated_bytes();
+#if defined(HEAP_USE_ADDRESS_SANITIZER)
+    return SanitizerHeapBytes();
 #elif defined(_WIN32)
     _HEAPINFO entry{};
     std::size_t bytes = 0;
@@ -26,6 +34,7 @@ inline std::size_t LiveHeapBytes() {
     malloc_zone_statistics(nullptr, &statistics);
     return statistics.size_in_use;
 #else
-    return mallinfo2().uordblks;
+    const auto use = mallinfo2();
+    return use.uordblks + use.hblkhd;
 #endif
 }

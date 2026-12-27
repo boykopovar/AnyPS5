@@ -60,9 +60,21 @@ struct Address {
 
     template<typename T>
     operator T*() const { return static_cast<T*>(value); }
-    template<typename T>
-    T& As() const { return *static_cast<T*>(value); }
 };
+
+template<typename T>
+struct PointerForm {
+    using Type = T;
+};
+template<typename T>
+struct PointerForm<T&> {
+    using Type = T*;
+};
+
+template<typename TResult, typename... TParameters>
+static auto WithPointers(TResult (APS5_VABI* function)(TParameters...)) {
+    return reinterpret_cast<TResult (APS5_VABI*)(typename PointerForm<TParameters>::Type...)>(function);
+}
 
 template<typename TFunction>
 static bool StopsAs(const char* name, TFunction function) {
@@ -94,7 +106,7 @@ template<typename TFunction, typename... TArguments>
 static void RefusesResults(const char* name, TFunction* function, const TArguments&... arguments) {
     GuestPages readOnly;
     readOnly.MakeReadOnly();
-    RefusesAddresses(name, {readOnly.LastBytes(256), readOnly.LastBytes(4)}, [&](Address result) { function(result, arguments...); });
+    RefusesAddresses(name, {readOnly.LastBytes(256), readOnly.LastBytes(8)}, [&](Address result) { function(result, arguments...); });
     constexpr std::size_t rounds = 256;
     const std::size_t before = LiveHeapBytes();
     for (std::size_t round = 0; round < rounds; ++round) StopsAs(name, [&] { function(Address{nullptr}, arguments...); });
@@ -235,7 +247,7 @@ static void RefusesTransformBlends(const Transform& transform, const Object* for
     if (transform.size == 16) return;
     Object* result = nullptr;
     RefusesOperands(TransformBlend, [&](Address from) { blend(&result, transform.object, from, context, false); });
-    RefusesArguments(TransformBlend, 4, [&](Address broken) { blend(&result, transform.object, nullptr, broken.As<const TContext>(), false); });
+    RefusesArguments(TransformBlend, 8, [&](Address broken) { WithPointers(blend)(&result, transform.object, nullptr, broken, false); });
     GuestPages pages;
     auto* const header = reinterpret_cast<Object*>(pages.LastBytes(sizeof(Object)));
     *header = *transform.object;
@@ -249,8 +261,8 @@ static void RefusesTransformArguments(const Transform& transform, const Object* 
     const auto slots = ProgramTransformSlots();
     auto* const self = transform.object->As<TransformOperation>();
     auto* const isEqual = transform.object->Slot<bool APS5_VABI(const TransformOperation*, const TransformOperation&)>(slots.isEqual);
-    RefusesArguments(transform.exports.isEqualName, 8, [&](Address other) { transform.exports.isEqual(self, other.As<const TransformOperation>()); });
-    RefusesArguments(TransformIsEqual, 8, [&](Address other) { isEqual(self, other.As<const TransformOperation>()); });
+    RefusesArguments(transform.exports.isEqualName, 8, [&](Address other) { WithPointers(transform.exports.isEqual)(self, other); });
+    RefusesArguments(TransformIsEqual, 8, [&](Address other) { WithPointers(isEqual)(self, other); });
     GuestPages pages;
     auto* const header = reinterpret_cast<Object*>(pages.LastBytes(sizeof(Object)));
     *header = *transform.object;
@@ -263,16 +275,17 @@ static void RefusesTransformArguments(const Transform& transform, const Object* 
     }
 
     const FloatSize box[2];
-    auto* const apply = transform.object->Slot<bool APS5_VABI(const TransformOperation*, TransformationMatrix&, const FloatSize&)>(slots.apply);
+    auto* const apply = WithPointers(transform.object->Slot<bool APS5_VABI(const TransformOperation*, TransformationMatrix&, const FloatSize&)>(slots.apply));
+    auto* const applyExport = WithPointers(transform.exports.apply);
     if (transform.size == sizeof(Object)) {
-        Require(!apply(self, Address{nullptr}.As<TransformationMatrix>(), *box) && !transform.exports.apply(self, Address{nullptr}.As<TransformationMatrix>(), *box));
+        Require(!apply(self, nullptr, box) && !applyExport(self, nullptr, box));
         return;
     }
     GuestPages readOnly;
     readOnly.MakeReadOnly();
     void* const matrix = readOnly.LastBytes(sizeof(TransformationMatrix));
-    RefusesAddresses(transform.exports.applyName, {matrix, pages.LastBytes(64)}, [&](Address target) { transform.exports.apply(self, target.As<TransformationMatrix>(), *box); });
-    RefusesAddresses(TransformApply, {matrix, pages.LastBytes(64)}, [&](Address target) { apply(self, target.As<TransformationMatrix>(), *box); });
+    RefusesAddresses(transform.exports.applyName, {matrix, pages.LastBytes(64)}, [&](Address target) { applyExport(self, target, box); });
+    RefusesAddresses(TransformApply, {matrix, pages.LastBytes(64)}, [&](Address target) { apply(self, target, box); });
 }
 
 static void TestTransforms() {
@@ -324,7 +337,7 @@ static void TestTransforms() {
     std::memset(storage, 0xAA, sizeof(storage));
     auto* const self = reinterpret_cast<TransformOperation*>(storage);
     const auto refusesMatrix = [](const char* name, auto* function, auto* destination) {
-        RefusesArguments(name, sizeof(TransformationMatrix) - 8, [&](Address broken) { function(destination, broken.As<const TransformationMatrix>()); });
+        RefusesArguments(name, sizeof(TransformationMatrix) - 8, [&](Address broken) { WithPointers(function)(destination, broken); });
     };
     refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE), &result);
     refusesMatrix(Named(_ZN7WebCore24MatrixTransformOperationC1ERKNS_20TransformationMatrixE), self);
@@ -367,9 +380,8 @@ static void TestCalculation() {
     for (void* const address : {static_cast<void*>(nullptr), reinterpret_cast<void*>(0x10), static_cast<void*>(readOnly.LastBytes(8))}) {
         std::unique_ptr<CalcExpressionNode> expression = std::make_unique<Expression>();
         CalculationValue* value = nullptr;
-        const auto create = [&](CalculationValue** result, std::unique_ptr<CalcExpressionNode>& argument) { CreateCalculation(result, argument, ValueRange::All); };
-        Require(StopsAs(CreateCalculationName, [&] { create(static_cast<CalculationValue**>(address), expression); }));
-        Require(StopsAs(CreateCalculationName, [&] { create(&value, *static_cast<std::unique_ptr<CalcExpressionNode>*>(address)); }));
+        Require(StopsAs(CreateCalculationName, [&] { CreateCalculation(static_cast<CalculationValue**>(address), expression, ValueRange::All); }));
+        Require(StopsAs(CreateCalculationName, [&] { WithPointers(CreateCalculation)(&value, Address{address}, ValueRange::All); }));
         Require(!expression && !g_live && !value);
     }
 }
@@ -403,7 +415,7 @@ static void RefusesFilterBlends(const ProgramFilter& filter, const Object* forei
     Object* result = nullptr;
     RefusesOperands(FilterBlend, [&](Address from) { blend(&result, filter.object, from, context, false); });
     Require(!result && filter.object->refCount == 1);
-    if (filter.size > sizeof(Object)) RefusesArguments(FilterBlend, 4, [&](Address broken) { blend(&result, filter.object, nullptr, broken.As<const TContext>(), false); });
+    if (filter.size > sizeof(Object)) RefusesArguments(FilterBlend, 8, [&](Address broken) { WithPointers(blend)(&result, filter.object, nullptr, broken, false); });
     if (filter.size == sizeof(Object)) return;
     GuestPages pages;
     auto* const header = reinterpret_cast<Object*>(pages.LastBytes(sizeof(Object)));
@@ -420,8 +432,8 @@ static void RefusesTransformedColors(const char* name, const char* slotName, Obj
     auto* const self = inverted->As<const WebCore::InvertLightnessFilterOperation>();
     auto* const bySlot = inverted->Slot<bool APS5_VABI(const Object*, ColorComponents&)>(slot);
     const std::vector<void*> colors{readOnly.LastBytes(sizeof(ColorComponents)), readOnly.LastBytes(8)};
-    RefusesAddresses(name, colors, [&](Address color) { transform(self, color.As<ColorComponents>()); });
-    RefusesAddresses(slotName, colors, [&](Address color) { bySlot(inverted, color.As<ColorComponents>()); });
+    RefusesAddresses(name, colors, [&](Address color) { WithPointers(transform)(self, color); });
+    RefusesAddresses(slotName, colors, [&](Address color) { WithPointers(bySlot)(inverted, color); });
 }
 
 static void RefusesBlurArguments() {
@@ -435,9 +447,9 @@ static void RefusesBlurArguments() {
     std::memset(storage, 0xAA, sizeof(storage));
     auto* const self = reinterpret_cast<FilterOperation*>(storage);
     const std::vector<void*> lengths{argument, readOnly.LastBytes(4)};
-    RefusesAddresses("_ZN7WebCore19BlurFilterOperation6createENS_6LengthE", lengths, [&](Address length) { _ZN7WebCore19BlurFilterOperation6createENS_6LengthE(&result, length.As<Length>()); });
-    RefusesAddresses("_ZN7WebCore19BlurFilterOperationC1ENS_6LengthE", lengths, [&](Address length) { _ZN7WebCore19BlurFilterOperationC1ENS_6LengthE(self, length.As<Length>()); });
-    RefusesAddresses("_ZN7WebCore19BlurFilterOperationC2ENS_6LengthE", lengths, [&](Address length) { _ZN7WebCore19BlurFilterOperationC2ENS_6LengthE(self, length.As<Length>()); });
+    RefusesAddresses("_ZN7WebCore19BlurFilterOperation6createENS_6LengthE", lengths, [&](Address length) { WithPointers(_ZN7WebCore19BlurFilterOperation6createENS_6LengthE)(&result, length); });
+    RefusesAddresses("_ZN7WebCore19BlurFilterOperationC1ENS_6LengthE", lengths, [&](Address length) { WithPointers(_ZN7WebCore19BlurFilterOperationC1ENS_6LengthE)(self, length); });
+    RefusesAddresses("_ZN7WebCore19BlurFilterOperationC2ENS_6LengthE", lengths, [&](Address length) { WithPointers(_ZN7WebCore19BlurFilterOperationC2ENS_6LengthE)(self, length); });
     Require(!result && std::all_of(std::begin(storage), std::end(storage), [](unsigned char byte) { return byte == 0xAA; }));
     Require(g_live == 1 && !std::memcmp(argument, &calculated, sizeof(calculated)));
 
@@ -460,8 +472,8 @@ static void RefusesShadowArguments() {
     std::memset(storage, 0xAA, sizeof(storage));
     auto* const self = reinterpret_cast<FilterOperation*>(storage);
     const auto refuses = [&](const char* name, auto* function, auto* destination) {
-        RefusesArguments(name, 4, [&](Address broken) { function(destination, broken.As<const WebCore::IntPoint>(), 3, color); });
-        RefusesArguments(name, 4, [&](Address broken) { function(destination, location, 3, broken.As<const WebCore::Color>()); });
+        RefusesArguments(name, 4, [&](Address broken) { WithPointers(function)(destination, broken, 3, &color); });
+        RefusesArguments(name, 0, [&](Address broken) { WithPointers(function)(destination, &location, 3, broken); });
     };
     refuses(Named(_ZN7WebCore25DropShadowFilterOperation6createERKNS_8IntPointEiRKNS_5ColorE), &result);
     refuses(Named(_ZN7WebCore25DropShadowFilterOperationC1ERKNS_8IntPointEiRKNS_5ColorE), self);
@@ -489,7 +501,7 @@ static void TestFilters() {
     auto plain = Returned(_ZN7WebCore22DefaultFilterOperation6createENS_15FilterOperation13OperationTypeE, 9);
     RefusesResults(Named(_ZNK7WebCore22DefaultFilterOperation5cloneEv), static_cast<const FilterOperation*>(plain.get()));
     RefusesArguments("_ZNK7WebCore22DefaultFilterOperationeqERKNS_15FilterOperationE", 8,
-        [&](Address other) { _ZNK7WebCore22DefaultFilterOperationeqERKNS_15FilterOperationE(plain.get(), other.As<const FilterOperation>()); });
+        [&](Address other) { WithPointers(_ZNK7WebCore22DefaultFilterOperationeqERKNS_15FilterOperationE)(plain.get(), other); });
 
     Length length = FixedLength(4);
     std::vector<ProgramFilter> filters{
@@ -508,8 +520,8 @@ static void TestFilters() {
         RefusesResults(filter.exports.cloneName, filter.exports.clone, self);
         RefusesResults(FilterClone, filter.object->Slot<Object** APS5_VABI(Object**, const Object*)>(2), filter.object);
         auto* const isEqual = filter.object->Slot<bool APS5_VABI(const FilterOperation*, const FilterOperation&)>(3);
-        RefusesArguments(filter.exports.isEqualName, 8, [&](Address other) { filter.exports.isEqual(self, other.As<const FilterOperation>()); });
-        RefusesArguments(FilterIsEqual, 8, [&](Address other) { isEqual(self, other.As<const FilterOperation>()); });
+        RefusesArguments(filter.exports.isEqualName, 8, [&](Address other) { WithPointers(filter.exports.isEqual)(self, other); });
+        RefusesArguments(FilterIsEqual, 8, [&](Address other) { WithPointers(isEqual)(self, other); });
         const bool isShadow = i == 2;
         const bool isInverted = i == 0;
         if (IsFrom9() && !isShadow) RefusesFilterBlends(filter, foreign, BlendingContext616{0.5});
@@ -532,7 +544,7 @@ static void RefusesBasicBlends(const char* name, Object* sepia, Object* opacity,
         auto* const blend = object->Slot<BlendSlot>(4);
         for (const Object* const from : {static_cast<const Object*>(nullptr), static_cast<const Object*>(sepia), static_cast<const Object*>(opacity)}) RefusesResults(name, blend, object, from, context, false);
         Object* result = nullptr;
-        RefusesArguments(name, 4, [&](Address broken) { blend(&result, object, nullptr, broken.As<const TContext>(), false); });
+        RefusesArguments(name, 8, [&](Address broken) { WithPointers(blend)(&result, object, nullptr, broken, false); });
         RefusesOperands(name, [&](Address from) { blend(&result, object, from, context, false); });
         Require(!result && object->refCount == 1);
     }
