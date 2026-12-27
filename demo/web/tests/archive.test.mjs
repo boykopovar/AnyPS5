@@ -348,8 +348,26 @@ for (const [entries, error] of [
   await archive.close();
 }
 const missing = new Archive(await zip([["any-name", executable]]));
-assert.equal((await missing.inspect(() => {})).warnings.length, 2);
+assert.equal((await missing.inspect(() => {})).warnings.length, 3);
 await missing.close();
+for (const [label, metadataEntries, missingMetadata] of [
+  ["neither file", [], true],
+  ["param.json", [["title/sce_sys/param.json", originalReceipt]], false],
+  ["param.sfo", [["title/sce_sys/param.sfo", originalReceipt]], false],
+  ["both files", [["title/sce_sys/param.json", originalReceipt], ["title/sce_sys/param.sfo", originalReceipt]], false],
+  ["directory", [["title/sce_sys/param.json/", null, { directory: true }]], true],
+  ["nested file", [["title/sce_sys/nested/param.json", originalReceipt]], true]
+]) {
+  const archive = new Archive(await zip([
+    ["title/eboot.bin", executable],
+    ["title/sce_module/library.prx", module],
+    ...metadataEntries
+  ]));
+  const summary = await archive.inspect(() => {});
+  assert.equal(summary.warnings.some(warning => warning.key === "warnMetadataMissing"), missingMetadata, label);
+  assert(summary.warnings.some(warning => warning.key === "warnIconMissing"), label);
+  await archive.close();
+}
 const selfModule = new Archive(await zip([["program.dat", executable],["sce_module/library.prx", new Uint8Array([84, 20, 245, 238])]]));
 const selfModuleSummary = await selfModule.inspect(() => {});
 assert.equal(selfModuleSummary.warnings.length, 2);
