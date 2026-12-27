@@ -122,6 +122,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
 #include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
 #include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -245,7 +246,8 @@ void APS5_VABI _ZN7WebCore12GridPosition24setMaxPositionForTestingEj(unsigned ma
     g_maxPositionForTesting = static_cast<int>(maxPosition);
 }
 
-float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::Length& length, float maximumValue) {
+float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::Length& programLength, float maximumValue) {
+    const WebCore::Length length = WebCore::FromProgramLength(programLength);
     switch (length.m_type) {
     case WebCore::LengthType::Fixed:
         return LengthValue(length);
@@ -261,7 +263,8 @@ float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::L
     }
 }
 
-WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(const WebCore::Length& length, WebCore::LayoutUnit maximumValue) {
+WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10LayoutUnitE(const WebCore::Length& programLength, WebCore::LayoutUnit maximumValue) {
+    const WebCore::Length length = WebCore::FromProgramLength(programLength);
     switch (length.m_type) {
     case WebCore::LengthType::Fixed:
         return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(LengthValue(length)) * FixedPointDenominator)};

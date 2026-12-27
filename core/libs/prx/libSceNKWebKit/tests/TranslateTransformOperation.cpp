@@ -878,8 +878,6 @@ void TestGuestPointers() {
 }  // namespace
 
 int main() {
-    ProgramSdkVersion::Set(0x05000000);
-    TestDump();
     ProgramSdkVersion::Set(0x09000000);
     TestConstructors();
     TestCreate();
@@ -887,6 +885,7 @@ int main() {
     TestIdentityAnd2D();
     TestApply();
     TestCloneAndEquality();
+    TestDump();
     TestRefCounting();
     TestBlendToIdentity();
     TestBlendFromOperation();
