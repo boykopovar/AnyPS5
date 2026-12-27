@@ -247,7 +247,7 @@ private:
         append(key, value.ditheredAlphaToCoverage);
         append(key, value.ditheredAlphaSamples);
         append(key, static_cast<std::uint8_t>(value.singleSampleDither));
-        append(key, value.quadPixelMask);
+        append(key, value.RuntimeQuadPixelMask() ? std::uint8_t{0} : value.quadPixelMask);
         append(key, value.quadSampleMask);
         append(key, value.iteratesSamples);
         append(key, value.positionLocation);
@@ -394,6 +394,7 @@ private:
         append(key, value.tessellationEvaluationSubgroups);
         append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
+        append(key, value.coupledF16F64Denorms);
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
         append(key, value.windowSelects);

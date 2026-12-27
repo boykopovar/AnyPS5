@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
@@ -109,6 +110,7 @@ public:
                 Require(block != nullptr, "cannot reserve resident test memory");
                 residentSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
                 Require(residentSection != nullptr, "cannot create resident test memory");
+                GuestArena::GuestArenaForgetSection_nid_postfix(residentSection);
                 GuestArena::GuestArenaMapDirect_nid_postfix(block, bytes, residentSection, 0, PAGE_READWRITE);
             } else if (shared) {
                 Require(block != nullptr, "cannot reserve shared test memory");
@@ -198,6 +200,21 @@ std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const
         0u,
         0u,
         keys != nullptr ? (1u << 20u) | (1u << 21u) | (std::uint32_t{alphaOnMsb} << 22u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u) : 0u,
+        static_cast<std::uint32_t>(meta >> 8u),
+    };
+}
+
+std::array<std::uint32_t, 8> RoundedExtentDescriptor(const std::uint8_t* texels, const std::uint8_t* keys, std::uint32_t format, std::uint32_t height) {
+    const auto address = AddressOf(texels);
+    const auto meta = keys != nullptr ? AddressOf(keys) >> 8u : 0u;
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
+        ((Side - 1u) >> 2u) | ((height - 1u) << 14u),
+        0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
+        0u,
+        0u,
+        (1u << 19u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
         static_cast<std::uint32_t>(meta >> 8u),
     };
 }
@@ -831,6 +848,85 @@ int RunKeyWriteAfterMemo(AgcDriver::VulkanDevice& device, std::uint8_t* block, K
         requireKeys(0, KeyBytes, 0xff, "a storage image's first write left its clear keys in place for a guest write beside them");
         std::puts("a storage image's first write stores uncompressed keys beside a guest write in their page");
     }
+    return 0;
+}
+
+int RunEpochProofGate(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool expected) {
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    std::memset(texels, 0x55, SurfaceBytes);
+    std::memset(keys, 0xff, KeyBytes);
+    Require(AgcDriver::Graphics::ShaderResources::EpochProofs() == expected, expected ? "epoch proofs are off in a configuration with pipelined draws" : "epoch proofs are on in a configuration without pipelined draws or with APS5_NO_EPOCH_PROOFS");
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    const auto context = device.graphicsContext();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    if (!AgcDriver::GuestMemory::Watched(AddressOf(texels), SurfaceBytes)) {
+        std::puts("epoch proof gate: the surface is not write-watched after the upload: skipped");
+        return VulkanTestSkipped;
+    }
+    for (int lookup = 0; lookup < 2; ++lookup) Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: a repeated lookup made another image");
+    const auto exited = AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum();
+    Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: the measured lookup made another image");
+    Require((AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum() - exited == 1u) == expected, expected ? "epoch proof gate: an unchanged surface proved in this collect epoch was not answered by its epoch proof" : "epoch proof gate: a lookup took the epoch exit while epoch proofs are off");
+    std::memset(texels, 0x66, 256);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto exitedBefore = AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum();
+    const auto provedBefore = StorageTexture::RefreshesProved();
+    Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: the lookup after a CPU write made another image");
+    Require(AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum() == exitedBefore && StorageTexture::RefreshesProved() == provedBefore, "epoch proof gate: a CPU write before a new collect epoch was answered by a proof instead of a refresh");
+    std::printf("epoch proofs %s as expected\n", expected ? "on" : "off");
+    return 0;
+}
+
+int RunRoundedExtentClearProof(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool wide) {
+    constexpr std::uint8_t Rewritten = 0xc0;
+    constexpr std::uint8_t NotClear = 0x5a;
+    constexpr std::uint32_t Format16161616Float = 71;
+    constexpr std::uint32_t WideHeight = 64;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    const auto descriptor = RoundedExtentDescriptor(texels, keys, wide ? Format16161616Float : Format8888Unorm, wide ? WideHeight : Side);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+    const auto keyCount = AgcDriver::Graphics::DccKeyCount(resource, SurfaceBytes);
+    const auto context = device.graphicsContext();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Require(keyCount > KeyBytes, "rounded extent clear proof: the pipe-aligned DCC extent is not longer than one key per 256 guest bytes");
+    Require(resource.dccPipeAligned && keyCount <= 4096 && KeysOffset + keyCount <= BlockBytes, "rounded extent clear proof: the pipe-aligned key extent is out of range");
+    Require(AgcDriver::GuestMemory::Watched(AddressOf(keys), KeyBytes), "rounded extent clear proof: the keys are not write-watched");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::memset(texels, 0x55, SurfaceBytes);
+    std::memset(keys, 0x00, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    Require(image->Descriptor().dccAddress == AddressOf(keys) && image->UploadedKeys() == DccKeys::Clear0000 && image->KeyProof().generation != 0, "rounded extent clear proof: the image was not cleared from its proved 0000 keys");
+    std::memset(keys, Rewritten, KeyBytes);
+    std::memset(keys + KeyBytes, NotClear, keyCount - KeyBytes);
+    Require(AgcDriver::GuestMemory::CpuWroteSince(AddressOf(keys), KeyBytes, image->KeyProof().generation), "rounded extent clear proof: the CPU clear rewrite was not watched");
+    auto clearProof = image->KeyProof();
+    Require(AgcDriver::Graphics::ProvedClearKeys(resource, SurfaceBytes, clearProof) == DccKeys::Clear1111, "rounded extent clear proof: the new clear code was not proved");
+    image->MarkDirty();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test rounded extent clear proof");
+    device.WaitIdle();
+    Require(Count(keys, KeyBytes, Rewritten) == KeyBytes, "rounded extent clear proof: the first write stored uncompressed keys over the CPU-written clear");
+    Require(Count(keys + KeyBytes, keyCount - KeyBytes, NotClear) == keyCount - KeyBytes, "rounded extent clear proof: the first write changed the keys past DccKeyBytes");
+    std::memset(keys, 0x00, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(image->Refresh());
+    Require(image->UploadedKeys() == DccKeys::Clear0000 && image->KeyProof().generation != 0, "rounded extent clear proof: the refresh did not re-establish the 0000 clear proof");
+    std::memset(keys, NotClear, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::GuestMemory::CpuWroteSince(AddressOf(keys), KeyBytes, image->KeyProof().generation), "rounded extent clear proof: the CPU non-clear rewrite was not watched");
+    AgcDriver::Graphics::DccKeyProof mixedProof{};
+    const auto mixedProved = AgcDriver::Graphics::ProvedClearKeys(resource, SurfaceBytes, mixedProof);
+    Require(!AgcDriver::Graphics::IsDccClear(mixedProved), "rounded extent clear proof: a non-clear key was proved as a clear");
+    image->MarkDirty();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test rounded extent non-clear keys");
+    device.WaitIdle();
+    Require(Count(keys, keyCount, 0xff) == keyCount, "rounded extent clear proof: a non-clear key did not store the full rounded key extent uncompressed");
+    std::puts("rounded extent clear proof: a CPU-written clear survives the first write and a non-clear key still stores the full key extent");
     return 0;
 }
 
@@ -1709,6 +1805,17 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 4 && std::string_view(argv[1]) == "--epoch-proof-gate") {
+            const bool memo = std::string_view(argv[3]) == "memo-on";
+            Require(AgcDriver::Graphics::PassAttachmentMemoEnabled() == memo, memo ? "the pass attachment memo is off where APS5_DRAW_PIPELINE and epoch proofs turn it on" : "the pass attachment memo is on where it stays off: it needs APS5_DRAW_PIPELINE as well as epoch proofs");
+            std::printf("epoch proof gate: pass attachment memo %s\n", memo ? "on" : "off");
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("epoch proof gate: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true);
+            return RunEpochProofGate(*device, watched->Data(), std::string_view(argv[2]) == "on");
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--trace-dcc-key-writers") {
             Require(std::getenv("APS5_TRACE_DCC_KEYS") != nullptr, "DCC key writer trace: run with APS5_TRACE_DCC_KEYS=1");
             block.emplace(false);
@@ -1726,6 +1833,15 @@ int main(int argc, char** argv) {
             block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
             RunStorageClear(*device, block->Data());
             return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--rounded-extent-clear-proof" || std::string_view(argv[1]) == "--rounded-extent-clear-proof-8-byte")) {
+            const bool wide = std::string_view(argv[1]) == "--rounded-extent-clear-proof-8-byte";
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("rounded extent clear proof: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true);
+            return RunRoundedExtentClearProof(*device, watched->Data(), wide);
         }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });

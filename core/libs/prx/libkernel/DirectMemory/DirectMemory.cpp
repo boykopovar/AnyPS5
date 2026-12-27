@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -1546,14 +1547,18 @@ void RecordReservation(const void* addr, size_t len, std::uint64_t mappingSerial
     g_reservations.merge(replacement);
 }
 
-std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservation(std::uintptr_t addr) {
+std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservationRange(const ReservationRanges& ranges, std::uintptr_t addr) {
     std::lock_guard lock(g_reservationLock);
-    const auto next = g_reservations.upper_bound(addr);
-    if (next == g_reservations.begin()) return std::nullopt;
+    const auto next = ranges.upper_bound(addr);
+    if (next == ranges.begin()) return std::nullopt;
     const auto containing = std::prev(next);
     if (addr >= containing->second.end) return std::nullopt;
     return *containing;
 }
+
+auto FindReservation(std::uintptr_t addr) { return FindReservationRange(g_reservations, addr); }
+
+auto FindPoolCommit(std::uintptr_t addr) { return FindReservationRange(g_poolCommits, addr); }
 
 int ReportedProtection(int prot) {
     if ((prot & 0x2) != 0) prot |= 0x1;
@@ -2115,120 +2120,165 @@ static int FindImagesOverlapping(dl_phdr_info* image, std::size_t, void* data) {
 }
 #endif
 
-static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, const std::function<void()>& updateWhileRegistryHeld) {
-    Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
-    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+static bool HoldsFlexiblePage(const GuestAllocations::Mutation& mutation, std::uintptr_t first, std::uintptr_t end) {
+    bool found = false;
+    mutation.ForRegistered(reinterpret_cast<const void*>(first), end - first, [&](const void* piece, std::size_t pieceBytes) {
+        auto cursor = reinterpret_cast<std::uintptr_t>(piece);
+        const auto pieceEnd = cursor + pieceBytes;
+        while (!found && cursor < pieceEnd) {
+            if (const auto reservation = FindReservation(cursor)) {
+                cursor = reservation->second.end;
+                continue;
+            }
+            if (const auto commit = FindPoolCommit(cursor)) {
+                cursor = commit->second.end;
+                continue;
+            }
+            {
+                std::lock_guard lock(g_directLock);
+                const auto next = g_directMappings.upper_bound(cursor);
+                if (next != g_directMappings.begin() && std::prev(next)->second.end > cursor) {
+                    cursor = std::prev(next)->second.end;
+                    continue;
+                }
+            }
+            const auto range = mutation.Lookup(cursor);
+            found = range->releasable;
+            cursor = range->address + range->bytes;
+        }
+    });
+    return found;
+}
+
+static bool OnGuestThreadStack(std::uintptr_t address, std::size_t len, int prot, std::uintptr_t* stackStart, std::uintptr_t* stackEnd) {
+    return (prot & GuestProtGpuReadWrite) == 0 && GuestThreadStack(address, stackStart, stackEnd) && address >= *stackStart && address + len <= *stackEnd;
+}
+
+static bool HostStackPage(std::uintptr_t page) {
+    return !GuestThreadStackHostRanges(page, page + PS5_PAGE_SIZE).empty();
+}
+
+static void GuestPageBounds(std::uintptr_t address, std::size_t len, std::uintptr_t* first, std::uintptr_t* end) {
     constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
-    const auto limit = std::numeric_limits<std::uintptr_t>::max();
-    if (address == 0 || len == 0 || len > limit - address || address + len > limit - pageMask) throw std::invalid_argument("Invalid guest memory protection range");
-    auto first = address & ~pageMask;
-    auto end = (address + len + pageMask) & ~pageMask;
+    *first = address & ~pageMask;
+    *end = (address + len + pageMask) & ~pageMask;
 #ifdef __APPLE__
-    GuestAllocations::GuestAllocationsGuestPages_nid_postfix(address, len, PS5_PAGE_SIZE, &first, &end);
+    GuestAllocations::GuestAllocationsGuestPages_nid_postfix(address, len, PS5_PAGE_SIZE, first, end);
 #endif
-    auto bytes = static_cast<std::size_t>(end - first);
-    const void* pointer = reinterpret_cast<const void*>(first);
-    const auto nativeProtection = LinuxProtFromSce(prot);
-    RequireProtectTarget(addr, len, prot);
-    if (GuestThreadStackHostRangeOverlaps(address, address + len))
-        throw std::system_error(EACCES, std::generic_category(), "mprotect overlaps host-only guest thread stack pages");
-    std::uintptr_t stackStart = 0;
+}
+
+struct StackPart {
+    std::uintptr_t requested = 0;
+    std::uintptr_t inside = 0;
+    std::uintptr_t end = 0;
     std::uintptr_t stackEnd = 0;
-    if ((prot & GuestProtGpuReadWrite) == 0 && GuestThreadStack(address, &stackStart, &stackEnd) && address >= stackStart && address + len <= stackEnd) {
-        constexpr std::uintptr_t hostPageMask = 0xfff;
-        const auto requested = std::max(first, (stackStart + hostPageMask) & ~hostPageMask);
-        const auto insideEnd = std::min(end, stackEnd & ~hostPageMask);
-        if (requested >= insideEnd) return 0;
-        auto* requestedPointer = reinterpret_cast<void*>(requested);
-        const auto requestedBytes = static_cast<std::size_t>(insideEnd - requested);
+    bool hostStack = false;
+};
+
+static std::optional<StackPart> GuestStackPart(std::uintptr_t address, std::size_t len, int prot, std::uintptr_t stackStart, std::uintptr_t stackEnd) {
+    constexpr std::uintptr_t hostPageMask = 0xfff;
+    std::uintptr_t first = 0;
+    std::uintptr_t end = 0;
+    GuestPageBounds(address, len, &first, &end);
+    StackPart part{.requested = std::max(first, (stackStart + hostPageMask) & ~hostPageMask), .end = std::min(end, stackEnd & ~hostPageMask), .stackEnd = stackEnd & ~hostPageMask};
+    if (part.requested >= part.end) return std::nullopt;
+    part.inside = part.requested;
 #ifdef _WIN32
-        const bool hostStack = !KernelArena::Get().Owns(requestedPointer, requestedBytes);
-        const bool reserveBottom = hostStack && nativeProtection != PROT_NONE && AtStackReserveBottom(requested, insideEnd);
-        const auto inside = hostStack && !reserveBottom ? AboveStackGuard(requested, insideEnd) : requested;
-        if (inside == insideEnd) {
-            RecordProtection(requestedPointer, requestedBytes, prot);
-            return 0;
-        }
+    part.hostStack = !KernelArena::Get().Owns(reinterpret_cast<void*>(part.requested), static_cast<std::size_t>(part.end - part.requested));
+    const bool reserveBottom = part.hostStack && LinuxProtFromSce(prot) != PROT_NONE && AtStackReserveBottom(part.requested, part.end);
+    if (part.hostStack && !reserveBottom) part.inside = AboveStackGuard(part.requested, part.end);
 #else
-        const auto inside = requested;
+    (void)prot;
 #endif
-        auto* insidePointer = reinterpret_cast<void*>(inside);
-        const auto insideBytes = static_cast<std::size_t>(insideEnd - inside);
-        std::optional<GuestAllocations::Mutation> unreadable;
-        if ((nativeProtection & PROT_READ) == 0) {
-            unreadable.emplace();
-            unreadable->RequireUnpinned(insidePointer, insideBytes);
-        }
+    return part;
+}
+
+static void ProtectStackPart(const StackPart& part, int nativeProtection) {
+    if (part.inside == part.end) return;
+    auto* insidePointer = reinterpret_cast<void*>(part.inside);
+    const auto insideBytes = static_cast<std::size_t>(part.end - part.inside);
 #ifdef _WIN32
-        if (nativeProtection != PROT_NONE && hostStack) CommitReservedPages(insidePointer, insideBytes);
-        const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
+    if (nativeProtection != PROT_NONE && part.hostStack) CommitReservedPages(insidePointer, insideBytes);
+    const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
 #elif defined(__APPLE__)
+    const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(insidePointer, insideBytes, nativeProtection);
+    if (error != 0) errno = error;
+    const bool protectedPages = error == 0;
+#elif defined(__linux__)
+    const auto protect = [&] {
         const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(insidePointer, insideBytes, nativeProtection);
         if (error != 0) errno = error;
-        const bool protectedPages = error == 0;
-#elif defined(__linux__)
-        const auto protect = [&] {
-            const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(insidePointer, insideBytes, nativeProtection);
-            if (error != 0) errno = error;
-            return error == 0;
-        };
-        bool protectedPages = protect();
-        if (!protectedPages && errno == ENOMEM) {
-            MapUnmappedPages(insidePointer, static_cast<std::size_t>((stackEnd & ~hostPageMask) - inside));
-            protectedPages = protect();
-        }
-#else
-        const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
-#endif
-        if (!protectedPages) throw std::system_error(errno, std::generic_category(), "mprotect failed");
-        unreadable.reset();
-        if (inside != requested) RecordProtection(requestedPointer, static_cast<std::size_t>(inside - requested), prot);
-        NoteGuestStackProtection(inside, insideBytes, (prot & 3) == 3);
-        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(inside, insideBytes);
-        RecordProtection(insidePointer, insideBytes, prot);
-        return 0;
+        return error == 0;
+    };
+    bool protectedPages = protect();
+    if (!protectedPages && errno == ENOMEM) {
+        MapUnmappedPages(insidePointer, static_cast<std::size_t>(part.stackEnd - part.inside));
+        protectedPages = protect();
     }
-    GuestAllocations::Mutation mutation;
+#else
+    const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
+#endif
+    if (!protectedPages) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+}
+
+static void RecordStackPart(const StackPart& part, int prot) {
+    if (part.inside != part.requested) RecordProtection(reinterpret_cast<const void*>(part.requested), static_cast<std::size_t>(part.inside - part.requested), prot);
+    if (part.inside == part.end) return;
+    const auto insideBytes = static_cast<std::size_t>(part.end - part.inside);
+    NoteGuestStackProtection(part.inside, insideBytes, (prot & 3) == 3);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(part.inside, insideBytes);
+    RecordProtection(reinterpret_cast<const void*>(part.inside), insideBytes, prot);
+}
+
+static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& ranges, const GuestAllocations::Spans& unreadableStacks, std::uintptr_t requested, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
+    const auto nativeProtection = LinuxProtFromSce(prot);
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans spans;
+    std::size_t registeredSpans = 0;
     do {
-#ifdef __APPLE__
-        first = address & ~pageMask;
-        end = (address + len + pageMask) & ~pageMask;
-        GuestAllocations::GuestAllocationsGuestPages_nid_postfix(address, len, PS5_PAGE_SIZE, &first, &end);
-#endif
-        pointer = reinterpret_cast<const void*>(first);
-        bytes = static_cast<std::size_t>(end - first);
         spans.clear();
+        for (std::size_t index = 0; index < ranges.size(); ++index) {
+            const auto [address, rangeEnd] = ranges[index];
+            std::uintptr_t first = 0;
+            std::uintptr_t end = 0;
+            GuestPageBounds(address, rangeEnd - address, &first, &end);
+            auto bytes = static_cast<std::size_t>(end - first);
+            const void* pointer = reinterpret_cast<const void*>(first);
+            if (refuseFlexible && HoldsFlexiblePage(mutation, first, rangeEnd)) return SCE_KERNEL_ERROR_ENOTSUP;
 #ifdef _WIN32
-        for (auto cursor = first; cursor < end;) {
-            MEMORY_BASIC_INFORMATION view{};
-            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &view, sizeof(view)) != sizeof(view)) {
-                if (GetLastError() == ERROR_INVALID_PARAMETER) break;
-                throw std::runtime_error("Cannot query guest memory protection range");
+            for (auto cursor = first; cursor < end;) {
+                MEMORY_BASIC_INFORMATION view{};
+                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &view, sizeof(view)) != sizeof(view)) {
+                    if (GetLastError() == ERROR_INVALID_PARAMETER) break;
+                    throw std::runtime_error("Cannot query guest memory protection range");
+                }
+                if (view.Type == MEM_IMAGE) {
+                    if (view.AllocationBase == GetModuleHandleW(nullptr)) mutation.RegisterMainImage();
+                    else if (IsGuestModuleImage(view.AllocationBase)) mutation.RegisterImage(view.AllocationBase);
+                    else if (cursor == first) throw std::invalid_argument("Memory protection of a foreign image is not supported");
+                }
+                if (view.Type == MEM_MAPPED && (nativeProtection & ~PosixRightsFromWin(view.AllocationProtect)) != 0)
+                    throw std::system_error(EACCES, std::generic_category(), "mprotect above the maximum protection of a mapped view");
+                cursor = reinterpret_cast<std::uintptr_t>(view.BaseAddress) + view.RegionSize;
             }
-            if (view.Type == MEM_IMAGE) {
-                if (view.AllocationBase == GetModuleHandleW(nullptr)) mutation.RegisterMainImage();
-                else if (IsGuestModuleImage(view.AllocationBase)) mutation.RegisterImage(view.AllocationBase);
-                else if (cursor == first) throw std::invalid_argument("Memory protection of a foreign image is not supported");
-            }
-            if (view.Type == MEM_MAPPED && (nativeProtection & ~PosixRightsFromWin(view.AllocationProtect)) != 0)
-                throw std::system_error(EACCES, std::generic_category(), "mprotect above the maximum protection of a mapped view");
-            cursor = reinterpret_cast<std::uintptr_t>(view.BaseAddress) + view.RegionSize;
-        }
 #else
-        mutation.RegisterMainImage();
-        GuestImageSearch search{.start = first, .end = end, .requested = address, .pageSize = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE))};
-        dl_iterate_phdr(FindImagesOverlapping, &search);
-        for (const auto& image : search.images) {
-            if (image.guestModule) mutation.RegisterImage(reinterpret_cast<const void*>(image.base));
-            else if (image.containsStart) throw std::invalid_argument("Memory protection of a foreign image is not supported");
-        }
-        mutation.TrimToRegistered(PS5_PAGE_SIZE, pointer, bytes);
+            mutation.RegisterMainImage();
+            GuestImageSearch search{.start = first, .end = end, .requested = requested, .pageSize = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE))};
+            dl_iterate_phdr(FindImagesOverlapping, &search);
+            for (const auto& image : search.images) {
+                if (image.guestModule) mutation.RegisterImage(reinterpret_cast<const void*>(image.base));
+                else if (image.containsStart) throw std::invalid_argument("Memory protection of a foreign image is not supported");
+            }
+            mutation.TrimToRegistered(PS5_PAGE_SIZE, pointer, bytes);
 #endif
-        mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
-        if (requireMappedStart && (spans.empty() || spans.front().first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
+            const auto before = spans.size();
+            mutation.ForRegistered(pointer, bytes, [&](const void* span, std::size_t spanBytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), spanBytes); });
+            if (requireMappedStart && index == 0 && (spans.size() == before || spans[before].first != reinterpret_cast<std::uintptr_t>(pointer))) return SCE_KERNEL_ERROR_EINVAL;
+        }
+        registeredSpans = spans.size();
+        spans.insert(spans.end(), unreadableStacks.begin(), unreadableStacks.end());
     } while (mutation.WaitedForPins(spans, deadline));
+    spans.resize(registeredSpans);
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
         mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
@@ -2242,12 +2292,80 @@ static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool require
         RecordProtection(span, spanBytes, prot);
         MovePoolCommitment(span, spanBytes, commitment);
     }
-    if (updateWhileRegistryHeld) updateWhileRegistryHeld();
+    if (updateWhileRegistryHeld && !ranges.empty()) updateWhileRegistryHeld();
+    return 0;
+}
+
+static int ProtectAndUpdate(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible, const std::function<void()>& updateWhileRegistryHeld) {
+    Trace("protect %p+0x%zx prot=0x%x", addr, len, prot);
+    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+    constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
+    const auto limit = std::numeric_limits<std::uintptr_t>::max();
+    if (address == 0 || len == 0 || len > limit - address || address + len > limit - pageMask) throw std::invalid_argument("Invalid guest memory protection range");
+    std::uintptr_t first = 0;
+    std::uintptr_t end = 0;
+    GuestPageBounds(address, len, &first, &end);
+    if (refuseFlexible) {
+        const GuestAllocations::Mutation mutation;
+        if (HoldsFlexiblePage(mutation, first, address + len)) return SCE_KERNEL_ERROR_ENOTSUP;
+    }
+    RequireProtectTarget(addr, len, prot);
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> parts;
+    auto cursor = address;
+    for (const auto& [low, high] : GuestThreadStackHostRanges(first, end)) {
+        if (requireMappedStart && low <= address && address < high) return SCE_KERNEL_ERROR_EINVAL;
+        if (cursor < std::min(low, address + len)) parts.emplace_back(cursor, std::min(low, address + len));
+        cursor = std::max(cursor, high);
+    }
+    if (cursor < address + len) parts.emplace_back(cursor, address + len);
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> registered;
+    std::vector<StackPart> stacks;
+    bool onStack = false;
+    for (auto [low, high] : parts) {
+        std::uintptr_t stackStart = 0;
+        std::uintptr_t stackEnd = 0;
+        if (OnGuestThreadStack(low, high - low, prot, &stackStart, &stackEnd)) {
+            onStack = true;
+            if (const auto part = GuestStackPart(low, high - low, prot, stackStart, stackEnd)) stacks.push_back(*part);
+            continue;
+        }
+        if (HostStackPage(low & ~pageMask)) {
+            if (requireMappedStart && low == address) return SCE_KERNEL_ERROR_EINVAL;
+            low = (low + pageMask) & ~pageMask;
+        }
+        if (HostStackPage((high - 1) & ~pageMask)) high = (high - 1) & ~pageMask;
+        if (low < high) registered.emplace_back(low, high);
+    }
+    if (registered.empty() && !onStack) return requireMappedStart ? SCE_KERNEL_ERROR_EINVAL : 0;
+    const auto nativeProtection = LinuxProtFromSce(prot);
+    GuestAllocations::Spans unreadableStacks;
+    if ((nativeProtection & PROT_READ) == 0) {
+        for (const auto& part : stacks) {
+            if (part.inside != part.end) unreadableStacks.emplace_back(part.inside, static_cast<std::size_t>(part.end - part.inside));
+        }
+    }
+    std::optional<GuestAllocations::Mutation> mutation;
+    if (!registered.empty() || !unreadableStacks.empty()) {
+        mutation.emplace();
+        const bool startRegistered = !registered.empty() && registered.front().first == address;
+        if (const int result = ProtectRegisteredRanges(*mutation, registered, unreadableStacks, address, prot, requireMappedStart && startRegistered, commitment, refuseFlexible, updateWhileRegistryHeld); result != 0) return result;
+    }
+    if (unreadableStacks.empty()) mutation.reset();
+    std::size_t changed = 0;
+    std::exception_ptr failure;
+    try {
+        for (; changed < stacks.size(); ++changed) ProtectStackPart(stacks[changed], nativeProtection);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    mutation.reset();
+    for (std::size_t index = 0; index < changed; ++index) RecordStackPart(stacks[index], prot);
+    if (failure) std::rethrow_exception(failure);
     return 0;
 }
 
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart, PoolCommitment commitment) {
-    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, {});
+    return ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, false, {});
 }
 
 static void RetypeMappedRange(const void* addr, size_t len, int type) {
@@ -2269,9 +2387,9 @@ static void RetypeMappedRange(const void* addr, size_t len, int type) {
     for (const auto& [phys, bytes] : physical) DirectMemoryRetypeLocked(pool, static_cast<int64_t>(phys), bytes, type);
 }
 
-int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment) {
+int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart, PoolCommitment commitment, bool refuseFlexible) {
     bool retyped = false;
-    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, [&] {
+    const int result = ProtectAndUpdate(addr, len, prot, requireMappedStart, commitment, refuseFlexible, [&] {
         RetypeMappedRange(addr, len, type);
         retyped = true;
     });
@@ -2453,11 +2571,7 @@ bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t
     return true;
 }
 
-bool GuestPoolCommit(std::uintptr_t addr) {
-    std::lock_guard lock(g_reservationLock);
-    const auto next = g_poolCommits.upper_bound(addr);
-    return next != g_poolCommits.begin() && addr < std::prev(next)->second.end;
-}
+bool GuestPoolCommit(std::uintptr_t addr) { return FindPoolCommit(addr).has_value(); }
 
 std::size_t PoolCommittedBytes() {
     std::lock_guard lock(g_reservationLock);

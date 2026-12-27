@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -463,7 +466,7 @@ void CheckCommon(const Videodec2Hevc::PictureInfo& info, unsigned bitDepth) {
     Require(info.chromaLocInfoPresent == 0 && info.chromaLocTop == 0 && info.chromaLocBottom == 0 && info.fieldSequence == 0, "inferred chroma location and field sequence");
     Require(info.profileSpace == 0 && info.tier == 0 && info.profile == (bitDepth == 0 ? 1 : 2) && info.level == 30 && info.progressiveSource == 1 && info.interlacedSource == 0 && info.frameOnlyConstraint == 1, "general profile-tier-level syntax");
     Require(info.subLayerProfilePresent == 0 && info.subLayerLevelPresent == 0 && info.subLayerProfileSpace == 0 && info.subLayerTier == 0 && info.subLayerProfile == 0 && info.subLayerLevel == 0 && info.subLayerOrderingPresent == 1 && info.maxDecPicBufferingMinus1 == 4, "single-layer PTL and DPB syntax");
-    Require(info.cropping == 0 && info.cropLeft == 0 && info.cropRight == 0 && info.cropTop == 0 && info.cropBottom == 0, "absent tail cropping fields");
+    Require(info.cropping == info.conformanceWindow && info.cropLeft == info.confLeft && info.cropRight == info.confRight && info.cropTop == info.confTop && info.cropBottom == info.confBottom, "tail cropping fields mirror the conformance window");
 }
 
 void Clips(bool alternativeTransfer = false) {
@@ -514,11 +517,6 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
     Decoder decoder(bitDepth == 0 ? 1 : 2);
     decoder.Decode({stream.begin(), stream.end()}, 7);
     if (!decoder.output.isValid) Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0, "single-picture drain");
-    if (bottomCrop != 0) {
-        Require(decoder.output.isValid, "cropped picture remains decodable");
-        CheckProjectionWrites(decoder);
-        return;
-    }
     const auto info = decoder.Query();
     CheckCommon(info, bitDepth);
     Require(info.attachedData == 3007 && info.vpsPresent == 1 && info.spsPresent == 1 && info.ppsPresent == 1 && info.delimiterPresent == delimiter, "single-picture tags and presence");
@@ -558,7 +556,7 @@ void Single(std::span<const std::uint8_t> stream, unsigned bitDepth, unsigned bo
 void UnsupportedPicture() {
     Decoder decoder(1);
     auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
-    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 200, 1, 0x42, 0x80};
+    const std::array<std::uint8_t, 9> unknownSei{0, 0, 1, 0x4e, 1, 168, 1, 0x42, 0x80};
     units[0].insert(units[0].begin() + 7, unknownSei.begin(), unknownSei.end());
     decoder.Decode(units[0], 0);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "unsupported metadata retains decoded output");
@@ -706,7 +704,9 @@ void ExtendedMetadata() {
     windowed.Decode({HevcMetadataFixture::Windowed.begin(), HevcMetadataFixture::Windowed.end()}, 51);
     if (!windowed.output.isValid) Require(sceVideodec2Flush_nid_postfix(windowed.handle, &windowed.frame, &windowed.output) == 0, "windowed picture flush");
     Require(windowed.output.isValid, "windowed picture remains decodable");
-    CheckProjectionWrites(windowed);
+    const auto info = windowed.Query();
+    Require(info.defaultDisplayWindow == 1 && info.displayLeft == 2 && info.displayRight == 2 && info.displayTop == 4 && info.displayBottom == 2, "raw default display window offsets");
+    Require(info.conformanceWindow == 0 && info.cropping == 0, "a display window alone is not cropping");
 }
 
 void CabacPadding() {
@@ -1036,6 +1036,73 @@ void InvalidNalOrder() {
 
 }
 
+std::vector<std::uint8_t> SeiUnit(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> unit{0, 0, 1, nalHeader, 1};
+    unsigned zeros = 0;
+    for (const auto value : messages) {
+        if (zeros == 2 && value <= 3) {
+            unit.push_back(3);
+            zeros = 0;
+        }
+        unit.push_back(value);
+        zeros = value == 0 ? zeros + 1 : 0;
+    }
+    unit.push_back(0x80);
+    return unit;
+}
+
+std::vector<std::uint8_t> SeiMessage(unsigned type, std::initializer_list<std::uint8_t> payload) {
+    std::vector<std::uint8_t> message;
+    for (; type >= 255; type -= 255) message.push_back(255);
+    message.push_back(static_cast<std::uint8_t>(type));
+    message.push_back(static_cast<std::uint8_t>(payload.size()));
+    message.insert(message.end(), payload);
+    return message;
+}
+
+Videodec2Hevc::Metadata ParseRichWithSei(std::uint8_t nalHeader, std::span<const std::uint8_t> messages) {
+    std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+    const std::array<std::uint8_t, 3> startCode{0, 0, 1};
+    const auto slice = std::find_end(bytes.begin(), bytes.end(), startCode.begin(), startCode.end());
+    Require(slice != bytes.end(), "rich fixture slice start code");
+    const auto unit = SeiUnit(nalHeader, messages);
+    bytes.insert(nalHeader == 0x4e ? slice : bytes.end(), unit.begin(), unit.end());
+    Videodec2Hevc::State state;
+    return Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+}
+
+void IgnoredSei() {
+    const auto checkIgnored = [](std::uint8_t nalHeader, unsigned type) {
+        const auto metadata = ParseRichWithSei(nalHeader, SeiMessage(type, {0x42}));
+        const auto& info = metadata.info;
+        Require(metadata.unsupported.empty(), "SEI message without a reported field was rejected");
+        Require(info.pictureTimingPresent == 0 && info.bufferingPeriodPresent == 0 && info.framePackingPresent == 0 && info.alternativeTransferPresent == 0 && info.fillerPresent == 0 && info.picStruct == 0 && info.duplicate == 0, "ignored SEI message changed a reported field");
+    };
+    for (const unsigned type : {2, 3, 9, 15, 16, 17, 19, 22, 23, 47, 56, 128, 130, 131, 134, 135, 139, 140, 141, 142, 143, 145, 146, 148, 149, 150, 157, 200, 201, 202, 205, 300})
+        checkIgnored(0x4e, type);
+    for (const unsigned type : {3, 17, 19, 22, 146, 210})
+        checkIgnored(0x50, type);
+    auto messages = SeiMessage(19, {0, 0, 0, 1});
+    const auto transfer = SeiMessage(147, {16});
+    messages.insert(messages.end(), transfer.begin(), transfer.end());
+    const auto escaped = SeiUnit(0x4e, messages);
+    const std::array<std::uint8_t, 3> prevention{0, 0, 3};
+    Require(std::search(escaped.begin() + 3, escaped.end(), prevention.begin(), prevention.end()) != escaped.end(), "split payload has no emulation prevention byte");
+    const auto split = ParseRichWithSei(0x4e, messages);
+    Require(split.unsupported.empty() && split.info.alternativeTransferPresent == 1 && split.info.preferredTransfer == 16, "message after an ignored payload split by emulation prevention");
+    const std::array<std::uint8_t, 3> truncated{19, 5, 0x42};
+    Require(ParseRichWithSei(0x4e, truncated).unsupported == "truncated HEVC SEI payload", "truncated ignored payload was accepted");
+    for (const unsigned type : {133, 138, 168})
+        Require(ParseRichWithSei(0x4e, SeiMessage(type, {0x42})).unsupported == "HEVC SEI metadata payload type " + std::to_string(type) + " is unsupported", "SEI message that may feed a reported field was ignored");
+    Decoder decoder(1);
+    auto units = HevcFixture::hevcUnits(HevcFixture::HevcStream.data(), HevcFixture::HevcStream.size());
+    const auto unit = SeiUnit(0x4e, SeiMessage(200, {0x42}));
+    units[0].insert(units[0].begin() + 7, unit.begin(), unit.end());
+    decoder.Decode(units[0], 90);
+    Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "decode with ignored SEI");
+    Require(decoder.Query().ptsData == 1090, "picture info with ignored SEI");
+}
+
 int main(int argc, char** argv) {
     ArgumentErrors();
     ArgumentSizes();
@@ -1056,4 +1123,5 @@ int main(int argc, char** argv) {
     TransferAssociation();
     InvalidSeiAndSliceSyntax();
     InvalidNalOrder();
+    IgnoredSei();
 }
