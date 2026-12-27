@@ -608,6 +608,7 @@ bool VideoOutDriver::Close(int handle) {
     std::lock_guard lock(mutex);
     if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
     if (handle > 0 && handle < VIDEO_OUT_NUM_MAX && contexts[handle] != nullptr) {
+        if (outputs[handle] == nullptr) return false;
         std::lock_guard cfgLock(contexts[handle]->mutex);
         if (contexts[handle]->flipSlaves != 0) NotImplemented_nid_no_patch("sceVideoOutClose");
     }
