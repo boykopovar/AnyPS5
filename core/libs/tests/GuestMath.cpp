@@ -4675,6 +4675,34 @@ static void CheckLongDoubleFunctions() {
     Require(std::isnan(y0f_nid_postfix(-1.0f)));
 }
 
+static void CheckLgammaLargeFractions() {
+    const RestoreFloatingPointState saved;
+    constexpr struct {
+        std::uint64_t bits;
+        int sign;
+    } cases[] = {
+        {0xc310000000000001ull, -1}, {0xc310000000000003ull, -1},
+        {0xc310000000000005ull, 1}, {0xc310000000000007ull, 1},
+        {0xc31fffffffffffffull, 1}, {0xc320000000000001ull, -1},
+        {0xc32fffffffffffffull, 1},
+    };
+    for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        for (const auto& test : cases) {
+            for (const auto call : {lgamma_r_nid_postfix, gamma_r_nid_postfix}) {
+                int sign = 0;
+                asm volatile("fnclex");
+                _mm_setcsr(_mm_getcsr() & ~0x3fu);
+                errno = 37;
+                const double result = call(std::bit_cast<double>(test.bits), &sign);
+                Require(std::isfinite(result) && result < 0);
+                Require(sign == test.sign && errno == 37);
+                Require(((_mm_getcsr() | X87StatusWord()) & 0x05u) == 0);
+            }
+        }
+    }
+}
+
 static void CheckLgammaNanFlags() {
     static constexpr std::uint64_t Quiet = 0x0008000000000000ull;
     for (const std::uint64_t bits : {0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0xfff8000000000123ull, 0x7ff0000000000123ull, 0xfff0000000000123ull}) {
@@ -5794,6 +5822,7 @@ int main() {
     Require(lgamma_nid_postfix(1.) == 0. && lgamma_nid_postfix(2.) == 0. && std::isinf(lgamma_nid_postfix(0.)));
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
+    CheckLgammaLargeFractions();
     CheckLgammaNanFlags();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
