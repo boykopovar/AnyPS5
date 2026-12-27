@@ -551,6 +551,14 @@ class ClosedDependencyStatusTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "omitted the merge commit"):
                 progress_prs.closed_dependency_status("owner/repo", 7)
 
+    def test_malformed_response_shapes_and_merge_commits_name_dependency(self):
+        for response in ("[]", "null", "{}", '{"merged_at": "2026-01-01T00:00:00Z", '
+                         '"merge_commit_sha": 123}'):
+            with self.subTest(response=response), \
+                    patch.object(progress_prs.subprocess, "run", return_value=self.answer(stdout=response)), \
+                    self.assertRaisesRegex(RuntimeError, "dependency pull request #7"):
+                progress_prs.closed_dependency_status("owner/repo", 7)
+
 
 
 class MakeCommitTests(unittest.TestCase):

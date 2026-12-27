@@ -1,4 +1,5 @@
 import argparse
+import json
 import stat
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ def main(argv=None):
     parser.add_argument("--left-stick", type=int, nargs=2, metavar=("X", "Y"))
     parser.add_argument("--right-stick", type=int, nargs=2, metavar=("X", "Y"))
     parser.add_argument("--touch", type=int, nargs=4, metavar=("X", "Y", "ID", "ACTIVE"))
+    parser.add_argument("--json", action="store_true", help="print a lossless JSON preview")
     args = parser.parse_args(argv)
     if not 1 <= args.hold_ms <= 5000:
         parser.error("--hold-ms must be between 1 and 5000")
@@ -46,7 +48,17 @@ def main(argv=None):
         sequence = next_sequence(path)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
-    print(" ".join(map(str, [sequence, args.button, args.hold_ms, *sticks])) + touch)
+    if args.json:
+        preview = {"sequence": str(sequence), "button_mask": args.button, "hold_ms": args.hold_ms}
+        if sticks:
+            preview["left_stick"] = sticks[:2]
+            preview["right_stick"] = sticks[2:]
+        if args.touch is not None:
+            x, y, contact_id, active = args.touch
+            preview["touch"] = {"x": x, "y": y, "id": contact_id, "active": bool(active)}
+        print(json.dumps(preview))
+    else:
+        print(" ".join(map(str, [sequence, args.button, args.hold_ms, *sticks])) + touch)
     return 0
 
 
