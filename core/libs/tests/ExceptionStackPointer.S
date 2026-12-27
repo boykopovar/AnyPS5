@@ -29,7 +29,10 @@ ExceptionStackPointerFrame:
     pushq $8
     pushq $7
 .Lcall:
+    .cfi_escape 0x2e, 0
+    .cfi_remember_state
     .cfi_escape 0x2e, 0x20
+    .cfi_restore_state
     call *%rbx
 .Lreturn:
     addq $0x20, %rsp

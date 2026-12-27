@@ -10,6 +10,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -447,14 +448,14 @@ void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
             bool finished = false;
         };
         auto finishing = std::make_shared<Finishing>();
-        std::thread([finishing, error] {
+        Libc::StartDetachedHostThread([finishing, error] {
             finishAfterFailure(error);
             {
                 std::lock_guard lock(finishing->mutex);
                 finishing->finished = true;
             }
             finishing->done.notify_all();
-        }).detach();
+        });
         std::unique_lock lock(finishing->mutex);
         if (!finishing->done.wait_for(lock, FailFinishLimit, [&] { return finishing->finished; })) {
             std::fprintf(stderr, "[frame-capture] the capture was left unfinished: finishing it took more than %lld s after the failure\n", static_cast<long long>(FailFinishLimit.count()));
@@ -1114,6 +1115,7 @@ void FrameRecorder::settleTrapped(Range& range) {
     if (!range.trapped) return;
     GuestMemory::FlushGpuWrites(range.address, static_cast<std::size_t>(range.bytes));
     range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
+    if (!range.readable) range.protection = FrameMemoryChunk::NoAccess;
 }
 
 void FrameRecorder::seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -1368,19 +1370,39 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
             if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), &info, sizeof(info)) == 0) throw std::runtime_error("frame capture: VirtualQuery failed inside the guest arena");
             const auto regionEnd = std::min<std::uint64_t>(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
             if (info.State == MEM_COMMIT) {
-                Range range;
-                range.address = address;
-                range.bytes = regionEnd - address;
-                range.protection = info.Protect;
-                range.access = access;
+                const auto add = [&](std::uint64_t begin, std::uint64_t rangeEnd, bool readable, std::uint32_t protection, bool trapped) {
+                    if (begin >= rangeEnd) return;
+                    Range range;
+                    range.address = begin;
+                    range.bytes = rangeEnd - begin;
+                    range.protection = protection;
+                    range.access = access;
+                    range.readable = readable;
+                    range.trapped = trapped;
+                    if (host) range.kind = FrameRangeKind::Host;
+                    else if (info.Type == MEM_PRIVATE) range.kind = GuestMemory::Watched(range.address, static_cast<std::size_t>(range.bytes)) ? FrameRangeKind::Watched : FrameRangeKind::Unwatched;
+                    else range.kind = FrameRangeKind::Section;
+                    auto& last = result.empty() ? range : result.back();
+                    if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.trapped == range.trapped && last.access == range.access) last.bytes += range.bytes;
+                    else result.push_back(range);
+                };
                 const auto page = info.Protect & 0xffu;
-                range.readable = (info.Protect & PAGE_GUARD) == 0 && (page == PAGE_READONLY || page == PAGE_READWRITE || page == PAGE_WRITECOPY || page == PAGE_EXECUTE_READ || page == PAGE_EXECUTE_READWRITE || page == PAGE_EXECUTE_WRITECOPY);
-                if (host) range.kind = FrameRangeKind::Host;
-                else if (info.Type == MEM_PRIVATE) range.kind = GuestMemory::Watched(range.address, static_cast<std::size_t>(range.bytes)) ? FrameRangeKind::Watched : FrameRangeKind::Unwatched;
-                else range.kind = FrameRangeKind::Section;
-                auto& last = result.empty() ? range : result.back();
-                if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.access == range.access) last.bytes += range.bytes;
-                else result.push_back(range);
+                const bool readable = (info.Protect & PAGE_GUARD) == 0 && (page == PAGE_READONLY || page == PAGE_READWRITE || page == PAGE_WRITECOPY || page == PAGE_EXECUTE_READ || page == PAGE_EXECUTE_READWRITE || page == PAGE_EXECUTE_WRITECOPY);
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
+                if (page == PAGE_NOACCESS) {
+                    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(regionEnd - address), [](void* context, std::uintptr_t begin, std::uintptr_t trapEnd) {
+                        static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, trapEnd);
+                    }, &trapped);
+                }
+                auto next = address;
+                for (const auto& [begin, trapEnd] : trapped) {
+                    const auto trapFirst = std::max<std::uint64_t>(begin, address);
+                    const auto trapLast = std::min<std::uint64_t>(trapEnd, regionEnd);
+                    add(next, trapFirst, readable, info.Protect, false);
+                    add(trapFirst, trapLast, true, allocation->writable ? PAGE_READWRITE : PAGE_READONLY, true);
+                    next = std::max(next, trapLast);
+                }
+                add(next, regionEnd, readable, info.Protect, false);
             }
             address = regionEnd;
         }

@@ -18,6 +18,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/Terminal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/Open.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/OpenFileLimit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/File/src/PipeTransfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/SharedMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/RandomDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/File/src/HostStreams.cpp
@@ -158,6 +159,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_virtual_query_arguments PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_virtual_query_arguments PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test_executable(guest_direct_memory_errno_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectMemoryErrno.cpp)
+    target_include_directories(guest_direct_memory_errno_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_direct_memory_errno_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_direct_memory_errno_tests)
+    add_test(NAME guest_direct_memory_errno COMMAND guest_direct_memory_errno_tests)
+    set_tests_properties(guest_direct_memory_errno PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_direct_memory_errno PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_kernel_resident_fmem_export_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestKernelResidentFmemExport.cpp)
@@ -670,6 +681,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_kernel_sync_tests)
     add_test(NAME guest_kernel_sync COMMAND guest_kernel_sync_tests)
     if(WIN32)
+        target_link_libraries(guest_kernel_sync_tests PRIVATE ws2_32)
         set_tests_properties(guest_kernel_sync PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
@@ -1392,6 +1404,19 @@ if(BUILD_TESTING)
         add_test(NAME windows_nested_wakeable_sleep COMMAND windows_nested_wakeable_sleep_tests)
         set_tests_properties(windows_nested_wakeable_sleep PROPERTIES TIMEOUT 10 ENVIRONMENT_MODIFICATION
             "APS5_COARSE_TIMED_WAITS=unset:;APS5_NO_SLEEP_WAKE=unset:")
+    endif()
+    add_test_executable(guest_clock_instant_tests ${LIBS_INCLUDE_DIR}/tests/GuestClockInstant.cpp)
+    target_include_directories(guest_clock_instant_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_clock_instant_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_clock_instant_tests)
+    add_test(NAME guest_clock_instant COMMAND guest_clock_instant_tests)
+    add_test(NAME guest_clock_instant_scaled COMMAND guest_clock_instant_tests)
+    set_tests_properties(guest_clock_instant guest_clock_instant_scaled PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_clock_instant PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=1")
+    set_tests_properties(guest_clock_instant_scaled PROPERTIES ENVIRONMENT "APS5_TIME_SCALE=0.5")
+    if(WIN32)
+        set_tests_properties(guest_clock_instant guest_clock_instant_scaled PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_clock_pause_tests ${LIBS_INCLUDE_DIR}/tests/GuestClockPause.cpp)
     target_include_directories(guest_clock_pause_tests PRIVATE ${LIBS_INCLUDE_DIR})
