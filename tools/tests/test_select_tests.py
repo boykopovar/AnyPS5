@@ -679,6 +679,28 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
 
+    def test_cleanup_change_selects_fixture_consumers_and_explains_the_edge(self):
+        graph = select_tests.load_graph(self.graph)
+        reasons = {}
+        picked, full = select_tests.select(graph, ["cleanup/main.c"], reasons)
+        self.assertEqual(full, [])
+        self.assertTrue({"beta_cleanup", "beta", "beta_setup"} <= picked)
+        self.assertNotIn("alpha", picked)
+        self.assertIn("fixture consumer of cleanup: beta_cleanup", reasons["beta"])
+        output = self.run_selected("cleanup/main.c", self.graph)
+        for name in ("beta_setup", "beta", "beta_cleanup"):
+            self.assertIn(name, output)
+        self.assertNotIn("alpha", output)
+
+    def test_load_graph_defaults_missing_cleanup_lists_for_older_graphs(self):
+        graph = json.loads(self.graph.read_text(encoding="utf-8"))
+        for test in graph["tests"].values():
+            test.pop("cleanups", None)
+        older = self.build / "older-cleanup-graph.json"
+        older.write_text(json.dumps(graph), encoding="utf-8")
+        loaded = select_tests.load_graph(older)
+        self.assertTrue(all(test["cleanups"] == [] for test in loaded["tests"].values()))
+
     def test_targets_builds_cleanup_for_an_exact_regex(self):
         marker = self.build / "cleanup/cleanup.ran"
         marker.unlink(missing_ok=True)
