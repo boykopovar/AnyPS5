@@ -5081,7 +5081,7 @@ SampledHtileClears readSampledHtileClears(const Context& context, const DepthTar
     auto& read = sampledHtileReads()[address];
     const auto before = read.bytes == bytes ? read.clears : SampledHtileClears{};
     const auto clearOf = [&](VkImageAspectFlags aspect, std::uint64_t known) { return (cleared & aspect) == 0u ? 0u : known != 0u ? known : ++newestClear; };
-    read = {bytes, collected, target.htileStencil, look, untracked, {clearOf(VK_IMAGE_ASPECT_DEPTH_BIT, before.depth), clearOf(VK_IMAGE_ASPECT_STENCIL_BIT, before.stencil)}};
+    read = {bytes, collected, target.htileStencil, look, untracked, {clearOf(VK_IMAGE_ASPECT_DEPTH_BIT, before.depth), target.htileStencil ? clearOf(VK_IMAGE_ASPECT_STENCIL_BIT, before.stencil) : before.stencil}};
     return read.clears;
 }
 

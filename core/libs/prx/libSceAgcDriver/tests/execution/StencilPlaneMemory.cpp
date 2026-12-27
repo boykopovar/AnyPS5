@@ -292,6 +292,25 @@ void CheckSampledClearBesideOtherStencil(AgcDriver::VulkanDevice& device, const 
     Require(Holding(planes.stencil + 2u * StencilBytes, DrawnStencil) == StencilBytes, "a sampled HTILE clear reached a stencil plane with the same depth plane that was not sampled");
 }
 
+void CheckSampledClearBesideDepthOnlyHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    const SampledClearPlanes planes(swizzle, 2u);
+    auto depthOnly = planes.surface;
+    depthOnly.stencil += StencilBytes;
+    depthOnly.htileStencil = false;
+    planes.DrawStencil(device, shaders, depthOnly);
+    planes.DrawStencil(device, shaders, planes.surface);
+    planes.StoreClearWords();
+    const auto& context = device.graphicsContext();
+    const auto resource = StencilTexture(planes.surface, planes.surface.htile);
+    const auto texture = AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, resource, {});
+    Require(texture != nullptr, "the stencil of a surface with stencil in its HTILE could not be sampled");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, NoDescriptorWords, StencilTexture(depthOnly, depthOnly.htile), {}) != nullptr, "the stencil of a surface with a depth-only HTILE could not be sampled");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::Graphics::DepthSurfaceHolds(context, resource, texture.get()), "a stencil clear was taken again after a surface with a depth-only HTILE had been sampled");
+    device.WaitIdle();
+}
+
 void CheckReboundHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
     auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + Block));
     auto* depth = reinterpret_cast<float*>(blocks);
@@ -611,6 +630,7 @@ int main(int argc, char** argv) {
         CheckSampledClearOfArraySlice(*device, shaders, swizzle);
         CheckSampledClearBesideFormerUser(*device, shaders, swizzle);
         CheckSampledClearBesideOtherStencil(*device, shaders, swizzle);
+        CheckSampledClearBesideDepthOnlyHtile(*device, shaders, swizzle);
         CheckReboundHtile(*device, shaders, swizzle);
         CheckClearOfFormerHtile(*device, shaders, swizzle);
         CheckStencilClearHandedOver(*device, shaders, swizzle);
