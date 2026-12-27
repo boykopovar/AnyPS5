@@ -11,7 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base_ref
 
-PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
+MERGE_PULL_REQUEST = re.compile(r"^Merge pull request #(\d+)(?:\s|$)")
+SQUASH_PULL_REQUEST = re.compile(r"\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
 PATHSPEC_CHUNK = 200
 PATHSPEC_CHARS = 24000
@@ -118,14 +119,17 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h%x00%s", f"{mergebase}..{base}", "--")
     touched = set()
     for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
         touched.update(lines(repo, *log, *chunk))
     for line in lines(repo, *log):
-        match = PULL_REQUEST.search(line)
-        if match and line in touched:
-            found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
+        commit, separator, subject = line.partition("\0")
+        if not separator or line not in touched:
+            continue
+        match = MERGE_PULL_REQUEST.match(subject) or SQUASH_PULL_REQUEST.search(subject)
+        if match:
+            found[int(match.group(1))] = commit
     return found
 
 
