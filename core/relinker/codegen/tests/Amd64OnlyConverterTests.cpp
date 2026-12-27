@@ -1884,11 +1884,27 @@ void converterRosettaScalarResults() {
     const auto address = moved.Trampolines[0].Address;
     for (const Domain::CodeRange& patch : {Domain::CodeRange{address + 4, address + 8}, Domain::CodeRange{address + 7, address + 9}, Domain::CodeRange{address - 1, address + 1}}) {
         const auto patched = converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {patch});
-        require(patched.Trampolines.empty() && patched.KeptCount == 1 && patched.Bytes == file, "A scalar result took bytes that a patch covers");
+        require(patched.Trampolines.empty() && patched.KeptCount == 1 && patched.Bytes == file && patched.Reports.size() == 1 && patched.Reports[0].CoveredByPatch, "A scalar result took bytes that a patch covers");
+        require(Codegen::DescribeKept(patched.Reports[0], "sce_module/a.prx") == "Intel substitution: sce_module/a.prx: scalar result at 0x200 (4 bytes) kept: a patch covers its site\n", "A scalar result kept for a patch does not name the patch");
     }
     require(converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {{address - 4, address}, {address + 8, address + 12}}).Trampolines.size() == 1, "A patch beside the site of a scalar result kept it in place");
     const auto taken = convert({0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9});
     require(taken.Trampolines.size() == 1 && taken.Trampolines[0].Length == 7 && taken.KeptCount == 0 && taken.Reports.size() == 1 && taken.Reports[0].InstructionName == "scalar result", "An RDTSCP that moved with a scalar result is still reported as kept");
+    const auto several = convert({0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x03, 0x0F, 0x01, 0xF9, 0xC3});
+    require(several.Trampolines.size() == 2 && several.KeptCount == 1 && several.Reports.size() == 3 && several.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && several.Reports[0].Offset == 0x21C && !several.Reports[0].CoveredByPatch, "Only the RDTSCP that stays in place must be reported as kept");
+    require(Codegen::DescribeKept(several.Reports[0]) == "Intel substitution: RDTSCP at 0x21c (3 bytes) kept: no room for a jump\n", "A kept RDTSCP is not explained by the missing room");
+
+    const Bytes wideStore = {0xC5, 0xFC, 0x11, 0x0F, 0xC5, 0xF9, 0x6F, 0xD3};
+    Bytes both = wideStore;
+    both.insert(both.end(), text.begin(), text.end());
+    Bytes image(0x400, 0xCC);
+    std::copy(both.begin(), both.end(), image.begin() + 0x200);
+    std::copy(both.begin(), both.end(), image.begin() + 0x300);
+    const auto size = static_cast<std::uint64_t>(both.size());
+    const auto segments = converter->Convert(image, {segmentHeader(size), {1, 5, 0x300, 0x2000, 0, size, size, 16}});
+    std::vector<std::uint64_t> order;
+    for (const auto& site : segments.Trampolines) order.push_back(site.Offset);
+    require(order == std::vector<std::uint64_t>{0x200, 0x300, 0x208, 0x308}, "A scalar result stub was placed before a stub of a later segment");
 }
 
 void reciprocalOperands() {

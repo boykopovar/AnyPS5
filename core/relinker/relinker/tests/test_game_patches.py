@@ -268,7 +268,15 @@ def writer_overlap(relinker, work):
         for place, offset, summary in (("hit", 7, "0 stubs, 1 kept"), ("clear", 12, "1 stubs, 0 kept")):
             result, out = attempt(f"rosetta-{name}-{place}", bytes(module_image), ["--to-rosetta"], address + offset, f"{SCALAR_RESULT[offset]:02x}", "20", target, main_image)
             assert result.returncode == 0, (name, place, result.stdout, result.stderr)
-            assert name == "module" or summary in result.stdout, (place, result.stdout)
+            kept = "scalar result at " in result.stdout and "kept: a patch covers its site\n" in result.stdout
+            assert kept == (place == "hit"), (name, place, result.stdout)
+            if name == "main":
+                assert summary in result.stdout, (place, result.stdout)
+                continue
+            assert ("Intel substitution: sce_module/sample.prx: scalar result at 0x420 " in result.stdout) == kept, (place, result.stdout)
+            output = (out / "app0" / "sce_module" / "sample.prx.guest.prx").read_bytes()
+            site = output[file_offset(output, address):][:4]
+            assert site == SCALAR_RESULT[:4] if kept else site[0] == 0xE9, (place, site.hex())
 
     trap = bytearray(guest_fixture(PLAIN_SITE))
     trap[0x400:0x400 + len(GENERIC_STUB)] = GENERIC_STUB

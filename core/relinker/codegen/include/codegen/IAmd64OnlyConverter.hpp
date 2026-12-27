@@ -5,6 +5,8 @@
 #include <domain/Types.hpp>
 #include <memory>
 #include <functional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace Codegen {
@@ -17,6 +19,8 @@ public:
 };
 
 std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(Amd64OnlyTarget target = Amd64OnlyTarget::Intel, std::function<void(std::uint64_t, std::uint64_t)> progress = {}, bool keepSegmentAccesses = false, bool reportRosettaHostFeatures = false);
+
+[[nodiscard]] std::string DescribeKept(const Amd64OnlySubstitutionReport& report, std::string_view module = {});
 
 }
 
