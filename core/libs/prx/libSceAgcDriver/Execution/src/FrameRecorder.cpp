@@ -1114,6 +1114,7 @@ void FrameRecorder::settleTrapped(Range& range) {
     if (!range.trapped) return;
     GuestMemory::FlushGpuWrites(range.address, static_cast<std::size_t>(range.bytes));
     range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
+    if (!range.readable) range.protection = FrameMemoryChunk::NoAccess;
 }
 
 void FrameRecorder::seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes) {
