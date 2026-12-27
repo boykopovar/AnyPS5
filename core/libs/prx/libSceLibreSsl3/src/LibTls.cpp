@@ -1,6 +1,7 @@
-/* Derived from LibreSSL 4.0.0 libtls tls.c and tls_server.c at
+/* Derived from LibreSSL 4.0.0 libtls tls.c, tls_server.c and tls_config.c at
  * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls.c
- * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_server.c */
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_server.c
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libtls/tls_config.c */
 /* Altered: context roles, server configuration validation and accepted contexts are mapped to the mbedTLS transport. */
 /* $OpenBSD: tls_server.c,v 1.51 2024/03/26 08:54:48 joshua Exp $ */
 /*
@@ -19,13 +20,12 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
+#include "prx/libSceLibreSsl3/include/Api.hpp"
 
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <new>
-#include <stdexcept>
 #include <string>
 
 namespace {
@@ -43,6 +43,7 @@ struct ConfigStorage {
     int verifyClient = 0;
     int verifyName = 1;
     const char* error = nullptr;
+    std::string errorText;
 };
 
 struct ContextStorage {
@@ -124,10 +125,14 @@ const char* ResolveCiphers(const char* ciphers) {
     return ciphers;
 }
 
-bool IsPresetCiphers(const char* ciphers) {
-    for (const char* preset : {CiphersDefault, CiphersCompat, CiphersLegacy, CiphersAll})
-        if (std::strcmp(ciphers, preset) == 0) return true;
-    return false;
+bool MatchesAnyCipher(const char* rules) {
+    LibreSslCtxInternal internal{};
+    LibreSslCtx context{};
+    context.internal = &internal;
+    const int matched = SSL_CTX_set_cipher_list_nid_disambig1_nid_postfix(&context, rules);
+    sk_free_nid_postfix(static_cast<LibreSslStack*>(context.cipherList));
+    sk_free_nid_postfix(static_cast<LibreSslStack*>(internal.cipherListById));
+    return matched == 1;
 }
 
 void Retain(ConfigStorage* config) {
@@ -266,15 +271,17 @@ int APS5_VABI tls_config_set_protocols_nid_postfix(TlsConfig* config, std::uint3
 int APS5_VABI tls_config_set_ciphers_nid_postfix(TlsConfig* config, const char* ciphers) {
     if (!config) return -1;
     const char* resolved = ResolveCiphers(ciphers);
-    if (!IsPresetCiphers(resolved))
-        throw std::runtime_error("tls_config_set_ciphers: validating a cipher string other than the libtls presets is not implemented");
     auto& state = *Storage(config);
-    std::free(state.ciphers);
-    state.ciphers = nullptr;
+    if (!MatchesAnyCipher(resolved)) {
+        state.errorText = std::string("no ciphers for '") + resolved + "'";
+        state.error = state.errorText.c_str();
+        return -1;
+    }
     const std::size_t size = std::strlen(resolved) + 1;
     auto* copy = static_cast<char*>(std::malloc(size));
     if (!copy) return -1;
     std::memcpy(copy, resolved, size);
+    std::free(state.ciphers);
     state.ciphers = copy;
     return 0;
 }
