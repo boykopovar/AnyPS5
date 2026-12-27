@@ -23,7 +23,6 @@ namespace {
 
 constexpr long long ExponentLimit = 1000000000;
 constexpr int InvalidArgument = 22;
-constexpr int DomainError = 33;
 constexpr int RangeError = 34;
 
 template<typename TValue>
@@ -872,13 +871,11 @@ long double APS5_VABI _LLog_nid_postfix(long double x, int base) {
     if (exponent == 0x7fff) {
         if ((mantissa & 0x7fffffffffffffffull) != 0 || !negative) return x;
     } else if (mantissa == 0) {
-        std::feraiseexcept(FE_DIVBYZERO);
-        *__error_nid_postfix() = RangeError;
+        _Feraise_nid_postfix(0x04);
         return -std::numeric_limits<long double>::infinity();
     }
     if (negative) {
-        std::feraiseexcept(FE_INVALID);
-        *__error_nid_postfix() = DomainError;
+        _Feraise_nid_postfix(0x01);
         return std::numeric_limits<long double>::quiet_NaN();
     }
     const int shift = std::countl_zero(mantissa);

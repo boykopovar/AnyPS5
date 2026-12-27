@@ -34,6 +34,7 @@
 
 namespace {
 
+using Jsc::HandleAbi::CircularHandleSet;
 using Jsc::HandleAbi::HandleNode;
 using Jsc::HandleAbi::HandleNodeList;
 using Jsc::HandleAbi::HandleSet;
@@ -70,6 +71,11 @@ void TryRestoreWord(const unsigned char* address, std::uintptr_t value) {
     }
 }
 
+unsigned char* ImmediateList(unsigned char* set) {
+    const bool isCircular = LoadWord(set + offsetof(CircularHandleSet, immediateList) + offsetof(HandleNode, next)) != 0;
+    return set + (isCircular ? offsetof(CircularHandleSet, immediateList) : offsetof(HandleSet, immediateList));
+}
+
 } // namespace
 
 extern "C" {
@@ -85,8 +91,8 @@ void APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(Jsc::HandleAbi
     const auto next = LoadWord(node + offsetof(HandleNode, next));
     if (prev == 0 || next == 0) throw std::invalid_argument("JSC::HandleSet::writeBarrier: handle is not in a list");
 
-    auto* list = reinterpret_cast<unsigned char*>(self) +
-        (newValue && IsCell(newValue) ? offsetof(HandleSet, strongList) : offsetof(HandleSet, immediateList));
+    auto* set = reinterpret_cast<unsigned char*>(self);
+    auto* list = newValue && IsCell(newValue) ? set + offsetof(HandleSet, strongList) : ImmediateList(set);
     auto* headLink = list + offsetof(HandleNodeList, headSentinel) + offsetof(HandleNode, next);
     const auto head = LoadWord(headLink);
     const auto newHead = prev == reinterpret_cast<std::uintptr_t>(list) ? next : head;
