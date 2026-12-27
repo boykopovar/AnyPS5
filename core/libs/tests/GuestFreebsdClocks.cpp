@@ -727,6 +727,8 @@ static void RequireZoneHistory(const char* zone, void (*select)(const char*)) {
         {"America/Sao_Paulo", 1767225600, 1550368800},
         {"America/Sao_Paulo", 2147483647, 1550368800},
         {"America/Boa_Vista", 1767225600, 971578800},
+        {"America/Cambridge_Bay", 1000000000, 986115600},
+        {"America/Dawson", 1767225600, 1604214000},
         {"Europe/Berlin", 1000000000, 985482000},
         {"Europe/Berlin", 1767225600, 1761440400},
         {"Europe/Berlin", 1782864000, 1774746000},
@@ -748,7 +750,7 @@ static void ZoneBlockFollowsTheZoneHistory() {
     static const auto setDefault = reinterpret_cast<SetDefault>(reinterpret_cast<void*>(GetProcAddress(icu, "ucal_setDefaultTimeZone")));
     Require(setDefault != nullptr);
     SetTimeZone("");
-    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "Europe/Berlin"}) {
+    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "America/Cambridge_Bay", "America/Dawson", "Europe/Berlin"}) {
         RequireZoneHistory(zone, [](const char* name) {
             int status = 0;
             setDefault(std::u16string(name, name + std::strlen(name)).c_str(), &status);
@@ -760,7 +762,7 @@ static void ZoneBlockFollowsTheZoneHistory() {
         });
     }
 #else
-    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "Europe/Berlin"}) RequireZoneHistory(zone, SetTimeZone);
+    for (const char* zone : {"America/Sao_Paulo", "America/Boa_Vista", "America/Cambridge_Bay", "America/Dawson", "Europe/Berlin"}) RequireZoneHistory(zone, SetTimeZone);
 #endif
     SetTimeZone("UTC0");
 }
