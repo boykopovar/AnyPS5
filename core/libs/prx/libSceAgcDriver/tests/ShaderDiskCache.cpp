@@ -292,6 +292,7 @@ void requireSameVariant(const CompiledVariant& left, const CompiledVariant& righ
     require(a.stage == b.stage && a.shaderHash == b.shaderHash && a.waveSize == b.waveSize && a.userDataBase == b.userDataBase && a.userDataCount == b.userDataCount && a.scratchDwords == b.scratchDwords && a.paramExportMask == b.paramExportMask, prefix + "compiled info differs");
     require(a.info == b.info, prefix + "shader info differs");
     require(a.bindings == b.bindings, prefix + "info binding layout differs");
+    require(left.finalStepInput == right.finalStepInput, prefix + "final step input differs");
     require(left.bindings.layout == right.bindings.layout, prefix + "allocation layout differs");
     require(left.bindings.pushConstantOffsetBytes == right.bindings.pushConstantOffsetBytes && left.bindings.pushConstantSizeBytes == right.bindings.pushConstantSizeBytes, prefix + "push constant range differs");
 }
@@ -1017,6 +1018,7 @@ OpFunctionEnd
     auto variant = sampleVariant();
     variant.info.stage = IrShaderStage::Pixel;
     variant.artifact.spirv = std::move(words);
+    variant.finalStepInput = {0x2718u, 0x2818u};
     const auto entry = EncodeEntry(key, variant);
     const auto path = directory / "dynamic-offsets.pack";
     require(WriteFileAtomically(path, packBytes({{key, entry}})), "cannot write the dynamic-offset pack");
@@ -1029,6 +1031,7 @@ OpFunctionEnd
     requireSameVariant(variant, decoded, "packed dynamic-offset shader");
     require(DecodePrebuiltEntry(entry, key, decoded, false) == LoadStatus::Rejected, "a loose dynamic-offset entry loads without maintenance8");
     require(DecodePrebuiltEntry(entry, key, decoded, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid loose dynamic-offset shader was rejected");
+    requireSameVariant(variant, decoded, "loose dynamic-offset shader");
 }
 
 void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {

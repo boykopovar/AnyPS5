@@ -3380,6 +3380,7 @@ LoadStatus DecodePrebuiltEntry(std::span<const std::byte> file, std::span<const 
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
     variant.atomicLockTable = decoded.atomicLockTable;
+    variant.finalStepInput = decoded.finalStepInput;
     return LoadStatus::Loaded;
 }
 
