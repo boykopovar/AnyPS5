@@ -14,11 +14,13 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_stencil_plane_guest_write_during_store PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    add_test(NAME agc_driver_stencil_plane_guest_write_left_partly_watched COMMAND agc_driver_stencil_plane_memory_tests --guest-write-left-partly-watched)
-    set_tests_properties(agc_driver_stencil_plane_guest_write_left_partly_watched PROPERTIES
-            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    if(WIN32)
-        set_tests_properties(agc_driver_stencil_plane_guest_write_left_partly_watched PROPERTIES ENVIRONMENT_MODIFICATION
-                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
+    foreach(watched partly wholly)
+        add_test(NAME agc_driver_stencil_plane_guest_write_left_${watched}_watched COMMAND agc_driver_stencil_plane_memory_tests --guest-write-left-${watched}-watched)
+        set_tests_properties(agc_driver_stencil_plane_guest_write_left_${watched}_watched PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" TIMEOUT 60 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_driver_stencil_plane_guest_write_left_${watched}_watched PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
