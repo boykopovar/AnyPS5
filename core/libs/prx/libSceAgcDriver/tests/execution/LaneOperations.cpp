@@ -23,7 +23,8 @@ int main() {
         const auto text = AgcDriver::DescribeLaneOperations(probe);
         std::printf("subgroups of %u lanes, %.0f ms: %s\n", subgroupSize, elapsed, text.c_str());
         Require(probe.wrong.empty(), text);
-        Require(probe.compared != 0u && probe.unchecked.empty() == (subgroupSize >= 32u), text);
+        const bool lanesCrossBranches = subgroupSize >= 32u;
+        Require(probe.compared == (lanesCrossBranches ? 40u : 30u) && probe.unchecked.empty() == lanesCrossBranches, "not every lane operation of a subgroup of this size was checked: " + text);
         if (subgroupSize < 32u) {
             auto half = wave32;
             auto whole = wave64;
