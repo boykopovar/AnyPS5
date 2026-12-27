@@ -2216,6 +2216,53 @@ class PadTests(unittest.TestCase):
             self.run_with(pad, extra_env={"APS5_EBOOT": str(directory / "main"), "APS5_PAD_RECORD": str(saved)})
         self.assertEqual(saved.read_bytes(), b"previous")
 
+    def test_timeline_checks_replay_across_successor_directories(self):
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        first = self.work / "next"
+        second = first / "next"
+        second.mkdir(parents=True)
+        (first / "main").touch()
+        (second / "main").touch()
+        try:
+            os.link(saved, first / "record.txt")
+            os.link(saved, second / "saved.txt")
+            os.link(saved, second / "later.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        for replay, record, executable in (("../saved.txt", "record.txt", str(first / "main")),
+                                           ("saved.txt", "later.txt", "next/main")):
+            with self.subTest(replay=replay), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                self.environment["APS5_PAD_REPLAY"] = replay
+                self.run_with(pad, extra_env={"APS5_EBOOT": executable, "APS5_PAD_RECORD": record})
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_group_ignores_discarded_work_link(self):
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        try:
+            os.link(saved, self.work / "record.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        self.environment.update(APS5_PAD_REPLAY=str(saved), APS5_PAD_RECORD="record.txt")
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with patch.object(os, "environ", self.environment):
+            title_run.check_pad_group({"pad": pad}, self.work, False)
+        title_run.reset_work(self.work)
+        result, _ = self.run_with(pad)
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_case_variants_follow_the_volume(self):
+        replay = self.work / "Pad.txt"
+        recording = self.work / "pad.txt"
+        replay.write_bytes(b"previous")
+        aliases = recording.exists()
+        self.assertEqual(title_run.pad_paths_match(replay, recording), aliases)
+        replay.unlink()
+        self.assertEqual(title_run.pad_paths_match(replay, recording), aliases)
+
     def test_ambient_replay_does_not_override_catalog_pad(self):
         self.environment["APS5_PAD_REPLAY"] = "ambient.txt"
         pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}

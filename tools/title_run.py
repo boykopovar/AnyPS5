@@ -33,6 +33,7 @@ FILE_ROOTS = ("app0", "data", "download0", "_sd")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
 PAD_AFTER_SECONDS = 5
+MACOS_PC_CASE_SENSITIVE = 11
 REPORT_FILE = "anyps5-report.json"
 FRAME_PERCENTILES = ("p50", "p90", "p99")
 SHADER_COUNTS = ("compiled", "failed", "cacheHits")
@@ -113,15 +114,23 @@ def check_pad(pad):
     pad_text(pad, pad_input.MAX_SEQUENCE)
 
 
-def pad_paths_match(source, target):
-    try:
-        return source.samefile(target)
-    except FileNotFoundError:
-        first, second = comparison_path(source), comparison_path(target)
-        return first == second or (sys.platform == "darwin" and str(first).casefold() == str(second).casefold())
+def pad_paths_match(source, target, resetting=None):
+    first, second = Path(os.path.abspath(source)), Path(os.path.abspath(target))
+    if resetting is None or not (first.is_relative_to(resetting) or second.is_relative_to(resetting)):
+        try:
+            return source.samefile(target)
+        except FileNotFoundError:
+            first, second = comparison_path(source), comparison_path(target)
+    if first == second:
+        return True
+    if sys.platform != "darwin" or str(first).casefold() != str(second).casefold():
+        return False
+    destination = resetting if resetting is not None and second.is_relative_to(resetting) else second
+    parent = next(directory for directory in destination.parents if directory.is_dir())
+    return os.pathconf(parent, MACOS_PC_CASE_SENSITIVE) == 0
 
 
-def check_pad_replay(pad, extra_env, child=None, work=None):
+def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
     if not pad:
         return
     if any(isinstance(value, str) and value and (key.upper() if os.name == "nt" else key) == "APS5_PAD_REPLAY"
@@ -136,22 +145,33 @@ def check_pad_replay(pad, extra_env, child=None, work=None):
                 replay = child.pop(key)
     if not replay:
         return
+    work = work.resolve()
     directories = {work}
-    targets = [("pad-input.txt", work.resolve() / "pad-input.txt")]
+    targets = [("pad-input.txt", work / "pad-input.txt")]
     for key, value in child.items():
         name = key.upper() if os.name == "nt" else key
         if name == "APS5_EBOOT" and value:
-            directories.add((work / value).parent)
+            executable = work / value
+            while True:
+                directory = Path(os.path.abspath(executable.parent)) if before_reset else executable.parent.resolve()
+                if directory in directories:
+                    break
+                directories.add(directory)
+                if before_reset or Path(value).is_absolute():
+                    break
+                executable = directory / value
+                if not executable.is_file():
+                    break
         if name == "APS5_PAD_RECORD" and value:
             targets.append((name, Path(value)))
     if not child.get("APS5_PAD_RECORD") and "APS5_TRACE_DIR" in child:
         targets.append(("APS5_PAD_RECORD", pad_record_path(work, child)))
-    for directory in directories:
-        source = directory / replay
-        for name, target in targets:
-            path = directory / target
+    sources = {directory / replay for directory in directories}
+    outputs = {(name, directory / target) for name, target in targets for directory in directories}
+    for source in sources:
+        for name, path in outputs:
             try:
-                if pad_paths_match(source, path):
+                if pad_paths_match(source, path, work if before_reset else None):
                     raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
             except (OSError, RuntimeError) as error:
                 raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
@@ -166,7 +186,7 @@ def check_pad_group(entry, work, performance):
     child.update(extra_env)
     if performance:
         child = {key: value for key, value in child.items() if key.upper() not in ("APS5_PAD_RECORD", "APS5_TRACE_DIR")}
-    check_pad_replay(entry["pad"], extra_env, child, work)
+    check_pad_replay(entry["pad"], extra_env, child, work, before_reset=True)
 
 
 def pad_record_signature(path):
