@@ -2720,7 +2720,7 @@ void WriteShortAudioMovie() {
     Check(static_cast<bool>(file), "cannot write the short audio movie");
 }
 
-void TestAudioEofClockRebase() {
+void TestBufferedAudioEof() {
     const auto open = [](Events& events, bool hold) {
         AvPlayerInitData init = InitData(&events);
         auto* player = sceAvPlayerInit(&init);
@@ -2788,6 +2788,22 @@ void TestAudioEofClockRebase() {
         AvPlayerFrameInfo sound{};
         const auto last = pullFinal(player, sound);
         Check(sceAvPlayerCurrentTime(player) == last, "clock was not reconciled when the final frame followed eof");
+        close(player);
+    }
+
+    for (bool hold : {true, false}) {
+        Events events;
+        auto* player = open(events, hold);
+        leaveFinalFrame(player, !hold);
+        Check(sceAvPlayerIsActive(player), "buffered audio ended early");
+        Check(sceAvPlayerSetLooping(player, true) == 0, "buffered loop setting failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        AvPlayerFrameInfo sound{};
+        const auto last = pullFinal(player, sound);
+        Check(events.Count(EventWarning, LoopingBack) == 0, "loop reported before buffered audio finished");
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "buffered audio did not loop");
+        Check(sound.timestamp < last, "loop did not rewind");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "buffered loop warning missing");
         close(player);
     }
 }
@@ -3246,7 +3262,7 @@ int main(int argc, char** argv) {
         TestSyncedVideoCatchesUpAfterResume();
         TestVideoCatchesUpAfterSwitchToSyncedMode();
         TestAudioClockDriftGating();
-        TestAudioEofClockRebase();
+        TestBufferedAudioEof();
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
         TestLoopKeepsBufferedAudioGapless();
