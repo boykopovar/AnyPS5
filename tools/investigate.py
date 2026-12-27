@@ -70,6 +70,9 @@ def observation(paths):
         raw = read_capture(paths[0])
         report = document(raw)
         run, identity, record = triage_record(report)
+        content_id = report["game"].get("contentId")
+        if content_id is not None and (not isinstance(content_id, str) or not re.fullmatch("[A-Z0-9_-]{1,48}", content_id)):
+            raise ValueError("invalid content ID")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, EOFError,
             OverflowError, UnicodeError, zlib.error):
         raise InputFailure("report", "invalid or unreadable report") from None
@@ -83,7 +86,7 @@ def observation(paths):
                   commit=commit, modified=modified, host=host, stage=outcome[1], exit=outcome[0],
                   stop=outcome[2], coverage=coverage, partial=bool(recovered or incomplete),
                   recording="no-recipe")
-    private = {"system": system}
+    private = {"system": system, "contentId": content_id}
     if len(paths) > 1:
         try:
             recipe = document(read_capture(paths[1]))
@@ -114,12 +117,19 @@ def observation(paths):
 
 def comparison(a, b, x, y, include_system=False):
     keys = x.keys() | y.keys()
+    keys = keys - {"contentId"}
     if not include_system:
         keys = keys - {"system"}
     changed = sorted(k for k in keys if x.get(k) != y.get(k))
     changed += [k for k in ("title", "version", "host", "recording", "pad_sha256")
                 if a.get(k) != b.get(k)]
+    left_content_id = x.get("contentId")
+    right_content_id = y.get("contentId")
+    if left_content_id is not None and right_content_id is not None and left_content_id != right_content_id:
+        changed.append("contentId")
     reasons = list(changed)
+    if left_content_id is None or right_content_id is None:
+        reasons.append("contentId unverified")
     for row in (a, b):
         if (not all(row[k] for k in ("title", "version", "host", "commit")) or row["modified"] is not False
                 or row["partial"] or row["stage"] == "unknown" or row["coverage"] != "complete"):
