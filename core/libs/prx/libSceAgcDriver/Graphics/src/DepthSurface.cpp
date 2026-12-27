@@ -1050,7 +1050,7 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
 class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
-bool mirrorable(const DepthTarget& target);
+bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b);
 void retireStencil(DepthSurface& surface);
 std::uint64_t nextPlaneSerial();
 void noteDepthProducer();
@@ -3996,7 +3996,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             surface.stencilGeneration = owner->stencilGeneration;
         }
     }
-    if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && mirrorable(surface.target) && mirrorable(owner->target)) surface.TakeStaleUnitsFrom(*owner);
+    if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && sameDepthPlaneLayout(surface.target, owner->target)) surface.TakeStaleUnitsFrom(*owner);
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
         surface.MarkStencilStale();
         retireStencil(*owner);
@@ -5251,6 +5251,13 @@ GuestTextureResource mirrorResource(const DepthTarget& target) {
     resource.dstSelZ = 6;
     resource.dstSelW = 7;
     return resource;
+}
+
+bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b) {
+    if (!mirrorable(a) || !mirrorable(b)) return false;
+    const auto first = mirrorResource(a);
+    const auto second = mirrorResource(b);
+    return first.tileMode == second.tileMode && first.gcnPitch == second.gcnPitch && first.pipeBankXor == second.pipeBankXor;
 }
 
 std::pair<std::uint64_t, std::uint64_t> stalePlaneRange(const DepthSurface& surface) {
