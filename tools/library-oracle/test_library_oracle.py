@@ -85,6 +85,56 @@ class ReplayTests(unittest.TestCase):
             fetch.assert_not_called()
 
 
+class ReplayDiscoveryTests(unittest.TestCase):
+    def test_prefers_the_host_native_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            native = build / "Release" / "library_oracle_replay"
+            foreign = build / "Debug" / "library_oracle_replay.exe"
+            native.parent.mkdir()
+            foreign.parent.mkdir()
+            native.write_bytes(b"native")
+            foreign.write_bytes(b"foreign")
+            for platform, expected in (("win32", foreign), ("linux", native)):
+                with self.subTest(platform=platform), mock.patch.object(library_oracle.sys, "platform", platform):
+                    self.assertEqual(library_oracle.default_replay(build), expected)
+
+    def test_accepts_one_cross_build_candidate(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.sys, "platform", "linux"):
+            candidate = Path(directory) / "library_oracle_replay.exe"
+            candidate.write_bytes(b"cross-build")
+            self.assertEqual(library_oracle.default_replay(Path(directory)), candidate)
+
+    def test_lists_ambiguous_candidates_and_requests_an_explicit_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            candidates = [build / name / "library_oracle_replay" for name in ("Debug", "Release")]
+            for candidate in candidates:
+                candidate.parent.mkdir()
+                candidate.write_bytes(b"runner")
+            with mock.patch.object(library_oracle.sys, "platform", "linux"), self.assertRaises(SystemExit) as raised:
+                library_oracle.default_replay(build)
+            self.assertIn("multiple library_oracle_replay candidates", str(raised.exception))
+            self.assertIn("Debug", str(raised.exception))
+            self.assertIn("Release", str(raised.exception))
+            self.assertIn("pass --replay", str(raised.exception))
+
+    def test_explicit_replay_path_overrides_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "chosen-replay"
+            golden = Path(directory) / "rtc.golden.tsv"
+            binary.write_bytes(b"runner")
+            golden.write_text("case\tmeasurement\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "default_replay") as discover, \
+                    mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=({}, "compared 1")) as replay, \
+                    mock.patch.object(library_oracle, "case_ids", return_value={"case"}), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None):
+                self.assertEqual(library_oracle.main(["rtc", "--build", directory, "--replay", str(binary)]), 0)
+            discover.assert_not_called()
+            self.assertEqual(replay.call_args.args[0], binary)
+
+
 class LibcComparisonTests(unittest.TestCase):
     summary = "SUMMARY\tcompared 1\tmismatched 0\tskipped 0\n"
     row = "libc_a\tlibSceLibcInternal.sprx\tstrlen\ts:\tr64\tok\t0\t-\n"
