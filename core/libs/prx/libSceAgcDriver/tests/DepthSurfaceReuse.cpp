@@ -718,6 +718,11 @@ void TestPartialFillKeepsReadCopyNote(const Context& context) {
     NoteCopyDestination(htile, 3u * bytes);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     DepthSurfaceView(context, target);
+    std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(metadataWords), metadataWords, 0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    DepthSurfaceView(context, target);
+    Require(std::ranges::find(clearedImages, lastImage) != clearedImages.end(), "a bind did not end the copy's note over the third of it that it had read without a clear");
     NoteDepthMetadataFill(htile, bytes, 0u);
     Require(keys() == DccKeys::Uncompressed, "a fill over a third of a copy ended the copy's note there after a bind had read the third beside it");
     NoteDepthMetadataFill(htile, 3u * bytes, 0u);
@@ -750,6 +755,36 @@ void TestCopiedStencilClearWords(const Context& context) {
     Require(!clears(true), "words without a clear over a copy cleared the stencil");
     std::ranges::fill(words, clearsStencil);
     Require(clears(true), "stencil clear words stored after the copied words were gone did not clear the stencil");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCopiedExpandedWordsUnderSmallerHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 1024};
+    constexpr VkExtent2D half{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto part = static_cast<std::size_t>(HtileMetadataBytes(half));
+    Require(2u * part <= bytes, "the fixture needs an HTILE that holds two smaller ones");
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&](std::size_t offset) {
+        DepthTarget smaller{0xc1000000 + offset * 0x10000u, 0xc1800000 + offset * 0x10000u, half, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+        smaller.htileAddress = htile + offset;
+        smaller.htileStencil = true;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, smaller);
+        return !clearedImages.empty();
+    };
+    clears(part);
+    clears(0u);
+    std::ranges::fill(words, 0xfffc000fu);
+    NoteCopyDestination(htile, bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    for (const auto offset : {part, std::size_t{0}}) Require(!clears(offset), "copied words that a bind without stencil in the HTILE had read as expanded cleared the stencil of a smaller surface at +" + std::to_string(offset));
     ClearDepthSurfaces(context.device);
 }
 
@@ -2073,6 +2108,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestEndedCopyNotesStayApart(context);
     TestPartialFillKeepsReadCopyNote(context);
     TestCopiedStencilClearWords(context);
+    TestCopiedExpandedWordsUnderSmallerHtile(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
     TestRetiredMultisampleHtileReplacement(context);

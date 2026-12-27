@@ -4948,7 +4948,11 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
             return std::ranges::any_of(words.subspan(from, static_cast<std::size_t>((last - begin + 3u) / 4u) - from), [](std::uint32_t word) { return HtileFillClears(word, true) != 0u; });
         });
     }
-    if (expanded) replaced = {{address, end}};
+    if (expanded) {
+        replaced = {{address, end}};
+        std::lock_guard lock(htileReadsMutex());
+        std::erase_if(htileReads(), [&](const auto& read) { return address < read.first && read.first + read.second.bytes <= end; });
+    }
     std::lock_guard lock(copyDestinationsMutex());
     for (const auto& [first, last] : replaced) endLockedCopies(first, last, notAfter);
     return expanded;
@@ -4956,8 +4960,10 @@ bool forgetCopiesWithoutClears(std::uint64_t address, std::size_t bytes, bool de
 
 bool readAsDepthOnlyExpanded(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(htileReadsMutex());
-    const auto found = htileReads().find(address);
-    return found != htileReads().end() && found->second.bytes == bytes && found->second.depthOnlyExpanded;
+    auto found = htileReads().upper_bound(address);
+    if (found == htileReads().begin()) return false;
+    --found;
+    return address + bytes <= found->first + found->second.bytes && found->second.depthOnlyExpanded;
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
