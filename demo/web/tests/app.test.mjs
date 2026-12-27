@@ -15,6 +15,7 @@ class Element {
 
   constructor(hidden = false) { this.hidden = hidden; }
   addEventListener(type, listener) { this.listeners.set(type, listener); }
+  setAttribute(name, value) { this[name] = value; }
   removeAttribute(name) { delete this[name]; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
@@ -155,11 +156,22 @@ test("the unavailable folder picker explains the alternative in the active langu
   const { get } = await setup(t, "folder-picker-language", { folderSelection: false });
   assert.equal(get("choose-folder").disabled, true);
   assert.equal(get("choose-folder").title, translate("en", "folderUnsupported"));
+  assert.equal(get("folder-fallback").hidden, false);
+  assert.equal(get("folder-fallback").textContent, translate("en", "folderUnsupported"));
+  assert.equal(get("choose")["aria-describedby"], "folder-fallback");
 
   selectLanguage(get, "de");
 
   assert.equal(get("choose-folder").disabled, true);
   assert.equal(get("choose-folder").title, translate("de", "folderUnsupported"));
+  assert.equal(get("folder-fallback").textContent, translate("de", "folderUnsupported"));
+});
+
+test("the ZIP chooser has no folder fallback description when folder selection works", async t => {
+  const { get } = await setup(t, "folder-picker-supported");
+  assert.equal(get("choose-folder").disabled, false);
+  assert.equal(get("folder-fallback").hidden, true);
+  assert.equal(get("choose")["aria-describedby"], undefined);
 });
 
 test("the visible inspection progress follows language changes", async t => {
