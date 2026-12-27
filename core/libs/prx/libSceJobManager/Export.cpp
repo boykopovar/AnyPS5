@@ -424,7 +424,10 @@ void Sequence::Advance() {
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
-            if (!manager->running) return;
+            if (!manager->running) {
+                if (outstanding == 0 && !item.encoded) CancelWaits();
+                return;
+            }
             if (!profileActive) Profile(3);
             profileActive = true;
             profileGpuBarrier = false;
