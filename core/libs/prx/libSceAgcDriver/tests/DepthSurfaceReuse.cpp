@@ -1084,6 +1084,8 @@ void TestHtileClearFollowsBinding(const Context& context) {
     clearedImages.clear();
     static_cast<void>(lookup(context, {first.address, FormatR32Float, extent.width, extent.height}));
     Require(clearedImages == std::vector<VkImage>{sharing[0].second}, "sampling a surface with a pending shader clear did not clear that surface alone");
+    image = sharing[0].second;
+    Require(!clears(first), "a shader clear that a sample had applied to a surface was applied to it again when it was bound, because another surface with the HTILE still waits for it");
     image = sharing[1].second;
     Require(clears(sharer), "sampling one surface ended a shader clear of the HTILE for the other surface, though it leaves the HTILE as it is");
 
