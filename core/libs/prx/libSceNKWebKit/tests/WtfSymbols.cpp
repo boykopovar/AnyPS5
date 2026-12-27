@@ -223,7 +223,7 @@ void TestExternalStrings() {
 
     const char16_t wide[] = u"outside";
     function.callable = &callable;
-    const String string = _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(wide, 7, &function);
+    String string = _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(wide, 7, &function);
     Require(string.impl->hashAndFlags == BufferExternal, "external 16-bit string");
     {
         const String symbol = _ZN3WTF10SymbolImpl6createERNS_10StringImplE(string.impl);
@@ -231,7 +231,7 @@ void TestExternalStrings() {
     }
     ++string.impl->refCount;
     --string.impl->refCount;
-    const_cast<String&>(string) = String();
+    string = String();
     Require(record.calls == 2 && record.buffer == wide && record.size == 14 + 24, "16-bit buffers count two bytes a character");
 }
 

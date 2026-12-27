@@ -115,15 +115,19 @@ UBreakIterator* SetText(UBreakIterator* iterator, const StringView& string) {
     return U_FAILURE(status) ? nullptr : iterator;
 }
 
+void KeepForReuse(UBreakIterator* iterator) {
+    if (UBreakIterator* old = cachedCharacterBreakIterator.exchange(iterator, std::memory_order_acq_rel)) ubrk_close(old);
+}
+
 void Construct(NonSharedCharacterBreakIterator& self, const StringView& string) {
     UBreakIterator* iterator = cachedCharacterBreakIterator.exchange(nullptr, std::memory_order_acquire);
     if (!iterator) iterator = OpenIterator(UBRK_CHARACTER);
     self.iterator = iterator ? SetText(iterator, string) : nullptr;
+    if (iterator && !self.iterator) KeepForReuse(iterator);
 }
 
 void Destroy(NonSharedCharacterBreakIterator& self) {
-    if (!self.iterator) return;
-    if (UBreakIterator* old = cachedCharacterBreakIterator.exchange(self.iterator, std::memory_order_acq_rel)) ubrk_close(old);
+    if (self.iterator) KeepForReuse(self.iterator);
 }
 
 template<typename T>

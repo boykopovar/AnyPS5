@@ -1,11 +1,14 @@
 #include "prx/libSceIcu/BreakIterator.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTextBreakIteratorExports.hpp"
+#include "tests/GuardedBuffer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -63,6 +66,34 @@ void TestSentences() {
     Require(Boundaries(iterator) == std::vector<int>{0, 19, 37, 41}, "8-bit sentences");
     Require(BackwardBoundaries(iterator) == std::vector<int>{0, 19, 37, 41}, "8-bit sentences backward");
     Require(ubrk_following(iterator, 20) == 37 && ubrk_preceding(iterator, 37) == 19, "random access across chunks");
+}
+
+std::vector<int> PositionsFrom(UBreakIterator* iterator, int index) {
+    std::vector<int> positions;
+    for (const auto move : {&ubrk_preceding, &ubrk_following}) {
+        positions.push_back(move(iterator, index));
+        positions.push_back(ubrk_current(iterator));
+        positions.push_back(ubrk_previous(iterator));
+        positions.push_back(ubrk_next(iterator));
+    }
+    positions.push_back(ubrk_isBoundary(iterator, index));
+    positions.push_back(ubrk_current(iterator));
+    return positions;
+}
+
+void TestPositionsOutsideTheText() {
+    const std::string_view all = "ab cd. Ef gh, ij klm nopqrs tuv wx yz one two";
+    for (const int length : {0, 1, 3, 15, 16, 17, 40}) {
+        GuardedBuffer memory;
+        auto* characters = memory.Front<char>();
+        std::copy_n(all.data(), length, characters);
+        const std::u16string wide(all.begin(), all.begin() + length);
+        for (const int index : {std::numeric_limits<int>::min(), -100000, -17, -16, -1, 0, length - 1, length, length + 1, length + 16, length + 17, std::numeric_limits<int>::max()}) {
+            const auto narrowPositions = PositionsFrom(_ZN3WTF17wordBreakIteratorENS_10StringViewE(View(std::string_view(characters, static_cast<std::size_t>(length)))), index);
+            const auto widePositions = PositionsFrom(_ZN3WTF17wordBreakIteratorENS_10StringViewE(View(std::u16string_view(wide))), index);
+            Require(narrowPositions == widePositions, "index " + std::to_string(index) + " in " + std::to_string(length) + " characters");
+        }
+    }
 }
 
 GraphemeClusterIterator MakeIterator(StringView string, unsigned index) {
@@ -126,6 +157,14 @@ void TestCharacterIteratorReuse() {
     _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(&third, View(std::string_view("ab")));
     Require(third.iterator == cached, "the last iterator is reused");
     _ZN3WTF31NonSharedCharacterBreakIteratorD1Ev(&third);
+    NonSharedCharacterBreakIterator rejected;
+    _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(&rejected, {nullptr, 0, true});
+    Require(!rejected.iterator, "a null 8-bit string gets no iterator");
+    _ZN3WTF31NonSharedCharacterBreakIteratorD1Ev(&rejected);
+    NonSharedCharacterBreakIterator last;
+    _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(&last, View(std::string_view("ab")));
+    Require(last.iterator == cached, "a rejected string does not lose the iterator");
+    _ZN3WTF31NonSharedCharacterBreakIteratorD1Ev(&last);
 }
 
 void TestThreads() {
@@ -162,6 +201,7 @@ int main() {
     try {
         TestWords();
         TestSentences();
+        TestPositionsOutsideTheText();
         TestGraphemeClusters();
         TestIncrementWithoutAnIterator();
         TestCharacterIteratorReuse();
