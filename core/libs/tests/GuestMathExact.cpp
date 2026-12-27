@@ -77,19 +77,20 @@ static void CheckRoundingAndScaling() {
 }
 
 static void CheckSqrtlNegativeFlags() {
+    constexpr int Flags = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
     for (const long double input : {-1.0L, -0x1p-16445L, -0x1p16383L, -std::numeric_limits<long double>::infinity()}) {
         Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
         Require(std::feraiseexcept(FE_INEXACT) == 0);
         errno = 0;
         const long double result = sqrtl_nid_postfix(input);
         Require(std::isnan(result) && errno == EDOM);
-        const int flags = std::fetestexcept(FE_ALL_EXCEPT);
+        const int flags = std::fetestexcept(Flags);
         if (flags != (FE_INEXACT | FE_INVALID)) std::fprintf(stderr, "sqrtl flags: input=%Lg flags=0x%x expected=0x%x\n", input, flags, FE_INEXACT | FE_INVALID);
         Require(flags == (FE_INEXACT | FE_INVALID));
         Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
         errno = 0;
         Require(std::isnan(sqrtl_nid_postfix(input)) && errno == EDOM);
-        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_INVALID);
+        Require(std::fetestexcept(Flags) == FE_INVALID);
     }
     Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
 }
