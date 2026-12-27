@@ -50,6 +50,45 @@ def pr(title="fix: x", body="", labels=()):
 
 
 class LabelPlanJsonTests(unittest.TestCase):
+    def test_invalid_comment_marker_counts_fail_the_json_plan(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        for response in ("", "-1", "0\nnope"):
+            with self.subTest(response=response):
+                def gh(*args):
+                    if args == ("api", "repos/test/repo/pulls/42"):
+                        return json.dumps(data)
+                    if args[:2] == ("api", "--paginate"):
+                        return response
+                    raise AssertionError(args)
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 1)
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["failed"], [42])
+                self.assertIn("error", plan["plans"][0])
+                self.assertNotIn("comment_marker", plan["plans"][0])
+                self.assertIn("cannot label #42", errors.getvalue())
+
+
+    def test_marker_counts_on_separate_pages_suppress_a_repeat_comment(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0\n1"
+            raise AssertionError(args)
+        output = io.StringIO()
+        with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["failed"], [])
+        self.assertIsNone(plan["plans"][0]["comment_marker"])
+
     def test_batch_error_is_reported_and_later_items_continue(self):
         import subprocess
         records = [{"number": n, "title": "fix(core): example", "body": "", "labels": [], "state": "open"} for n in (1, 2)]
