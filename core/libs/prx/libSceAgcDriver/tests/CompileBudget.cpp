@@ -714,12 +714,13 @@ void CheckAwaitedBackgroundUsesTheReserveAlone() {
         const CompileMemory::Background second(low, Module, stop.get_token(), {}, true);
         Require(!second.Admitted(), "a second awaited background compile used the reserve beside the first");
     }
-    CompileMemory full([] { return std::optional<std::uint64_t>{ModuleCost - 1}; }, 1ms, reserve);
+    CompileMemory full([] { return std::optional<std::uint64_t>{ModuleCost - 1}; }, 1ms, reserve, [] { return std::optional<std::uint64_t>{ModuleCost - 1}; });
+    {
+        const CompileMemory::Background speculative(full, Module);
+        Require(!speculative.Admitted() && full.Skipped() == 1, "a background compile larger than the free memory was admitted although nothing waits for it");
+    }
     const CompileMemory::Background oversized(full, Module, {}, {}, true);
-    Require(!oversized.Admitted() && full.Skipped() == 1, "an awaited background compile larger than the free memory was admitted");
-    CompileMemory job([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms, reserve, [] { return std::optional<std::uint64_t>{ModuleCost - 1}; });
-    const CompileMemory::Background limited(job, Module, {}, {}, true);
-    Require(!limited.Admitted(), "an awaited background compile ignored the job allowance");
+    Require(oversized.Admitted() && full.Skipped() == 1, "a background compile that a dispatch waits for was left to the dispatch, which needs the same memory");
 }
 
 void CheckRefusedBuildDoesNotRaiseTheEstimate() {
