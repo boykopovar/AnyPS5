@@ -1353,6 +1353,55 @@ test("long Unicode input names retain a complete stem prefix and ZIP target suff
   assert.equal(get("download").download, stem + "-linux.zip");
 });
 
+for (const mode of ["memory", "zip", "disk"]) {
+  test(`folder names ending in .zip stay literal for ${mode} output`, async t => {
+    let suggestedName;
+    const created = [];
+    const parent = {
+      async getDirectoryHandle(name, options) {
+        if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+        created.push(name);
+        return {};
+      }
+    };
+    const { get, workers } = await setup(t, `folder-literal-zip-${mode}`, {
+      showSaveFilePicker: mode === "zip" ? async options => {
+        suggestedName = options.suggestedName;
+        return { async createWritable() { return {}; } };
+      } : undefined,
+      showDirectoryPicker: mode === "disk" ? async () => parent : undefined
+    });
+    get("folder").files = [{ name: "eboot.bin", webkitRelativePath: "Demo.zip/eboot.bin" }];
+    get("folder").onchange();
+    const worker = workers[0];
+    await inspect(worker, 1, []);
+    get("save").value = mode;
+    get("save").listeners.get("change")();
+    await get("convert").onclick();
+
+    if (mode === "memory") {
+      await worker.onmessage({ data: {
+        type: "complete", mode, blob: new Blob(["output"]), outputName: "eboot.bin", size: 6, release: "v1-test", apps: 1
+      } });
+      assert.equal(get("download").download, "Demo.zip-linux.zip");
+    } else if (mode === "zip") {
+      assert.equal(suggestedName, "Demo.zip-linux.zip");
+    } else {
+      assert.deepEqual(created, ["Demo.zip-linux"]);
+    }
+  });
+}
+
+test("ZIP archive suffix removal remains case insensitive", async t => {
+  const { get, workers } = await setup(t, "uppercase-zip-suffix");
+  const worker = await selected(get, workers, "Demo.ZIP");
+  await get("convert").onclick();
+  await worker.onmessage({ data: {
+    type: "complete", mode: "memory", blob: new Blob(["output"]), outputName: "eboot.bin", size: 6, release: "v1-test", apps: 1
+  } });
+  assert.equal(get("download").download, "Demo-linux.zip");
+});
+
 test("selected batch details follow a language switch", async t => {
   const { get, workers } = await setup(t, "locale-selected-batch");
   const names = ["first.zip", "second.zip"];
