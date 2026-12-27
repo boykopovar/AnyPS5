@@ -4,9 +4,11 @@
 #include "Optimization/SrtWalker.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace AgcDriver::DriverDetail {
 
@@ -79,9 +81,9 @@ void Driver::writeDataWords(ShaderRecompiler::RecompileResult& result, const Dis
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
-    auto patched = std::make_shared<ShaderRecompiler::RecompileResult>(*variant.compiled);
-    writeDataWords(*patched, variant, words);
-    return patched;
+    auto patched = *variant.compiled;
+    writeDataWords(patched, variant, words);
+    return Graphics::RecordPatchedGraphicsPipelineStageInput(*variant.compiled, std::move(patched));
 }
 
 bool Driver::syncPendingRuns(std::uint64_t program, std::uint32_t queue, const ShaderRecompiler::RecompileResult& compiled, std::span<const ShaderRecompiler::MemoryRegion> regions, std::uint64_t& synced, PendingView& pending, std::optional<SampledReadScope>& sampling, std::span<const VouchedRegions> skipped, const PreparedShaderState::UserDataLink* linking) {

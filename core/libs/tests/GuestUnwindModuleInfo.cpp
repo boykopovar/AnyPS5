@@ -132,7 +132,9 @@ static void CheckContract(std::uint64_t found, std::uint64_t missing, const Modu
         Require(sceKernelGetModuleInfoForUnwind(found, flags, &info) == static_cast<int>(0x80020016));
         Require(AllBytes(info, 0, 0));
     }
-    Require(FailureText(found, 0, nullptr) == "sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking");
+    for (const int flags : {0, 3, -1}) {
+        Require(FailureText(found, flags, nullptr).rfind("sceKernelGetModuleInfoForUnwind called with an input the console module faults on", 0) == 0);
+    }
     Require(sceKernelGetModuleInfoForUnwind(found, 1, nullptr) == static_cast<int>(0x8002000e));
     for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x12f}}) {
         auto info = Filled(size);
