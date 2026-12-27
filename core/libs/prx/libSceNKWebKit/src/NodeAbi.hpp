@@ -118,6 +118,7 @@ constexpr std::uint32_t NodeFlagIsConnected = 1u << 10;
 constexpr std::uint32_t NodeFlagIsInShadowTree = 1u << 11;
 constexpr std::uint32_t NodeFlagIsUnknownElement = 1u << 12;
 constexpr std::uint32_t NodeFlagHasEventTargetData = 1u << 13;
+constexpr std::uint32_t NodeFlagIsLink = 1u << 16;
 constexpr std::uint32_t NodeFlagIsParsingChildrenFinished = 1u << 18;
 constexpr std::uint32_t NodeFlagHasCustomStyleResolveCallbacks = 1u << 21;
 

@@ -723,7 +723,16 @@ UniqueElementData* CreateUniqueElementData(const Element& element, std::size_t e
     return data;
 }
 
+bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
+    const bool isXLink = IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
+    if (!isXLink && !IsAttributeNamed(attribute, NodeName::hrefAttr)) return false;
+    const ElementName name = ElementNameOf(element);
+    return name == ElementName::SVG_a || (!isXLink && (name == ElementName::HTML_a || name == ElementName::HTML_area));
+}
+
 void AttributeAdded(Element& element, const Attribute& attribute) {
+    if (!attribute.value) return;
+    if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
