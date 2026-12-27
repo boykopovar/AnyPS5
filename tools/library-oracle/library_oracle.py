@@ -252,6 +252,12 @@ def missing_warning(binary, modules, findings, run=subprocess.run):
     return "\n".join(note for note in (module_warning(absent, modules), load_warning(names, absent, modules)) if note) or None
 
 
+def reject_duplicate_families(families, parser):
+    duplicates = sorted({family for family in families if families.count(family) > 1})
+    if duplicates:
+        parser.error(f"duplicate families: {', '.join(duplicates)}")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -266,12 +272,10 @@ def main(argv=None):
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
+    reject_duplicate_families(args.families, parser)
     unknown = sorted(set(args.families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
-    duplicates = sorted({family for family in args.families if args.families.count(family) > 1})
-    if duplicates:
-        parser.error(f"duplicate families: {', '.join(duplicates)}")
     families = args.families or sorted(FAMILIES)
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
