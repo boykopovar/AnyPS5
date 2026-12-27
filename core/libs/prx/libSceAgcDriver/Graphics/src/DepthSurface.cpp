@@ -4085,7 +4085,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
     const bool compatible = sameImage && samePlaneLayout(owner->target, surface.target, aspect);
     if (sameImage && !compatible) {
         const bool filled = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value();
-        const bool sharesHtile = surface.target.htileAddress != 0u && surface.target.htileAddress == owner->target.htileAddress;
+        const bool sharesHtile = surface.htileTarget.htileAddress != 0u && surface.htileTarget.htileAddress == owner->htileTarget.htileAddress;
         const bool ownerStoresClear = sharesHtile && (aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? owner->stencilWrittenSinceClear : owner->writtenSinceClear);
         if ((owner->pendingClear & aspect) == 0 && (surface.pendingClear & aspect) != 0 && (filled || ownerStoresClear)) {
             surface.ForgetClear(aspect);
