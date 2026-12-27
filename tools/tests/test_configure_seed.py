@@ -369,6 +369,15 @@ class ConfigureSeedTests(ConfigureSeedProject):
         cache.write_text("//Path to a program.\nCMAKE_AR:FILEPATH=/usr/bin/ar\n", encoding="utf-8")
         self.assertEqual(self.seed(cache, "empty.cmake").read_text(encoding="utf-8"), "")
 
+    def test_filtered_type_size_is_recomputed(self):
+        seed = self.root / "guards.cmake"
+        subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
+                        "--include", "HAVE_*"], check=True, capture_output=True)
+        output = self.configure("guards", "-C", str(seed))
+        self.assertIn("Check size of int", output)
+        found = configure_seed.checks(self.root / "guards" / "CMakeCache.txt")
+        self.assertEqual(found["MINI_SIZEOF_INT"][0], str(ctypes.sizeof(ctypes.c_int)))
+
     def test_seed_filters_leave_excluded_checks_to_the_new_configure(self):
         seed = self.root / "filtered.cmake"
         result = subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
@@ -733,6 +742,20 @@ class ChecksParsingTests(unittest.TestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_filtered_size_result_leaves_its_compile_guard_to_cmake(self):
+        unrelated = {
+            "HAVE_OTHER": ("TRUE", "Result of TRY_COMPILE"),
+            "HAVE_HEADER": ("1", "Have include stdio.h"),
+        }
+        results = {
+            **unrelated,
+            "SIZEOF_INT": ("4", "CHECK_TYPE_SIZE: sizeof(int)"),
+            "HAVE_SIZEOF_INT": ("TRUE", "Result of TRY_COMPILE"),
+        }
+        self.assertEqual(configure_seed.selected(results, ["HAVE_*"], []), unrelated)
+        self.assertEqual(configure_seed.selected(results, [], ["SIZEOF_INT"]), unrelated)
+        self.assertEqual(configure_seed.selected(results, [], []), results)
+
     def test_selected_keeps_everything_without_filters_and_matches_includes(self):
         results = {'APS5_A': 1, 'APS5_B': 2, 'OTHER': 3}
         self.assertEqual(configure_seed.selected(results, [], []), results)
