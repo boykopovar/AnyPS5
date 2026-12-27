@@ -517,6 +517,10 @@ def sample_counts(symbolizer, samples, frame_key=None):
     return total, self_counts, inclusive
 
 
+def ranked_counts(counts, top):
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:top]
+
+
 def summarize(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     lines = [f"{total} samples"]
@@ -524,7 +528,7 @@ def summarize(symbolizer, samples, top):
         if not counter:
             continue
         lines.append(f"hottest by {title}:")
-        for name, count in counter.most_common(top):
+        for name, count in ranked_counts(counter, top):
             lines.append(f"  {count:8d} {100.0 * count / total if total else 0.0:5.1f}%  {name}")
     return lines
 
@@ -532,8 +536,8 @@ def summarize(symbolizer, samples, top):
 def json_report(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     return {"samples": total,
-            "self": [{"symbol": name, "count": count} for name, count in self_counts.most_common(top)],
-            "inclusive": [{"symbol": name, "count": count} for name, count in inclusive.most_common(top)],
+            "self": [{"symbol": name, "count": count} for name, count in ranked_counts(self_counts, top)],
+            "inclusive": [{"symbol": name, "count": count} for name, count in ranked_counts(inclusive, top)],
             "modules": [{"name": name, "candidate_accepted": module is not None, "identity_recorded": name.lower() in samples.headers,
                          "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp)}
                         for name, module in sorted(symbolizer.modules.items())]}
