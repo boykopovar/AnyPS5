@@ -1371,6 +1371,124 @@ class ChunkTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
 class CTestIndexFileTests(unittest.TestCase):
+    def filter_fixture(self, root):
+        runner = Path(sys.executable).as_posix()
+        failed = root / "failed.py"
+        passed = root / "passed.py"
+        failed.write_text("from pathlib import Path\nPath('failed.ran').write_text('yes')\nraise SystemExit(1)\n",
+                          encoding="utf-8")
+        passed.write_text("from pathlib import Path\nPath('passed.ran').write_text('yes')\n", encoding="utf-8")
+        (root / "CTestTestfile.cmake").write_text(
+            f'add_test(failed "{runner}" "{failed.as_posix()}")\n'
+            f'add_test(passed "{runner}" "{passed.as_posix()}")\n'
+            'set_tests_properties(failed PROPERTIES LABELS chosen)\n'
+            'set_tests_properties(passed PROPERTIES LABELS other)\n', encoding="utf-8")
+        (root / "select.tests").write_text('{"1":"failed","2":"passed"}\n', encoding="utf-8")
+
+    def run_filtered_selection(self, root, *arguments):
+        return subprocess.run([sys.executable, str(TOOL), "ctest", str(root), *arguments], cwd=root,
+                              capture_output=True, text=True)
+
+    def test_saved_selection_applies_name_and_label_filters_at_original_indices(self):
+        for filter_args in (("-R", "^failed$"), ("-L", "^chosen$")):
+            with self.subTest(filter_args=filter_args), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.filter_fixture(root)
+                result = self.run_filtered_selection(root, *filter_args)
+                self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"Start\s+1: failed")
+                self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
+                self.assertTrue((root / "failed.ran").is_file())
+                self.assertFalse((root / "passed.ran").exists())
+
+    def test_unmatched_filter_does_not_run_an_unrelated_saved_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            result = self.run_filtered_selection(root, "-R", "^unmatched$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+            self.assertFalse((root / "failed.ran").exists())
+            self.assertFalse((root / "passed.ran").exists())
+
+    def test_union_filters_are_resolved_before_saved_indices_are_executed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            result = self.run_filtered_selection(root, "-U", "-I", "1", "-R", "^passed$")
+            self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: failed")
+            self.assertRegex(result.stdout, r"Start\s+2: passed")
+            self.assertTrue((root / "failed.ran").is_file())
+            self.assertTrue((root / "passed.ran").is_file())
+
+    def test_preset_filters_are_applied_before_execution_with_original_indices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [{"name": "passed", "configurePreset": "config",
+                                 "filter": {"include": {"name": "^passed$"}}}],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            result = self.run_filtered_selection(root, "--preset", "passed")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+2: passed")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+: failed")
+            self.assertFalse((root / "failed.ran").exists())
+            self.assertTrue((root / "passed.ran").is_file())
+
+    def test_filtered_saved_selection_keeps_automatic_fixture_expansion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            setup = root / "setup.py"
+            consumer = root / "consumer.py"
+            setup.write_text("from pathlib import Path\nPath('setup.ran').write_text('yes')\n", encoding="utf-8")
+            consumer.write_text("from pathlib import Path\nPath('consumer.ran').write_text('yes')\n", encoding="utf-8")
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(setup "{runner}" "{setup.as_posix()}")\n'
+                f'add_test(consumer "{runner}" "{consumer.as_posix()}")\n'
+                'set_tests_properties(setup PROPERTIES FIXTURES_SETUP data)\n'
+                'set_tests_properties(consumer PROPERTIES FIXTURES_REQUIRED data)\n', encoding="utf-8")
+            (root / "select.tests").write_text('{"1":"setup","2":"consumer"}\n', encoding="utf-8")
+            result = self.run_filtered_selection(root, "-R", "^consumer$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: setup")
+            self.assertRegex(result.stdout, r"Start\s+2: consumer")
+            self.assertTrue((root / "setup.ran").is_file())
+            self.assertTrue((root / "consumer.ran").is_file())
+
+    def test_filter_maps_same_named_registrations_by_their_properties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            for name in ("left", "right"):
+                subdir = root / name
+                subdir.mkdir()
+                script = subdir / "run.py"
+                script.write_text(f"from pathlib import Path\nPath('{name}.ran').write_text('yes')\n", encoding="utf-8")
+                label = "chosen" if name == "left" else "other"
+                (subdir / "CTestTestfile.cmake").write_text(
+                    f'add_test(shared "{runner}" "{script.as_posix()}")\n'
+                    f'set_tests_properties(shared PROPERTIES LABELS {label})\n', encoding="utf-8")
+            (root / "CTestTestfile.cmake").write_text('subdirs(left right)\n', encoding="utf-8")
+            (root / "select.tests").write_text('{"1":"shared","2":"shared"}\n', encoding="utf-8")
+            result = self.run_filtered_selection(root, "-L", "^chosen$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: shared")
+            self.assertNotRegex(result.stdout, r"Start\s+2: shared")
+            self.assertTrue((root / "left/left.ran").is_file())
+            self.assertFalse((root / "right/right.ran").exists())
+
+    def test_filter_mapping_rejects_a_partial_match_for_identical_registrations(self):
+        registry = [{"name": "shared", "command": ["runner"], "properties": []},
+                    {"name": "shared", "command": ["runner"], "properties": []}]
+        with self.assertRaisesRegex(ValueError, "cannot be mapped unambiguously"):
+            select_tests.ctest_filtered_indices(registry, registry[:1])
+
     def run_saved_selection_text(self, text):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "select.tests").write_text(text, encoding="utf-8")
