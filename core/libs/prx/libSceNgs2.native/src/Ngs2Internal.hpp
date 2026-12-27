@@ -220,7 +220,7 @@ struct Ngs2Atrac9Frame {
 
 using Ngs2PendingControl = std::variant<std::uint32_t, Ngs2VoicePortVolumeParam, Ngs2VoicePortMatrixParam,
     Ngs2MatrixControl, Ngs2SamplerVoicePitchParam, Ngs2MasteringVoiceGainParam, Ngs2CustomVoicePitchShiftParam, Ngs2SubmixerVoiceUserFxParam, Ngs2CustomVoiceUserFxParam, Ngs2UserFxControl,
-    Ngs2ParamControl, Ngs2ConvolutionControl>;
+    Ngs2VoicePeakMeterParam, Ngs2ParamControl, Ngs2ConvolutionControl>;
 
 struct Ngs2VoiceCustomDelayTap {
     float delayMs = 0.0f;
