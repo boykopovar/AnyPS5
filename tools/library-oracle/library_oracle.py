@@ -175,11 +175,14 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
                 summary = " ".join(fields[1:])
         if not hung and code == 0 and summary is not None:
             return findings, summary
-        started = [line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")]
+        error_lines = errors.splitlines()
+        run_markers = [(index, line.split("\t", 1)[1]) for index, line in enumerate(error_lines) if line.startswith("RUN\t")]
+        started = [case for _, case in run_markers]
         if not started or started[-1] in skipped:
             tail = errors.strip().splitlines()[-1:] or ["no output"]
             raise SystemExit(f"{golden}: the replay failed before reaching a case: {tail[0]}")
-        thrown = [line.split("what():", 1)[1].strip() for line in errors.splitlines() if "what():" in line]
+        active_errors = error_lines[run_markers[-1][0] + 1:]
+        thrown = [line.split("what():", 1)[1].strip() for line in active_errors if "what():" in line]
         if hung:
             failures[started[-1]] = ("hang", f"timed out after {timeout} s")
         elif thrown:

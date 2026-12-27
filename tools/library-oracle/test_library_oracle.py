@@ -65,6 +65,24 @@ class ReplayTests(unittest.TestCase):
         findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
         self.assertEqual(findings, {"e": ("throw", "bad packet")})
 
+    def test_exception_details_before_the_last_started_case_do_not_leak(self):
+        run = Script(Done(3, "", "RUN\tfirst\nwhat(): earlier case failed\nRUN\tsecond\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("crash", "exit code 3")})
+
+    def test_exception_details_after_the_last_started_case_are_attributed(self):
+        run = Script(Done(3, "", "RUN\tfirst\nRUN\tsecond\nwhat(): second case failed\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("throw", "second case failed")})
+
+    def test_timeout_remains_dominant_over_exception_details(self):
+        run = Script(subprocess.TimeoutExpired("replay", 5, output=b"", stderr=b"RUN\tsecond\nwhat(): still running\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"second": ("hang", "timed out after 5 s")})
+
     def test_a_caught_exception_is_recorded_as_a_throw(self):
         run = Script(Done(0, "DIFF\tg\tsceAgcCbBranch(dcb:1024) threw 'reserved bits are set'\nSUMMARY\tcompared 1\tmismatched 1\tskipped 0\n", "RUN\tg\n"))
         findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
