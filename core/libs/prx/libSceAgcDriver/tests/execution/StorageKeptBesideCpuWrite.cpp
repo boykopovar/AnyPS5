@@ -198,20 +198,23 @@ bool ResultsSurvive(const Image& image, Beside beside, const char* name, bool re
     return Report(std::string(image.name) + ", " + name, failure);
 }
 
-bool CpuBytesSurviveOverImage(const Image& image, bool requireWarning) {
+bool CpuBytesSurviveOverImage(const Image& image, bool requireWarning, bool unmapped) {
     GuestSurface surface;
     auto* guest = surface.Data();
     Dispatch(guest, image.height);
     Require(std::all_of(guest, guest + SurfaceBytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the results reached guest memory before the CPU's write, so none was pending");
     const auto bytes = image.Bytes() - image.readFrom;
+    if (unmapped) StorageTexture::NoteUnmapped(reinterpret_cast<std::uint64_t>(guest), SurfaceBytes);
     std::memset(guest + image.readFrom, CpuByte, bytes);
     const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
     Read(guest + image.readFrom, bytes);
     StorageTexture::FlushAllPending("test");
     Read(guest, SurfaceBytes);
-    Require(!requireWarning || AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) != warned, "storage kept beside a CPU write: dropping an image's results was not counted as a warning");
+    const bool counted = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) != warned;
+    Require(unmapped || !requireWarning || counted, "storage kept beside a CPU write: dropping an image's results was not counted as a warning");
+    Require(!unmapped || !counted, "storage kept beside a CPU write: dropping the results of an image whose memory was unmapped was counted as a warning");
     const std::vector<std::uint8_t> expected(bytes, CpuByte);
-    return Report(std::string(image.name) + ", written over", FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
+    return Report(std::string(image.name) + (unmapped ? ", unmapped and written over" : ", written over"), FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
 }
 
 }
@@ -244,7 +247,7 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Written, "written beside", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::NeighbourDispatched, "neighbour written and dispatched", requireWatch) && passed;
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
-            passed = CpuBytesSurviveOverImage(image, requireWarning) && passed;
+            for (const bool unmapped : {false, true}) passed = CpuBytesSurviveOverImage(image, requireWarning, unmapped) && passed;
         }
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");

@@ -8154,6 +8154,15 @@ bool StorageTexture::evictStale(std::uint64_t address, std::size_t bytes, std::s
             if (!blockKeptByCpu(layer, at)) return false;
         }
     }
+    const bool lost = [&] {
+        if (!anyUnmapped.load(std::memory_order_acquire)) return true;
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            if (selected(layer) && (layer >= layerUnmapped.size() || !layerUnmapped[layer])) return true;
+        }
+        return false;
+    }();
     // As the empty write-back leaves the layers: no results pending, the generation unchanged (the
     // stamps make their next Refresh re-upload), `original` no longer vouching for the bytes.
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
@@ -8162,7 +8171,7 @@ bool StorageTexture::evictStale(std::uint64_t address, std::size_t bytes, std::s
         layerOriginal[layer] = false;
         cancelStoredSave(layer);
     }
-    NoteResultWarning(ResultWarning::ImageResultsDropped);
+    if (lost) NoteResultWarning(ResultWarning::ImageResultsDropped);
     releaseUnheldOriginal();
     if (!anyLayerPending()) {
         ++dropped;
