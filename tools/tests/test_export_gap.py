@@ -882,6 +882,28 @@ class ExportGapTests(unittest.TestCase):
             self.assertIn("would overwrite input", error)
             self.assertEqual(Path(table).read_bytes(), before)
 
+    def test_out_refuses_to_overwrite_scanned_source_through_module_alias(self):
+        first = nid_names.compute_nid("sceExampleAlpha")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            library = write_module(prx, MODULE, {"Export.cpp": "int helper(void) { return 0; }\n"})
+            source = library / "Export.cpp"
+            before = source.read_bytes()
+            write_table(tables, MODULE, [first])
+            db = write_db(directory, [(first, "sceExampleAlpha")])
+            base = ["--module", MODULE + ".PRX", "--export-table", str(tables), "--db", str(db)]
+            code, _, error = run_tool_with_stderr(root, prx, base + ["--out", str(source)])
+            self.assertEqual(code, 2)
+            self.assertIn("would overwrite input", error)
+            self.assertIn(source.name, error)
+            self.assertEqual(source.read_bytes(), before)
+
+            out = Path(directory) / "report.txt"
+            code, _, error = run_tool_with_stderr(root, prx, base + ["--out", str(out)])
+            self.assertEqual(code, 0, error)
+            self.assertTrue(out.is_file())
+            self.assertEqual(source.read_bytes(), before)
+
     def test_out_refuses_hardlink_of_export_table(self):
         first = nid_names.compute_nid("sceExampleAlpha")
         with tempfile.TemporaryDirectory() as directory:
