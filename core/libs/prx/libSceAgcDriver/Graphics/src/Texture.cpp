@@ -8162,6 +8162,7 @@ bool StorageTexture::evictStale(std::uint64_t address, std::size_t bytes, std::s
         layerOriginal[layer] = false;
         cancelStoredSave(layer);
     }
+    NoteResultWarning(ResultWarning::ImageResultsDropped);
     releaseUnheldOriginal();
     if (!anyLayerPending()) {
         ++dropped;

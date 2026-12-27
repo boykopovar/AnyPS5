@@ -207,6 +207,8 @@ bool CpuBytesSurviveOverImage(const Image& image, bool requireWarning) {
     std::memset(guest + image.readFrom, CpuByte, bytes);
     const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
     Read(guest + image.readFrom, bytes);
+    StorageTexture::FlushAllPending("test");
+    Read(guest, SurfaceBytes);
     Require(!requireWarning || AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) != warned, "storage kept beside a CPU write: dropping an image's results was not counted as a warning");
     const std::vector<std::uint8_t> expected(bytes, CpuByte);
     return Report(std::string(image.name) + ", written over", FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
