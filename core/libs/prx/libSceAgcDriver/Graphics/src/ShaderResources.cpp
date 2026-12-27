@@ -739,7 +739,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         const auto& digests = entry.digestMemo.Digests();
         const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
         if (!digested && entry.bytes.empty()) continue;
-        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
+        if (Recorder::SnapshotWriteOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes)) || GuestWritesQueuedIn(candidate.address, static_cast<std::size_t>(candidate.bytes)) || AnyShadowedOverlaps(candidate.address, static_cast<std::size_t>(candidate.bytes))) continue;
         if (pending) {
             const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{candidate.address, candidate.address + candidate.bytes}}};
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
