@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -303,6 +304,58 @@ static void TestBlendRules() {
     }
 }
 
+static int liveExpressions = 0;
+
+class Half final : public NKWebKit::Lengths::CalcExpressionNode {
+public:
+    Half() : CalcExpressionNode(NKWebKit::Lengths::CalcExpressionNodeType::Number) { ++liveExpressions; }
+    APS5_VABI ~Half() override { --liveExpressions; }
+
+    float APS5_VABI Evaluate(float maxValue) const override { return maxValue / 2; }
+    bool APS5_VABI IsEqual(const CalcExpressionNode& other) const override { return &other == this; }
+    void APS5_VABI Dump(NKWebKit::WtfAbi::TextStream&) const override {}
+};
+
+static Bytes MakeCalculated() {
+    std::unique_ptr<NKWebKit::Lengths::CalcExpressionNode> expression = std::make_unique<Half>();
+    NKWebKit::Lengths::CalculationValue* value = nullptr;
+    _ZN7WebCore16CalculationValue6createESt10unique_ptrINS_18CalcExpressionNodeESt14default_deleteIS2_EENS_10ValueRangeE(&value, expression, NKWebKit::Lengths::ValueRange::All);
+    Bytes length = Encode(0, Calculated);
+    const unsigned handle = NKWebKit::Lengths::AddCalculation(*value);
+    std::memcpy(length.data.data(), &handle, sizeof(handle));
+    length.data[6] = 0;
+    return length;
+}
+
+static void Release(const Bytes& length) { _ZNK7WebCore6Length5derefEv(reinterpret_cast<const unsigned*>(length.data.data())); }
+
+static void TestCalculatedRelease() {
+    const Bytes ten = Encode(10, Fixed), percent = Encode(50, Percent), zero = Encode(0, Fixed), calculated = MakeCalculated();
+    auto* const created = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(calculated), Given(ten), Given(calculated), Type::Translate));
+    auto* const target = Taken(_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(Given(percent), Given(ten), Given(zero), Type::Translate));
+    Release(calculated);
+    Require(liveExpressions == 1);
+    auto* const cloned = Taken(_ZNK7WebCore27TranslateTransformOperation5cloneEv(created));
+    created->deref();
+    const Bytes returned = Returned(_ZNK7WebCore27TranslateTransformOperation1xEv, cloned);
+    Program placed[2];
+    std::memset(static_cast<void*>(placed), 0xAA, sizeof(placed));
+    auto* const first = reinterpret_cast<Operation*>(&placed[0]);
+    auto* const second = reinterpret_cast<Operation*>(&placed[1]);
+    _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(first, Given(returned), Given(ten), Given(ten), Type::Translate);
+    _ZN7WebCore27TranslateTransformOperationC2ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(second, Given(ten), Given(returned), Given(ten), Type::Translate);
+    Release(returned);
+    auto* const blended = Taken(_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(target, cloned, 0.25, false));
+    cloned->deref();
+    Require(liveExpressions == 1 && Moves(first, 100, 10, 10) && Moves(second, 10, 50, 10));
+    _ZN7WebCore27TranslateTransformOperationD1Ev(first);
+    _ZN7WebCore27TranslateTransformOperationD2Ev(second);
+    Require(liveExpressions == 1 && Moves(blended, 100, 10, 0.375));
+    blended->deref();
+    Require(!liveExpressions && Stops([&] { Release(calculated); }));
+    target->deref();
+}
+
 static void TestResolvedValues() {
     using Resolve = WebCore::TransformOperationRef APS5_VABI(Operation*, const WebCore::FloatSize&);
     const Bytes ten = Encode(10, Fixed), percent = Encode(25, Percent), zero = Encode(0, Fixed), calculated = Encode(0, Calculated);
@@ -332,6 +385,7 @@ int main() {
         TestUndefined();
         TestBlends();
         TestBlendRules();
+        TestCalculatedRelease();
         TestResolvedValues();
     }
     std::puts("TranslateLengths passed");

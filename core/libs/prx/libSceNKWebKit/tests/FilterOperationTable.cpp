@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/ColorAbi.hpp"
 #include "prx/libSceNKWebKit/src/FilterOperationAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/tests/FreedMemory.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -339,9 +340,9 @@ static bool Stops(TFunction function) {
 }
 
 template<typename TContext>
-static Filter* BlendThroughSlot(Filter* self, const TContext& context) {
+static Filter* BlendThroughSlot(Filter* self, const TContext& context, const Filter* from = nullptr) {
     using BlendSlot = FilterRef (APS5_VABI*)(Filter*, const Filter*, std::conditional_t<std::is_same_v<TContext, double>, double, const TContext&>, bool);
-    return Slot<BlendSlot>(self, 4)(self, nullptr, context, false).Leak();
+    return Slot<BlendSlot>(self, 4)(self, from, context, false).Leak();
 }
 
 static Filter* CreateProgramBlur(float value) {
@@ -367,6 +368,25 @@ static void TestBlurOfVersion(std::uint32_t version) {
     Require(_ZNK7WebCore19BlurFilterOperationeqERKNS_15FilterOperationE(Guest(blur), Guest(*copy)));
     copy->Deref();
     blur->Deref();
+}
+
+static void TestCalculatedBlur(std::uint32_t version) {
+    ProgramSdkVersion::Set(version);
+    WebCore::Length length = WebCore::ToProgramLength(CalculatedLength());
+    WebCore::FilterOperation* result = nullptr;
+    _ZN7WebCore19BlurFilterOperation6createENS_6LengthE(&result, length);
+    auto* const blur = reinterpret_cast<Filter*>(result);
+    Filter* last = Clone(blur);
+    blur->Deref();
+    Require(g_live == 1);
+    if (version != 0x05000000) {
+        Filter* const copy = last;
+        last = version == 0x09000000 ? BlendThroughSlot(copy, NKWebKit::Transforms::BlendingContext616{0.5}, copy) : Blend(copy, copy, At(0.5), false);
+        copy->Deref();
+        Require(g_live == 1);
+    }
+    last->Deref();
+    Require(!g_live);
 }
 
 static void TestTableBefore6() {
@@ -427,5 +447,6 @@ int main() {
     TestTableBefore6();
     TestTableFrom9();
     for (const std::uint32_t version : {0x08000000U, 0x09000000U}) TestMissingComponents(version);
+    for (const std::uint32_t version : {0x05000000U, 0x08000000U, 0x09000000U}) TestCalculatedBlur(version);
     return 0;
 }
