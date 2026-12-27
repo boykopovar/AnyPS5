@@ -1882,12 +1882,31 @@ static void ReleaseJoinWaitOnThreadExit(void* raw) {
     context->thread->_joining = false;
 }
 
+static const auto ReleaseJoinTargetOnThreadExit = [](void* argument) APS5_VABI {
+    static_cast<GuestThreadReference*>(argument)->Reset();
+};
+
+class JoinTargetGuard {
+public:
+    explicit JoinTargetGuard(GuestThreadReference& target) : target(target) {
+        __pthread_cleanup_push_imp_nid_postfix(ReleaseJoinTargetOnThreadExit, &target, &handler);
+    }
+    ~JoinTargetGuard() { __pthread_cleanup_pop_imp_nid_postfix(0); }
+    JoinTargetGuard(const JoinTargetGuard&) = delete;
+    JoinTargetGuard& operator=(const JoinTargetGuard&) = delete;
+
+private:
+    GuestThreadReference& target;
+    CleanupHandler handler{};
+};
+
 int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const KernelTimespec* abstime) {
     if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     GuestThreadReference reference;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
+    JoinTargetGuard targetGuard(reference);
     if (thread == CurrentGuestState().current) return SCE_KERNEL_ERROR_EDEADLK;
     if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;

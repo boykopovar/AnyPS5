@@ -335,20 +335,34 @@ struct RudpAcceptWaitRegistration {
 struct RudpPollWaitExit {
     int pollId;
     uint64_t cancels;
+    std::unique_lock<std::mutex>* lock;
 };
 
 void RetirePollWaitOnThreadExit(void* raw) {
     auto* context = static_cast<RudpPollWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
     const std::lock_guard<std::mutex> lock(g_mutex);
     RetirePollWait(context->pollId, context->cancels);
 }
 
-void RetireAcceptWaitOnThreadExit(void*) {
+struct RudpAcceptWaitExit {
+    std::unique_lock<std::mutex>* lock;
+};
+
+void RetireAcceptWaitOnThreadExit(void* raw) {
+    auto* context = static_cast<RudpAcceptWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
     const std::lock_guard<std::mutex> lock(g_mutex);
     RetireAcceptWait();
 }
 
-void CompleteAbandonedEndOnThreadExit(void*) {
+struct RudpEndExit {
+    std::unique_lock<std::mutex>* lock;
+};
+
+void CompleteAbandonedEndOnThreadExit(void* raw) {
+    auto* context = static_cast<RudpEndExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
     const std::lock_guard<std::mutex> lock(g_mutex);
     g_endingAbandoned = true;
     CompleteAbandonedEnd();
@@ -462,8 +476,9 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls_leaving.merge(leaving);
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
+    RudpEndExit exitContext{&lk};
     TimedWait::ThreadExitCleanup exitCleanup;
-    exitCleanup.Register(CompleteAbandonedEndOnThreadExit, nullptr);
+    exitCleanup.Register(CompleteAbandonedEndOnThreadExit, &exitContext);
     g_polls_changed.Wait(lk, [] { return g_polls_leaving.empty(); });
     g_accept_changed.Wait(lk, [] { return g_accept_waiters == 0; });
     exitCleanup.Unregister();
@@ -925,7 +940,7 @@ int APS5_VABI sceRudpPollWait(int pollId, RudpPollEvent* events, std::size_t eve
     const uint64_t cancels = poll->second.cancels;
     ++poll->second.waiters;
     const RudpPollWaitRegistration registration{pollId, cancels, lk};
-    RudpPollWaitExit exitContext{pollId, cancels};
+    RudpPollWaitExit exitContext{pollId, cancels, &lk};
     TimedWait::ThreadExitCleanup exitCleanup;
     exitCleanup.Register(RetirePollWaitOnThreadExit, &exitContext);
     const auto woken = [pollId, cancels] {
@@ -992,8 +1007,9 @@ int APS5_VABI sceRudpAccept(int ctxId, GuestRudpEventHandler handler, void* hand
     }
     ++g_accept_waiters;
     const RudpAcceptWaitRegistration registration{lk};
+    RudpAcceptWaitExit exitContext{&lk};
     TimedWait::ThreadExitCleanup exitCleanup;
-    exitCleanup.Register(RetireAcceptWaitOnThreadExit, nullptr);
+    exitCleanup.Register(RetireAcceptWaitOnThreadExit, &exitContext);
     g_accept_changed.Wait(lk, [ctxId] { return !g_inited || !valid_ctx(ctxId); });
     exitCleanup.Unregister();
     return RUDP_ERROR_CANCELLED;

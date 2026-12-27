@@ -436,11 +436,13 @@ struct ParkedThreadExit {
     ThreadData* threadData;
     const void* address;
     ParkExitRecovery recovery;
+    std::unique_lock<std::mutex>* lock = nullptr;
 };
 
 void RemoveParkedThreadOnThreadExit(void* raw) {
     auto* context = static_cast<ParkedThreadExit*>(raw);
     ThreadData& me = *context->threadData;
+    if (context->lock != nullptr && context->lock->owns_lock()) context->lock->unlock();
     DequeueThreads(
         context->address,
         [&](ThreadData* element, bool) {
@@ -474,6 +476,7 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
     bool didGetDequeued;
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
+        exitContext.lock = &locker;
         while (me.address) {
             if (IsInfinite(timeout)) {
                 me.parkingCondition.Wait(locker);
@@ -485,6 +488,7 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
             me.parkingCondition.WaitUntil(locker, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(micros.count())));
         }
         didGetDequeued = !me.address;
+        exitContext.lock = nullptr;
     }
     if (didGetDequeued) {
         exitCleanup.Unregister();
@@ -501,10 +505,12 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         [](bool) {});
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
+        exitContext.lock = &locker;
         if (!didDequeue) {
             while (me.address) me.parkingCondition.Wait(locker);
         }
         me.address = nullptr;
+        exitContext.lock = nullptr;
     }
     exitCleanup.Unregister();
     ParkResult result;

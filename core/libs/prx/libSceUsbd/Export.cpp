@@ -383,10 +383,12 @@ void UnlockEventsAndRelease(UsbdEvents& events, const char* function) {
 struct UsbdWaitExit {
     UsbdEvents* events;
     std::thread::id self;
+    std::unique_lock<std::mutex>* lock;
 };
 
 void ReleaseHandlerOnThreadExit(void* raw) {
     auto* context = static_cast<UsbdWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
     auto& events = *context->events;
     const std::lock_guard lock(events.lock);
     if (events.handler.load() != context->self) return;
@@ -398,7 +400,7 @@ int WaitForChange(UsbdEvents& events, const UsbdTimeval* timeout) {
     const auto self = std::this_thread::get_id();
     std::unique_lock guard(events.lock, std::adopt_lock);
     events.owner.store(std::thread::id{});
-    UsbdWaitExit exitContext{&events, self};
+    UsbdWaitExit exitContext{&events, self, &guard};
     TimedWait::ThreadExitCleanup exitCleanup;
     exitCleanup.Register(ReleaseHandlerOnThreadExit, &exitContext);
     bool timedOut = false;

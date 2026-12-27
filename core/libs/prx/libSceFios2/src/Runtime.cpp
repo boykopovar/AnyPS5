@@ -835,10 +835,12 @@ namespace {
 struct TerminateExitContext {
     Pthread joinedWorker = nullptr;
     bool workerJoined = false;
+    std::unique_lock<std::mutex>* lock = nullptr;
 };
 
 void ReleaseFiosTerminatingOnThreadExit(void* raw) {
     auto* context = static_cast<TerminateExitContext*>(raw);
+    if (context->lock != nullptr && context->lock->owns_lock()) context->lock->unlock();
     const std::lock_guard lock(Global().mutex);
     State& state = Global();
     if (state.terminatingOwner != context) return;
@@ -875,6 +877,7 @@ void Terminate() {
             state.terminationAbandoned = false;
             exitContext.joinedWorker = nullptr;
             exitContext.workerJoined = false;
+            exitContext.lock = &lock;
             exitCleanup.Register(ReleaseFiosTerminatingOnThreadExit, &exitContext);
 
             for (const SceFiosOp id : state.pending) {
@@ -906,6 +909,7 @@ void Terminate() {
                     retainedException = entry.second->exception;
                 }
             }
+            exitContext.lock = nullptr;
         }
 
         if (workerToJoin != nullptr) {
