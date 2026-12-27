@@ -175,6 +175,8 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
     if (bytesPerPixel != 1 && bytesPerPixel != 4) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
     const auto face = static_cast<FT_Face>(obj.ft_face);
     if (!face || !face->size) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
+    x = std::fmin(std::fmax(x, -0x1p30f), 0x1p30f);
+    y = std::fmin(std::fmax(y, -0x1p30f), 0x1p30f);
     FT_Vector delta{};
     delta.x = static_cast<FT_Pos>(static_cast<std::int32_t>((x - std::floor(x)) * 64.0f));
     delta.y = static_cast<FT_Pos>(-static_cast<std::int32_t>((y - std::floor(y)) * 64.0f));

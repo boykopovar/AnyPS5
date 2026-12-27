@@ -209,6 +209,17 @@ static void CheckRenderedClipping(FontHandle font) {
     Require(outside.metrics.width > 0.0f && outside.metrics.Horizontal.advance > 0.0f);
 }
 
+static void CheckOffSurfacePositions(FontHandle font) {
+    const float positions[] = {-3e9f, 3e9f, -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+    for (const float value : positions) {
+        for (const auto& [x, y] : {std::pair{value, 100.0f}, std::pair{10.0f, value}}) {
+            const RenderedGlyph rendered = RenderGlyph(font, x, y, false);
+            Require(rendered.output.UpdateRect.w == 0 || rendered.output.UpdateRect.h == 0);
+            Require(std::all_of(rendered.pixels.begin(), rendered.pixels.end(), [](std::uint8_t pixel) { return pixel == 0; }));
+        }
+    }
+}
+
 static void CheckRenderedSlant(FontHandle font) {
     Require(sceFontSetupRenderScalePixel(font, 40.0f, 40.0f) == SCE_FONT_OK);
     Require(sceFontSetupRenderEffectSlant(font, 0.0f) == SCE_FONT_OK);
@@ -369,6 +380,7 @@ int main() {
     Require(sceFontSetupRenderScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
     CheckRenderedClipping(font);
     CheckRenderedSlant(font);
+    CheckOffSurfacePositions(font);
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
