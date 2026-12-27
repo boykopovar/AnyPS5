@@ -506,6 +506,10 @@ NKWebKit::GuestJpegErrorMgr* APS5_VABI jpeg_std_error_nid_postfix(NKWebKit::Gues
 
 void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo, int version, size_t structsize) {
     if (!cinfo) throw std::invalid_argument("libjpeg: null decompression object");
+    NKWebKit::GuestJpegDecompress staged{};
+    if (!GuestCopyIn_nid_no_patch(&staged, cinfo, sizeof(staged)) || !GuestWritable_nid_no_patch(cinfo, sizeof(staged))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto b = std::make_unique<JpegBinding>();
     b->guest_cinfo = cinfo;
     b->host_cinfo.err = &b->host_err;
@@ -530,11 +534,11 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
         return;
     }
 
-    auto* const err = cinfo->err;
-    void* const clientData = cinfo->client_data;
-    *cinfo = {};
-    cinfo->err = err;
-    cinfo->client_data = clientData;
+    auto* const err = staged.err;
+    void* const clientData = staged.client_data;
+    staged = {};
+    staged.err = err;
+    staged.client_data = clientData;
 
     b->host_cinfo.src = &b->host_src;
     b->host_src.init_source = HostInitSource;
@@ -543,7 +547,13 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
     b->host_src.resync_to_restart = HostResyncToRestart;
     b->host_src.term_source = HostTermSource;
 
+    b->guest_cinfo = &staged;
     SyncHostToGuest(b.get());
+    b->guest_cinfo = cinfo;
+    if (!GuestCopyOut_nid_no_patch(cinfo, &staged, sizeof(staged))) {
+        jpeg_destroy_decompress(&b->host_cinfo);
+        GuestFault_nid_no_patch(__func__);
+    }
 
     std::lock_guard<std::mutex> lock(g_jpegMutex);
     g_jpegBindings[cinfo] = std::move(b);
