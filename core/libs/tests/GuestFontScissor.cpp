@@ -218,11 +218,15 @@ static void CheckOffSurfacePositions(FontHandle font) {
             Require(std::all_of(rendered.pixels.begin(), rendered.pixels.end(), [](std::uint8_t pixel) { return pixel == 0; }));
         }
     }
-    RenderedGlyph below;
-    FontRenderSurface tall{};
-    sceFontRenderSurfaceInit(&tall, below.pixels.data(), 128, 1, 128, (1 << 30) + 128);
-    Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &tall, 10.0f, 1.5e9f, &below.metrics, &below.output) == SCE_FONT_OK);
-    Require(below.output.UpdateRect.h == 0);
+    const float bearing = RenderGlyph(font, 0.0f, 100.0f, false).output.ImageMetrics.bearingX;
+    for (const auto& [height, y] : {std::pair{(1 << 30) + 128, 1.5e9f}, std::pair{std::numeric_limits<int>::max(), 3e9f}}) {
+        RenderedGlyph below;
+        FontRenderSurface tall{};
+        sceFontRenderSurfaceInit(&tall, below.pixels.data(), 128, 1, 128, height);
+        Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &tall, 0.0f, y, &below.metrics, &below.output) == SCE_FONT_OK);
+        Require(below.output.UpdateRect.h == 0);
+    }
+    Require(std::abs(RenderGlyph(font, 3e9f, 100.0f, false).output.ImageMetrics.bearingX - bearing) <= 512.0f);
 }
 
 static void CheckRenderedSlant(FontHandle font) {
