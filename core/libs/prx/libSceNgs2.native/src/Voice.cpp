@@ -452,7 +452,7 @@ static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param,
     return nextSamples * frameBytes <= next->data_size && block.num_repeats % passes == 0;
 }
 
-static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& param) {
+static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& param, bool replaySaved) {
     const bool reset = (param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET) != 0;
     if (!shape.accepts && !reset) throw Ngs2ReturnCode{FULL_WAVEFORM_BLOCKS};
     if (PS4_LIBRARY && shape.channels == 0 && param.num_blocks != 0) throw Ngs2ReturnCode{FULL_WAVEFORM_BLOCKS};
@@ -463,10 +463,12 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     const std::size_t frameBytes = shape.channels == 0 || compressed ? 0 : shape.channels * Ngs2PcmSampleBytes(shape.waveformType);
     if ((param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) != 0) {
         if (vag) throw std::runtime_error("NGS2: appending VAG data is not implemented");
-        const bool leadingPiece = !reset && !compressed && shape.channels == 1 && param.num_blocks == 1 && param.blocks[0].data_size != 0;
+        const bool leadingStereoPiece = !PS4_LIBRARY && !reset && !compressed && shape.channels == 2 && shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
+                                   param.num_blocks == 1 && param.blocks[0].data_size != 0 && shape.blocks == 0 && !shape.decodePending && !replaySaved;
+        const bool leadingPiece = !reset && !compressed && param.num_blocks == 1 && param.blocks[0].data_size != 0 && (shape.channels == 1 || leadingStereoPiece);
         if (param.num_blocks != 0 && (reset || shape.blocks == 0) && !shape.decodePending && !leadingPiece) throw std::invalid_argument("NGS2: appending data requires a waveform");
         for (std::uint32_t i = 0; i < param.num_blocks; ++i) {
-            if (param.blocks[i].data_size != 0 && !compressed && param.blocks[i].data_size % frameBytes != 0) {
+            if (param.blocks[i].data_size != 0 && !compressed && param.blocks[i].data_size % frameBytes != 0 && !leadingStereoPiece) {
                 throw std::runtime_error("NGS2: appending a partial PCM frame is not implemented");
             }
         }
@@ -750,6 +752,8 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
     }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX)
         return ParamAs<Ngs2SubmixerVoiceUserFxParam>(param);
+    if (voice.rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX)
+        return ParamAs<Ngs2SamplerVoiceUserFxParam>(param);
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_FILTER) {
         CheckSubmixerFilter(voice, ParamAs<Ngs2SamplerVoiceFilterParam>(param));
         return CopyParam(param);
@@ -775,7 +779,7 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         const auto& blocks = ParamAs<Ngs2SamplerVoiceWaveformBlocksParam>(param);
         const auto shape = PendingShape(voice);
         if (auto queue = shape; shape.channels != 0 && !QueueBlocks(queue, blocks, voice.rack->maxWaveformBlocks)) throw Ngs2ReturnCode{FULL_WAVEFORM_BLOCKS};
-        CheckBlocks(shape, blocks);
+        CheckBlocks(shape, blocks, !voice.samplerReplayBlocks.empty());
         auto result = CopyParam(param);
         if (blocks.blocks != nullptr) result.blocks.assign(blocks.blocks, blocks.blocks + blocks.num_blocks);
         return result;
@@ -1039,7 +1043,7 @@ static void AppendStreamData(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBlo
 }
 
 static void AddWaveformBlocks(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBlocksParam& param) {
-    CheckBlocks(CurrentShape(voice), param);
+    CheckBlocks(CurrentShape(voice), param, !voice.samplerReplayBlocks.empty());
     const bool reset = (param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET) != 0;
     const auto pcmCursor = reset && !voice.blocks.empty() ? voice.blocks.front().dataCursor : 0u;
     const bool preservePcm = reset && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L && !voice.blocks.empty() && voice.blocks.front().started;
@@ -1142,6 +1146,13 @@ static void ApplySamplerParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& para
         }
         case SCE_NGS2_SAMPLER_VOICE_PARAM_FILTER: Ngs2SetFilter(voice, SamplerFilterParam(param)); break;
         case SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER: Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); break;
+        case SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX: {
+            const auto& fx = ParamAs<Ngs2SamplerVoiceUserFxParam>(param);
+            voice.userFxHandler = fx.handler;
+            voice.userFxData = {fx.user_data0, fx.user_data1, fx.user_data2};
+            voice.userFxFlags = fx.handler ? voice.userFxFlags | 2u : 0;
+            break;
+        }
         default: throw std::runtime_error("NGS2: sampler voice param " + Ngs2Hex(param.id) + " is not implemented");
     }
 }
@@ -1283,7 +1294,8 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
     if (voice.rack->system == nullptr && !voice.pendingControls.empty()) voice.ApplyPendingControls();
     try {
         for (const auto* param = param_list;; param = reinterpret_cast<const Ngs2VoiceParamHeader*>(reinterpret_cast<const std::uint8_t*>(param) + param->next)) {
-            if (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && (param->id & 0xffff00e0u) == 0x40000000u) {
+            const bool positioned = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+            if (!PS4_LIBRARY && positioned && (param->id & 0xffff00e0u) == 0x40000000u) {
                 const auto& modules = voice.rack->customModuleIds;
                 const auto index = param->id & 0x1fu;
                 if (index >= modules.size() || modules[index] != ((param->id >> 8) & 0xffu)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;

@@ -353,6 +353,7 @@ bool Driver::fillBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
         const auto launched = (packet[4] & 0x20u) != 0 ? std::uint64_t{packet[1]} : std::uint64_t{groups[0]} * 64u;
         const auto records = std::min<std::uint64_t>(launched, numRecords);
         base = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xffffu) << 32u);
+        if (base % 16u != 0) return false;
         bytes = static_cast<std::size_t>(records * 16u);
         if (MatchesBufferPatternFillKernel(code)) {
             const auto source = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xffffu) << 32u);

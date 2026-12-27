@@ -20,6 +20,7 @@ struct RedZoneFrameReport {
     std::size_t Functions = 0;
     std::size_t RedZoneFunctions = 0;
     std::size_t Framed = 0;
+    std::size_t FramedByCall = 0;
     std::size_t FramedWithoutFramePointer = 0;
     std::size_t Exits = 0;
     std::size_t WidenedPrologues = 0;
@@ -48,7 +49,8 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     RedZoneFrameReport& report,
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::CodeRange>& data = {},
-    bool relocateRefused = false
+    bool relocateRefused = false,
+    const std::vector<Domain::ProgramHeader>& tableSegments = {}
 );
 
 }
