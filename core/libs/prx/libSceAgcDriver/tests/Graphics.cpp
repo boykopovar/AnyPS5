@@ -17640,14 +17640,6 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
     }
-    if (refuseBackground) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
-            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
-    }
     const auto copiedVertex = *vertex;
     vertex.reset();
     mainKey.reset();
@@ -17661,6 +17653,7 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(mock.pipelineCreateCount > created, "the deferred build created no pipeline");
+    Require(AgcDriver::PipelineCompileMemory().Skipped() == skipped, "the deferred build was refused to keep the compile reserve");
     const auto built = mock.pipelineCreateCount;
     Require(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders) == resident && mock.pipelineCreateCount == built, "the deferred build stored a pipeline under another key than the draw's");
     VertexInputLayout other;
@@ -17680,7 +17673,7 @@ bool waitUntil(const std::function<bool()>& ready) {
     return true;
 }
 
-void pipelineDeferredBuildStopTests() {
+void pipelineDeferredBuildMemoryTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
     mock = MockVulkan{};
@@ -17701,28 +17694,16 @@ void pipelineDeferredBuildStopTests() {
     const std::array<std::uint32_t, 1> fragmentKey{62};
     const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
-    const auto created = mock.pipelineCreateCount;
-    std::atomic<bool> cleared{false};
-    std::thread clearing;
-    bool parked = false;
-    bool clearedWhileHeld = false;
     {
         const CompileMemory::Background hold(memory, 0);
         Require(hold.Admitted(), "the fixture could not hold a background compile");
-        std::uint64_t hash = 1;
-        Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr, "a cold deferred pipeline was returned before its build");
-        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
-        clearing = std::thread([&] {
-            ClearCachedPipelines(context.device);
-            cleared.store(true, std::memory_order_release);
-        });
-        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+        const auto build = [&] { return ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr); };
+        Require(build() == nullptr, "a cold deferred pipeline was returned before its build");
+        Require(waitUntil([&] { return build() != nullptr; }), "a deferred build waited for a background compile to free memory while its draws were skipped");
+        Require(memory.BackgroundWaiting() == 0 && memory.Skipped() == 0, "a deferred build asked for a background admission");
     }
-    clearing.join();
-    Require(parked, "the deferred build did not wait for compile memory admission");
-    Require(clearedWhileHeld, "clearing a device's pipelines waited for a deferred build that was still waiting for compile memory admission");
-    Require(mock.pipelineCreateCount == created, "a deferred build stopped by its device's teardown still created a pipeline");
-    Require(mock.live == 0, "the stopped deferred build leaked Vulkan objects");
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "the deferred build leaked Vulkan objects");
 }
 
 void pipelineLibraryRelinkStopTests() {
@@ -20345,9 +20326,9 @@ int main(int argc, char** argv) {
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-stop") {
-            pipelineDeferredBuildStopTests();
-            std::cout << "a deferred build waiting for compile memory leaves when its device's pipelines are cleared\n";
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-memory") {
+            pipelineDeferredBuildMemoryTests();
+            std::cout << "a deferred build compiles while a background compile holds memory\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-relink-stop") {
