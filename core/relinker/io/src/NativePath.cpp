@@ -81,6 +81,16 @@ std::filesystem::path NormalizePath(const std::filesystem::path& path) {
     return path.lexically_normal();
 }
 
+std::filesystem::path LexicallyRelative(const std::filesystem::path& path, const std::filesystem::path& base) {
+#ifdef _WIN32
+    const auto& name = path.native();
+    if ((name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\")) &&
+        name.size() >= 7 && name[5] == L':' && name[6] == L'\\' && base.native().compare(0, 7, name, 0, 7) == 0)
+        return std::filesystem::path(name.substr(4)).lexically_relative(base.native().substr(4));
+#endif
+    return path.lexically_relative(base);
+}
+
 std::filesystem::path CanonicalPath(const std::filesystem::path& path, std::error_code& error) {
 #ifdef _WIN32
     const auto handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
