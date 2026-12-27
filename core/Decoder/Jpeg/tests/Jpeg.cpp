@@ -295,6 +295,33 @@ int main() {
         Require(Decoder::Jpeg::DecodeInto(oddJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgb, tightRgb, 0,
                                           decodedWidth, decodedHeight, sourceChannels));
         Require(decodedWidth == scaledWidth && decodedHeight == scaledHeight && sourceChannels == 3);
+        struct PackedFormat {
+            Decoder::Jpeg::PixelFormat format;
+            std::uint32_t bytesPerPixel;
+            bool swapRedBlue;
+        };
+        for (const PackedFormat packedFormat : {PackedFormat{Decoder::Jpeg::PixelFormat::Rgb, 3, false},
+                                                PackedFormat{Decoder::Jpeg::PixelFormat::Rgba, 4, false},
+                                                PackedFormat{Decoder::Jpeg::PixelFormat::Bgra, 4, true}}) {
+            const std::uint32_t pitch = scaledWidth * packedFormat.bytesPerPixel + 7;
+            std::vector<std::uint8_t> packed(static_cast<std::size_t>(pitch) * scaledHeight, 0xA7);
+            Require(Decoder::Jpeg::DecodeInto(oddJpeg, denominator, packedFormat.format, packed, pitch,
+                                              decodedWidth, decodedHeight, sourceChannels));
+            Require(decodedWidth == scaledWidth && decodedHeight == scaledHeight && sourceChannels == 3);
+            for (std::uint32_t y = 0; y < scaledHeight; ++y) {
+                for (std::uint32_t x = 0; x < scaledWidth; ++x) {
+                    const std::size_t rgbOffset = (static_cast<std::size_t>(y) * scaledWidth + x) * 3;
+                    const std::size_t packedOffset = static_cast<std::size_t>(y) * pitch + static_cast<std::size_t>(x) * packedFormat.bytesPerPixel;
+                    Require(packed[packedOffset] == tightRgb[rgbOffset + (packedFormat.swapRedBlue ? 2 : 0)]);
+                    Require(packed[packedOffset + 1] == tightRgb[rgbOffset + 1]);
+                    Require(packed[packedOffset + 2] == tightRgb[rgbOffset + (packedFormat.swapRedBlue ? 0 : 2)]);
+                    if (packedFormat.bytesPerPixel == 4) Require(packed[packedOffset + 3] == 0xFF);
+                }
+                for (std::uint32_t pad = scaledWidth * packedFormat.bytesPerPixel; pad < pitch; ++pad) {
+                    Require(packed[static_cast<std::size_t>(y) * pitch + pad] == 0xA7);
+                }
+            }
+        }
     }
 
     for (const std::uint32_t denominator : {2u, 4u, 8u}) {
