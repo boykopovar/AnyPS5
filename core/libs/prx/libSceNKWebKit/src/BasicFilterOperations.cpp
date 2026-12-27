@@ -55,6 +55,7 @@
 
 #include "prx/libSceNKWebKit/include/BasicFilterOperationExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
@@ -126,11 +127,12 @@ void WriteGuest(void* destination, const T& value, const char* caller) {
 void RetainGuest(WebCore::FilterOperation* self, const char* caller) {
     if (!self)
         NotImplemented_nid_no_patch(caller);
-    {
-        ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(&self->m_refCount, sizeof(self->m_refCount)))
-            NotImplemented_nid_no_patch(caller);
-    }
+    const int savedErrno = errno;
+    const GuestArena::HostWrite hostWrite(&self->m_refCount, sizeof(self->m_refCount));
+    const bool writable = hostWrite.Open() && GuestWritable_nid_no_patch(&self->m_refCount, sizeof(self->m_refCount));
+    errno = savedErrno;
+    if (!writable)
+        NotImplemented_nid_no_patch(caller);
     self->m_refCount.fetch_add(1, std::memory_order_relaxed);
 }
 

@@ -12,7 +12,7 @@ def compare(base, head):
     for section in ("libraries", "shaders"):
         before = {group["name"] for group in base[section]["groups"]}
         after = {group["name"]: group for group in head[section]["groups"]}
-        owners = {name: group["shared_sources"] for name, group in after.items() if "shared_sources" in group}
+        owners = progress.comparison_owners(after)
         groups = {}
         for name in sorted(before | after.keys()):
             presence = "added" if name not in before else "removed" if name not in after else "both"
@@ -24,8 +24,7 @@ def compare(base, head):
             new = progress.names(head[section], state, owners)
             for action, changes in (("added", new - old), ("removed", old - new)):
                 for name, symbol in sorted(changes):
-                    if name in groups:
-                        groups[name][f"{state}_names"][action].append(symbol)
+                    groups[name][f"{state}_names"][action].append(symbol)
         result[section] = {"baseline_percent": base[section]["percent"], "candidate_percent": head[section]["percent"],
                            "change_percentage_points": round(head[section]["percent"] - base[section]["percent"], 2),
                            "groups": list(groups.values())}
@@ -63,7 +62,8 @@ def main(argv=None):
         text = json.dumps(compare(*snapshots), ensure_ascii=False, allow_nan=False, indent=2)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
-    print(text)
+    with progress.closed_stdout_ignored():
+        print(text)
     return 0
 
 

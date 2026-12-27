@@ -12,6 +12,13 @@
 
 namespace ShaderRecompiler {
 
+struct BufferReadZeroMask {
+    std::uint32_t slot = 0;
+    std::uint32_t mask = 0;
+
+    bool operator==(const BufferReadZeroMask& other) const = default;
+};
+
 struct BufferResource {
     static constexpr std::uint32_t NoImageAlias = std::numeric_limits<std::uint32_t>::max();
 
@@ -27,6 +34,10 @@ struct BufferResource {
     std::uint32_t formattedReadMask = 0;
     bool scalar = false;
     std::uint8_t typedAlignment = 1;
+    bool dynamicAccess = false;
+    std::uint32_t staticReadExtent = 0;
+    bool baseFormattedReads = false;
+    std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
     bool operator==(const BufferResource& other) const = default;
 };
@@ -60,6 +71,19 @@ inline constexpr std::uint32_t ReferenceZero = 3u;
 [[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
+namespace VolumeFilter {
+
+inline constexpr std::uint32_t NearestSlice = 1u << 0u;
+inline constexpr std::uint32_t BlendSlices = 1u << 1u;
+inline constexpr std::uint32_t Truncate = 1u << 2u;
+inline constexpr std::uint32_t Periodic = 1u << 3u;
+inline constexpr std::uint32_t ReduceMin = 1u << 4u;
+inline constexpr std::uint32_t ReduceMax = 1u << 5u;
+inline constexpr std::uint32_t HoldsBaseLevel = 1u << 6u;
+inline constexpr std::uint32_t LevelZeroReadsBaseLevel = 1u << 7u;
+
+}
+
 namespace VolumeGather {
 inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
@@ -88,6 +112,7 @@ struct ImageResource {
     bool written = false;
     bool atomic = false;
     bool atomic64 = false;
+    bool narrowAtomicCompatible = false;
     bool depthCompare = false;
     bool cube = false;
     bool r128 = false;
@@ -102,15 +127,17 @@ struct ImageResource {
     bool constantSwizzle = false;
     bool constantSwizzleCompatible = true;
     bool cubeFaceCompatible = true;
+    bool shortCubeCompatible = true;
     bool flatVolumeCompatible = true;
     bool singleMipPlaneBiasCompatible = false;
     bool volumeArraySampleCompatible = false;
     bool adjustedSample = false;
     bool flatLineCompatible = true;
     bool flatVolumeLineCompatible = true;
-    bool dimensionQueryOnly = true;
+    bool dimensionQueryOnly = false;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
+    bool cubeTexelOffsetsOnly = false;
     bool convertedSamples = false;
     bool remappedDepth1D = false;
     bool gathered = false;
@@ -121,15 +148,32 @@ struct ImageResource {
     bool volumeGather = false;
     std::uint32_t byElements = 0;
     std::uint32_t byComponents = 0;
+    std::uint32_t byTexelBytes = 0;
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     std::uint32_t emulatedCompare = 0;
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
+    bool nestedTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 
     bool operator==(const ImageResource& other) const = default;
 };
+
+[[nodiscard]] inline std::uint32_t NarrowImageAtomicBits(const ImageResource& image) {
+    if (!image.atomic || image.atomic64 || image.resourceClass != ImageResourceClass::Storage) return 0u;
+    switch (image.conversionFormat) {
+        case IrBufferFormat::Format8UInt:
+        case IrBufferFormat::Format8SInt: return 8u;
+        case IrBufferFormat::Format16UInt:
+        case IrBufferFormat::Format16SInt: return 16u;
+        default: return 0u;
+    }
+}
+
+[[nodiscard]] inline bool NarrowImageAtomicSigned(const ImageResource& image) {
+    return NarrowImageAtomicBits(image) != 0u && (image.conversionFormat == IrBufferFormat::Format8SInt || image.conversionFormat == IrBufferFormat::Format16SInt);
+}
 
 enum SamplerUse : std::uint16_t {
     SamplerUseExplicitLod = 1u << 0u,
@@ -158,6 +202,7 @@ struct SamplerResource {
     bool depthCompare = false;
     std::uint16_t uses = 0;
     bool foldTexelOffsetsOnly = false;
+    bool nestedTable = false;
     std::uint32_t table = NoTable;
 
     bool operator==(const SamplerResource& other) const = default;
@@ -171,8 +216,16 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+}
+
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
     return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && ((sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u || SamplesBaseLevelIfUnnormalized(sampler));
+}
+
+inline bool ScalesIfUnnormalized(const SamplerResource& sampler) {
+    return sampler.table == NoTable && !sampler.depthCompare && sampler.uses != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseOffset | SamplerUseNonZeroLod)) == 0u;
 }
 
 inline bool AppliesLodBiasInShader(const SamplerResource& sampler) {

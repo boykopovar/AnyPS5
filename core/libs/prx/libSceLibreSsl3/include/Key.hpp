@@ -153,6 +153,7 @@ static_assert(sizeof(LibreSsl3Rsa) == 152);
 static_assert(offsetof(LibreSsl3Rsa, references) == 104);
 static_assert(sizeof(LibreSsl3SslCtx) == 568);
 static_assert(offsetof(LibreSsl3SslCtx, references) == 40);
+static_assert(offsetof(LibreSsl3SslCtx, verifyMode) == 56);
 static_assert(offsetof(LibreSsl3SslCtx, minTlsVersion) == 128);
 static_assert(offsetof(LibreSsl3SslCtx, maxTlsVersion) == 130);
 static_assert(offsetof(LibreSsl3SslCtx, minProtoVersion) == 132);

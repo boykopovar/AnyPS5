@@ -25,6 +25,9 @@ struct NpTrophy2EventProperty {
     std::string path;
     std::optional<std::uint64_t> value;
     std::string text;
+    bool scalar = true;
+    std::vector<std::string> items;
+    std::string raw;
 };
 
 struct NpTrophy2Event {
@@ -68,6 +71,7 @@ public:
 
     void Set(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t value);
     std::uint64_t Raise(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t value);
+    std::uint64_t Increment(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t maximum);
     std::optional<std::uint64_t> Value(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId);
     std::map<std::uint64_t, std::uint64_t> Values(std::int32_t userId, std::uint32_t serviceLabel);
     std::filesystem::path RecordPath(std::int32_t userId, std::uint32_t serviceLabel) const;

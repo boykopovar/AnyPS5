@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,17 @@ constexpr int UserServiceAlreadyInitialized = static_cast<int>(0x80960003);
 constexpr std::int32_t InitialUser = 0x10000000;
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 void TestWithoutCache() {
     Require(sceHttpCacheTerm(1) == NotFound);
@@ -172,6 +184,12 @@ void Advance(std::uint64_t seconds) {
     Require(sceRtcGetCurrentTick(&tick) == 0);
     tick.tick += seconds * TicksPerSecond;
     Require(sceRtcSetCurrentTick(&tick) == 0);
+}
+
+Header HeaderAt(const Header* headers, std::size_t index) {
+    Header header{};
+    std::memcpy(&header, reinterpret_cast<const std::uint8_t*>(headers) + index * sizeof(header), sizeof(header));
+    return header;
 }
 
 std::string_view Value(const Response& response, std::string_view name) {
@@ -442,6 +460,24 @@ void TestRevalidation() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestReplacementReadsFromStart() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://replace/a", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "old"}}, "stale body");
+    Advance(120);
+    Require(exchange.Retrieve("http://replace/a") == 0 && exchange.result == 2);
+    Require(ReadAll(exchange.request) == "stale body");
+    Require(exchange.Revalidate(200, {{"Cache-Control", "max-age=60"}, {"ETag", "new"}}) == 0 && exchange.result == 0);
+    Require(sceHttpCacheSetData(exchange.request, "new", 3) == 0);
+    Require(sceHttpCacheCompleteRequest(exchange.request) == 0);
+    Require(exchange.Revalidate(304, {{"Cache-Control", "max-age=60"}}) == 0 && exchange.result == 1);
+    Require(exchange.response.contentLength == 3);
+    char buffer[8]{};
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 3 && std::string_view(buffer, 3) == "new");
+    Require(sceHttpCacheReadData(exchange.request, sizeof(buffer), buffer) == 0);
+    exchange.Done();
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
 void TestRevalidationPrefixExclusions() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange,
@@ -562,6 +598,15 @@ void TestTags() {
     Require(sceHttpCacheRemoveTag(9, InitialUser, "alpha", target.data()) == NotFound);
     Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, nullptr, target.data()) == NotFound);
     Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, "alpha", nullptr) == NotFound);
+    Exchange tagged{exchange.cache};
+    tagged.tag = "gamma";
+    Cached(tagged, "http://tags/remove", {{"Cache-Control", "max-age=3600"}}, "r");
+    Request taggedUrl{};
+    taggedUrl.url = "http://tags/remove";
+    Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, "gamma", &taggedUrl) == 0);
+    Require(sceHttpCacheClear(exchange.cache, InitialUser, "gamma") == 0);
+    Require(tagged.Retrieve("http://tags/remove") == 0 && tagged.result == 1);
+    tagged.Done();
     Require(exchange.Retrieve("http://tags/a") == 0 && exchange.result == 1);
     exchange.Done();
     Require(sceHttpCacheClear(exchange.cache, InitialUser, "alpha") == 0);
@@ -626,6 +671,7 @@ void TestMemoryPool() {
     errno = 71;
     Require(sceHttpCacheRevalidateWithMemoryPool(request, reinterpret_cast<const ResponseHeader*>(static_cast<std::uintptr_t>(0x10)),
                                                  nullptr, &result, nullptr, &size, 0) == InvalidValue && errno == 71);
+    Require(sceHttpCacheRevalidateWithMemoryPool(request, nullptr, nullptr, &result, nullptr, &size, 0) == 0 && result == 0 && size == 7);
     Require(sceHttpCacheRevalidateWithMemoryPool(request, &header, nullptr, &result, nullptr, &size, 0) == 0 && result == 0 && size == 7);
     const Header maxAge[]{{"Cache-Control", "max-age=600"}};
     const ResponseHeader stored{200, 0, 1, maxAge};
@@ -635,6 +681,19 @@ void TestMemoryPool() {
     const int hit = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
     Require(hit > 0);
     result = -1;
+    size = 0;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hit, &query, nullptr, nullptr, &result, nullptr, &size, 0) == 0 && result == 1);
+    Require(size > pool.size());
+    std::array<std::uint8_t, 512> hitPool;
+    hitPool.fill(0xa5);
+    Require(sceHttpCacheRetrieveWithMemoryPool(hit, &query, &response, nullptr, &result, hitPool.data(), &size, hitPool.size()) == 0 && result == 1);
+    Require(response.statusCode == 200 && response.contentLength == 1 && response.headerCount == 1);
+    Require(response.headers == reinterpret_cast<const Header*>(hitPool.data()));
+    Require(std::strcmp(response.headers[0].name, "Cache-Control") == 0);
+    Require(std::strcmp(response.headers[0].value, "max-age=600") == 0);
+    Require(hitPool.back() == 0);
+    result = -1;
+    size = 7;
     Require(sceHttpCacheRetrieveWithMemoryPool(hit, &query, nullptr, nullptr, &result, pool.data(), &size, pool.size()) == InvalidValue && result == 1);
     Require(pool[0] == 0xa5 && pool[15] == 0xa5 && size == 7 && ReadAll(hit) == "a");
     Require(sceHttpCacheDeleteRequest(hit) == 0);
@@ -667,7 +726,117 @@ void TestMemoryPool() {
     Require(sceHttpCacheDeleteRequest(stale) == 0);
     Require(exchange.Retrieve("http://pool/b") == 0 && exchange.result == 1 && ReadAll(exchange.request) == "new");
     exchange.Done();
+
+    Cached(exchange, "http://pool/c", {{"Cache-Control", "max-age=60"}, {"ETag", "c1"}, {"X-Test", "value"}}, "body");
+    Advance(120);
+    const int sized = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(sized > 0);
+    const Request queryC{0, 0, "http://pool/c", 0, nullptr};
+    Require(sceHttpCacheRetrieve(sized, &queryC, &response, &next, &result) == 0 && result == 2);
+    const Header refreshed[]{{"Cache-Control", "max-age=3600"}};
+    const ResponseHeader refresh{304, 0, 1, refreshed};
+    size = 0;
+    Require(sceHttpCacheRevalidateWithMemoryPool(sized, &refresh, nullptr, &result, nullptr, &size, 0) == 0 && result == 1);
+    Require(size >= 3 * sizeof(Header));
+    Require(sceHttpCacheDeleteRequest(sized) == 0);
+
+    Advance(3700);
+    const int pooled = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(pooled > 0);
+    Require(sceHttpCacheRetrieve(pooled, &queryC, &response, &next, &result) == 0 && result == 2);
+    std::array<std::uint8_t, 512> responsePool;
+    responsePool.fill(0xa5);
+    Require(sceHttpCacheRevalidateWithMemoryPool(pooled, &refresh, &response, &result, responsePool.data(), &size, responsePool.size()) == 0 && result == 1);
+    Require(response.statusCode == 200 && response.contentLength == 4 && response.headerCount == 3);
+    Require(response.headers == reinterpret_cast<const Header*>(responsePool.data()));
+    Require(std::strcmp(response.headers[0].name, "Cache-Control") == 0);
+    Require(std::strcmp(response.headers[0].value, "max-age=3600") == 0);
+    Require(std::strcmp(response.headers[2].name, "X-Test") == 0);
+    Require(std::strcmp(response.headers[2].value, "value") == 0);
+    Require(responsePool.back() == 0);
+    Require(sceHttpCacheDeleteRequest(pooled) == 0);
+
+    Cached(exchange, "http://pool/d", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "d1"}}, "data");
+    Advance(120);
+    const int pooledRevalidation = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(pooledRevalidation > 0);
+    const Request queryD{0, 0, "http://pool/d", 0, nullptr};
+    size = 0;
+    Require(sceHttpCacheRetrieveWithMemoryPool(pooledRevalidation, &queryD, nullptr, nullptr, &result, nullptr, &size, 0) == 0 && result == 2);
+    const std::size_t poolRequired = size;
+    std::array<std::uint8_t, 512> revalidationPool;
+    revalidationPool.fill(0xa5);
+    Response staleResponse{};
+    Request revalidationNext{};
+    Require(sceHttpCacheRetrieveWithMemoryPool(pooledRevalidation, &queryD, &staleResponse, &revalidationNext, &result,
+                                               revalidationPool.data(), &size, revalidationPool.size()) == 0 && result == 2);
+    Require(size == poolRequired && revalidationNext.method == 0 && revalidationNext.headerCount == 1);
+    Require(std::strcmp(revalidationNext.headers[0].name, "If-None-Match") == 0);
+    Require(std::strcmp(revalidationNext.headers[0].value, "d1") == 0);
+    Require(std::strcmp(revalidationNext.url, "http://pool/d") == 0);
+    const std::size_t nextHeaderSize = revalidationNext.headerCount * sizeof(Header)
+        + std::strlen(revalidationNext.headers[0].name) + 1
+        + std::strlen(revalidationNext.headers[0].value) + 1;
+    const std::size_t nextRequestSize = nextHeaderSize + std::strlen(revalidationNext.url) + 1;
+    Require(poolRequired > nextRequestSize);
+    Require(staleResponse.statusCode == 200 && staleResponse.contentLength == 4 && staleResponse.headerCount == 4);
+    Require(staleResponse.headers == reinterpret_cast<const Header*>(revalidationPool.data() + nextRequestSize));
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 0).name, "Cache-Control") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).name, "Warning") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).value, "110 - \"Response is Stale\"") == 0);
+    Require(sceHttpCacheDeleteRequest(pooledRevalidation) == 0);
     Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
+void TestTrailingEqualsDirective() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://trailing-eq/hit", {{"Cache-Control", "max-age=60="}, {"ETag", "\"t1\""}}, "ok");
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 1);
+    Require(ReadAll(exchange.request) == "ok");
+    exchange.Done();
+    Advance(120);
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 2);
+    exchange.Done();
+    Cached(exchange, "http://trailing-eq/ignored", {{"Cache-Control", "max-age=60=1"}}, "ignored");
+    RequireMiss(exchange, "http://trailing-eq/ignored");
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
+void TestCacheInfoAndPoolRequest() {
+    const int cache = sceHttpCacheInit(0);
+    Require(sceHttpCacheEnableCacheInfo(false) == 0);
+    Require(sceHttpCacheClearCacheInfo(InitialUser) == CacheInfoDisabled);
+    Require(sceHttpCacheUnregisterCacheInfoUrl("http://disabled/") == CacheInfoDisabled);
+    Require(sceHttpCacheEnableCacheInfo(true) == 0);
+    Require(sceHttpCacheClearCacheInfo(5) == InvalidUser);
+    Require(sceHttpCacheClearCacheInfo(InitialUser) == 0);
+    Require(sceHttpCacheUnregisterCacheInfoUrl(nullptr) == InvalidValue);
+    Require(sceHttpCacheUnregisterCacheInfoUrl("http://enabled/") == 0);
+    errno = 71;
+    Require(sceHttpCacheUnregisterCacheInfoUrl(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10))) == 0 && errno == 71);
+    Request target{};
+    char url[] = "http://tags/";
+    target.url = url;
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", &target) == 0);
+    Request noUrl{};
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", &noUrl) == InvalidValue);
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "", &target) == InvalidValue);
+    errno = 71;
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue && errno == 71);
+    const int request = sceHttpCacheCreateRequest(cache, InitialUser);
+    Require(request > 0);
+    Request query{};
+    query.url = "http://pool-request/";
+    std::int32_t result = -1;
+    Response response{};
+    Request next{};
+    std::size_t size = 0;
+    std::array<std::uint8_t, 256> pool{};
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, &response, &next, &result, nullptr, &size, 0) == 0 && result == 0);
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, nullptr, nullptr, &result, pool.data(), nullptr, pool.size()) == 0);
+    Require(sceHttpCacheDeleteRequest(request) == 0);
+    Require(sceHttpCacheEnableCacheInfo(false) == 0);
+    Require(sceHttpCacheTerm(cache) == 0);
 }
 
 }
@@ -680,12 +849,15 @@ int main() {
     TestStoreAndHit();
     TestLifetimeOrder();
     TestRevalidation();
+    TestReplacementReadsFromStart();
     TestRevalidationPrefixExclusions();
     TestSystemLifecycle();
     TestSystemPathMemory();
     TestPublicResponses();
     TestTags();
     TestMemoryPool();
+    TestTrailingEqualsDirective();
+    TestCacheInfoAndPoolRequest();
     {
         const int cache = sceHttpCacheInit(0);
         Require(cache > 0);
@@ -702,6 +874,13 @@ int main() {
         badUrlRequest.url = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
         errno = 71;
         Require(sceHttpCacheRetrieve(request, &badUrlRequest, &response, &next, &result) == InvalidValue && errno == 71);
+        Request nullUrlRequest{};
+        nullUrlRequest.method = 0;
+        result = 7;
+        errno = 71;
+        Require(Faults([&] { sceHttpCacheRetrieve(request, &nullUrlRequest, &response, &next, &result); }, "sceHttpCacheRetrieve"));
+        Require(errno == 71 && result == 7);
+        result = 0;
         Request goodRequest{};
         goodRequest.method = 0;
         goodRequest.url = "https://example.com/item";

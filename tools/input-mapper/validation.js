@@ -4,6 +4,8 @@ import {keyNames} from './keys.js';
 export const settings = [
     {name: 'LeftStickDeadzone', kind: 'percent', minimum: 0, maximum: 90, builtin: '0'},
     {name: 'RightStickDeadzone', kind: 'percent', minimum: 0, maximum: 90, builtin: '0'},
+    {name: 'LeftStickSaturation', minimum: 50, maximum: 100, builtin: '100'},
+    {name: 'RightStickSaturation', minimum: 50, maximum: 100, builtin: '100'},
     {name: 'MouseSensitivity', minimum: 0, minimumExclusive: true, maximum: 10, builtin: '1'},
     {name: 'MouseVerticalScale', minimum: 0.1, maximum: 10, builtin: '1'},
     {name: 'MouseCurve', minimum: 0.2, maximum: 5, builtin: '1'},
@@ -14,6 +16,7 @@ export const settings = [
     {name: 'StickModifierScale', minimum: 0.05, maximum: 1, builtin: '0.5'},
     {name: 'KeyboardRampMs', minimum: 0, maximum: 2000, builtin: '0'},
     {name: 'TriggerRampMs', minimum: 0, maximum: 2000, builtin: '0'},
+    {name: 'TurboRateHz', kind: 'turboRate', minimum: 1, maximum: 30, builtin: '10'},
     {name: 'MouseStickTarget', kind: 'stickTarget', builtin: 'Right'},
     {name: 'ToggleActions', kind: 'padButtons'}
 ];
@@ -27,9 +30,24 @@ export const sdlControllerButtons = [
 ];
 export const controllerDestinations = [...chordButtons, 'None'];
 
+export const sdlControllerAxes = ['leftx', 'lefty', 'rightx', 'righty', 'lefttrigger', 'righttrigger'];
+export const controllerSlots = ['P1', 'P2', 'P3', 'P4'];
+const stickAxes = ['LeftStickX', 'LeftStickY', 'RightStickX', 'RightStickY'];
+const stickDestinations = [...stickAxes, ...stickAxes.map(axis => `-${axis}`), 'None'];
+export const axisDestinations = axis => axis.endsWith('trigger') ? controllerDestinations : stickDestinations;
+
+function scopedRemapSource(name, sources) {
+    const separator = name.indexOf(':');
+    if (separator < 0) return canonicalValue(name, sources);
+    const player = canonicalValue(asciiTrim(name.slice(0, separator)), controllerSlots);
+    if (!player) throw new Error('Controller slot must be P1, P2, P3 or P4.');
+    const source = canonicalValue(asciiTrim(name.slice(separator + 1)), sources);
+    return source && `${player}:${source}`;
+}
+
 function parseControllerRemap(button, value, used) {
     const name = typeof button === 'string' ? asciiTrim(button) : '';
-    const source = canonicalValue(name, sdlControllerButtons);
+    const source = scopedRemapSource(name, sdlControllerButtons);
     if (!source) throw new Error(`Unknown SDL controller button '${name}'.`);
     if (used.has(source)) throw new Error(`SDLButton:${source} is set more than once.`);
     const destination = canonicalValue(value, controllerDestinations);
@@ -38,10 +56,26 @@ function parseControllerRemap(button, value, used) {
     return {button: source, destination};
 }
 
+function parseAxisRemap(axis, value, used) {
+    const name = typeof axis === 'string' ? asciiTrim(axis) : '';
+    const source = scopedRemapSource(name, sdlControllerAxes);
+    if (!source) throw new Error(`Unknown SDL controller axis '${name}'.`);
+    if (used.has(source)) throw new Error(`SDLAxis:${source} is set more than once.`);
+    const destinations = axisDestinations(source);
+    const destination = canonicalValue(value, destinations);
+    if (!destination) throw new Error(`SDLAxis:${source}: expected a ${destinations === stickDestinations ? 'stick axis' : 'PlayStation button'} or None.`);
+    used.add(source);
+    return {axis: source, destination};
+}
+
 export function settingValue(setting, value) {
     const text = typeof value === 'string' ? asciiTrim(value) : '';
     if (setting.kind === 'percent') {
         if (!/^-?\d+$/u.test(text) || Number(text) < 0 || Number(text) > 90) return `${setting.name} must be a whole percentage from 0 to 90.`;
+        return '';
+    }
+    if (setting.kind === 'turboRate') {
+        if (!/^\d+$/u.test(text) || Number(text) < 1 || Number(text) > 30) return `${setting.name} must be a whole number from 1 to 30.`;
         return '';
     }
     const parsed = numberPattern.test(text) ? Number(text) : undefined;
@@ -99,6 +133,13 @@ export function validateSettings(configuration) {
     return {errors, settings: accepted};
 }
 
+export function splitMode(source) {
+    const text = asciiTrim(source);
+    const space = text.search(/[ \t]/u);
+    if (space === -1 || asciiUpper(text.slice(0, space)) !== 'TURBO') return {rest: text};
+    return {mode: 'TURBO', rest: asciiTrim(text.slice(space + 1))};
+}
+
 export function validate(entries) {
     const errors = [];
     const warnings = [];
@@ -116,12 +157,15 @@ export function validate(entries) {
         const value = type === 'PAD' ? canonicalChord(entry?.value) : canonicalValue(entry?.value, choices);
         if (!message && !value) message = `Unknown or empty ${type} value.`;
         if (!message && /[#;\r\n]/u.test(value)) message = 'This SDL key name cannot be represented in the current INI comment syntax.';
+        if (!message && entry?.mode !== undefined && entry.mode !== 'TURBO') message = 'Mode must be TURBO.';
+        if (!message && entry?.mode && !padButtons.has(action)) message = 'Turbo can only be used on a pad button.';
+        if (!message && entry?.mode && type === 'WHEEL') message = 'Turbo cannot use the mouse wheel.';
         if (message) {
             errors.push({index, message: `${entry?.action || 'Binding'}: ${message}`});
             return;
         }
-        const binding = {action, type, value};
-        const identity = `${action}:${type}:${value}`;
+        const binding = entry?.mode ? {action, type, value, mode: entry.mode} : {action, type, value};
+        const identity = `${entry?.mode ? `${entry.mode}:` : ''}${action}:${type}:${value}`;
         if (seen.has(identity)) warnings.push({index, message: `${action}: duplicate ${type}:${value} will be omitted.`});
         else bindings.push(binding);
         seen.add(identity);
@@ -147,16 +191,17 @@ export function validate(entries) {
     return {errors, warnings, bindings};
 }
 
-export function serialize(entries, configuration = [], controllerRemaps = []) {
+export function serialize(entries, configuration = [], controllerRemaps = [], axisRemaps = []) {
     const result = validate(entries);
     if (result.errors.length) throw new Error(result.errors.map(error => error.message).join('\n'));
     const checked = validateSettings(configuration);
     if (checked.errors.length) throw new Error(checked.errors.map(error => error.message).join('\n'));
     if (!Array.isArray(controllerRemaps)) throw new TypeError('Controller remaps must be a list.');
+    if (!Array.isArray(axisRemaps)) throw new TypeError('Controller remaps must be a list.');
     const lines = [];
     for (const action of actions) {
         for (const binding of result.bindings.filter(binding => binding.action === action)) {
-            lines.push(`${action} = ${binding.type}:${binding.value}`);
+            lines.push(`${action} = ${binding.mode ? `${binding.mode} ` : ''}${binding.type}:${binding.value}`);
         }
     }
     for (const setting of settings) {
@@ -168,6 +213,11 @@ export function serialize(entries, configuration = [], controllerRemaps = []) {
         const {button, destination} = parseControllerRemap(remap?.button, remap?.destination, used);
         lines.push(`SDLButton:${button} = ${destination}`);
     }
+    const usedAxes = new Set();
+    for (const remap of axisRemaps) {
+        const {axis, destination} = parseAxisRemap(remap?.axis, remap?.destination, usedAxes);
+        lines.push(`SDLAxis:${axis} = ${destination}`);
+    }
     return lines.length ? `${lines.join('\n')}\n` : '';
 }
 
@@ -177,6 +227,8 @@ export function parseIni(text) {
     const configuration = [];
     const controllerRemaps = [];
     const controllerButtons = new Set();
+    const axisRemaps = [];
+    const controllerAxes = new Set();
     const errors = [];
     const warnings = [];
     const identities = new Set();
@@ -195,6 +247,14 @@ export function parseIni(text) {
             }
             return;
         }
+        if (separator !== -1 && nameColon !== -1 && asciiUpper(asciiTrim(name.slice(0, nameColon))) === 'SDLAXIS') {
+            try {
+                axisRemaps.push(parseAxisRemap(name.slice(nameColon + 1), source, controllerAxes));
+            } catch (error) {
+                errors.push({line: index + 1, message: error.message});
+            }
+            return;
+        }
         const setting = findSetting(name);
         if (separator !== -1 && setting !== undefined) {
             if (configuration.some(item => item.name === setting.name)) {
@@ -206,12 +266,13 @@ export function parseIni(text) {
             }
             return;
         }
-        const colon = source.indexOf(':');
+        const {mode, rest} = splitMode(source);
+        const colon = rest.indexOf(':');
         if (separator === -1 || colon === -1) {
             errors.push({line: index + 1, message: 'Expected Action = TYPE:VALUE.'});
             return;
         }
-        const entry = {action: asciiTrim(name), type: source.slice(0, colon), value: source.slice(colon + 1)};
+        const entry = {action: asciiTrim(name), type: rest.slice(0, colon), value: rest.slice(colon + 1), ...(mode ? {mode} : {})};
         const result = validate([entry]);
         if (result.errors.length) {
             errors.push(...result.errors.map(error => ({line: index + 1, message: error.message})));
@@ -223,5 +284,5 @@ export function parseIni(text) {
         else entries.push(binding);
         identities.add(identity);
     });
-    return {entries, settings: configuration, controllerRemaps, errors, warnings};
+    return {entries, settings: configuration, controllerRemaps, axisRemaps, errors, warnings};
 }

@@ -28,6 +28,7 @@ inline constexpr int ReasonServerNameInvalid = 319;
 inline constexpr int ReasonServerNameTypeInvalid = 320;
 inline constexpr int ReasonVerificationSetupProblems = 269;
 inline constexpr int ReasonSslHandshakeFailure = 229;
+inline constexpr int ReasonConnectionTypeNotSet = 144;
 inline constexpr int ReasonNoSharedCipher = 193;
 
 inline constexpr int StateOk = 0x03;
@@ -120,10 +121,13 @@ inline constexpr std::size_t InternalReadState = 416;
 inline constexpr std::size_t InternalSize = 432;
 
 inline constexpr std::size_t Ssl3Size = 144;
+inline constexpr std::size_t Ssl3ServerRandom = 8;
+inline constexpr std::size_t Ssl3ClientRandom = 40;
 inline constexpr std::size_t Ssl3InternalPointer = 136;
 inline constexpr std::size_t Ssl3AlertDispatch = 120;
 inline constexpr std::size_t Ssl3InternalSize = 1040;
 inline constexpr std::size_t Ssl3InternalWarnAlert = 324;
+inline constexpr std::size_t Ssl3InternalRenegotiate = 332;
 
 template <typename TValue>
 TValue Read(const void* base, std::size_t offset) {
@@ -148,17 +152,22 @@ std::int64_t LibreSslSetTlsExtHostName_nid_no_patch(LibreSslSsl& connection, std
 int LibreSslStateFunction_nid_no_patch(int state);
 
 bool LibreSslNewExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
+int LibreSslNewSslExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
+int LibreSslNewSslContextExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
 void LibreSslFreeExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
 
 LibreSslX509VerifyParam* LibreSslNewVerifyParam_nid_no_patch();
 void LibreSslFreeVerifyParam_nid_no_patch(LibreSslX509VerifyParam* param, const char* function);
+int LibreSslX509StoreAddCertificateStrict_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCertificate_nid_no_patch(LibreSslX509Store* store, LibreSslX509* certificate);
+int LibreSslX509StoreAddCrl_nid_no_patch(LibreSslX509Store* store, LibreSslX509Crl* crl);
 
 LibreSsl::Bio* LibreSslNewSocketBio_nid_no_patch(int descriptor);
 void LibreSslFreeBioChain_nid_no_patch(LibreSsl::Bio* bio);
 int LibreSslBioDescriptor_nid_no_patch(const LibreSsl::Bio* bio);
-bool LibreSslIsSocketBio_nid_no_patch(const LibreSsl::Bio* bio);
 
 void LibreSslClear_nid_no_patch(LibreSslSsl* ssl);
+void LibreSslClearCipherState_nid_no_patch(LibreSslSsl& ssl, LibreSslSslInternal& internal, const char* function);
 void LibreSslReleaseConnection_nid_no_patch(const LibreSslSsl* ssl);
 std::size_t LibreSslConnectionCount_nid_no_patch();
 int APS5_VABI LibreSslConnect_nid_no_patch(LibreSslSsl* ssl);
@@ -168,6 +177,7 @@ int APS5_VABI LibreSslPeek_nid_no_patch(LibreSslSsl* ssl, void* buffer, int leng
 int APS5_VABI LibreSslWrite_nid_no_patch(LibreSslSsl* ssl, const void* buffer, int length);
 int APS5_VABI LibreSslShutdown_nid_no_patch(LibreSslSsl* ssl);
 int APS5_VABI LibreSslPending_nid_no_patch(const LibreSslSsl* ssl);
+int APS5_VABI LibreSslDoHandshake_nid_no_patch(LibreSslSsl* ssl);
 
 }
 

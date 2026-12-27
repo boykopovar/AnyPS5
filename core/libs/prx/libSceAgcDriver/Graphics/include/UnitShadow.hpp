@@ -61,7 +61,7 @@ struct PublishOnCpuScope {
 };
 
 struct ShadowSlab {
-    ShadowSlab(const Context& context, VkBuffer buffer, VkDeviceMemory memory, std::uint64_t firstUnit, std::uint32_t units);
+    ShadowSlab(const Context& context, VkBuffer buffer, VkDeviceMemory memory, std::uint64_t firstUnit, std::uint32_t units, VkDeviceAddress deviceAddress = 0);
     ShadowSlab(const ShadowSlab&) = delete;
     ShadowSlab& operator=(const ShadowSlab&) = delete;
     // Destroys the handles: safe on the recorder's release thread (Keep's contract).
@@ -71,6 +71,7 @@ struct ShadowSlab {
     VkDeviceMemory memory;
     std::uint64_t firstUnit;
     std::uint32_t units;
+    VkDeviceAddress deviceAddress = 0;
     std::uint64_t lastUse = 0;
     // Destinations handed out for a write-back in progress: such a slab is never evicted.
     std::atomic<std::uint32_t> pins{0};
@@ -154,6 +155,20 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
 // the units nothing could record.
 void RetireShadow(VkDevice device, const HostImport& import, const std::function<bool(std::uint64_t, std::uint64_t)>& registered);
 bool RetireShadowReadsRegistered(const HostImport& import);
+struct ShadowBdaOverlay {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    VkDeviceAddress deviceAddress = 0;
+    std::uint64_t importBase = 0;
+    VkDeviceAddress importAddress = 0;
+    std::uint64_t generation = 0;
+    std::shared_ptr<ShadowSlab> slab;
+    std::shared_ptr<ShadowSlabPin> pin;
+};
+std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uint64_t address, std::size_t bytes, bool writable);
+void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages);
+void AdvanceShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages, std::uint64_t newGeneration);
+std::uint64_t PublishedAddressBytes();
 // Teardown: every shadow of the context's device is published; DestroyShadows then drops them.
 void PublishAllShadows(const Context& context, PublishReason reason);
 void DestroyShadows(VkDevice device);

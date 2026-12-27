@@ -26,8 +26,8 @@ int APS5_VABI pthread_getstack_np_nid_postfix(void** stackAddress, std::size_t* 
     const Pthread thread = pthread_self_nid_postfix();
     const void* address = thread->stackAddress;
     const std::size_t size = thread->stackSize;
-    if (!GuestCopyOut_nid_no_patch(stackAddress, &address, sizeof(address))) return 14;
-    if (!GuestCopyOut_nid_no_patch(stackSize, &size, sizeof(size))) return 14;
+    if (!GuestCopyOut_nid_no_patch(stackAddress, &address, sizeof(address))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(stackSize, &size, sizeof(size))) GuestFault_nid_no_patch(__func__);
     return static_cast<int>(size);
 }
 

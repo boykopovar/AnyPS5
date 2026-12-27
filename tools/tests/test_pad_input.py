@@ -62,12 +62,64 @@ class PadInputTests(unittest.TestCase):
         self.assertEqual(command[1:], [64, 300])
         self.assertEqual(self.queue(1001, "cross"), [command[0] + 1, 16384, 300])
 
+    def symlink_command(self, target):
+        try:
+            self.path.symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows symlink creation requires privileges")
+            raise
+
+    def test_queue_updates_symlink_target_without_replacing_link(self):
+        target_dir = self.root / "target"
+        target_dir.mkdir()
+        target = target_dir / "command"
+        target.write_bytes(b"2000 16384 300\n")
+        relative_target = Path("target") / "command"
+        self.symlink_command(relative_target)
+        self.assertEqual(self.queue(1000, "down"), [2001, 64, 300])
+        self.assertEqual(target.read_bytes(), b"2001 64 300\n")
+        self.assertEqual(self.path.readlink(), relative_target)
+        target.unlink()
+        self.assertEqual(self.queue(1000, "cross"), [1000, 16384, 300])
+        self.assertEqual(target.read_bytes(), b"1000 16384 300\n")
+        self.assertEqual(self.path.readlink(), relative_target)
+
+    def test_symlink_loop_is_a_usage_error_even_if_resolve_returns_the_link(self):
+        self.symlink_command(self.path.name)
+        for resolution in (contextlib.nullcontext(), mock.patch.object(Path, "resolve", return_value=self.path)):
+            with self.subTest(resolution=type(resolution).__name__):
+                errors = io.StringIO()
+                with resolution, contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as error:
+                    self.queue(1000, "down")
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("loop", errors.getvalue().lower())
+                self.assertEqual(self.path.readlink(), Path(self.path.name))
+                self.assertEqual(list(self.root.iterdir()), [self.path])
+
     def test_previous_command_size_limit_matches_runtime(self):
         for command in (b"2000 16384 300\n", b"APS5_PAD_TIMELINE 1 2000 1\n0 1 16384\n"):
             for length, expected in ((65536, 2001), (65537, 1000)):
                 with self.subTest(command=command, length=length):
                     self.path.write_bytes(command.ljust(length, b" "))
                     self.assertEqual(self.queue(1000, "down"), [expected, 64, 300])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes require POSIX")
+    def test_controller_writers_reject_a_named_pipe_without_opening_it_for_writes(self):
+        os.mkfifo(self.path)
+        timeline = self.root / "timeline.json"
+        timeline.write_text('{"version":1,"events":[{"at_ms":0,"hold_ms":10,"buttons":["cross"]}]}', encoding="utf-8")
+        tools = Path(pad_input.__file__).parent
+        commands = (
+            [tools / "pad_input.py", self.path, "cross"],
+            [tools / "pad_timeline.py", timeline, self.path],
+        )
+        for script, *arguments in commands:
+            with self.subTest(script=script.name):
+                result = subprocess.run([sys.executable, script, *arguments], capture_output=True, text=True, timeout=2)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("command file must be a regular file", result.stderr)
+                self.assertTrue(stat.S_ISFIFO(self.path.stat().st_mode))
 
     def test_timeline_command_is_advanced_after_clock_reset(self):
         self.path.write_text("APS5_PAD_TIMELINE 1 2000 1\n0 100 16384\n", encoding="utf-8")
@@ -377,7 +429,7 @@ class PadInputTests(unittest.TestCase):
     def test_unreadable_command_file_is_not_replaced(self):
         original = "7 16384 300\n"
         self.path.write_text(original, encoding="utf-8")
-        with mock.patch.object(Path, "open", side_effect=PermissionError("denied")), \
+        with mock.patch.object(pad_input.os, "open", side_effect=PermissionError("denied")), \
                 self.assertRaises(PermissionError):
             self.queue(1000, "cross")
         self.assertEqual(self.path.read_text(encoding="utf-8"), original)
@@ -422,6 +474,100 @@ class NextSequenceTests(unittest.TestCase):
             value = pad_input.next_sequence(Path(directory) / 'missing.cmd')
         self.assertGreater(value, 0)
         self.assertLess(value, 2 ** 64)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "command"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(pad_input.__file__)), str(command), "cross"],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(command.read_text(encoding="utf-8").split()), 3)
+
+    def test_fallback_paths_exit_zero_without_stderr_in_child_processes(self):
+        child = "\n".join([
+            "import os, sys",
+            f"sys.path.insert(0, {str(Path(pad_input.__file__).resolve().parent)!r})",
+            "import pad_input",
+            "read_fd, write_fd = os.pipe()",
+            "os.close(read_fd)",
+            "os.dup2(write_fd, 1)",
+            "os.close(write_fd)",
+            "real_open = os.open",
+            "def failing_open(path, flags, *args, **kwargs):",
+            "    if path == os.devnull:",
+            "        raise OSError(24, 'too many open files')",
+            "    return real_open(path, flags, *args, **kwargs)",
+            "def failing_dup2(fd, target):",
+            "    raise OSError(22, 'invalid argument')",
+            "if sys.argv[1] == 'open':",
+            "    os.open = failing_open",
+            "else:",
+            "    os.dup2 = failing_dup2",
+            "pad_input.write_stdout('x')",
+            "pad_input.write_stdout('y')",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "fallback.py"
+            script.write_text(child + "\n", encoding="utf-8")
+            for mode in ("open", "dup2"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([sys.executable, str(script), mode], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pad_input.sys.stdout
+        try:
+            pad_input.sys.stdout = None
+            pad_input.write_stdout("output")
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pad_input.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", side_effect=OSError(24, "too many open files")):
+                pad_input.write_stdout("output")
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pad_input.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", return_value=devnull), \
+                    mock.patch.object(pad_input.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pad_input.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
 
 
 if __name__ == "__main__":

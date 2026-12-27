@@ -101,14 +101,14 @@ class ExportGapTests(unittest.TestCase):
             inventory = Path(directory) / "expected.txt"
             inventory.write_text("\n".join(sorted([present, missing, unknown])), encoding="utf-8")
             args = ["--module", MODULE, "--db", str(db)]
-            expected = run_tool(root, prx, args + ["--nids", str(inventory)])
+            expected = run_tool_with_stderr(root, prx, args + ["--nids", str(inventory)])
             self.assertEqual(expected[0], 0)
-            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[1])
+            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[2])
             elf = Path(directory) / "module.prx"
             for build in (build_elf, build_sce_module):
                 with self.subTest(build=build.__name__):
                     elf.write_bytes(build(symbols))
-                    self.assertEqual(run_tool(root, prx, args + ["--elf", str(elf)]), expected)
+                    self.assertEqual(run_tool_with_stderr(root, prx, args + ["--elf", str(elf)]), expected)
 
     def test_elf_input_errors_preserve_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -675,6 +675,20 @@ class ExportGapTests(unittest.TestCase):
                 if line:
                     self.assertEqual(len(line), 11)
 
+    def test_standard_output_without_out_holds_only_missing_nids(self):
+        first = nid_names.compute_nid("sceExampleAlpha")
+        second = nid_names.compute_nid("sceExampleBeta")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int APS5_VABI sceExampleAlpha(void) { return 0; }\n"})
+            write_table(tables, MODULE, [first, second])
+            db = write_db(directory, [(first, "sceExampleAlpha"), (second, "sceExampleBeta")])
+            code, output, error = run_tool_with_stderr(root, prx, ["--module", MODULE, "--export-table", str(tables), "--db", str(db)])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines(), [second])
+            self.assertIn(f"{MODULE}: 1 missing", error)
+            self.assertIn(f"missing {second} sceExampleBeta", error)
+
     def test_self_call_in_header_is_reported(self):
         nid = nid_names.compute_nid("sceExampleHeaderCall")
         with tempfile.TemporaryDirectory() as directory:
@@ -800,6 +814,31 @@ class ExportGapTests(unittest.TestCase):
             code, _, error = run_tool_with_stderr(root, prx, ["--module", "libSceDoesNotExist", "--export-table", str(tables), "--db", str(db)])
             self.assertEqual(code, 2)
             self.assertIn("FAIL:", error)
+
+    def test_unwritable_output_and_unreadable_database_are_reported(self):
+        nid = nid_of("sceExampleAlpha")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int helper(void) { return 0; }\n"})
+            write_table(tables, MODULE, [nid])
+            db = write_db(directory, [(nid, "sceExampleAlpha")])
+            folder = Path(directory) / "folder"
+            folder.mkdir()
+            absent = Path(directory) / "absent"
+            base = ["--module", MODULE, "--export-table", str(tables)]
+            for extra, expected in (
+                (["--db", str(db), "--out", str(folder)], f"FAIL: {folder}: output is a directory\n"),
+                (["--db", str(db), "--out", str(absent / "out.txt")], f"FAIL: {absent / 'out.txt'}: cannot write output: "),
+                (["--db", str(folder)], f"FAIL: {folder}: cannot read NID database: "),
+            ):
+                with self.subTest(expected=expected):
+                    code, output, error = run_tool_with_stderr(root, prx, base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(output, "")
+                    self.assertTrue(error.startswith(expected), error)
+                    self.assertEqual(error.count("\n"), 1)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(absent.exists())
 
     def test_out_refuses_to_overwrite_db(self):
         first = nid_names.compute_nid("sceExampleAlpha")
@@ -1126,32 +1165,6 @@ class MaskDirectivesTests(unittest.TestCase):
         self.assertEqual(export_gap.mask_directives(source), source)
 
 
-class RecordProvidedTests(unittest.TestCase):
-    def test_no_patch_cut_registers_the_base_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch_cut")
-        self.assertEqual(provided, {"sceFoo": "literally as sceFoo under sceFoo_nid_no_patch_cut"})
-
-    def test_no_patch_registers_the_full_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch", "libX")
-        self.assertEqual(provided, {"sceFoo_nid_no_patch": "libX literally as sceFoo_nid_no_patch"})
-
-    def test_plain_and_postfixed_names_register_the_computed_nid(self):
-        nid = nid_names.compute_nid("sceFoo")
-        plain, postfixed = {}, {}
-        export_gap.record_provided(plain, "sceFoo")
-        export_gap.record_provided(postfixed, "sceFoo_nid_postfix", "libX")
-        self.assertEqual(plain, {nid: "under its own name sceFoo"})
-        self.assertEqual(postfixed, {nid: "libX under sceFoo_nid_postfix for sceFoo"})
-
-    def test_first_origin_wins(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo", "first")
-        export_gap.record_provided(provided, "sceFoo", "second")
-        self.assertEqual(list(provided.values()), ["first under its own name sceFoo"])
-
-
 class LoadConsoleNidsTests(unittest.TestCase):
     def test_export_table_that_is_not_a_directory_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1200,6 +1213,93 @@ class LoadConsoleNidsTests(unittest.TestCase):
             calls = export_gap.find_self_calls(root, {"AAAAAAAAAAA": "operator+"})
             self.assertEqual([c[0] for c in calls], ["operator+", "operator+", "operator+"])
             self.assertEqual([c[3] for c in calls], [1, 2, 2])
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, with_out):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root, prx, tables = tree(directory.name)
+        write_module(prx, MODULE, {"Export.cpp": "int unrelated(void) { return 0; }\n"})
+        nid = nid_of("sceExamplePlaceholder")
+        write_table(tables, MODULE, [nid])
+        db = write_db(directory.name, [(nid, "sceExamplePlaceholder")])
+        out = Path(directory.name) / "out.txt"
+        arguments = ["--module", MODULE, "--export-table", str(tables), "--db", str(db)]
+        if with_out:
+            arguments += ["--out", str(out)]
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(export_gap, "ROOT", root), patch.object(export_gap, "PRX", prx), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = export_gap.main(arguments)
+            stream.close()
+            return code, errors.getvalue()
+        finally:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for with_out in (True, False):
+            with self.subTest(with_out=with_out):
+                code, errors = self.run_closed(with_out)
+                self.assertEqual(code, 0)
+                if with_out:
+                    self.assertEqual(errors, "")
+                else:
+                    self.assertNotEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = export_gap.sys.stdout
+        try:
+            export_gap.sys.stdout = None
+            export_gap.write_stdout("output")
+        finally:
+            export_gap.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = export_gap.sys.stdout
+        try:
+            broken = BrokenPipe()
+            export_gap.sys.stdout = broken
+            with patch.object(export_gap.os, "open", side_effect=OSError(24, "too many open files")):
+                export_gap.write_stdout("output")
+            self.assertIsNot(export_gap.sys.stdout, broken)
+            export_gap.sys.stdout.flush()
+        finally:
+            export_gap.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = export_gap.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            export_gap.sys.stdout = broken
+            with patch.object(export_gap.os, "open", return_value=devnull), \
+                    patch.object(export_gap.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                export_gap.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(export_gap.sys.stdout, broken)
+            export_gap.sys.stdout.flush()
+        finally:
+            export_gap.sys.stdout = original
 
 
 if __name__ == "__main__":

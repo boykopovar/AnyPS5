@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+import errno
 import io
 import os
 from pathlib import Path
@@ -74,7 +75,9 @@ def timeline_sequence(command, header):
 
 def previous_sequence(path):
     try:
-        with path.open("rb") as source:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"{path}: command file must be a regular file")
             contents = source.read(COMMAND_FILE_BYTES + 1)
     except FileNotFoundError:
         return 0
@@ -141,6 +144,32 @@ def button_mask(value):
     return mask
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -159,8 +188,16 @@ def main(argv=None):
         mask = button_mask(args.button)
     except argparse.ArgumentTypeError as error:
         parser.error(str(error))
+    requested_path = args.path
+    if requested_path.is_symlink():
+        try:
+            args.path = requested_path.resolve()
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
+        if args.path.is_symlink():
+            parser.error(f"symbolic link loop: {requested_path}")
     if args.path.is_dir():
-        parser.error(f"{args.path} is a directory")
+        parser.error(f"{requested_path} is a directory")
     if not args.path.parent.is_dir():
         parser.error(f"directory does not exist: {args.path.parent}")
     if not 1 <= args.hold_ms <= 5000:
@@ -199,7 +236,7 @@ def main(argv=None):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    print(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms in {args.path}")
+    write_stdout(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms in {args.path}\n")
     return 0
 
 

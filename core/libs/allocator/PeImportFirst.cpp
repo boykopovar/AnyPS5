@@ -57,7 +57,9 @@ void MoveImportFirst(std::vector<unsigned char>& bytes, const std::string& dll) 
             const auto sectionEnd = std::uint64_t{virtualAddress} + std::max(virtualSize, rawSize);
             if (rva >= virtualAddress && rva < sectionEnd) {
                 if (rva - virtualAddress >= rawSize) throw std::runtime_error("RVA outside the section's file data");
-                return rawOffset + (rva - virtualAddress);
+                const auto offset = std::uint64_t{rawOffset} + (rva - virtualAddress);
+                if (offset >= bytes.size()) throw std::runtime_error("RVA outside the file data");
+                return static_cast<std::size_t>(offset);
             }
         }
         throw std::runtime_error("RVA outside every section");
@@ -77,7 +79,6 @@ void MoveImportFirst(std::vector<unsigned char>& bytes, const std::string& dll) 
         std::uint32_t nameRva = 0;
         std::memcpy(&nameRva, descriptors[index].data() + 12, sizeof(nameRva));
         const auto nameOffset = fileOffset(nameRva);
-        if (nameOffset >= bytes.size()) throw std::runtime_error("RVA outside the file data");
         const auto terminator = std::find(bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset), bytes.end(), 0);
         if (terminator == bytes.end()) throw std::runtime_error("unterminated import name");
         const std::string name(bytes.begin() + static_cast<std::ptrdiff_t>(nameOffset), terminator);

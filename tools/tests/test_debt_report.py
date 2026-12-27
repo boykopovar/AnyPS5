@@ -36,11 +36,27 @@ class EntryTests(unittest.TestCase):
         self.assertEqual([(e.file, e.line, e.section) for e in found], [(DEBT, 5, "Silent stubs"), (DEBT, 9, "Functional")])
         self.assertIn("a sub-item", found[1].text)
 
+    def test_report_applies_pending_fragments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {
+                "docs/dev/TechnicalDebt.md": "# Project technical debt\n",
+                "docs/dev/debt/libc.md": "# libc technical debt\n\n### Silent stubs\n\n- [sceOld](../../../core/libs/prx/libc/Export.cpp) (libc) - old\n",
+                "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n\n## remove [sceOld]\n",
+            })
+            names = [name for row in debt_report.report(root) for name in row["names"]]
+        self.assertIn("sceNew", names)
+        self.assertNotIn("sceOld", names)
+
     def test_names_come_from_link_subjects_and_lowercase_ticked_identifiers(self):
         text = f"- [sceA, sceB and `sceC`]({LINK}) - `fchmodat` returns `ENOSPC` on `std::string`"
         self.assertEqual(debt_report.subjects(text), ["sceA", "sceB", "sceC"])
         self.assertEqual(debt_report.entry_names(text), ["sceA", "sceB", "sceC", "fchmodat"])
         self.assertEqual(debt_report.entry_names(f"- [Nine unnamed exports]({LINK}) - return 0"), [])
+
+    def test_subjects_without_a_link_are_empty(self):
+        self.assertEqual(debt_report.subjects("sceA has no link"), [])
+        self.assertEqual(debt_report.entry_names("sceA has no link"), [])
 
     def test_generic_words_are_not_names(self):
         text = f"- [libSceExample]({LINK}) - parameterless `int` declarations through `_nid_postfix`, see `sceD`"
@@ -146,6 +162,33 @@ class LabelTests(unittest.TestCase):
             self.assertEqual(debt_report.stale(f"- [sceA]({GONE}) - throws", root), "missing link core/libs/prx/libSceExample/Gone.cpp")
             self.assertIsNone(debt_report.stale(f"- [sceA]({LINK}) - throws", root))
 
+    def test_stale_without_a_link_is_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(debt_report.stale("sceA has no link", Path(directory)))
+
+    def test_test_words_reads_a_non_ascii_test_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/tests/GuestUnicode.cpp": "// \u00e9t\u00e9\nint main() { return testMarker(); }\n"})
+            self.assertIn("testMarker", debt_report.test_words(root))
+
+    def test_test_words_keep_a_name_with_an_unknown_nid_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/tests/GuestSched.cpp": "int main() { return sceFoo_nid_other(); }\n"})
+            words = debt_report.test_words(root)
+        self.assertIn("sceFoo_nid_other", words)
+
+    def test_exported_names_reads_a_non_ascii_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {"core/libs/prx/libSceExample/Export.cpp": (
+                "// \u00e9\n"
+                "int APS5_VABI sceUnicode() { return 0; }\n"
+                "int fchownat_nid_postfix() { return 0; }\n"
+            )})
+            self.assertEqual(debt_report.exported_names(root), {"sceUnicode", "fchownat"})
+
 
 class ReportTests(unittest.TestCase):
     FILES = {
@@ -222,6 +265,49 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(failure.exception.code, 2)
             self.assertIn(str(source), errors.getvalue())
 
+    def test_invalid_utf8_debt_document_targeted_by_a_fragment_gets_a_path_qualified_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {**self.FILES, "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n"})
+            source = root / "docs/dev/debt/libc.md"
+            source.write_bytes(b"# libc technical debt \xff\n")
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(source), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_invalid_utf8_pending_fragment_gets_a_path_qualified_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, self.FILES)
+            fragment = root / "docs/dev/debt/changes/my-branch.md"
+            fragment.parent.mkdir(parents=True, exist_ok=True)
+            fragment.write_bytes(b"# libc\n\n## add Silent stubs \xff\n")
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(fragment), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_identical_invalid_debt_documents_name_the_one_a_fragment_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {**self.FILES, "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n"})
+            invalid = b"# technical debt \xff\n"
+            other = root / "docs/dev/debt/libAudio.md"
+            other.write_bytes(invalid)
+            source = root / "docs/dev/debt/libc.md"
+            source.write_bytes(invalid)
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(source), errors.getvalue())
+            self.assertNotIn(str(other), errors.getvalue())
+
     def test_unknown_debt_file_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
             self.run_main(["libSceMissing"])
@@ -238,6 +324,37 @@ class ReportTests(unittest.TestCase):
         code, output = self.run_main(["--json", "--label", "no-test", "--label", "stale?"])
         self.assertEqual(code, 0)
         self.assertEqual([row["line"] for row in json.loads(output)], [7])
+
+    def test_broken_pipe_exits_cleanly_without_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, self.FILES)
+            command = ("import sys; sys.path.insert(0, sys.argv[1]); import debt_report; "
+                       "from pathlib import Path; debt_report.ROOT = Path(sys.argv[2]); "
+                       "sys.exit(debt_report.main(['libSceExample']))")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-c", command, str(Path(debt_report.__file__).parent), str(root)],
+                    stdout=write_fd,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr_bytes = process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr_bytes = process.communicate()
+                raise
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(stderr, "")
+
+    def test_report_without_entries_is_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(debt_report.report(Path(directory)), [])
 
 
 class DebtFilesTests(unittest.TestCase):

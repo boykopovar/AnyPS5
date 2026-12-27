@@ -144,11 +144,12 @@ enum class ObjectType : std::uint32_t {
     PopupMenuItem,
     AccessibilityObject,
     MediaSessionMetadata,
+    BundlePageGroup,
 };
 
 class Object {
 public:
-    Object() = default;
+    Object();
     Object(const Object&) = delete;
     Object& operator=(const Object&) = delete;
     virtual ~Object() = default;

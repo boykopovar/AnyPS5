@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,16 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Jsc::WtfAbi::StringImpl;
 using Jsc::YarrAbi::RegularExpression;
@@ -599,6 +610,119 @@ void TestReplace() {
     Require(live.empty());
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    const Jsc::WtfAbi::PersistenceAllocator allocator{&AllocatorAllocate, &AllocatorDeallocate};
+    RegisterPersistenceAllocator_nid_no_patch(&allocator);
+
+    auto* guardExpr = reinterpret_cast<RegularExpression*>(pages.Guard());
+    auto* roExpr = reinterpret_cast<RegularExpression*>(pages.ReadOnly());
+    auto* guardRef = reinterpret_cast<StringReference*>(pages.Guard());
+    auto* roRef = reinterpret_cast<StringReference*>(pages.ReadOnly());
+    auto* guardImpl = reinterpret_cast<StringImpl*>(pages.Guard());
+    auto* guardInt = reinterpret_cast<int*>(pages.Guard());
+    auto* roInt = reinterpret_cast<int*>(pages.ReadOnly());
+    auto* guardPriv = reinterpret_cast<RegularExpressionPrivate*>(pages.Guard());
+
+    Expression valid("a");
+    const Text input(std::string("abc"));
+    const Text replacement(std::string("X"));
+    const std::size_t liveBefore = live.size();
+
+    StringReference badImplRef{guardImpl};
+    StringImpl guardDataImpl{2, 4, pages.Guard(), Jsc::WtfAbi::StringImplFlag8Bit};
+    StringReference guardDataRef{&guardDataImpl};
+    StringImpl straddlingDataImpl{2, 4, pages.Guard() - 2, Jsc::WtfAbi::StringImplFlag8Bit};
+    StringReference straddlingDataRef{&straddlingDataImpl};
+
+    RegularExpressionPrivate forgedPriv{};
+    forgedPriv.refCount = 1;
+    forgedPriv.regExpByteCode = pages.Guard();
+    RegularExpression forgedExpr{&forgedPriv};
+
+    errno = EAGAIN;
+    Require(Throws<std::invalid_argument>([&] { Construct(guardExpr, &input.reference, 0, 0, 0); }));
+    Require(Throws<std::invalid_argument>([&] { Construct(roExpr, &input.reference, 0, 0, 0); }));
+    RegularExpression scratch{};
+    Require(Throws<std::invalid_argument>([&] { Construct(&scratch, guardRef, 0, 0, 0); }));
+    Require(Throws<std::invalid_argument>([&] { Construct(&scratch, &badImplRef, 0, 0, 0); }));
+    Require(Throws<std::invalid_argument>([&] { Construct(&scratch, &guardDataRef, 0, 0, 0); }));
+    Require(Throws<std::invalid_argument>([&] { Construct(&scratch, &straddlingDataRef, 0, 0, 0); }));
+    Require(scratch.d == nullptr);
+
+    Require(Throws<std::invalid_argument>([&] { Match(guardExpr, &input.reference, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&forgedExpr, &input.reference, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, guardRef, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, &badImplRef, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, &guardDataRef, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, &straddlingDataRef, 0, nullptr); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, &input.reference, 0, guardInt); }));
+    Require(Throws<std::invalid_argument>([&] { Match(&valid.value, &input.reference, 0, roInt); }));
+
+    Require(Throws<std::invalid_argument>([&] { SearchRev(guardExpr, &input.reference); }));
+    Require(Throws<std::invalid_argument>([&] { SearchRev(&forgedExpr, &input.reference); }));
+    Require(Throws<std::invalid_argument>([&] { SearchRev(&valid.value, &guardDataRef); }));
+    Require(Throws<std::invalid_argument>([&] { IsValid(guardExpr); }));
+    Require(Throws<std::invalid_argument>([&] { IsValid(&forgedExpr); }));
+
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(guardRef, &valid.value, &replacement.reference); }));
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(roRef, &valid.value, &replacement.reference); }));
+    StringReference text{NewText(std::string("abc"))};
+    StringImpl* const original = text.impl;
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, guardExpr, &replacement.reference); }));
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &forgedExpr, &replacement.reference); }));
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &valid.value, guardRef); }));
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &valid.value, &guardDataRef); }));
+    Require(Throws<std::invalid_argument>([&] { ReplaceIn(&guardDataRef, &valid.value, &replacement.reference); }));
+    Require(text.impl == original && original->refCount == 2);
+    FreeText(original);
+
+    Require(Throws<std::invalid_argument>([&] { Release(guardPriv); }));
+    Require(Throws<std::invalid_argument>([&] { Release(&forgedPriv); }));
+    Require(forgedPriv.refCount == 1);
+    Require(errno == EAGAIN && live.size() == liveBefore);
+
+    RegisterPersistenceAllocator_nid_no_patch(nullptr);
+}
+
 }
 
 int main() {
@@ -616,6 +740,7 @@ int main() {
     TestLimits();
     TestReferencesAndGuards();
     TestReplace();
+    TestGuardedPointers();
     Require(live.empty());
     return 0;
 }

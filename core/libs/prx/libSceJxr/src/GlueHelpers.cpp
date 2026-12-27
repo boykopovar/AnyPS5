@@ -182,7 +182,7 @@ std::int64_t APS5_VABI PKFormatConverter_InitializeConvert_nid_postfix(JxrGuestF
 }
 
 const void* APS5_VABI GetPixelFormatFromHash_nid_postfix(std::uint8_t hash) {
-    return JxrHashLookup_nid_no_patch(hash);
+    return JxrExportedPixelFormat_nid_no_patch(JxrHashLookup_nid_no_patch(hash));
 }
 
 std::int64_t APS5_VABI GetImageEncodeIID_nid_postfix(const char* extension, const std::uint32_t** iid) {

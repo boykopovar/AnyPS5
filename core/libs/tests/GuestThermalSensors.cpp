@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 #ifndef _WIN32
@@ -31,6 +32,18 @@ static void Require(bool value) {
         std::fprintf(stderr, "thermal sensors check failed\n");
         std::abort();
     }
+}
+
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static void WriteU16(unsigned char* buffer, std::size_t offset, std::uint16_t value) {
@@ -139,7 +152,7 @@ int main() {
     *__error_nid_postfix() = 0;
     Require(sceKernelGetCpuTemperature(nullptr) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
     *__error_nid_postfix() = 0;
-    Require(sceKernelGetSocSensorTemperature(0, nullptr) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(0, nullptr); }));
     for (const int invalid : {-1, 65, 256, INT_MAX, INT_MIN}) {
         int untouched = -12345;
         *__error_nid_postfix() = 0;
@@ -148,17 +161,14 @@ int main() {
         Require(sceKernelGetSocSensorTemperature(invalid, nullptr) == SCE_KERNEL_ERROR_EINVAL && *__error_nid_postfix() == 22);
     }
     for (const int unmapped : {3, 15, 32, 63}) {
-        *__error_nid_postfix() = 0;
-        Require(sceKernelGetSocSensorTemperature(unmapped, nullptr) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
+        Require(Faults("sceKernelGetSocSensorTemperature", [unmapped] { sceKernelGetSocSensorTemperature(unmapped, nullptr); }));
     }
 
     int probe = -12345;
     const int result = sceKernelGetSocSensorTemperature(0, &probe);
     Require(result == 0 ? (probe >= 0 && probe <= 130) : (result == SCE_KERNEL_ERROR_EINVAL && probe == -12345));
-    *__error_nid_postfix() = 0;
-    Require(sceKernelGetSocSensorTemperature(64, nullptr) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
-    *__error_nid_postfix() = 0;
-    Require(sceKernelGetSocSensorTemperature(64, reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(64, nullptr); }));
+    Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(64, reinterpret_cast<int*>(0x10)); }));
     int channel64 = -12345;
     Require(sceKernelGetSocSensorTemperature(64, &channel64) == 0 && channel64 == -49);
     for (int measured = 3; measured <= 63; ++measured) {
@@ -171,15 +181,16 @@ int main() {
     const int cpuResult = sceKernelGetCpuTemperature(&cpuProbe);
     Require(cpuResult == 0 ? (cpuProbe >= 0 && cpuProbe <= 130) : (cpuResult == SCE_KERNEL_ERROR_EINVAL && cpuProbe == -12345));
     if (result == 0) {
-        *__error_nid_postfix() = 0;
-        Require(sceKernelGetSocSensorTemperature(0, reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
+        Require(Faults("sceKernelGetSocSensorTemperature", [] { sceKernelGetSocSensorTemperature(0, reinterpret_cast<int*>(0x10)); }));
+    } else {
+        Require(sceKernelGetSocSensorTemperature(0, reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EINVAL);
     }
     if (cpuResult == 0) {
         *__error_nid_postfix() = 0;
         Require(sceKernelGetCpuTemperature(reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && *__error_nid_postfix() == 14);
     }
 
-    Require(sceKernelGetSocPowerConsumption(nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelGetSocPowerConsumption", [] { sceKernelGetSocPowerConsumption(nullptr); }));
     std::uint32_t consumption[32];
     std::fill(std::begin(consumption), std::end(consumption), 0xa5a5a5a5u);
     Require(sceKernelGetSocPowerConsumption(consumption) == SCE_KERNEL_ERROR_EINVAL);

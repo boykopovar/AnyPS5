@@ -109,6 +109,11 @@ class BodyBomTests(unittest.TestCase):
         result = self.run_checker(b"", ["--event", "event.json"], event)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_event_pull_request_body_with_a_bom_keeps_its_first_section(self):
+        event = json.dumps({"pull_request": {"title": "fix: x", "body": "\ufeff" + BODY}}).encode("utf-8")
+        result = self.run_checker(b"", ["--event", "event.json"], event)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

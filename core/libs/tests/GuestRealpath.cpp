@@ -1,15 +1,19 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -20,6 +24,16 @@
 #endif
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static std::uintptr_t g_hostWriteOutput = 0;
+
+static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host read hook failure");
+}
+
+static void ThrowingHostWriteHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host write hook failure");
+}
 
 static const char* UnreadablePage() {
 #ifdef _WIN32
@@ -44,6 +58,17 @@ static bool Fails(const char* path, int error, const std::string& trouble = {}) 
     *__error_nid_postfix() = 0;
     if (realpath_nid_postfix(path, out) != nullptr || *__error_nid_postfix() != error) return false;
     return trouble.empty() || trouble == out;
+}
+
+static void RequireHookError(const char* path, char* output, const char* message) {
+    bool propagated = false;
+    *__error_nid_postfix() = 71;
+    try {
+        static_cast<void>(realpath_nid_postfix(path, output));
+    } catch (const std::runtime_error& failure) {
+        propagated = std::strcmp(failure.what(), message) == 0;
+    }
+    Require(propagated && *__error_nid_postfix() == 71 && output[0] == 'x');
 }
 
 int main() {
@@ -92,6 +117,37 @@ int main() {
     free_nid_postfix(allocated);
 
     Require(Fails(nullptr, 22));
+    char guardedOutput[1024];
+    std::memset(guardedOutput, 'x', sizeof(guardedOutput));
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&ThrowingHostReadHook);
+    RequireHookError((guest + "/file.txt").c_str(), guardedOutput, "host read hook failure");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+
+    g_hostWriteOutput = reinterpret_cast<std::uintptr_t>(guardedOutput);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        if (address != g_hostWriteOutput) ThrowingHostWriteHook(address, bytes);
+    });
+    RequireHookError(".", guardedOutput, "host write hook failure");
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        if (address == g_hostWriteOutput) ThrowingHostWriteHook(address, bytes);
+    });
+    RequireHookError((guest + "/file.txt").c_str(), guardedOutput, "host write hook failure");
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix((name + "/missing").c_str(), guardedOutput) == nullptr &&
+        *__error_nid_postfix() == 2 && guardedOutput[0] == 'x');
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t) {
+        if (address == g_hostWriteOutput) throw std::bad_alloc();
+    });
+    const std::string file = name + "/file.txt";
+    for (const std::string& input : {file, "/" + file}) {
+        *__error_nid_postfix() = 0;
+        Require(realpath_nid_postfix(input.c_str(), guardedOutput) == nullptr &&
+            *__error_nid_postfix() == 12 && guardedOutput[0] == 'x');
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
     for (const char* unusable : {reinterpret_cast<const char*>(0x10), UnreadablePage()}) {
         *__error_nid_postfix() = 0;
         Require(realpath_nid_postfix(unusable, nullptr) == nullptr && *__error_nid_postfix() == 14);
@@ -126,6 +182,8 @@ int main() {
 
     *__error_nid_postfix() = 0;
     Require(realpath_nid_postfix((guest + "/missing").c_str(), nullptr) == nullptr && *__error_nid_postfix() == 2);
+    Require(Fails((guest + "/\xff").c_str(), 2, guest + "/\xff"));
+    Require(Fails("/\xff", 2, "/\xff"));
 
     const auto createLink = [&](const std::filesystem::path& link, const std::string& target, bool toDirectory) {
 #ifdef _WIN32

@@ -1094,6 +1094,55 @@ int main() {
             cieAugMultiByteRejected = std::string(error.what()).find("CIE augmentation exceeds record") != std::string::npos;
         }
         Require(cieAugMultiByteRejected);
-        std::cout << "92 unwind record cases passed\n";
+        auto makeSignedFde = [](const std::uint8_t ptrEncoding, const std::uint64_t expectedBegin, const std::vector<std::uint8_t>& fdePayload) {
+            auto bytes = Fixture();
+            Io::WriteU64(bytes, 16, expectedBegin);
+            Io::WriteU32(bytes, 64, 13);
+            bytes[72] = 1;
+            bytes[73] = 'z';
+            bytes[74] = 'R';
+            bytes[75] = 0;
+            bytes[76] = 1;
+            bytes[77] = 0x78;
+            bytes[78] = 16;
+            bytes[79] = 1;
+            bytes[80] = ptrEncoding;
+            const auto fdeLen = std::max<std::uint32_t>(8, static_cast<std::uint32_t>(4 + fdePayload.size() + 1));
+            Io::WriteU32(bytes, 96, fdeLen);
+            Io::WriteU32(bytes, 100, 36);
+            std::copy(fdePayload.begin(), fdePayload.end(), bytes.begin() + 104);
+            bytes[104 + fdePayload.size()] = 0;
+            return bytes;
+        };
+        auto pcrelSdata4Payload = [](const std::int32_t beginDelta, const std::int32_t sizeVal) {
+            std::vector<std::uint8_t> payload(8, 0);
+            Io::WriteU32(payload, 0, static_cast<std::uint32_t>(beginDelta));
+            Io::WriteU32(payload, 4, static_cast<std::uint32_t>(sizeVal));
+            return payload;
+        };
+        const auto validSignedRegions = Relinker::UnusedNidFilter::ReadExceptionFunctions(
+            makeSignedFde(0x1B, 0x2000, pcrelSdata4Payload(0x2000 - 0x1068, 0x10)),
+            {augLoad, augEh}, {}, {});
+        Require(validSignedRegions.size() == 1 && validSignedRegions[0].Begin == 0x2000 && validSignedRegions[0].End == 0x2010);
+        const auto expectNegativeFdeRangeRejected = [&](const std::vector<std::uint8_t>& candidate) {
+            bool rejected = false;
+            try { Relinker::UnusedNidFilter::ReadExceptionFunctions(candidate, {augLoad, augEh}, {}, {}); }
+            catch (const Domain::RelinkerException& error) {
+                rejected = std::string(error.what()).find("inconsistent FDE function range") != std::string::npos;
+            }
+            Require(rejected);
+        };
+        expectNegativeFdeRangeRejected(makeSignedFde(0x1B, 0x2000, pcrelSdata4Payload(0x2000 - 0x1068, -0x3000)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x1B, 0, pcrelSdata4Payload(-0x1068, -4)));
+        std::vector<std::uint8_t> sdata2Payload(4, 0);
+        Io::WriteU16(sdata2Payload, 0, 0x100);
+        Io::WriteU16(sdata2Payload, 2, static_cast<std::uint16_t>(static_cast<std::int16_t>(-0x200)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x0A, 0x100, sdata2Payload));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x09, 0x10, {0x10, 0x60}));
+        std::vector<std::uint8_t> sdata8Payload(16, 0);
+        Io::WriteU64(sdata8Payload, 0, 0x100);
+        Io::WriteU64(sdata8Payload, 8, static_cast<std::uint64_t>(static_cast<std::int64_t>(-0x200)));
+        expectNegativeFdeRangeRejected(makeSignedFde(0x0C, 0x100, sdata8Payload));
+        std::cout << "98 unwind record cases passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

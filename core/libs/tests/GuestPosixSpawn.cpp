@@ -4,6 +4,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -20,10 +21,12 @@
 #include <utility>
 #include <vector>
 #ifdef _WIN32
+#include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <windows.h>
 #else
 extern "C" int kill(int, int);
+#include <sys/resource.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -50,6 +53,17 @@ static bool ThrowsInvalidArgument(TCall call) {
         call();
     } catch (const std::invalid_argument&) {
         return true;
+    }
+    return false;
+}
+
+template<typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -100,10 +114,28 @@ static void CheckAttributes() {
 
     PosixSpawnAttributes* uninitialized = nullptr;
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_getflags_nid_postfix(&uninitialized, &flags); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_getpgroup_nid_postfix(&attributes, nullptr); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setpgroup_nid_postfix(&uninitialized, 1); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setschedparam_nid_postfix(&attributes, nullptr); }));
-    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigmask_nid_postfix(&attributes, nullptr); }));
+    errno = 71;
+    Check(Faults([&] { posix_spawnattr_getflags_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getflags"));
+    Check(Faults([&] { posix_spawnattr_getpgroup_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getpgroup"));
+    Check(Faults([&] { posix_spawnattr_getschedparam_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getschedparam"));
+    Check(Faults([&] { posix_spawnattr_getschedpolicy_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_getsigdefault_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getsigdefault"));
+    Check(Faults([&] { posix_spawnattr_getsigmask_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_getsigmask"));
+    Check(Faults([&] { posix_spawnattr_setschedparam_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_setschedparam"));
+    Check(Faults([&] { posix_spawnattr_setsigmask_nid_postfix(&attributes, nullptr); }, "posix_spawnattr_setsigmask"));
+    Check(Faults([&] { posix_spawnattr_getflags_nid_postfix(nullptr, &flags); }, "posix_spawnattr_getflags"));
+    Check(Faults([&] { posix_spawnattr_getpgroup_nid_postfix(nullptr, &value); }, "posix_spawnattr_getpgroup"));
+    Check(Faults([&] { posix_spawnattr_getschedparam_nid_postfix(nullptr, &value); }, "posix_spawnattr_getschedparam"));
+    Check(Faults([&] { posix_spawnattr_getschedpolicy_nid_postfix(nullptr, &value); }, "posix_spawnattr_getschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_getsigdefault_nid_postfix(nullptr, &read); }, "posix_spawnattr_getsigdefault"));
+    Check(Faults([&] { posix_spawnattr_getsigmask_nid_postfix(nullptr, &read); }, "posix_spawnattr_getsigmask"));
+    Check(Faults([&] { posix_spawnattr_setpgroup_nid_postfix(nullptr, 1); }, "posix_spawnattr_setpgroup"));
+    Check(Faults([&] { posix_spawnattr_setschedparam_nid_postfix(nullptr, &priority); }, "posix_spawnattr_setschedparam"));
+    Check(Faults([&] { posix_spawnattr_setschedpolicy_nid_postfix(nullptr, 1); }, "posix_spawnattr_setschedpolicy"));
+    Check(Faults([&] { posix_spawnattr_setsigmask_nid_postfix(nullptr, &mask); }, "posix_spawnattr_setsigmask"));
+    Check(errno == 71);
+    Check(ThrowsInvalidArgument([&] { posix_spawnattr_setflags_nid_postfix(nullptr, 1); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setflags_nid_postfix(&uninitialized, 1); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigdefault_nid_postfix(&uninitialized, &defaults); }));
     Check(ThrowsInvalidArgument([&] { posix_spawnattr_setsigdefault_nid_postfix(&attributes, nullptr); }));
@@ -625,6 +657,55 @@ static void CheckTerminatedChild(const char* role, unsigned code, int guestSigna
     Check(waitpid_nid_postfix(processId, &status, 0) == -1 && *__error_nid_postfix() == 10);
     CleanupChild();
 }
+
+static bool LongPathsEnabled() {
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"LongPathsEnabled",
+                        RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS && value == 1;
+}
+
+static void CheckSpawnFromLongDirectory() {
+    const auto original = std::filesystem::current_path();
+    std::vector<std::filesystem::path> created{original / "spawn-long-directory"};
+    while (created.back().native().size() <= WindowsMaxPathLength) created.push_back(created.back() / std::wstring(40, L'd'));
+    for (auto path = created.rbegin(); path != created.rend(); ++path) RemoveDirectoryW((L"\\\\?\\" + path->native()).c_str());
+    for (const auto& path : created) Check(CreateDirectoryW((L"\\\\?\\" + path.native()).c_str(), nullptr) != 0);
+    const auto removeCreated = [&] {
+        for (auto path = created.rbegin(); path != created.rend(); ++path) Check(RemoveDirectoryW((L"\\\\?\\" + path->native()).c_str()) != 0);
+    };
+    const auto& directory = created.back();
+    if (!SetCurrentDirectoryW(directory.c_str())) {
+        Check(GetLastError() == ERROR_FILENAME_EXCED_RANGE && !LongPathsEnabled());
+        removeCreated();
+        return;
+    }
+    Check(SetCurrentDirectoryW(original.c_str()) != 0);
+    std::wstring shortened(32768, L'\0');
+    const DWORD shortLength = GetShortPathNameW((L"\\\\?\\" + directory.native()).c_str(), shortened.data(), static_cast<DWORD>(shortened.size()));
+    Check(shortLength != 0 && shortLength < shortened.size());
+    shortened.resize(shortLength);
+    if (HostExecutable::WithoutVerbatimPrefix(shortened).size() >= WindowsMaxPathLength - 1) {
+        removeCreated();
+        return;
+    }
+    PrepareChildBinary();
+    Check(SetCurrentDirectoryW(directory.c_str()) != 0);
+    const auto launch = HostExecutable::LaunchDirectory("posix_spawn");
+    Check(launch.size() < WindowsMaxPathLength - 1 && std::filesystem::equivalent(std::filesystem::path(launch), directory));
+    char program[] = "/app0/child.bin";
+    char* arguments[] = {program, nullptr};
+    auto environment = BuildRoleEnvironment("child-exit-42");
+    std::int32_t processId = 0;
+    const int spawned = posix_spawn_nid_postfix(&processId, program, nullptr, nullptr, arguments, environment.pointers.data());
+    Check(SetCurrentDirectoryW(original.c_str()) != 0);
+    Check(spawned == 0 && processId > 0);
+    int status = -1;
+    Check(waitpid_nid_postfix(processId, &status, 0) == processId);
+    Check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 42);
+    CleanupChild();
+    removeCreated();
+}
 #endif
 
 int main() {
@@ -644,9 +725,16 @@ int main() {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             std::_Exit(44);
         }
-        if (std::strcmp(role, "child-kill-bus") == 0) std::raise(SIGBUS);
-        if (std::strcmp(role, "child-kill-sys") == 0) std::raise(SIGSYS);
+        if (std::strcmp(role, "child-kill-bus") == 0 || std::strcmp(role, "child-kill-sys") == 0) {
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
+            std::raise(std::strcmp(role, "child-kill-bus") == 0 ? SIGBUS : SIGSYS);
+        }
         if (std::strcmp(role, "child-kill-usr1") == 0) std::raise(SIGUSR1);
+#ifdef __linux__
+        if (std::strcmp(role, "child-kill-stkflt") == 0) std::raise(SIGSTKFLT);
+        if (std::strcmp(role, "child-kill-pwr") == 0) std::raise(SIGPWR);
+#endif
 #endif
         if (std::strcmp(role, "child-sleep") == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -683,6 +771,10 @@ int main() {
     CheckKilledChild("child-kill-bus", 10);
     CheckKilledChild("child-kill-sys", 12);
     CheckKilledChild("child-kill-usr1", 30);
+#ifdef __linux__
+    CheckKilledChild("child-kill-stkflt", 10);
+    CheckKilledChild("child-kill-pwr", 65);
+#endif
 #else
     CheckTerminatedChild("child-laze", 0xC0000005u, 11);
     CheckTerminatedChild("child-laze", 0xC0000096u, 4);
@@ -690,5 +782,6 @@ int main() {
     CheckTerminatedChild("child-laze", 0xC0000094u, 8);
     CheckTerminatedChild("child-laze", 0xC0000409u, 6);
     CheckTerminatedChild("child-laze", 0xFFFFFFFFu, 0);
+    CheckSpawnFromLongDirectory();
 #endif
 }

@@ -149,16 +149,34 @@ void ReconnectAfterARefusalFails() {
     int closed = -1;
     auto refused = Listen(&closed);
     Require(close_nid_postfix(closed) == 0, "close failed");
-    const int failing = socket_nid_postfix(2, Stream, 0);
-    Require(failing >= 0 && fcntl_nid_postfix(failing, 4, 4) == 0, "nonblocking socket setup failed");
-    const int attempt = connect_nid_postfix(failing, refused.data(), refused.size());
-    Require(attempt == -1, "a connect to a closed port must not succeed");
-    if (*__error_nid_postfix() == 36) {
-        WaitUntilSettled(failing);
-        Require(connect_nid_postfix(failing, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
-            "a connect after a refused nonblocking one must fail with ECONNREFUSED (61), not start another attempt");
+    for (const bool readError : {false, true}) {
+        const int failing = socket_nid_postfix(2, Stream, 0);
+        Require(failing >= 0 && fcntl_nid_postfix(failing, 4, 4) == 0, "nonblocking socket setup failed");
+        const int attempt = connect_nid_postfix(failing, refused.data(), refused.size());
+        Require(attempt == -1, "a connect to a closed port must not succeed");
+        if (*__error_nid_postfix() == 36) {
+            WaitUntilSettled(failing);
+            if (readError) Require(GetInt(failing, SoError) == ErrorConnectionRefused, "SO_ERROR after a refused connect must be ECONNREFUSED (61)");
+        } else {
+            Require(*__error_nid_postfix() == ErrorConnectionRefused, "a nonblocking connect to a closed port fails with EINPROGRESS or ECONNREFUSED");
+        }
+        for (int retry = 0; retry < 3; ++retry)
+            Require(connect_nid_postfix(failing, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
+                "a connect after a refused nonblocking one must fail with ECONNREFUSED (61), not start another attempt");
+        Require(close_nid_postfix(failing) == 0, "close failed");
     }
-    Require(close_nid_postfix(failing) == 0, "close failed");
+#ifdef __linux__
+    const int blocking = socket_nid_postfix(2, Stream, 0);
+    Require(blocking >= 0, "socket failed");
+    Require(connect_nid_postfix(blocking, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
+        "a blocking connect to a closed port must fail with ECONNREFUSED (61)");
+    const int reopened = socket_nid_postfix(2, Stream, 0);
+    Require(reopened >= 0 && bind_nid_postfix(reopened, refused.data(), refused.size()) == 0 && listen_nid_postfix(reopened, 4) == 0,
+        "listening again on the refused port failed");
+    Require(connect_nid_postfix(blocking, refused.data(), refused.size()) == -1 && *__error_nid_postfix() == ErrorConnectionRefused,
+        "a connect after an immediately refused one must fail with ECONNREFUSED (61), not reach the new listener");
+    Require(close_nid_postfix(blocking) == 0 && close_nid_postfix(reopened) == 0, "close failed");
+#endif
 }
 
 void BooleanOptionsReportTheirBit() {
@@ -727,6 +745,30 @@ void BadPointersFail() {
     UnmapPage(readOnly);
 }
 
+void GetLengthsAboveIntMaxFail() {
+    const int stream = socket_nid_postfix(2, Stream, 0);
+    const int datagram6 = socket_nid_postfix(28, Datagram, 0);
+    Require(stream >= 0 && datagram6 >= 0, "socket failed");
+    for (const std::uint32_t length : {0x80000000u, 0xffffffffu}) {
+        int value = 0x5a5a5a5a;
+        std::uint32_t size = length;
+        Require(GetFails(stream, SolSocket, SoType, &value, &size, ErrorInvalid), "a getsockopt length of 2 GiB or more must fail with EINVAL (22)");
+        Require(size == length && value == 0x5a5a5a5a, "a rejected length leaves the length and the value unchanged");
+        Require(GetFails(datagram6, 41, 27, &value, &size, ErrorInvalid) && size == length && value == 0x5a5a5a5a, "IPV6_V6ONLY with a length of 2 GiB or more must fail with EINVAL (22)");
+        Require(_getsockopt_nid_postfix(stream, SolSocket, SoType, &value, &size) == -1 && *__error_nid_postfix() == ErrorInvalid && size == length, "_getsockopt must reject the length as getsockopt does");
+        Require(GetFails(-1, SolSocket, SoType, &value, &size, ErrorInvalid) && size == length, "the length is checked before the descriptor");
+        Require(GetFails(stream, SolSocket, 0x7777, &value, &size, ErrorInvalid) && size == length, "the length is checked before the option");
+        Require(getsockopt_nid_postfix(stream, SolSocket, SoType, nullptr, &size) == 0 && size == 0, "without a value the length is read as 0 and getsockopt succeeds");
+    }
+    int value = 0x5a5a5a5a;
+    std::uint32_t size = 0x7fffffffu;
+    Require(getsockopt_nid_postfix(stream, SolSocket, SoType, &value, &size) == 0 && size == sizeof(int) && value == Stream, "a length of 0x7fffffff gets the value and a length of 4");
+    value = 0x5a5a5a5a;
+    size = 0x7fffffffu;
+    Require(getsockopt_nid_postfix(datagram6, 41, 27, &value, &size) == 0 && size == sizeof(int) && value == 1, "IPV6_V6ONLY with a length of 0x7fffffff gets 1 and a length of 4");
+    Require(close_nid_postfix(stream) == 0 && close_nid_postfix(datagram6) == 0, "close failed");
+}
+
 void TimestampOptionBounds() {
     const int descriptor = socket_nid_postfix(2, Datagram, 0);
     Require(descriptor >= 0, "socket failed");
@@ -786,6 +828,7 @@ int main(int argc, char** argv) {
     BuffersFollowThePs5();
     NullValues();
     BadPointersFail();
+    GetLengthsAboveIntMaxFail();
     TimestampOptionBounds();
     IpLevelFollowsThePs5();
     MulticastMembership();

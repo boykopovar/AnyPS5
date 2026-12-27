@@ -465,6 +465,20 @@ static void TestRegistrableDomainSuffix() {
     Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), nullptr, false); }));
     auto value = Make("example.com");
     Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(nullptr, &value, false); }));
+    _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), &value, false);
+    Require(value.impl->refCount == 2);
+
+    String unreadable;
+    auto* const invalid = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(static_cast<std::uintptr_t>(0x10));
+    unreadable.impl = invalid;
+    Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), &unreadable, false); }));
+    Require(unreadable.impl == invalid);
+
+    NKWebKit::WtfAbi::StringImpl header{2, 4, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10)), 4};
+    unreadable.impl = &header;
+    Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), &unreadable, false); }));
+    Require(header.refCount == 2);
+    unreadable.impl = nullptr;
 }
 
 static void TestOriginData() {

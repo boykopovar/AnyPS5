@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -11,6 +12,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,12 +20,16 @@ namespace {
 
 using AgcDriver::Graphics::Require;
 
-constexpr std::size_t Draws = 4;
+constexpr std::array<std::uint32_t, 3> ChannelOrders{0xfacu, 0xf2eu, 0xfa5u};
+constexpr std::size_t SourceDraws = 4;
+constexpr std::size_t Draws = SourceDraws + ChannelOrders.size();
+constexpr std::size_t Modules = 1 + ChannelOrders.size();
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 8> LoadingVertexCode{0xe00c0000u, 0x80020000u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> PixelCode{0xf4000100u, 0xfa000000u, 0x7e000204u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u, 0xbf810000u};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
-alignas(16) std::array<std::array<float, 4>, Draws> Sources{};
+alignas(16) std::array<std::array<float, 4>, SourceDraws> Sources{};
 
 struct Header {
     Shader shader{};
@@ -31,6 +37,7 @@ struct Header {
 };
 
 alignas(8) Header VertexHeader{};
+alignas(8) Header LoadingVertexHeader{};
 alignas(8) Header PixelHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
@@ -88,6 +95,13 @@ std::vector<std::uint32_t> EveryDraw() {
         Append(commands, 0x76, {0x00d, static_cast<std::uint32_t>(address >> 32u)});
         Append(commands, 0x2d, {3, 2});
     }
+    const auto loading = reinterpret_cast<std::uintptr_t>(LoadingVertexCode.data());
+    const auto positions = reinterpret_cast<std::uintptr_t>(Sources.data());
+    Append(commands, 0x76, {0x0c8, static_cast<std::uint32_t>(loading >> 8u), static_cast<std::uint32_t>(loading >> 40u)});
+    for (const auto order : ChannelOrders) {
+        Append(commands, 0x76, {0x08b, 4u << 1u, static_cast<std::uint32_t>(positions), static_cast<std::uint32_t>(positions >> 32u) & 0xffffu, sizeof(Sources), 0x3104d000u | order});
+        Append(commands, 0x2d, {3, 2});
+    }
     return commands;
 }
 
@@ -97,27 +111,47 @@ void Pass(std::vector<std::uint32_t>& commands) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
-void NoShaderLibraryBuiltUnderTheGpuMutex() {
+void NoGraphicsPipelineBuiltUnderTheGpuMutex(bool inlineDraws) {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(LoadingVertexHeader, LoadingVertexCode.data(), sizeof(LoadingVertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
-    for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(Draws + 1), 0.0f, 0.0f, 1.0f};
+    for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(SourceDraws + 1), 0.0f, 0.0f, 1.0f};
     auto commands = EveryDraw();
     Pass(commands);
+    const auto recorded = AgcDriver::Graphics::TakeVkDrawCounts();
+    Require(recorded.direct + recorded.indexed + recorded.indirect + recorded.mesh >= Draws, "the submitted fixture draws did not reach Vulkan");
     const auto locked = AgcDriver::Graphics::GraphicsPipelineLibraryLockedTotals();
     Require(locked[1] == 0 && locked[2] == 0, "a first-visit draw built its pre-rasterization (" + std::to_string(locked[1]) + ") or fragment (" + std::to_string(locked[2]) + ") shader pipeline library while the GPU mutex was held; the draw path must prebuild them before taking GuestMemory::GpuMutex()");
+    if (inlineDraws) Require(locked[0] == 0 && locked[3] == 0 && locked[4] == 0, "a first-visit inline draw built its vertex input (" + std::to_string(locked[0]) + ") or fragment output (" + std::to_string(locked[3]) + ") pipeline library or linked its pipeline (" + std::to_string(locked[4]) + ") while the GPU mutex was held");
+}
+
+void LibrariesQueuedAhead(bool ahead) {
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto visits = AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts();
+    const auto counted = std::to_string(visits.queued) + " first visits queued from the worker, " + std::to_string(visits.builtAhead) + " built ahead and " + std::to_string(visits.takenOver) + " taken over by the draw-commit thread";
+    if (ahead) Require(visits.queued == Modules && visits.builtAhead + visits.takenOver == visits.queued, "pipelined first-visit draws of " + std::to_string(Modules) + " specialized vertex modules: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead or taken over");
+    else Require(visits.queued == 0, "APS5_NO_LIBRARIES_AHEAD=1: " + counted + "; the worker must queue none");
+    std::cout << counted << '\n';
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool ahead = argc > 1 && std::string(argv[1]) == "--ahead";
+        const bool notAhead = argc > 1 && std::string(argv[1]) == "--not-ahead";
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if ((ahead || notAhead) && !device->GraphicsPipelineLibraries()) {
+                std::cout << "skipped, the device builds no graphics pipeline libraries\n";
+                return VulkanTestSkipped;
+            }
         }
-        NoShaderLibraryBuiltUnderTheGpuMutex();
+        NoGraphicsPipelineBuiltUnderTheGpuMutex(argc > 1 && std::string_view(argv[1]) == "inline");
+        if (ahead || notAhead) LibrariesQueuedAhead(ahead);
         AgcDriverShutdown_nid_postfix();
-        std::cout << "no graphics shader pipeline library was built under the GPU mutex\n";
+        std::cout << "graphics pipeline lock checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

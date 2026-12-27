@@ -15,6 +15,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -105,6 +106,14 @@ int Expand(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const 
     return result;
 }
 
+}
+
+int HkdfExtract_nid_no_patch(std::uint8_t* prk, std::size_t* prkLength, const EvpMd* digest, const std::uint8_t* secret, std::size_t secretLength, const std::uint8_t* salt, std::size_t saltLength) {
+    return Extract(prk, prkLength, digest, secret, secretLength, salt, saltLength);
+}
+
+int HkdfExpand_nid_no_patch(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const std::uint8_t* prk, std::size_t prkLength, const std::uint8_t* info, std::size_t infoLength) {
+    return Expand(out, outLength, digest, prk, prkLength, info, infoLength);
 }
 
 extern "C" {

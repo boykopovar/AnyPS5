@@ -41,6 +41,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -53,6 +54,11 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = savedErrno; }
 };
 
+bool WritablePacket(WebRtcSentPacket* packet) {
+    const GuestArena::HostWrite hostWrite(packet, sizeof(*packet));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(packet, sizeof(*packet));
+}
+
 }
 
 extern "C" {
@@ -62,7 +68,7 @@ void APS5_VABI _ZN3rtc10SentPacketC1Ell_nid_postfix(WebRtcSentPacket* packet, st
         throw std::invalid_argument("SentPacket::SentPacket requires a packet");
     WebRtcSentPacket host{};
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(packet, sizeof(*packet)) ||
+    if (!WritablePacket(packet) ||
         !GuestPtr<const WebRtcSentPacket>(packet).CopyIn(host))
         throw std::invalid_argument("SentPacket::SentPacket requires a packet");
     host.packetId = packetId;
@@ -86,7 +92,7 @@ void APS5_VABI _ZN3rtc10SentPacketC1EllRKNS_10PacketInfoE_nid_postfix(WebRtcSent
     WebRtcPacketInfo hostInfo{};
     WebRtcSentPacket host{};
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(packet, sizeof(*packet)) ||
+    if (!WritablePacket(packet) ||
         !GuestPtr<const WebRtcPacketInfo>(info).CopyIn(hostInfo) ||
         !GuestPtr<const WebRtcSentPacket>(packet).CopyIn(host))
         throw std::invalid_argument("SentPacket::SentPacket requires a packet and info");

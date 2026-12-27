@@ -68,6 +68,7 @@ struct SourceSettings {
     AvPlayerMemAllocator memory;
     AvPlayerFileReplacement file;
     std::uint32_t videoBuffers;
+    bool ps4Process;
 };
 
 class ISource {
@@ -79,6 +80,7 @@ public:
     virtual bool EnableStream(std::uint32_t index) = 0;
     virtual bool DisableStream(std::uint32_t index) = 0;
     virtual bool ChangeStream(std::uint32_t from, std::uint32_t to) = 0;
+    virtual bool StartAccepted(std::uint64_t startTime) const = 0;
     virtual int Start(std::uint64_t startTime) = 0;
     virtual void Stop() = 0;
     virtual void Pause() = 0;
@@ -178,6 +180,7 @@ private:
     bool readyLocked() const;
     int startLocked(std::uint64_t startTime = 0);
     int stopLocked();
+    bool takePicture(AvPlayerFrameInfoEx& info);
     std::uint32_t guestStreamType(std::uint32_t type) const;
 
     AvPlayerFileReplacement file{};

@@ -194,6 +194,24 @@ void Compare() {
     Require(ASN1_OCTET_STRING_cmp_nid_postfix(nullptr, &second) == -1);
     Require(ASN1_OCTET_STRING_cmp_nid_postfix(&first, nullptr) == -1);
     Require(ASN1_OCTET_STRING_cmp_nid_postfix(nullptr, nullptr) == -1);
+    first = {-1, 4, a, 0};
+    second = {4, 4, b, 0};
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&first, &second) == -5);
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&second, &first) == 5);
+    second = {0, 4, nullptr, 0};
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&first, &second) == -1);
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&second, &first) == 1);
+    second = first;
+    bool threw = false;
+    try { ASN1_OCTET_STRING_cmp_nid_postfix(&first, &second); }
+    catch (const std::invalid_argument&) { threw = true; }
+    Require(threw);
+    first = {std::numeric_limits<int>::min(), 4, a, 0};
+    second = {1, 4, b, 0};
+    threw = false;
+    try { ASN1_OCTET_STRING_cmp_nid_postfix(&first, &second); }
+    catch (const std::overflow_error&) { threw = true; }
+    Require(threw);
 }
 
 void Destruction() {

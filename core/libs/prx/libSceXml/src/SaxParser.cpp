@@ -446,7 +446,7 @@ int ParserReset(XmlHandle* self) {
 
 int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::setDocumentHandler: null object");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::setDocumentHandler: the 13.42 module returns without setting a result before initialize");
+    if (self->impl == nullptr) return 0;
     ParserState* state = StateOf(self);
     if (state->adapterBlock != nullptr) {
         Deallocate(state, state->adapterBlock);
@@ -491,15 +491,25 @@ int ParserParse(XmlHandle* self, const XmlString* text, bool last) {
     DocumentState& doc = state->document;
     std::string combined;
     std::string_view in(text->buffer, text->size);
-    if (!doc.started && doc.pending.empty() && in.size() >= 4 && static_cast<unsigned char>(in[0]) == 0xef &&
-            static_cast<unsigned char>(in[1]) == 0xbb && static_cast<unsigned char>(in[2]) == 0xbf) {
-        in.remove_prefix(3);
-    }
     if (!doc.pending.empty()) {
         combined = std::move(doc.pending);
         doc.pending.clear();
         combined.append(in);
         in = combined;
+    }
+    if (!doc.started) {
+        const bool partialBom1 = in.size() == 1 && static_cast<unsigned char>(in[0]) == 0xef;
+        const bool partialBom2 = in.size() == 2 && static_cast<unsigned char>(in[0]) == 0xef &&
+                                 static_cast<unsigned char>(in[1]) == 0xbb;
+        if (!last && (partialBom1 || partialBom2)) {
+            doc.pending.assign(in);
+            state->inProgress = true;
+            return StatusInProgress;
+        }
+        if (in.size() >= 3 && static_cast<unsigned char>(in[0]) == 0xef &&
+                static_cast<unsigned char>(in[1]) == 0xbb && static_cast<unsigned char>(in[2]) == 0xbf) {
+            in.remove_prefix(3);
+        }
     }
 
     auto needMore = [&](std::size_t from, int eofStatus) -> int {
