@@ -95,8 +95,11 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         }
     }
     try {
-        const DrawPreparationClockPause pause(request.shader.stage);
-        auto handle = ShaderRecompiler::PrepareShader(request, preparation);
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+        {
+            const DrawPreparationClockPause pause(request.shader.stage);
+            handle = ShaderRecompiler::PrepareShader(request, preparation);
+        }
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
         return handle;
     } catch (...) {
