@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <semaphore>
@@ -232,6 +233,10 @@ void CheckRewatchAfterStencilWrite(AgcDriver::VulkanDevice& device, const DepthF
 void CheckReconciledImportSettles(AgcDriver::VulkanDevice& device) {
     if (!AgcDriver::GuestMemory::RewatchSupported() || !AgcDriver::GuestMemory::WriteWatched()) {
         std::puts("the reconciled import cannot settle without the Windows write watch; skipped");
+        return;
+    }
+    if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+        std::puts("the reconciled import needs host imports, which APS5_NO_HOST_IMPORT disables; skipped");
         return;
     }
     constexpr std::uint64_t Window = 8ull << 20u;
