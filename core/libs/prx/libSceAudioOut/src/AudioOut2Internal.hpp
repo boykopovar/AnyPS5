@@ -106,6 +106,7 @@ struct AudioOut2Context {
     SDL_AudioDeviceID device = 0;
     std::mutex deviceLock;
     std::string defaultOutput;
+    bool followsDefaultOutput = false;
     std::chrono::steady_clock::time_point nextDefaultOutputCheck;
     std::chrono::steady_clock::time_point nextDeviceRetry;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
