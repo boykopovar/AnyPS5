@@ -265,6 +265,7 @@ private:
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
     std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+    std::uint64_t lastPresentationTimer = 0;
     bool isHandlingFailedLoad = false;
     bool isLoadingAlternateHTMLForFailedLoad = false;
 

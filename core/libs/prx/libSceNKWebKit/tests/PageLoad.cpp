@@ -1873,6 +1873,22 @@ void TestPresentation() {
     two.Ask();
     scene.Turn();
     RequireEvents(scene, "\ntwo '' 0 '' ''");
+
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        Scene again("presentation asked for again");
+        const Presentation first{again, "first"};
+        const Presentation third{again, "third"};
+        const Presentation second{again, "second", &third};
+        again.Load("<p>text");
+        again.Turn();
+        again.TakeEvents();
+        first.Ask();
+        second.Ask();
+        WKRunLoopCallOnMainThread(&TaskRan, &again);
+        again.Turn();
+        RequireEvents(again, version == 0x09000000u ? "\nsecond\ntask\nthird" : "\nsecond\ntask");
+    }
 }
 
 std::string LivePages() {

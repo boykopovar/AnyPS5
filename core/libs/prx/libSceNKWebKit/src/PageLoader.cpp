@@ -585,8 +585,8 @@ void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFun
         return callback(error.Get(), context);
     }
     presentationCallback.emplace(callback, context);
-    FireTimerOnMainRunLoop([link = link] {
-        if (!link->page) return;
+    FireTimerOnMainRunLoop([link = link, timer = ++lastPresentationTimer] {
+        if (!link->page || link->page->loader->lastPresentationTimer != timer) return;
         const auto protectedPage = Retained<Page>::Share(link->page);
         protectedPage->loader->didPresent();
     });
