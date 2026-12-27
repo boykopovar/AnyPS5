@@ -2498,7 +2498,8 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(title["averageFps"], {"before": None, "now": 60.0})
         self.assertEqual(title["shaders"]["compiled"], {"before": None, "now": 1})
         self.assertEqual(title["shaders"]["cacheHits"], {"before": None, "now": None})
-        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}], "onlyNow": [], "both": []})
+        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}],
+                                                       "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
         self.assertIsNone(title["unsupportedInstructions"])
         self.assertEqual(title["missingFunctionsCount"], {"before": 1, "now": 0})
 
@@ -3072,16 +3073,35 @@ class DiffEntriesTests(unittest.TestCase):
         self.assertIsNone(title_run.diff_entries(None, [], ["a"], "n"))
         self.assertIsNone(title_run.diff_entries([], None, ["a"], "n"))
 
-    def test_non_integer_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_malformed_counts_are_reported_and_excluded_from_numeric_diffs(self):
+        for value in ("x", True, -1):
+            with self.subTest(value=value):
+                diff = title_run.diff_entries([{"a": "sceExample", "n": value}],
+                                              [{"a": "sceExample", "n": 2}], ["a"], "n")
+                self.assertEqual(diff["onlyBefore"], [])
+                self.assertEqual(diff["onlyNow"], [])
+                self.assertEqual(diff["both"], [])
+                self.assertEqual(diff["invalidBefore"], [{"a": "sceExample", "n": value}])
+                self.assertEqual(diff["invalidNow"], [])
 
-    def test_boolean_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_valid_duplicate_counts_are_still_added(self):
+        diff = title_run.diff_entries([{"a": "sceExample", "n": 2}, {"a": "sceExample", "n": 3}],
+                                      [{"a": "sceExample", "n": 8}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": "sceExample", "before": 5, "now": 8}])
+        self.assertEqual(diff["invalidBefore"], [])
+        self.assertEqual(diff["invalidNow"], [])
+
+    def test_invalid_diagnostic_count_names_metric_and_row_in_markdown(self):
+        before = {"report": {"missing": [{"name": "sceExample", "calls": "many"}]}, "fps": 1.0}
+        now = {"report": {"missing": [{"name": "sceExample", "calls": 2}]}, "fps": 1.0}
+        summary = {"titles": {"PPSA00001": {"name": "Game", "runs": [now]}}}
+        previous = {"titles": {"PPSA00001": {"name": "Game", "runs": [before]}}}
+        text = "\n".join(title_run.render_compare(title_run.compare_runs(summary, previous)))
+        self.assertIn(f"missing functions calls: invalid count on baseline for sceExample (calls={json.dumps('many')}); excluded from numeric diff.", text)
 
     def test_empty_inputs_give_empty_lists(self):
-        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
+        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"),
+                         {"onlyBefore": [], "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
 
 
 class HostIsIntelTests(unittest.TestCase):
