@@ -11,5 +11,6 @@ const Attribute* FindSynchronizedAttribute(const Element& element, const String&
 const Attribute* FindSynchronizedAttribute(const Element& element, const String& namespaceURI, const String& localName);
 
 const WtfAbi::AtomString& ValueOf(const Attribute* attribute);
+const WtfAbi::AtomString& ValueOf(const Attr& attribute);
 
 }

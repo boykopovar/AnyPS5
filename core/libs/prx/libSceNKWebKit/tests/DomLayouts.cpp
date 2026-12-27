@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
+#include "prx/libSceNKWebKit/src/HtmlElementAbi.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -60,6 +61,11 @@ int main() {
     NKWEBKIT_CHECK_LAYOUT(TemplateContentDocumentFragment, TEMPLATE_CONTENT, 96, 96, 104)
     NKWEBKIT_CHECK_LAYOUT(CharacterData, CHARACTER_DATA, 80, 80, 88)
     NKWEBKIT_CHECK_LAYOUT(DocumentType, DOCUMENT_TYPE, 80, 96, 104)
+    NKWEBKIT_CHECK_LAYOUT(Attr, ATTR, 80, 104, 112)
+    NKWEBKIT_CHECK_LAYOUT(NamedNodeMap, NAMED_NODE_MAP, 0, 8, 16)
+    NKWEBKIT_CHECK_LAYOUT(DOMTokenList, DOM_TOKEN_LIST, 0, 40, 48)
+    NKWEBKIT_CHECK_LAYOUT(NodeRareData, NODE_RARE_DATA, 0, 16, 24)
+    NKWEBKIT_CHECK_LAYOUT(ElementRareData, ELEMENT_RARE_DATA, 24, 152, 160)
     NKWEBKIT_CHECK_LAYOUT(Attribute, ATTRIBUTE, 0, 8, 16)
     NKWEBKIT_CHECK_LAYOUT(ElementData, ELEMENT_DATA, 0, 24, 32)
     NKWEBKIT_CHECK_LAYOUT(UniqueElementData, UNIQUE_ELEMENT_DATA, 32, 40, 120)

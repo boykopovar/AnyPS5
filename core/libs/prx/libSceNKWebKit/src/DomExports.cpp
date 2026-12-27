@@ -271,6 +271,8 @@ const Element* NamespaceStart(const Node& node) {
     switch (Dom::TypeOf(node)) {
     case Dom::NodeType::Element:
         return static_cast<const Element*>(&node);
+    case Dom::NodeType::Attribute:
+        return static_cast<const Attr&>(node).element;
     case Dom::NodeType::Document:
         return DocumentElementIfDocument(node);
     case Dom::NodeType::DocumentType:
@@ -329,6 +331,11 @@ bool HaveEqualValues(const Node& left, const Node& right) {
         SynchronizeAllAttributes(rightElement);
         return leftElement.tagName == rightElement.tagName && Dom::HaveEquivalentAttributes(leftElement, rightElement);
     }
+    case Dom::NodeType::Attribute: {
+        const auto& leftAttribute = static_cast<const Attr&>(left);
+        const auto& rightAttribute = static_cast<const Attr&>(right);
+        return leftAttribute.name == rightAttribute.name && WtfAbi::EqualStrings(ValueOf(leftAttribute).string.impl, ValueOf(rightAttribute).string.impl);
+    }
     case Dom::NodeType::Text:
     case Dom::NodeType::Comment:
         return WtfAbi::EqualStrings(static_cast<const CharacterData&>(left).data, static_cast<const CharacterData&>(right).data);
@@ -367,7 +374,21 @@ std::vector<const Node*> ChainFromRoot(const Node& node) {
     return chain;
 }
 
+const Attr* AsAttribute(const Node& node) {
+    return Dom::TypeOf(node) == Dom::NodeType::Attribute ? static_cast<const Attr*>(&node) : nullptr;
+}
+
+std::uint16_t CompareAttributes(const Attr& first, const Attr& second) {
+    SynchronizeAllAttributes(*first.element);
+    for (const Attribute& attribute : Dom::AttributesOf(*first.element)) {
+        if (attribute.name == first.name) return PositionImplementationSpecific | PositionFollowing;
+        if (attribute.name == second.name) return PositionImplementationSpecific | PositionPreceding;
+    }
+    return PositionDisconnected;
+}
+
 std::uint16_t CompareSiblings(const Node& first, const Node& second) {
+    if (AsAttribute(first)) return PositionFollowing;
     for (const Node* node = second.previous; node; node = node->previous) {
         if (node == &first) return PositionFollowing;
     }
@@ -448,10 +469,18 @@ std::uint16_t APS5_VABI _ZN7WebCore4Node23compareDocumentPositionERS0_(Node* sel
     if (&first == &second) return PositionEquivalent;
     RequireKnownType(first);
     RequireKnownType(second);
-    if (Dom::HasFlag(first, NodeFlagIsConnected) != Dom::HasFlag(second, NodeFlagIsConnected) || first.treeScope != second.treeScope)
+    const Attr* firstAttribute = AsAttribute(first);
+    const Attr* secondAttribute = AsAttribute(second);
+    const Node* firstStart = firstAttribute ? firstAttribute->element : &first;
+    const Node* secondStart = secondAttribute ? secondAttribute->element : &second;
+    if (!firstStart || !secondStart) return CompareDetached(first, second);
+    if (firstAttribute && secondAttribute && firstStart == secondStart) return CompareAttributes(*firstAttribute, *secondAttribute);
+    if (Dom::HasFlag(*firstStart, NodeFlagIsConnected) != Dom::HasFlag(*secondStart, NodeFlagIsConnected) || firstStart->treeScope != secondStart->treeScope)
         return CompareDetached(first, second);
-    const std::vector<const Node*> firstChain = ChainFromRoot(first);
-    const std::vector<const Node*> secondChain = ChainFromRoot(second);
+    std::vector<const Node*> firstChain = ChainFromRoot(*firstStart);
+    std::vector<const Node*> secondChain = ChainFromRoot(*secondStart);
+    if (firstAttribute) firstChain.push_back(firstAttribute);
+    if (secondAttribute) secondChain.push_back(secondAttribute);
     if (firstChain.front() != secondChain.front()) return CompareDetached(first, second);
     const auto [firstBranch, secondBranch] = std::mismatch(firstChain.begin(), firstChain.end(), secondChain.begin(), secondChain.end());
     if (firstBranch == firstChain.end()) return PositionFollowing | PositionContainedBy;
