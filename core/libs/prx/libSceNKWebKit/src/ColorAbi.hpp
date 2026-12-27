@@ -76,7 +76,9 @@ public:
     }
 
     void RequireStorage(const char* function) const {
-        if (m_value & OutOfLineColorFlag) RequireWritableGuest(Components(), sizeof(ColorComponents), function);
+        if (!(m_value & OutOfLineColorFlag)) return;
+        if (reinterpret_cast<std::uintptr_t>(Components()) % alignof(ColorComponents)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        RequireWritableGuest(Components(), sizeof(ColorComponents), function);
     }
 
     std::uint64_t Value() const { return m_value; }
