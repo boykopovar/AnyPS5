@@ -523,6 +523,14 @@ constexpr LeftCase LeftCases[]{
         Require(!AgcDriver::Graphics::DepthPlanesStaleOver(plane.surface.depth, LeftDepthBytes) && AgcDriver::Graphics::DepthPlanesStaleOver(plane.stencilBase, LeftStencilBytes), "the depth plane was not stored on its own");
         plane.HoldsClear();
     }},
+    {"clear and retire", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        AgcDriver::Graphics::RetireDepthSurfaces(plane.device.graphicsContext().device, plane.surface.depth, LeftDepthBytes);
+        plane.device.WaitIdle();
+        Require(plane.Holds(ClearedStencil) == LeftStencilBytes, "a retire did not store the stencil clear");
+        Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+    }},
     {"clear during the store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
         plane.HoldsClear();
