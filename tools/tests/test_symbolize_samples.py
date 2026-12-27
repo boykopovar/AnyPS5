@@ -2185,5 +2185,46 @@ class DemangleBatchTests(unittest.TestCase):
         self.assertEqual(len(self_counts), 1)
         self.assertEqual(next(iter(self_counts.values())), 1)
 
+
+class ThreadWindowValidationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.earlier = self.root / "earlier.txt"
+        self.later = self.root / "later.txt"
+        self.header = "# module game.prx 0x3000 0x6ad92ac4\n"
+
+    def test_strict_window_rejects_thread_total_reset_hidden_by_another_thread(self):
+        self.earlier.write_text(self.header +
+                                "thread 1 samples 8\n  game.prx 0x1010 8 8\n"
+                                "thread 2 samples 2\n  game.prx 0x1010 2 2\n", encoding="utf-8")
+        self.later.write_text(self.header +
+                              "thread 1 samples 3\n  game.prx 0x1010 3 3\n"
+                              "thread 2 samples 10\n  game.prx 0x1010 10 10\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "thread 1: sample total decreased"):
+            symbolize_samples.window(symbolize_samples.load(self.later), symbolize_samples.load(self.earlier),
+                                     require_matching=True)
+
+        earlier_thread = symbolize_samples.load(self.earlier, thread="2")
+        later_thread = symbolize_samples.load(self.later, thread="2")
+        result = symbolize_samples.window(later_thread, earlier_thread, require_matching=True)
+        self.assertEqual(result.total["threads"], 8)
+        self.assertEqual(result.self_counts[("game.prx", "0x1010")], 8)
+
+    def test_strict_window_rejects_per_thread_inclusive_count_reset(self):
+        self.earlier.write_text(self.header +
+                                "thread 1 samples 10\n  game.prx 0x1010 4 8\n"
+                                "thread 2 samples 10\n  game.prx 0x1010 2 2\n", encoding="utf-8")
+        self.later.write_text(self.header +
+                              "thread 1 samples 10\n  game.prx 0x1010 4 6\n"
+                              "thread 2 samples 10\n  game.prx 0x1010 2 4\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, r"thread 1: inclusive count for game.prx\+0x1010 decreased"):
+            symbolize_samples.window(symbolize_samples.load(self.later), symbolize_samples.load(self.earlier),
+                                     require_matching=True)
+
+
 if __name__ == "__main__":
     unittest.main()
