@@ -68,7 +68,8 @@ public:
     std::vector<std::pair<std::uintptr_t, std::size_t>> Commit(void* address, std::size_t bytes, DWORD protection, std::size_t granule, bool watched) {
         if (granule == 0) throw std::invalid_argument("guest memory commit granule is zero");
         std::vector<std::pair<std::uintptr_t, std::size_t>> created;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         collectableRanges.clear();
         disown(reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         const DWORD flags = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | (watched ? MEM_WRITE_WATCH : 0);
@@ -131,12 +132,14 @@ public:
     }
 
     void Reset(void* address, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         reset(reinterpret_cast<std::uintptr_t>(address), bytes);
     }
 
     void MapZero(void* address, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         const auto end = start + bytes;
@@ -150,7 +153,8 @@ public:
 
     void Map(void* address, std::size_t bytes, HANDLE section, std::uint64_t offset, DWORD protection, bool watched = false, bool resident = false, DWORD viewProtection = PAGE_EXECUTE_READWRITE, std::size_t sectionBytes = SIZE_MAX, std::vector<std::pair<std::uintptr_t, std::size_t>>* createdPrivate = nullptr) {
         if (sectionBytes < bytes && (resident || sectionBytes == 0 || bytes - sectionBytes >= pageBytes)) throw std::runtime_error("shared guest mapping extends a whole page past its section");
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         collectableRanges.clear();
         auto cursor = reinterpret_cast<std::uintptr_t>(address);
         if (createdPrivate != nullptr) createdPrivate->reserve(createdPrivate->size() + bytes / pageBytes);
@@ -231,6 +235,7 @@ public:
                 shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
                 created->second.fileBacked = true;
+                fenceNewView(base);
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
                 remember(freshRanges, base, base + pageBytes);
                 invalidate(*shared);
@@ -262,6 +267,7 @@ public:
                 invalidate(*shared);
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
+                fenceNewView(base + at);
             }
             remember(freshRanges, base, base + runBytes);
             done += runBytes;
@@ -269,7 +275,8 @@ public:
     }
 
     void SetProtection(std::uintptr_t address, std::size_t bytes, DWORD protection) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, address, address + bytes);
         disown(address, address + bytes);
         reopenPartialArmed(address, address + bytes);
         forgetArmed(address, address + bytes);
@@ -283,7 +290,8 @@ public:
     }
 
     void Pin(std::uintptr_t address, std::size_t bytes) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, address, address + bytes);
         disown(address, address + bytes);
         openArmed(address, address + bytes);
         ownedPins.emplace(address, address + bytes);
@@ -325,7 +333,8 @@ public:
     }
 
     void CompareWhenShared(std::uintptr_t address, std::size_t bytes, bool residentOnly = false) {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        waitForFences(lock, address, address + bytes);
         collectableRanges.clear();
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (residentOnly && !it->second.resident && !it->second.aliasDemoted) continue;
@@ -369,8 +378,9 @@ public:
 
     bool HandleWrite(std::uintptr_t address) {
         if (mutex.HeldByThisThread()) return false;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         const auto base = address & ~(pageBytes - 1);
+        waitForFences(lock, address, address + 1);
         const auto found = views.find(base);
         if (const auto block = address & ~(ownedBlockBytes - 1); !armedPrivate.empty() && (found == views.end() || found->second.resident)) {
             if (const auto armed = armedPrivate.find(block); armed != armedPrivate.end()) {
@@ -513,12 +523,20 @@ public:
         return hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
-    bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
+    bool BeginPointerImport(std::uintptr_t address, std::size_t bytes, bool fence = false) {
         std::lock_guard lock(mutex);
         const auto end = address + bytes;
         auto spans = pointerImportSpans(address, end);
         if (hostStoresOverlap(spans)) return false;
-        openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
+        openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans), fence});
+        if (!fence) return true;
+        try {
+            fencePages(address, end);
+        } catch (...) {
+            openPointerImports.pop_back();
+            pointerImportsDone.notify_all();
+            throw;
+        }
         return true;
     }
 
@@ -528,8 +546,10 @@ public:
         const auto end = address + bytes;
         const auto found = std::find_if(openPointerImports.rbegin(), openPointerImports.rend(), [&](const PointerImport& open) { return open.thread == thread && open.address == address && open.end == end; });
         if (found == openPointerImports.rend()) return;
+        const bool fence = found->fence;
         openPointerImports.erase(std::next(found).base());
         pointerImportsDone.notify_all();
+        if (fence) unfencePages(address, end);
     }
 
     static std::vector<bool> TouchedPages(std::uintptr_t start, std::size_t pages, void* const* written, std::size_t count) {
@@ -546,6 +566,37 @@ public:
         if (next == residentRuns.begin()) return;
         const auto run = std::prev(next);
         if (page < run->second.end) run->second.imported = true;
+    }
+
+    bool Aliasable(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (bytes == 0 || address % pageBytes != 0 || bytes % pageBytes != 0) return false;
+        const auto end = address + bytes;
+        auto page = address;
+        for (auto it = views.lower_bound(address); page < end; ++it, page += pageBytes) {
+            if (it == views.end() || it->first != page || it->second.viewBytes != pageBytes) return false;
+            if (it->second.resident ? it->second.comparedWhenShared : it->second.page == nullptr || it->second.page->comparedWhenShared) return false;
+            if (!it->second.resident) continue;
+            const auto run = std::prev(residentRuns.upper_bound(page));
+            if (run->first < address || run->second.end > end) return false;
+        }
+        return true;
+    }
+
+    bool MappedOnce(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (bytes == 0) return false;
+        auto page = address & ~(pageBytes - 1);
+        for (auto it = views.lower_bound(page); page < address + bytes; ++it, page += pageBytes) {
+            if (it == views.end() || it->first != page || it->second.fileBacked) return false;
+            if (!it->second.resident && (it->second.page == nullptr || it->second.page->aliases.size() != 1)) return false;
+        }
+        return true;
+    }
+
+    void KeepTracking(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) it->second.aliasDemoted = false;
     }
 
     void* MapAlias(std::uintptr_t address, std::size_t bytes, bool* boundsRefused = nullptr) {
@@ -1266,7 +1317,99 @@ private:
         std::uintptr_t address;
         std::uintptr_t end;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans;
+        bool fence = false;
     };
+
+    struct View;
+
+    struct FencePiece {
+        std::uintptr_t start;
+        std::uintptr_t end;
+        DWORD protection;
+    };
+
+    bool fenced(std::uintptr_t address, std::uintptr_t end) const {
+        if (fencedPages == 0) return false;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.page != nullptr && it->second.page->fences != 0) return true;
+        }
+        return false;
+    }
+
+    void waitForFences(std::unique_lock<Lock>& lock, std::uintptr_t address, std::uintptr_t end) {
+        if (fenced(address, end)) waitForPointerImports(lock, address, end);
+    }
+
+    static void addFencePieces(std::vector<FencePiece>& pieces, std::uintptr_t base, const View& view) {
+        if (!writable(view.protection)) return;
+        for (std::size_t sub = 0; sub < subpages; ++sub) {
+            if ((view.armed & (1u << sub)) != 0) continue;
+            const auto start = base + sub * subpageBytes;
+            if (!pieces.empty() && pieces.back().end == start && pieces.back().protection == view.protection) pieces.back().end += subpageBytes;
+            else pieces.push_back({start, start + subpageBytes, view.protection});
+        }
+    }
+
+    std::vector<FencePiece> fencePieces(std::uintptr_t address, std::uintptr_t end, const auto& changes) const {
+        std::vector<FencePiece> pieces;
+        std::vector<FencePiece> others;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.page == nullptr || !changes(*it->second.page)) continue;
+            addFencePieces(pieces, it->first, it->second);
+            for (const auto alias : it->second.page->aliases) {
+                if (alias != it->first) addFencePieces(others, alias, views.at(alias));
+            }
+        }
+        pieces.insert(pieces.end(), others.begin(), others.end());
+        return pieces;
+    }
+
+    static bool protectFencePieces(const std::vector<FencePiece>& pieces, bool fence) {
+        bool complete = true;
+        for (const auto& piece : pieces) {
+            const DWORD protection = !fence ? piece.protection : piece.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            for (auto cursor = piece.start; cursor < piece.end;) {
+                const auto memory = query(cursor);
+                const auto stop = std::min(piece.end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                DWORD previous;
+                if (!VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, protection, &previous)) complete = false;
+                cursor = stop;
+            }
+        }
+        return complete;
+    }
+
+    void fencePages(std::uintptr_t address, std::uintptr_t end) {
+        const auto first = views.lower_bound(address & ~(pageBytes - 1));
+        for (auto it = first; it != views.end() && it->first < end; ++it) {
+            if (it->second.page == nullptr) throw std::logic_error("a fenced host-pointer import covers resident guest memory");
+        }
+        const auto pieces = fencePieces(address, end, [](const SharedPage& page) { return page.fences == 0; });
+        if (!protectFencePieces(pieces, true)) {
+            const auto error = GetLastError();
+            protectFencePieces(pieces, false);
+            throw std::system_error(static_cast<int>(error), std::system_category(), "fence shared guest pages for a host-pointer import");
+        }
+        for (auto it = first; it != views.end() && it->first < end; ++it) {
+            if (it->second.page->fences++ == 0) ++fencedPages;
+        }
+    }
+
+    void fenceNewView(std::uintptr_t base) {
+        const auto& view = views.at(base);
+        if (view.page->fences == 0) return;
+        std::vector<FencePiece> pieces;
+        addFencePieces(pieces, base, view);
+        if (!protectFencePieces(pieces, true)) fail("fence a new view of shared guest pages");
+    }
+
+    void unfencePages(std::uintptr_t address, std::uintptr_t end) {
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.page != nullptr && it->second.page->fences != 0 && --it->second.page->fences == 0) --fencedPages;
+        }
+        const auto pieces = fencePieces(address, end, [](const SharedPage& page) { return page.fences == 0; });
+        if (!protectFencePieces(pieces, false)) fail("open shared guest pages after a host-pointer import");
+    }
 
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pointerImportSpans(std::uintptr_t address, std::uintptr_t end) const {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> spans{{address, end}};
@@ -1330,7 +1473,7 @@ private:
             if (now < report) continue;
             report = now + std::chrono::seconds(2);
             const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
-            std::fprintf(stderr, "[mappings] host write 0x%llx+0x%llx has waited %lld ms for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<long long>(waited));
+            std::fprintf(stderr, "[mappings] write to 0x%llx+0x%llx has waited %lld ms for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<long long>(waited));
         }
     }
 
@@ -1774,6 +1917,7 @@ private:
         std::vector<std::uintptr_t> aliases;
         std::uint64_t aliasStamp = 0;
         std::uint32_t pins = 0;
+        std::uint32_t fences = 0;
         bool comparedWhenShared = false;
     };
     struct Section {
@@ -2432,6 +2576,7 @@ private:
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
     std::vector<PointerImport> openPointerImports;
+    std::size_t fencedPages = 0;
     std::vector<WaitingHostStore> waitingHostStores;
     std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;

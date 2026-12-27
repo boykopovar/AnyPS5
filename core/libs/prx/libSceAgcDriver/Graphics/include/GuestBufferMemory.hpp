@@ -111,6 +111,8 @@ struct HostImportRequesterCounts {
     std::uint64_t failed = 0;
     std::uint64_t remembered = 0;
     std::uint64_t deferredByHostStores = 0;
+    std::uint64_t fenced = 0;
+    std::uint64_t unfenced = 0;
 };
 
 struct HostImportCounts {

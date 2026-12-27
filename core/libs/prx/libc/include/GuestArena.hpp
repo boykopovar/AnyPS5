@@ -104,6 +104,9 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaMapFile_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection, std::uint32_t viewProtection, std::size_t sectionBytes);
 void* GuestArenaMapAlias_nid_postfix(std::uintptr_t address, std::size_t bytes);
 void* GuestArenaMapAliasForImport_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool* boundsRefused);
+bool GuestArenaAliasable_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaKeepTracking_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaMappedOnce_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaUnmapAlias_nid_postfix(void* alias);
 bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end);
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes);
@@ -118,7 +121,7 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
-bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes, bool fence);
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaReplacements_nid_no_patch();
@@ -226,7 +229,7 @@ private:
 
 class PointerImportWindow {
 public:
-    PointerImportWindow(const void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginPointerImport_nid_no_patch(pointer, bytes)) {}
+    PointerImportWindow(const void* pointer, std::size_t bytes, bool fence) : pointer(pointer), bytes(bytes), open(GuestArenaBeginPointerImport_nid_no_patch(pointer, bytes, fence)) {}
     ~PointerImportWindow() {
         if (open) GuestArenaEndPointerImport_nid_no_patch(pointer, bytes);
     }
