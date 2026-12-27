@@ -13,6 +13,7 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -161,6 +162,13 @@ struct RecorderLockScope {
     const bool previous = std::exchange(holdsRecorder, true);
     ~RecorderLockScope() { Reset(); }
     void Reset() const { holdsRecorder = previous; }
+};
+
+struct GuestClockHold {
+    GuestClockHold() { KernelPauseGuestClock_nid_no_patch(); }
+    ~GuestClockHold() { KernelResumeGuestClock_nid_no_patch(); }
+    GuestClockHold(const GuestClockHold&) = delete;
+    GuestClockHold& operator=(const GuestClockHold&) = delete;
 };
 
 std::string failureReason(std::exception_ptr error) {
@@ -367,6 +375,7 @@ void FrameRecorder::writeReferenceFrames() {
         warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
+    const GuestClockHold clock;
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
         try {
@@ -524,6 +533,7 @@ void FrameRecorder::FrameBoundary() {
 void FrameRecorder::frameBoundaryLocked() {
     ++boundaries;
     if (state == State::Recording) {
+        guestClock.push_back(sceKernelGetProcessTime());
         if (++recordedFrames >= frames) finish();
         return;
     }
@@ -845,8 +855,12 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
             }
         }
     };
-    if (!releasing) collectBlocks();
+    if (!releasing) {
+        const GuestClockHold clock;
+        collectBlocks();
+    }
     if ((!blocks.empty() || !deferred.empty() || !hostSpans.empty()) && !settle(releasing)) return;
+    const GuestClockHold clock;
     auto& driver = DriverDetail::Driver::Get();
     const auto [accepted, completed] = driver.SerialProgress();
     std::vector<std::array<std::uint64_t, 4>> parked;
@@ -1100,6 +1114,7 @@ void FrameRecorder::settleTrapped(Range& range) {
     if (!range.trapped) return;
     GuestMemory::FlushGpuWrites(range.address, static_cast<std::size_t>(range.bytes));
     range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
+    if (!range.readable) range.protection = FrameMemoryChunk::NoAccess;
 }
 
 void FrameRecorder::seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -1159,6 +1174,7 @@ void FrameRecorder::stop(const char* reason) {
     warnings.push_back(reason);
     std::fprintf(stderr, "[frame-capture] %s\n", reason);
     try {
+        const GuestClockHold clock;
         writer->Finish(header());
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "[frame-capture] %s\n", failure.what());
@@ -1200,6 +1216,7 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
+    const GuestClockHold clock;
     releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -1263,6 +1280,7 @@ void FrameRecorder::start() {
     writer->WriteCall(begin);
     state = State::Recording;
     recordedFrames = 0;
+    guestClock.assign(1, sceKernelGetProcessTime());
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s\n", static_cast<unsigned long long>(boundaries), ranges.size(),
                  static_cast<double>(snapshotBytes) / (1024.0 * 1024.0), std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
 }
@@ -1277,7 +1295,10 @@ void FrameRecorder::finish() {
     std::tie(end.accepted, end.completed) = DriverDetail::Driver::Get().SerialProgress();
     writer->WriteCall(end);
     writeReferenceFrames();
-    writer->Finish(header());
+    {
+        const GuestClockHold clock;
+        writer->Finish(header());
+    }
     const auto costs = writer->Costs();
     std::fprintf(stderr, "[frame-capture] delta costs: %.1f MiB of unwatched pages changed, found by compares taking %.2f s, %llu repeated parts compared in %.2f s, %llu parts evicted from the delta cache\n",
                  static_cast<double>(unwatchedChangedBytes) / (1024.0 * 1024.0), unwatchedCompareSeconds, static_cast<unsigned long long>(costs.compared), costs.compareSeconds,
@@ -1303,8 +1324,14 @@ std::string FrameRecorder::header() const {
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes) + ",\"gpu_store_bytes\":" + std::to_string(gpuStoreBytes) + ",\"shared_delta_bytes\":" + std::to_string(writer->SharedBytes());
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
-    text += ",\"env\":{";
+    text += ",\"guest_clock_us\":[";
     bool first = true;
+    for (const auto time : guestClock) {
+        text += (first ? "" : ",") + std::to_string(time);
+        first = false;
+    }
+    text += "],\"env\":{";
+    first = true;
     for (const auto& [name, value] : captureEnvironment()) {
         text += (first ? "" : ",") + jsonString(name) + ":" + jsonString(value);
         first = false;
@@ -1342,19 +1369,39 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
             if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), &info, sizeof(info)) == 0) throw std::runtime_error("frame capture: VirtualQuery failed inside the guest arena");
             const auto regionEnd = std::min<std::uint64_t>(end, reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize);
             if (info.State == MEM_COMMIT) {
-                Range range;
-                range.address = address;
-                range.bytes = regionEnd - address;
-                range.protection = info.Protect;
-                range.access = access;
+                const auto add = [&](std::uint64_t begin, std::uint64_t rangeEnd, bool readable, std::uint32_t protection, bool trapped) {
+                    if (begin >= rangeEnd) return;
+                    Range range;
+                    range.address = begin;
+                    range.bytes = rangeEnd - begin;
+                    range.protection = protection;
+                    range.access = access;
+                    range.readable = readable;
+                    range.trapped = trapped;
+                    if (host) range.kind = FrameRangeKind::Host;
+                    else if (info.Type == MEM_PRIVATE) range.kind = GuestMemory::Watched(range.address, static_cast<std::size_t>(range.bytes)) ? FrameRangeKind::Watched : FrameRangeKind::Unwatched;
+                    else range.kind = FrameRangeKind::Section;
+                    auto& last = result.empty() ? range : result.back();
+                    if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.trapped == range.trapped && last.access == range.access) last.bytes += range.bytes;
+                    else result.push_back(range);
+                };
                 const auto page = info.Protect & 0xffu;
-                range.readable = (info.Protect & PAGE_GUARD) == 0 && (page == PAGE_READONLY || page == PAGE_READWRITE || page == PAGE_WRITECOPY || page == PAGE_EXECUTE_READ || page == PAGE_EXECUTE_READWRITE || page == PAGE_EXECUTE_WRITECOPY);
-                if (host) range.kind = FrameRangeKind::Host;
-                else if (info.Type == MEM_PRIVATE) range.kind = GuestMemory::Watched(range.address, static_cast<std::size_t>(range.bytes)) ? FrameRangeKind::Watched : FrameRangeKind::Unwatched;
-                else range.kind = FrameRangeKind::Section;
-                auto& last = result.empty() ? range : result.back();
-                if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.access == range.access) last.bytes += range.bytes;
-                else result.push_back(range);
+                const bool readable = (info.Protect & PAGE_GUARD) == 0 && (page == PAGE_READONLY || page == PAGE_READWRITE || page == PAGE_WRITECOPY || page == PAGE_EXECUTE_READ || page == PAGE_EXECUTE_READWRITE || page == PAGE_EXECUTE_WRITECOPY);
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
+                if (page == PAGE_NOACCESS) {
+                    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(regionEnd - address), [](void* context, std::uintptr_t begin, std::uintptr_t trapEnd) {
+                        static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, trapEnd);
+                    }, &trapped);
+                }
+                auto next = address;
+                for (const auto& [begin, trapEnd] : trapped) {
+                    const auto trapFirst = std::max<std::uint64_t>(begin, address);
+                    const auto trapLast = std::min<std::uint64_t>(trapEnd, regionEnd);
+                    add(next, trapFirst, readable, info.Protect, false);
+                    add(trapFirst, trapLast, true, allocation->writable ? PAGE_READWRITE : PAGE_READONLY, true);
+                    next = std::max(next, trapLast);
+                }
+                add(next, regionEnd, readable, info.Protect, false);
             }
             address = regionEnd;
         }

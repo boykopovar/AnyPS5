@@ -2,7 +2,7 @@
 
 ## change [sceContentExportDataProvideFunction, sceContentExportFree, sceContentExportFrom and sceContentExportMalloc]
 
-- [sceContentExportDataProvideFunction, sceContentExportFree, sceContentExportFrom and sceContentExportMalloc](../../../core/libs/prx/libSceContentExport/Export.cpp): their signatures remain unresolved; these names have no matching exports in the supplied module's C or assembly listing. On firmware 13.60 a dlsym on the loaded module returns null for sceContentExportMalloc and sceContentExportFree as well; the host declares both, and calling either throws. On the same console sceContentExportTerm, sceContentExportFinish and sceContentExportCancel answer 0x809d3004 before a session; the host gives that answer for sceContentExportTerm while the library is not initialized, but sceContentExportFinish and sceContentExportCancel throw.
+- [sceContentExportDataProvideFunction, sceContentExportFree, sceContentExportFrom and sceContentExportMalloc](../../../core/libs/prx/libSceContentExport/Export.cpp): their signatures remain unresolved; these names have no matching exports in the supplied module's C or assembly listing. On firmware 13.60 a dlsym on the loaded module returns null for sceContentExportMalloc and sceContentExportFree as well; the host declares both, and calling either throws. On the same console sceContentExportTerm, sceContentExportFinish and sceContentExportCancel answer 0x809d3004 before a session; the host gives that answer for all three before the library has been initialized in this process; after a Term it keeps its previous answers.
 
 # libSceNpManager
 
