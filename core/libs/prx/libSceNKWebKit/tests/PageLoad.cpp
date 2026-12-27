@@ -2902,6 +2902,15 @@ void TestGoingToItems() {
             Require(Faults([&] { scene.Turn(); }));
         }
         {
+            ItemScene scene("list cleared on the way to its first entry", {"https://example.test/x", "https://example.test/y", "https://example.test/z"});
+            ListenToList(scene, &ClearAndKeep);
+            scene.Answer(&Wait);
+            WKPageGoToBackForwardListItem(scene.page, scene.Item(-2));
+            scene.Turn();
+            Require(scene.TakeEvents().find("\nlist +- now 0/0 'H/z' '' 'H/z'") != std::string::npos);
+            Require(ListText(scene.page) == "0/0 'H/z' '' 'H/z'");
+        }
+        {
             ItemScene scene("list cleared in the log of going back", {"https://example.test/x", "https://example.test/y", "https://example.test/z"});
             ListenToLogs(scene, &LogAndEnd<&ClearList>);
             WKPageGoBack(scene.page);
