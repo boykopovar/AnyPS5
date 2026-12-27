@@ -3099,6 +3099,21 @@ void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
 }
 
+void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || owner->CanPublishColor()) continue;
+        if (address >= target.address + guardedColorBytes(target) || target.address >= address + bytes || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a fill of 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     AppendHostWrittenDepthRanges(address, bytes, ranges);
