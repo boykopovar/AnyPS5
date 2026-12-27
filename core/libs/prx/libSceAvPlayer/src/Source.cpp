@@ -1005,7 +1005,7 @@ private:
                 const bool failed = result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF);
                 if (failed) {
                     APS5_LOG_ERR("Could not read a packet: %d", result);
-                    events.OnError();
+                    if (!awaitingPacket || !endQueued) events.OnError();
                 }
                 std::lock_guard lock(mutex);
                 if (!failed && looping && !awaitingPacket) demuxState = DemuxState::Loop;
@@ -1022,6 +1022,12 @@ private:
             {
                 std::lock_guard lock(mutex);
                 if (awaitingPacket) {
+                    if (!looping) {
+                        av_packet_free(&owned);
+                        awaitingPacket = false;
+                        finish(DemuxState::End);
+                        continue;
+                    }
                     ++demuxEpoch;
                     loopEpochs.push_back(demuxEpoch);
                     pushAll(PacketKind::Drain, demuxEpoch, 0);

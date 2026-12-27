@@ -1542,13 +1542,19 @@ void TestFileReplacementAutoStart() {
 
 struct FaultingMovie {
     std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
-    bool fail = false;
+    std::atomic_bool fail = false;
+    std::atomic_bool holdRead = false;
+    std::atomic_bool reading = false;
     std::atomic_bool empty = false;
     std::atomic<unsigned> failedReads{0};
 };
 
 std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
     auto& source = *static_cast<FaultingMovie*>(object);
+    if (source.holdRead) {
+        source.reading = true;
+        if (!WaitFor([&] { return !source.holdRead; })) return -1;
+    }
     if (source.empty) {
         ++source.failedReads;
         return 0;
@@ -2817,21 +2823,29 @@ void TestBufferedAudioEof() {
         close(player);
     }
 
-    for (bool cancel : {true, false}) {
+    enum class Rewind { Cancel, CancelDuringRead, Empty, Failure };
+    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::Empty, Rewind::Failure}) {
         FaultingMovie movie;
         SeparateMovieChunks(movie);
         Events events;
         auto* player = open(events, true, &movie);
         leaveFinalFrame(player, false);
-        movie.empty = !cancel;
+        movie.holdRead = rewind == Rewind::CancelDuringRead;
+        movie.empty = rewind == Rewind::Empty;
+        movie.fail = rewind == Rewind::Failure;
         Check(sceAvPlayerSetLooping(player, true) == 0, "late loop request failed");
-        if (cancel) Check(sceAvPlayerSetLooping(player, false) == 0, "late loop cancellation failed");
+        if (rewind == Rewind::Cancel) Check(sceAvPlayerSetLooping(player, false) == 0, "late loop cancellation failed");
         AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        if (rewind == Rewind::CancelDuringRead) {
+            Check(WaitFor([&] { return movie.reading.load(); }, 1000), "loop read did not start");
+            Check(sceAvPlayerSetLooping(player, false) == 0, "in-flight cancellation failed");
+            movie.holdRead = false;
+        }
+        if (movie.empty || movie.fail) Check(WaitFor([&] { return movie.failedReads != 0; }, 1000), "rewind did not reach the replacement reader");
         AvPlayerFrameInfo sound{};
         pullFinal(player, sound);
         Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000), "late loop did not finish");
         Check(!sceAvPlayerGetAudioData(player, &sound), "late loop produced extra audio");
-        Check(cancel || movie.failedReads != 0, "rewind did not reach the replacement reader");
         Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
         Check(events.Count(EventWarning, LoopingBack) == 1, "unexpected late loop warning count");
         close(player);
