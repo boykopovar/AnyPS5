@@ -69,6 +69,12 @@ class EnvReferenceDiffTests(unittest.TestCase):
         root = self.create_repository(base, head, target)
         return findings_of(root, base, head, "base" if target is None else "target", directory)
 
+    def test_a_new_python_environ_subscript_read_is_reported_at_its_line(self):
+        base = {DOC: DOC_TEXT, "tools/reader.py": "value = None\n"}
+        head = {"tools/reader.py": 'value = os.environ["APS5_NEW_READ"]\n'}
+        self.assertEqual(self.run_case(base, head), [
+            ("env-reference", "tools/reader.py", 1, f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
     def test_a_check_from_a_subdirectory_reports_the_same_findings(self):
         other = "core/libs/prx/libSceExample/Other.cpp"
         base = {
