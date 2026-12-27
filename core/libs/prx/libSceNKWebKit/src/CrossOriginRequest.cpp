@@ -126,6 +126,8 @@
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -472,7 +474,7 @@ bool IsSafeHeader(HTTPHeaderName name, const String& value) {
             || EqualIgnoringCase(mime, u"multipart/form-data") || EqualIgnoringCase(mime, u"text/plain");
     }
     case HTTPHeaderName::Range:
-        return IsSafeRange(text);
+        return NKWebKit::HttpAbi::IsCrossOriginSafeRange(text);
     default:
         return false;
     }
@@ -605,6 +607,10 @@ void UpdateRequestImpl(ResourceRequestBase* request, SecurityOrigin* securityOri
 }
 
 }  // namespace
+
+bool NKWebKit::HttpAbi::IsCrossOriginSafeRange(std::u16string_view value) {
+    return ProgramWebKitVersion() == WebKitVersion::V616 && IsSafeRange(value);
+}
 
 extern "C" bool APS5_VABI _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(
     const String& method, const HTTPHeaderMap& headers) {
