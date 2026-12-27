@@ -632,6 +632,14 @@ def diff_many(pairs, *options):
     return records
 
 
+def patch_options():
+    try:
+        algorithm = git("config", "--get", "diff.algorithm").strip()
+    except subprocess.CalledProcessError:
+        algorithm = ""
+    return ("--textconv", *((f"--diff-algorithm={algorithm}",) if algorithm else ()))
+
+
 def export_diffs(old, new, diff=None):
     if diff is None:
         diff = git("diff", "--find-renames", "-l1000", "-U0", "--no-color", old, new, "--", *EXPORT_PATHS)
@@ -953,9 +961,11 @@ def related(branches, executor, use_cache):
     found = list(executor.map(base_of, others.values()))
     pairs = [(base, pr["ref"]) for pr, (base, _) in zip(others.values(), found) if base is not None]
 
+    options = patch_options()
+
     def diff_chunk(chunk):
         return zip(diff_many(chunk, "--name-status", "--no-renames", "-z"),
-                   diff_many(chunk, "-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
+                   diff_many(chunk, "-p", *options, "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
 
     chunks = [pairs[start:start + DIFF_PAIRS] for start in range(0, len(pairs), DIFF_PAIRS)]
     diffs = iter([diff for part in executor.map(diff_chunk, chunks) for diff in part])

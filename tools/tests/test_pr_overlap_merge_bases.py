@@ -195,6 +195,10 @@ class BatchDiffTests(HistoryTests):
         run("commit", "-q", "-m", "move")
         run("branch", "move")
         run("branch", "same", root)
+        old = ["return 0;", "int sceFooA();", "return 0;", "}", "return 0;", "x++;", "}", "{", "int sceFooB();", "{"]
+        new = old[:5] + ["int sceFooB();", "x++;", "x++;", "{", "}", "{", "int sceFooB();", "{"]
+        run("branch", "lines-old", commit(root, "lines old", {cls.EXPORT: "\n".join(old) + "\n"}))
+        run("branch", "lines-new", commit("lines-old", "lines new", {cls.EXPORT: "\n".join(new) + "\n"}))
 
     def test_one_batched_call_returns_each_pair_diff(self):
         pairs = [("base", "edit"), ("base", "same"), ("base", "move"), (run("rev-parse", "edit"), "base")]
@@ -208,6 +212,22 @@ class BatchDiffTests(HistoryTests):
                 self.assertEqual(pr_overlap.diff_many(pairs, *batch), separate)
                 self.assertTrue(all(separate[index] for index in (0, 2, 3)))
                 self.assertEqual(separate[1], "")
+
+    def test_batched_patches_follow_the_configured_algorithm_and_textconv(self):
+        pairs = [("lines-old", "lines-new")]
+        patch = ("--find-renames", "-l1000", "-U0", "--no-color")
+        plain = pr_overlap.diff_many(pairs, "-p", *patch, "--", *pr_overlap.EXPORT_PATHS)
+        for config, attributes in ((("diff.algorithm", "patience"), ""),
+                                   (("diff.upper.textconv", "sed s/int/INT/g"), "*.cpp diff=upper\n")):
+            with self.subTest(config=config[0]):
+                run("config", *config)
+                write(".git/info/attributes", attributes)
+                separate = pr_overlap.git("diff", *patch, *pairs[0], "--", *pr_overlap.EXPORT_PATHS)
+                self.assertNotEqual(separate, plain[0])
+                self.assertEqual(pr_overlap.diff_many(pairs, "-p", *pr_overlap.patch_options(), *patch, "--",
+                                                      *pr_overlap.EXPORT_PATHS), [separate])
+                run("config", "--unset", config[0])
+                write(".git/info/attributes", "")
 
 
 if __name__ == "__main__":
