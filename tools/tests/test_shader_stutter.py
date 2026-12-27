@@ -163,6 +163,24 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(result["slow_overlap_ms"], 3)
 
 
+    def test_incomplete_comparison_job_names_the_file_and_position(self):
+        import subprocess
+        import tempfile
+
+        job = dict(shader="vs", queued_us=0, start_us=1, end_us=2, cache="hit")
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            jobs = Path(directory) / "warm.json"
+            for broken, detail in ((None, "expected an object"), (dict(shader="vs"), "missing queued_us"),
+                                   (dict(job, cache="?"), "invalid shader job")):
+                jobs.write_text(json.dumps([job, broken]), encoding="utf-8")
+                run = subprocess.run([sys.executable, subject.__file__, trace, "--compare", trace,
+                                      "--compare-jobs", jobs], capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("warm.json: job 2: " + detail, run.stderr)
+                self.assertEqual(run.stdout, "")
+
     def test_unknown(self):
         self.assertIsNone(subject.category("DrawPipeline.Drain.packet"))
         with self.assertRaises(ValueError):
