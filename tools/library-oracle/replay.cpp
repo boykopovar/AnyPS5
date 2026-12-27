@@ -4,7 +4,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+#include <filesystem>
+#else
 #include <link.h>
 #endif
 #endif
@@ -101,6 +103,10 @@ std::string Unescape(const std::string& text) {
     return out;
 }
 
+#if defined(__APPLE__)
+std::filesystem::path moduleDirectory;
+#endif
+
 void* OpenModule(const std::string& name) {
     static std::map<std::string, void*> modules;
     auto found = modules.find(name);
@@ -108,7 +114,13 @@ void* OpenModule(const std::string& name) {
 #if defined(_WIN32)
     void* handle = reinterpret_cast<void*>(LoadLibraryA(name.c_str()));
 #elif defined(__APPLE__)
-    void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL | RTLD_FIRST);
+    const auto path = moduleDirectory / name;
+    std::error_code error;
+    if (name.find('/') != std::string::npos || !std::filesystem::is_regular_file(path, error)) {
+        dlerror();
+        return nullptr;
+    }
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL | RTLD_FIRST);
 #else
     void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL);
 #endif
@@ -116,11 +128,15 @@ void* OpenModule(const std::string& name) {
     return handle;
 }
 
-void* Symbol(void* module, const std::string& name) {
+void* Symbol(void* module, const std::string& name, [[maybe_unused]] const std::string& file) {
 #if defined(_WIN32)
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module), name.c_str()));
 #elif defined(__APPLE__)
-    return dlsym(module, name.c_str());
+    void* address = dlsym(module, name.c_str());
+    Dl_info info{};
+    std::error_code error;
+    if (!address || !dladdr(address, &info) || !info.dli_fname) return nullptr;
+    return std::filesystem::equivalent(moduleDirectory / file, info.dli_fname, error) ? address : nullptr;
 #else
     void* address = dlsym(module, name.c_str());
     link_map* map = nullptr;
@@ -177,7 +193,7 @@ void* Resolve(const std::string& library, const std::string& function) {
         void* handle = OpenModule(module);
         if (!handle) continue;
         for (const std::string& name : {function, function + "_nid_postfix", function + "_nid_disambig1_nid_postfix"})
-            if (void* address = Symbol(handle, name)) return address;
+            if (void* address = Symbol(handle, name, module)) return address;
     }
     return nullptr;
 }
@@ -284,6 +300,8 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--required-modules") {
 #if defined(_WIN32)
         if (argc >= 3) SetDllDirectoryA(argv[2]);
+#elif defined(__APPLE__)
+        if (argc >= 3) moduleDirectory = argv[2];
 #endif
         for (const auto& name : Fallbacks()) {
             std::printf("MODULE\t%s\n", name.c_str());
@@ -298,6 +316,8 @@ int main(int argc, char** argv) {
     }
 #if defined(_WIN32)
     SetDllDirectoryA(argv[1]);
+#elif defined(__APPLE__)
+    moduleDirectory = argv[1];
 #endif
     std::set<std::string> skip;
     int first = 2;
