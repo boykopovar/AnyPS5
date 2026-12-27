@@ -200,6 +200,8 @@ public:
     static ReuseLookupCounts TakeReuseLookupCounts();
     bool Released() const { return released.load(std::memory_order_acquire); }
     void MarkReleased() { released.store(true, std::memory_order_release); }
+    bool Dormant() const { return dormant.load(std::memory_order_acquire); }
+    void SetDormant(bool value) { dormant.store(value, std::memory_order_release); }
 
 private:
     Texture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, VkComponentMapping components, std::span<const std::byte> snapshot, std::shared_ptr<Buffer> staging, bool depthCompare, bool layerRows, const VkClearColorValue* clear, std::optional<std::span<const std::uint32_t>> packedSlabs, std::span<const HostImportCopy> sources, bool unormView);
@@ -243,6 +245,7 @@ private:
     PerUseCopy perUseCopy = PerUseCopy::None;
     std::function<std::shared_ptr<Texture>()> reuseLookup;
     std::atomic<bool> released{false};
+    std::atomic<bool> dormant{false};
     bool copiedOnce = false;
     bool srgbExpand = false;
     GuestTextureResource sourceDescriptor{};

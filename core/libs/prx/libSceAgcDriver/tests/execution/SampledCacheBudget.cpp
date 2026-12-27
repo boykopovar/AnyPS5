@@ -1770,6 +1770,74 @@ void viewEvictionTests(const Context& context) {
     Require(held != nullptr && !held->Released(), "a view that accounted for no cache bytes was marked released when its entry left the sampled cache, which frees nothing and rebuilds every descriptor set that holds it");
 }
 
+void textureAlternateTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    Require(std::getenv("APS5_TEXTURE_ALTERNATE") != nullptr, "the texture alternate test requires APS5_TEXTURE_ALTERNATE");
+    SampledFromStorageForTest(false);
+    ClearCachedTextures(context.device);
+    WatchedSurface surface(context);
+    constexpr std::size_t KeyBytes = 65536;
+    WatchedSurface keys(context, KeyBytes);
+    auto* keyBytes = reinterpret_cast<std::uint8_t*>(keys.Address());
+    const auto setKeys = [&](std::uint8_t value) {
+        std::memset(keyBytes, value, KeyBytes);
+        AgcDriver::GuestMemory::CollectWritesUncached(keys.Address(), KeyBytes);
+    };
+    const auto words = Descriptor(surface.Address(), Side, Format32UInt, keys.Address());
+    const auto resource = DecodeTextureResource(words);
+    Require(resource.dccAddress == keys.Address(), "the alternate-state descriptor does not name its DCC keys");
+    setKeys(0xff);
+    auto stored = CachedStorageSurface(context, resource);
+    Require(stored != nullptr, "the alternate-state surface has no cached storage image");
+    stored->MarkDirty();
+    AgcDriver::GuestMemory::CollectWritesUncached(surface.Address(), SurfaceBytes);
+
+    const auto sampled = [&] { return Sampled(context, surface.Address(), Side, Format32UInt, keys.Address()); };
+    const auto firstView = sampled();
+    Require(firstView->ViewsStorageImage(), "a pending storage image under uncompressed keys was not viewed");
+    stored->Flush();
+    setKeys(0x00);
+    const auto firstClear = sampled();
+    Require(!firstClear->ViewsStorageImage() && firstClear != firstView, "the cleared state did not replace the view with its clear texture");
+    Require(!firstView->Released(), "the view kept for the alternate state was marked released");
+    setKeys(0xff);
+    stored->MarkDirty();
+    const auto returnedView = sampled();
+    Require(returnedView == firstView && returnedView->ViewsStorageImage(), "the view of the first state was not returned after the clear state");
+    const auto keptBytes = firstClear->AllocationBytes();
+    const auto usage = TextureCacheUsage();
+    Require(usage.sampledEntries == 1u && usage.sampledBytes == keptBytes, "the kept clear texture's " + std::to_string(keptBytes) + " bytes are not in the cache accounting (the cache holds " + std::to_string(usage.sampledBytes) + " bytes)");
+    stored->Flush();
+    setKeys(0x00);
+    const auto returnedClear = sampled();
+    Require(returnedClear == firstClear && !returnedClear->ViewsStorageImage(), "the clear texture was not returned after the view state");
+
+    ShaderRecompiler::RecompileResult program = ImageProgramAt(surface.Address(), true, keys.Address());
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    setKeys(0xff);
+    stored->MarkDirty();
+    const auto boundView = sampled();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable() && resources->SampledTextures().size() == 1 && resources->SampledTextures().front() == boundView, "the alternate-state resource set did not bind the view");
+    ShaderResources::ProofReport report{};
+    Require(resources->Revalidate(shader, &report), "the alternate-state resource set over the view did not prove current");
+    Require(resources->Revalidate(shader, &report), "the alternate-state resource set over the view did not prove current twice");
+    stored->Flush();
+    setKeys(0x00);
+    const auto clearedActive = sampled();
+    Require(clearedActive == firstClear, "the clear state did not return its kept clear texture");
+    Require(!resources->Revalidate(shader, &report), "a resource set over the dormant view proved current after the sampled cache moved to the clear state");
+    Require(report.path == ShaderResources::ProofPath::Full, "a resource set over the dormant view did not take the full walk");
+    resources.reset();
+    stored->Flush();
+    stored.reset();
+    ClearCachedTextures(context.device);
+    std::puts("sampled texture alternate state tests passed");
+}
+
 void frameTests(const Context& context) {
     Block block(context);
     ClearCachedTextures(context.device);
@@ -3697,6 +3765,11 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             if (!staleFrameTests(context)) return VulkanTestSkipped;
             std::puts("sampled texture stale frame tests passed");
+            return 0;
+        }
+        if (mode == "texture-alternate") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            textureAlternateTests(context);
             return 0;
         }
         if (memory) {
