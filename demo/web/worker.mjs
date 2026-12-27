@@ -173,6 +173,7 @@ self.onmessage = async ({ data }) => {
         if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target: data.target }));
       }
       const libraries = await downloadLibraries(data.target, locale);
+      self.postMessage({ type: "verified-release", release: { tag: libraries.release.tag, revision: libraries.revision } });
       if (data.mode === "memory") {
         data.memoryBytes = batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale);
         if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));

@@ -25,6 +25,7 @@ let patchRead;
 const failureDownloadUrls = new Map();
 let logs = [];
 let release;
+let verifiedRelease;
 let progressState = null;
 const canSaveZip = typeof window.showSaveFilePicker === "function" && window.isSecureContext;
 const folderLocks = window.navigator?.locks;
@@ -244,7 +245,15 @@ function renderError() {
   const { context, progress } = errorState;
   const phase = progress ? progressPhase(progress) : context.phase;
   const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
-  const report = failureReport({ ...context, phase, input, message, locale });
+  const report = failureReport({
+    ...context,
+    phase,
+    input,
+    message,
+    release: context.verifiedRelease ?? context.release,
+    releaseVerified: Boolean(context.verifiedRelease),
+    locale
+  });
   if (!errorState.view) {
     const headline = document.createTextNode(message);
     const view = { headline };
@@ -297,6 +306,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
       input: input ?? $("current-file").textContent,
       target: document.querySelector('input[name="target"]:checked').value,
       release,
+      verifiedRelease,
       log: logs.slice()
     }
   };
@@ -432,6 +442,11 @@ async function onMessage({ data }, currentWorker) {
       if (!sink) throw localizedError(() => translate(locale, "noOutputFileOpen"));
       await sink.write(data.bytes);
       if (currentWorker === worker) currentWorker.postMessage({ type: "written" });
+    } else if (data.type === "verified-release") {
+      const { tag, revision } = data.release ?? {};
+      verifiedRelease = typeof tag === "string" && /^v[0-9A-Za-z][0-9A-Za-z._-]*$/u.test(tag) && !tag.endsWith(".")
+        ? { tag, revision: typeof revision === "string" && /^[0-9a-f]{40}$/u.test(revision) ? revision : null }
+        : undefined;
     } else if (data.type === "complete") {
       const focusResult = document.activeElement === $("cancel");
       $("cancel").hidden = true;
@@ -449,6 +464,7 @@ async function onMessage({ data }, currentWorker) {
         folderName: mode === "disk" ? outputTransaction.name : null,
         target: document.querySelector('input[name="target"]:checked').value
       };
+      verifiedRelease = undefined;
       renderResult();
       if (data.blob) {
         downloadUrl = URL.createObjectURL(data.blob);
@@ -507,6 +523,7 @@ async function selectInputs(inputs) {
     return;
   }
   releaseFailureDownloadUrls();
+  verifiedRelease = undefined;
   worker?.terminate();
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = inputs;
@@ -552,6 +569,7 @@ $("change").onclick = () => {
   if (working) return;
   const restoreFocus = document.activeElement === $("change");
   releaseFailureDownloadUrls();
+  verifiedRelease = undefined;
   releaseVersion++;
   releaseRequest = null;
   worker?.terminate();
@@ -610,7 +628,10 @@ $("target").addEventListener("change", () => {
   update();
 });
 $("cancel").onclick = () => {
-  if (!$("cancel").hidden) return fail(() => translate(locale, "cancelled"));
+  if (!$("cancel").hidden) {
+    verifiedRelease = undefined;
+    return fail(() => translate(locale, "cancelled"));
+  }
 };
 async function outputFolderName(stem, target) {
   const encoder = new TextEncoder();
@@ -685,6 +706,7 @@ $("patch").onchange = async () => {
 };
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
+  verifiedRelease = undefined;
   const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
   if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
     await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true, input: selectedPatch.name });

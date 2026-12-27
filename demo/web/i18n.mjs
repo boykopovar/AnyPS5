@@ -187,6 +187,7 @@ export const messages = {
         "reportInput": "Input: {input}",
         "reportTarget": "Target: {target}",
         "reportLibraries": "Libraries: {tag}",
+        "reportAdvertisedLibraries": "Advertised libraries: {tag}",
         "reportLog": "Conversion log (last {count} lines):\n{log}",
 
         "invalidLibraryTarget": "Invalid library target",
@@ -387,6 +388,7 @@ export const messages = {
         "reportInput": "Entrada: {input}",
         "reportTarget": "Destino: {target}",
         "reportLibraries": "Librerías: {tag}",
+        "reportAdvertisedLibraries": "Bibliotecas anunciadas: {tag}",
         "reportLog": "Registro de conversión (últimas {count} líneas):\n{log}",
 
         "invalidLibraryTarget": "Destino de librerías no válido",
@@ -587,6 +589,7 @@ export const messages = {
         "reportInput": "Eingabe: {input}",
         "reportTarget": "Ziel: {target}",
         "reportLibraries": "Bibliotheken: {tag}",
+        "reportAdvertisedLibraries": "Angekündigte Bibliotheken: {tag}",
         "reportLog": "Konvertierungsprotokoll (letzte {count} Zeilen):\n{log}",
 
         "invalidLibraryTarget": "Ungültiges Bibliotheksziel",
@@ -787,6 +790,7 @@ export const messages = {
         "reportInput": "المدخلات: {input}",
         "reportTarget": "وجهة التحويل: {target}",
         "reportLibraries": "المكتبات: {tag}",
+        "reportAdvertisedLibraries": "المكتبات المُعلَن عنها: {tag}",
         "reportLog": "سجل التحويل (عدد الأسطر الأخيرة: {count}):\n{log}",
 
         "invalidLibraryTarget": "وجهة المكتبات غير صالحة",
@@ -987,6 +991,7 @@ export const messages = {
         "reportInput": "Fichiers d’entrée : {input}",
         "reportTarget": "Cible : {target}",
         "reportLibraries": "Bibliothèques : {tag}",
+        "reportAdvertisedLibraries": "Bibliothèques annoncées : {tag}",
         "reportLog": "Journal de conversion ({count} dernières lignes) :\n{log}",
 
         "invalidLibraryTarget": "Cible de bibliothèques invalide",
@@ -1187,6 +1192,7 @@ export const messages = {
         "reportInput": "Entrada: {input}",
         "reportTarget": "Destino: {target}",
         "reportLibraries": "Bibliotecas: {tag}",
+        "reportAdvertisedLibraries": "Bibliotecas anunciadas: {tag}",
         "reportLog": "Log da conversão (últimas {count} linhas):\n{log}",
 
         "invalidLibraryTarget": "Destino de biblioteca inválido",
@@ -1381,6 +1387,7 @@ export const messages = {
         "reportInput": "Вход: {input}",
         "reportTarget": "Цель: {target}",
         "reportLibraries": "Библиотеки: {tag}",
+        "reportAdvertisedLibraries": "Заявленные библиотеки: {tag}",
         "reportLog": "Журнал конвертации (последние {count} строк):\n{log}",
         "invalidLibraryTarget": "Некорректная цель библиотек",
         "phasePreparingConversion": "Подготовка к конвертации",
@@ -1574,6 +1581,7 @@ export const messages = {
         "reportInput": "Girdi: {input}",
         "reportTarget": "Hedef: {target}",
         "reportLibraries": "Kütüphaneler: {tag}",
+        "reportAdvertisedLibraries": "Duyurulan kütüphaneler: {tag}",
         "reportLog": "Dönüştürme günlüğü (son {count} satır):\n{log}",
         "invalidLibraryTarget": "Geçersiz kütüphane hedefi",
         "phasePreparingConversion": "Dönüştürme hazırlanıyor",
