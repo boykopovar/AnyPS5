@@ -1455,6 +1455,15 @@ class CandidateModuleTests(unittest.TestCase):
                 symbolizer = symbolize_samples.Symbolizer(directories, self.headers, warn=lambda message: None)
                 self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
 
+    def test_candidate_selection_reuses_each_parsed_module(self):
+        parser = symbolize_samples.PeModule
+        with patch.object(symbolize_samples, "PeModule", wraps=parser) as parse:
+            symbolizer = symbolize_samples.Symbolizer([self.old, self.current], self.headers,
+                                                      warn=lambda message: None)
+            self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
+        self.assertCountEqual([call.args[0] for call in parse.call_args_list],
+                              [self.old / "example.prx", self.current / "example.prx"])
+
     def test_multiple_matching_candidates_stay_unsymbolized(self):
         build_pe(self.old / "example.prx")
         data = (self.old / "example.prx").read_bytes().replace(b"short\0", b"other\0")
