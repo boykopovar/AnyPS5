@@ -6552,9 +6552,9 @@ bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64
     return std::ranges::any_of(ranges, [](const auto& range) { return range.first < range.second && overlapsStalePlane(range.first, range.second); });
 }
 
-static std::atomic<void (*)(std::uint64_t address, std::size_t bytes)> stencilUnwatchHookForTest{nullptr};
+static std::atomic<void (*)(std::uint64_t address, std::size_t bytes, bool checked)> stencilUnwatchHookForTest{nullptr};
 
-void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool checked)) {
     stencilUnwatchHookForTest.store(hook, std::memory_order_release);
 }
 
@@ -6574,8 +6574,10 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
             leaving.resize(stencilBytes);
             GuestMemory::ReadCommittedUnsynced(stencilBegin, leaving);
         }
+        const auto hook = stencilUnwatchHookForTest.load(std::memory_order_acquire);
+        if (hook != nullptr) hook(stencilBegin, stencilBytes, false);
         const bool written = stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes);
-        if (const auto hook = stencilUnwatchHookForTest.load(std::memory_order_acquire)) hook(stencilBegin, stencilBytes);
+        if (hook != nullptr) hook(stencilBegin, stencilBytes, true);
         if (written) {
             retireStencil(*surface);
             surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;

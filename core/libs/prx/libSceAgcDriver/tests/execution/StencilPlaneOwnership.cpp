@@ -257,7 +257,8 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
     const bool takenBack = mode == "leaves_watch_cpu_taken_back";
     const bool handedOn = mode == "leaves_watch_cpu_handed_on" || takenBack;
     if (mode == "leaves_watch_cpu_before" || complement || handedOn || mode.starts_with("leaves_watch_cpu_other_swizzle")) store();
-    if (mode == "leaves_watch_cpu_during") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes) { std::memset(reinterpret_cast<void*>(address), 5, bytes); });
+    if (mode == "leaves_watch_cpu_before_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (!checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
+    if (mode == "leaves_watch_cpu_after_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
     AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
     AgcDriver::Graphics::SetStencilUnwatchHookForTest(nullptr);
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
