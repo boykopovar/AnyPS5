@@ -42,6 +42,45 @@ class InvestigationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool.investigation_recipe(dict(self.recipe, **change), self.report["run"]["id"], self.report["anyps5"]["commit"])
 
+    def content_pair(self, content_ids, change_stage=False):
+        reports = []
+        for index, content_id in enumerate(content_ids, 1):
+            run_id = format(index, "x") * 32
+            commit = format(index, "x") * 40
+            self.report["run"]["id"] = run_id
+            self.report["anyps5"]["commit"] = commit
+            self.report["game"]["contentId"] = content_id
+            if change_stage and index == 2:
+                self.report["run"]["stage"] = "starts"
+            self.recipe["run"]["id"] = run_id
+            self.recipe["anyps5"]["commit"] = commit
+            reports.append(self.inputs(index))
+        return reports
+
+    def test_content_id_mismatch_is_private_and_blocks_planning(self):
+        content_ids = ("UP9000-PPSA12345_00-EXAMPLE00000000A", "UP9000-PPSA12345_00-EXAMPLE00000000B")
+        output = tool.report_matrix(self.content_pair(content_ids, change_stage=True))
+        self.assertIn("contentId", output["changed_fields"])
+        self.assertIn("contentId", output["comparison_limits"])
+        self.assertNotIn(content_ids[0], json.dumps(output))
+        self.assertNotIn(content_ids[1], json.dumps(output))
+        with patch.object(tool.subprocess, "run") as run, patch.object(tool.subprocess, "check_output") as check_output:
+            with self.assertRaisesRegex(ValueError, "comparison gaps"):
+                tool.regression_plan(output)
+            run.assert_not_called()
+            check_output.assert_not_called()
+
+    def test_equal_content_ids_add_no_limit_and_missing_ids_are_unverified(self):
+        content_id = "UP9000-PPSA12345_00-EXAMPLE00000000A"
+        equal = tool.report_matrix(self.content_pair((content_id, content_id)))
+        self.assertNotIn("contentId", equal["changed_fields"])
+        self.assertNotIn("contentId unverified", equal["comparison_limits"])
+        self.assertNotIn(content_id, json.dumps(equal))
+        missing = tool.report_matrix(self.content_pair((content_id, None)))
+        self.assertNotIn("contentId", missing["changed_fields"])
+        self.assertIn("contentId unverified", missing["comparison_limits"])
+        self.assertNotIn(content_id, json.dumps(missing))
+
     def test_cli_identifies_mismatched_recipe_without_private_values(self):
         import subprocess
 
