@@ -23,7 +23,6 @@ namespace {
 
 constexpr long long ExponentLimit = 1000000000;
 constexpr int InvalidArgument = 22;
-constexpr int DomainError = 33;
 constexpr int RangeError = 34;
 
 template<typename TValue>
@@ -745,7 +744,7 @@ short APS5_VABI _Exp_nid_postfix(double* value, double y, std::int64_t offset) {
     return WriteExpValue(value, output, kind, "_Exp");
 }
 
-short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
+short APS5_VABI _FExp_nid_no_patch(float* value, float y, std::int64_t offset) {
     const float x = ReadExpValue(value, "_FExp");
     offset = std::clamp<std::int64_t>(offset, -200000, 200000);
     std::fexcept_t entryFlags;
@@ -819,6 +818,10 @@ short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
     return WriteExpValue(value, output, kind, "_FExp");
 }
 
+short APS5_VABI _FExp_nid_postfix(float* value, float y, std::int64_t offset) {
+    return _FExp_nid_no_patch(value, y, offset);
+}
+
 double APS5_VABI _Sin_nid_postfix(double x, unsigned int quadrant) {
     return quadrant != 0 ? cos_nid_postfix(x) : sin_nid_postfix(x);
 }
@@ -868,13 +871,11 @@ long double APS5_VABI _LLog_nid_postfix(long double x, int base) {
     if (exponent == 0x7fff) {
         if ((mantissa & 0x7fffffffffffffffull) != 0 || !negative) return x;
     } else if (mantissa == 0) {
-        std::feraiseexcept(FE_DIVBYZERO);
-        *__error_nid_postfix() = RangeError;
+        _Feraise_nid_postfix(0x04);
         return -std::numeric_limits<long double>::infinity();
     }
     if (negative) {
-        std::feraiseexcept(FE_INVALID);
-        *__error_nid_postfix() = DomainError;
+        _Feraise_nid_postfix(0x01);
         return std::numeric_limits<long double>::quiet_NaN();
     }
     const int shift = std::countl_zero(mantissa);

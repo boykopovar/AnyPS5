@@ -1515,6 +1515,71 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
   });
 }
 
+for (const stage of ["during creation", "on lock release", "after replacement", "after replacement failure"]) {
+  test(`failed folder removal after cancellation ${stage}`, async t => {
+    const waiting = deferred();
+    const resume = deferred();
+    const removed = [];
+    const parent = {
+      async getDirectoryHandle(name, options) {
+        if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+        if (stage !== "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return { name };
+      },
+      async removeEntry(name, options) {
+        removed.push([name, options]);
+        throw new Error("busy");
+      }
+    };
+    const { get, workers } = await setup(t, `cancel-removal-${stage}`, {
+      showDirectoryPicker: async () => parent,
+      navigator: { locks: { async request(_name, acquire) {
+        const transaction = await acquire();
+        if (stage === "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return transaction;
+      } } }
+    });
+    const original = await selected(get, workers, "app.zip");
+    get("save").value = "disk";
+    get("save").listeners.get("change")();
+    const converting = get("convert").onclick();
+    await waiting.promise;
+    await get("cancel").onclick();
+    assert.equal(original.terminated, true);
+    const error = get("error");
+    assert.equal(error.children[0].textContent, translate("en", "cancelled"));
+    const replacement = stage.startsWith("after replacement") && await selected(get, workers, "replacement.zip");
+    if (stage === "after replacement failure") await replacement.onerror({ message: "replacement failed" });
+    resume.resolve();
+    await converting;
+    assert.deepEqual(removed, [["app-linux", { recursive: true }]]);
+    if (stage === "after replacement failure") {
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, "replacement failed");
+      return;
+    }
+    if (replacement) {
+      assert.equal(replacement.terminated, false);
+      assert.equal(get("archive-name").textContent, "replacement.zip");
+      assert.equal(error.hidden, true);
+      return;
+    }
+    for (const locale of ["en", "de"]) {
+      if (locale !== "en") selectLanguage(get, locale);
+      const warning = translate(locale, "discardFolderFailed", { name: "app-linux", message: "busy" });
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, translate(locale, "cancelled") + "\n" + warning);
+      assert.ok(error.children[1].children[1].textContent.includes(warning));
+    }
+  });
+}
+
 test("folder output accepts a ZIP name at the filesystem limit", async t => {
   const stem = "a".repeat(233) + "\u{1F4C1}" + "b".repeat(14);
   const encoder = new TextEncoder();

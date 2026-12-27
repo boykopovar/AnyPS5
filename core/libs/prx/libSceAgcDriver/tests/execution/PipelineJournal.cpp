@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "../../tools/PipelineInputsCheck.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
@@ -52,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -873,6 +875,56 @@ void ReplayRacesDispatchTests() {
     Require(!error, "cannot put the journal back after the raced pipelines");
 }
 
+void IdentityLogTests() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto skipped = ComputeCode(11);
+    const auto replayed = ComputeCode(12);
+    const auto dispatch = [&](AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code) {
+        const auto result = CompileCompute(device, code, words, 32);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    };
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log recording could not be opened");
+        device->WaitForPipelineJournalReplay();
+        dispatch(*device, skipped);
+        dispatch(*device, replayed);
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-log] replay\n");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "0");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log replay could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto created = device->ComputePipelinesCreated();
+        dispatch(*device, replayed);
+        Require(device->ComputePipelinesCreated() == created, "the newest pipeline was not built by the replay");
+        dispatch(*device, skipped);
+        Require(device->ComputePipelinesCreated() == created + 1, "the capped pipeline was not built at its first use");
+        const auto aheadCode = ComputeCode(14);
+        const auto ahead = CompileCompute(*device, aheadCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] ahead\n");
+        Require(device->ComputePipelineAhead(ahead) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a build ahead");
+        device->PrebuildComputePipeline(ahead, reinterpret_cast<std::uintptr_t>(aheadCode.data()));
+        Require(device->AwaitComputePipelineAhead(ahead, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the build ahead did not settle");
+        dispatch(*device, aheadCode);
+        const auto stagedCode = ComputeCode(15);
+        const auto staged = CompileCompute(*device, stagedCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] speculative\n");
+        Require(device->ComputePipelineAhead(staged, AgcDriver::VulkanDevice::AheadDemand::Speculative) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a speculative build");
+        device->PrebuildComputePipeline(staged, reinterpret_cast<std::uintptr_t>(stagedCode.data()));
+        Require(device->AwaitComputePipelineAhead(staged, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the speculative build did not settle");
+        dispatch(*device, stagedCode);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] end\n");
+    }
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+}
+
 void NewestEntriesTests() {
     using namespace NarrowConstantStoreFixture;
     Block compute(BlockBytes);
@@ -1122,6 +1174,17 @@ std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem
     return blobs;
 }
 
+std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+    std::size_t bytes = 0;
+    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    std::vector<std::byte> data(bytes);
+    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
+    return bytes;
+}
+
 void CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
@@ -1130,6 +1193,7 @@ void CompileOnlyReplayTests() {
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
+    bool driverHasCache = false;
     {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
@@ -1141,12 +1205,11 @@ void CompileOnlyReplayTests() {
         Draw(*device, DecodeTarget(target), Program(red));
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
+        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
     const auto directory = journalPath.parent_path();
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
-    }
+    for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
+    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
@@ -1166,7 +1229,7 @@ void CompileOnlyReplayTests() {
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
-    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
+    Require(!driverHasCache || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();
@@ -1920,6 +1983,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--identity-log") {
+            IdentityLogTests();
+            std::puts("pipeline journal identity log passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--compile-only") {

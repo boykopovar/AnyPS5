@@ -57,6 +57,26 @@ void SslSocketBio(int descriptor) {
     SSL_CTX_free_nid_postfix(context);
 }
 
+void NegativeDescriptor(int descriptor) {
+    auto* bio = BIO_new_socket_nid_postfix(descriptor, 0);
+    Require(bio != nullptr, "create borrowed socket BIO");
+    char output = 0;
+    bio->flags = 0x4000;
+    Require(bio->method->read(bio, &output, 1) == -1 && bio->flags == 0x4009 && *sceNetErrnoLoc() == 35, "an empty socket leaves retry-read and guest EAGAIN");
+    int invalid = -1;
+    Require(BIO_ctrl_nid_postfix(bio, 104, 0, &invalid) == 1 && bio->flags == 0x4009, "replacing a borrowed descriptor keeps the BIO flags");
+    Require(bio->method->read(bio, &output, 1) == -1 && *sceNetErrnoLoc() == 9, "reading a negative descriptor sets guest EBADF");
+    Require(bio->flags == 0x4000, "reading a negative descriptor clears only the retry flags");
+    *sceNetErrnoLoc() = 35;
+    bio->flags |= 0xa;
+    Require(bio->method->write(bio, "x", 1) == -1 && *sceNetErrnoLoc() == 9, "writing a negative descriptor sets guest EBADF");
+    Require(bio->flags == 0x4000, "writing a negative descriptor clears only the retry flags");
+    *sceNetErrnoLoc() = 35;
+    bio->flags |= 0xa;
+    Require(BIO_puts_nid_postfix(bio, "x") == -1 && *sceNetErrnoLoc() == 9 && bio->flags == 0x4000, "BIO_puts on a negative descriptor clears the retry state");
+    Require(BIO_free_nid_postfix(bio) == 1, "free the BIO with a negative descriptor");
+}
+
 } // namespace
 
 int main() {
@@ -85,6 +105,7 @@ int main() {
     bio->flags |= 0xa;
     Require(Receive(bio, &output) == 0 && bio->flags == 0x4000, "zero-byte receive ignores stale EAGAIN");
     SslSocketBio(descriptor);
+    NegativeDescriptor(descriptor);
     Require(sceNetSocketClose(descriptor) == 0, "close underlying descriptor");
     bio->flags |= 0x9;
     Require(bio->method->write(bio, "x", 1) == -1 && bio->flags == 0x4000, "terminal write failure clears retry");

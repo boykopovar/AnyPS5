@@ -3,6 +3,7 @@
 #include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/HangWatchdogConfig.hpp"
@@ -370,10 +371,26 @@ bool TryEmulateMonitorx(const siginfo_t* info, void* context) noexcept {
 }
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
-    if (GuestFaultCopy::Resume(info, context)) return;
-    if (HandleClwb(signal, context)) return;
-    if (signal == SIGILL && TryEmulateMonitorx(info, context)) return;
     const int savedErrno = errno;
+    if (signal == SIGSEGV && info != nullptr && info->si_code > 0 && context != nullptr) {
+        const auto* state = static_cast<const ucontext_t*>(context);
+        if ((state->uc_mcontext.gregs[REG_ERR] & 2) != 0 && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(info->si_addr), true)) {
+            errno = savedErrno;
+            return;
+        }
+    }
+    if (GuestFaultCopy::Resume(info, context)) {
+        errno = savedErrno;
+        return;
+    }
+    if (HandleClwb(signal, context)) {
+        errno = savedErrno;
+        return;
+    }
+    if (signal == SIGILL && TryEmulateMonitorx(info, context)) {
+        errno = savedErrno;
+        return;
+    }
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
         ReportCallTrace();
