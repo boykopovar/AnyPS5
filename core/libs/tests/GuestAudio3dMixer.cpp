@@ -62,6 +62,38 @@ int main() {
     Require(short_out[0] == 10000 && short_out[1] == 10000, "short frame mixes the first sample");
     Require(short_out[2] == 0 && short_out[3] == 0 && short_out[4] == 0 && short_out[5] == 0 && short_out[6] == 0 && short_out[7] == 0, "short frame zero pads the tail");
 
+    std::int16_t uneven_bed[14] = {1000, -1000, 2000, -2000, 3000, -3000, 4000, -4000,
+                                   5000, -5000, 6000, -6000, 7000, -7000};
+    float uneven_object[3] = {0.25f, -0.5f, 0.75f};
+    Audio3dInternal::Source uneven_sources[2] = {
+        {uneven_bed, 7, 2, false, 1.0f, 0.0f},
+        {uneven_object, 3, 1, true, 1.0f, 0.0f},
+    };
+    std::vector<std::int16_t> uneven_out;
+    Audio3dInternal::MixFrame(uneven_sources, 2, 7, uneven_out);
+    Require(uneven_out.size() == 14, "uneven sources retain the full bed frame size");
+    Require(uneven_out[6] == uneven_bed[6] && uneven_out[7] == uneven_bed[7]
+            && uneven_out[8] == uneven_bed[8] && uneven_out[9] == uneven_bed[9]
+            && uneven_out[10] == uneven_bed[10] && uneven_out[11] == uneven_bed[11]
+            && uneven_out[12] == uneven_bed[12] && uneven_out[13] == uneven_bed[13],
+            "short object leaves the remaining bed frames unchanged");
+    std::vector<std::int16_t> split_out;
+    const std::uint32_t split_offsets[] = {0, 2, 5};
+    const std::uint32_t split_lengths[] = {2, 3, 2};
+    for (std::size_t split = 0; split < 3; ++split) {
+        const std::uint32_t offset = split_offsets[split];
+        const std::uint32_t length = split_lengths[split];
+        const std::uint32_t object_offset = std::min(offset, 3u);
+        Audio3dInternal::Source split_sources[2] = {
+            {uneven_bed + offset * 2, 7 - offset, 2, false, 1.0f, 0.0f},
+            {uneven_object + object_offset, 3 - object_offset, 1, true, 1.0f, 0.0f},
+        };
+        std::vector<std::int16_t> split_frame;
+        Audio3dInternal::MixFrame(split_sources, 2, length, split_frame);
+        split_out.insert(split_out.end(), split_frame.begin(), split_frame.end());
+    }
+    Require(split_out == uneven_out, "uneven source mix matches concatenated smaller block splits");
+
     std::int16_t loud[1] = {32767};
     Audio3dInternal::Source loud_source{loud, 1, 1, false, 1.0f, 0.0f};
     Audio3dInternal::Source loud_sources[2] = {loud_source, loud_source};
