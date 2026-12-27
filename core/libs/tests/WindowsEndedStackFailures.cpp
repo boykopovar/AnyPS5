@@ -18,7 +18,6 @@ static constexpr std::size_t LARGE_STACK_BYTES = 48u << 20;
 static constexpr int KEPT_THREADS = 64;
 static constexpr int THREADS = KEPT_THREADS + 16;
 static constexpr ULONGLONG LIMIT_MS = 10000;
-static constexpr ULONGLONG OVERLAP_MS = 500;
 
 struct EndedStack {
     std::uintptr_t* marker = nullptr;
@@ -33,7 +32,13 @@ static std::atomic<bool> holdEviction{false};
 static std::atomic<bool> evicting{false};
 static std::atomic<bool> creationRefused{false};
 static std::atomic<bool> createdDuringEviction{false};
+static std::atomic<DWORD> refusedCreator{0};
+static std::atomic<bool> creatorArrived{false};
 static std::atomic<LPVOID> refusedRelease{nullptr};
+static std::atomic<bool> releaseRefused{false};
+static std::atomic<bool> errorOutputHeld{false};
+static std::atomic<bool> threadsEnded{false};
+static std::atomic<bool> endedBeforeReport{false};
 
 #define Require(value) do { if (!(value)) { std::fprintf(stderr, "WindowsEndedStackFailures failed at line %d\n", __LINE__); std::_Exit(1); } } while (false)
 
@@ -67,29 +72,41 @@ static LPVOID WINAPI AllocatePages(LPVOID address, SIZE_T bytes, DWORD type, DWO
 
 static BOOL WINAPI FreePages(LPVOID address, SIZE_T bytes, DWORD type) {
     if (LPVOID refused = address; type == MEM_RELEASE && address != nullptr && refusedRelease.compare_exchange_strong(refused, nullptr)) {
+        releaseRefused.store(true);
         SetLastError(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
     if (type != MEM_RELEASE || !holdEviction.exchange(false)) return VirtualFree(address, bytes, type);
     creationRefused.store(false);
+    creatorArrived.store(false);
     evicting.store(true);
-    Require(Await(creationRefused, LIMIT_MS));
-    Await(createdDuringEviction, OVERLAP_MS);
+    Require(Await(creationRefused, LIMIT_MS) && Await(creatorArrived, LIMIT_MS));
     const BOOL freed = VirtualFree(address, bytes, type);
     evicting.store(false);
     return freed;
+}
+
+static void WINAPI AcquireLock(PSRWLOCK lock) {
+    if (refusedCreator.load() == GetCurrentThreadId()) {
+        if (TryAcquireSRWLockExclusive(lock)) return;
+        creatorArrived.store(true);
+    }
+    AcquireSRWLockExclusive(lock);
 }
 
 static std::uintptr_t CreateHostThread(void* security, unsigned stackBytes, _beginthreadex_proc_type entry, void* argument, unsigned flags, unsigned* id) {
     if (refusedThreads.load() != 0) {
         refusedThreads.fetch_sub(1);
         threadWithoutHeap.store(GetCurrentThreadId());
+        refusedCreator.store(GetCurrentThreadId());
         creationRefused.store(true);
         errno = EAGAIN;
         return 0;
     }
     AllowHeap();
+    refusedCreator.store(0);
     if (evicting.load()) createdDuringEviction.store(true);
+    creatorArrived.store(true);
     return _beginthreadex(security, stackBytes, entry, argument, flags, id);
 }
 
@@ -197,11 +214,37 @@ static void RefusedReleaseKeepsEvicting() {
     Require(!StillReadable(evicted) && StillReadable(last));
 }
 
+static unsigned __stdcall HoldErrorOutput(void*) {
+    _lock_file(stderr);
+    errorOutputHeld.store(true);
+    endedBeforeReport.store(Await(threadsEnded, LIMIT_MS));
+    _unlock_file(stderr);
+    return 0;
+}
+
+static void RefusedReleaseIsReportedWithoutTheLock() {
+    static EndedStack lost, evictor, last;
+    Finish(lost, LARGE_STACK_BYTES);
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(lost.marker, &memory, sizeof(memory)) == sizeof(memory));
+    const auto holder = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, HoldErrorOutput, nullptr, 0, nullptr));
+    Require(holder != nullptr && Await(errorOutputHeld, LIMIT_MS));
+    releaseRefused.store(false);
+    refusedRelease.store(memory.AllocationBase);
+    Require(scePthreadDetach(Start(evictor, LARGE_STACK_BYTES)) == SCE_OK);
+    Require(Await(releaseRefused, LIMIT_MS));
+    Finish(last, STACK_BYTES);
+    threadsEnded.store(true);
+    Require(WaitForSingleObject(holder, INFINITE) == WAIT_OBJECT_0 && CloseHandle(holder));
+    Require(endedBeforeReport.load() && StillReadable(evictor) && StillReadable(last));
+}
+
 int main() {
     static EndedStack ended[THREADS];
     ReplaceKernelImport("_Znwy", reinterpret_cast<const void*>(&AllocateHeap));
     ReplaceKernelImport("VirtualAlloc", reinterpret_cast<const void*>(&AllocatePages));
     ReplaceKernelImport("VirtualFree", reinterpret_cast<const void*>(&FreePages));
+    ReplaceKernelImport("AcquireSRWLockExclusive", reinterpret_cast<const void*>(&AcquireLock));
     ReplaceKernelImport("_beginthreadex", reinterpret_cast<const void*>(&CreateHostThread));
     ReplaceKernelImport("_endthreadex", reinterpret_cast<const void*>(&EndHostThread));
     ThreadsEndWithoutHeap(ended);
@@ -209,4 +252,5 @@ int main() {
     RefusedExitStackFreesOlderStacks();
     RefusedThreadWaitsForEviction();
     RefusedReleaseKeepsEvicting();
+    RefusedReleaseIsReportedWithoutTheLock();
 }

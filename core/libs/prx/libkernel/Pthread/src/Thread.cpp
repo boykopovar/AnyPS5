@@ -1172,40 +1172,45 @@ static std::size_t oldestEndedStack = 0;
 static std::size_t endedStackCount = 0;
 static std::size_t endedStackBytes = 0;
 
-static void ReportEndedStackFailure(const char* call, const void* stack) {
-    std::fprintf(stderr, "[thread] %s failed for the stack of an ended thread at %p, error %lu\n", call, stack, GetLastError());
+static void ReportEndedStackFailure(const char* call, const void* stack, DWORD error) {
+    std::fprintf(stderr, "[thread] %s failed for the stack of an ended thread at %p, error %lu\n", call, stack, error);
 }
 
-static void ReleaseEndedStacks(std::size_t keptBytes) {
+static void ReleaseEndedStacks(std::unique_lock<TimedWait::QueueLock>& lock, std::size_t keptBytes) {
     while (endedStackBytes > keptBytes) {
-        const auto& stack = endedStacks[oldestEndedStack];
-        if (!VirtualFree(stack.allocation, 0, MEM_RELEASE)) ReportEndedStackFailure("VirtualFree", stack.allocation);
+        const auto stack = endedStacks[oldestEndedStack];
+        const bool released = VirtualFree(stack.allocation, 0, MEM_RELEASE);
+        const auto error = GetLastError();
         endedStackBytes -= stack.guestBytes;
         oldestEndedStack = (oldestEndedStack + 1) % endedStacks.size();
         --endedStackCount;
+        if (released) continue;
+        lock.unlock();
+        ReportEndedStackFailure("VirtualFree", stack.allocation, error);
+        lock.lock();
     }
 }
 
 static void ReleaseAllEndedStacks() {
-    std::lock_guard lock(endedStacksLock);
-    ReleaseEndedStacks(0);
+    std::unique_lock lock(endedStacksLock);
+    ReleaseEndedStacks(lock, 0);
 }
 
 static void KeepEndedStack(EndedStack stack) {
     MEMORY_BASIC_INFORMATION memory{};
     if (VirtualQuery(stack.guestStart, &memory, sizeof(memory)) != sizeof(memory)) {
-        ReportEndedStackFailure("VirtualQuery", stack.guestStart);
+        ReportEndedStackFailure("VirtualQuery", stack.guestStart, GetLastError());
         return;
     }
     stack.allocation = memory.AllocationBase;
     const auto margin = reinterpret_cast<std::uintptr_t>(stack.guestStart) - reinterpret_cast<std::uintptr_t>(stack.allocation);
     const auto unusedBytes = margin / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
-    if (unusedBytes != 0 && !VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT)) ReportEndedStackFailure("VirtualFree", stack.allocation);
-    std::lock_guard lock(endedStacksLock);
+    if (unusedBytes != 0 && !VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT)) ReportEndedStackFailure("VirtualFree", stack.allocation, GetLastError());
+    std::unique_lock lock(endedStacksLock);
     endedStacks[(oldestEndedStack + endedStackCount) % endedStacks.size()] = stack;
     endedStackBytes += stack.guestBytes;
     ++endedStackCount;
-    ReleaseEndedStacks(ENDED_STACK_LIMIT);
+    ReleaseEndedStacks(lock, ENDED_STACK_LIMIT);
 }
 
 static void APS5_VABI EndHostThread(void* opaque) {
