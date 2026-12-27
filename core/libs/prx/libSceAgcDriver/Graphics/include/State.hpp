@@ -63,6 +63,7 @@ struct ColorTarget {
     ColorTileMode tileMode = ColorTileMode::Linear;
     std::uint32_t elementBytes = 4;
     ShaderRecompiler::ColorExportPacking packing = ShaderRecompiler::ColorExportPacking::None;
+    ShaderRecompiler::ColorExportPacking truncation = ShaderRecompiler::ColorExportPacking::None;
     // DCC metadata of a compressed target (CB_COLOR_INFO DCC_ENABLE), or 0 (see DccMetadata.hpp).
     std::uint64_t dccAddress = 0;
     std::uint64_t chainDccAddress = 0;
@@ -106,10 +107,14 @@ struct ColorTarget {
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;
 
+    bool UnclampedBlend() const {
+        return packing == ShaderRecompiler::ColorExportPacking::None && partialWriteMask == UnclampedBlendMask;
+    }
+
     bool operator==(const ColorTarget& other) const {
         return address == other.address && extent.width == other.extent.width && extent.height == other.extent.height && format == other.format &&
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
-            packing == other.packing && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
+            packing == other.packing && truncation == other.truncation && dccAddress == other.dccAddress && chainDccAddress == other.chainDccAddress &&
             dccAlphaOnMsb == other.dccAlphaOnMsb && dccPipeAligned == other.dccPipeAligned && cmaskAddress == other.cmaskAddress &&
             cmaskBytes == other.cmaskBytes && cmaskFastClear == other.cmaskFastClear && cmaskLinear == other.cmaskLinear && fmaskCompression == other.fmaskCompression && eqaaFragments == other.eqaaFragments &&
             surfaceAddress == other.surfaceAddress && surfaceExtent.width == other.surfaceExtent.width &&
@@ -157,6 +162,7 @@ struct DepthTarget {
     bool depthPartiallyResident = false;
     bool stencilPartiallyResident = false;
     std::uint32_t gcnSliceTiles = 0;
+    std::optional<TextureTileMode> gcnTileMode;
 
     bool operator==(const DepthTarget& other) const {
         return address == other.address && stencilAddress == other.stencilAddress && extent.width == other.extent.width &&
@@ -165,7 +171,7 @@ struct DepthTarget {
             htileAddress == other.htileAddress && htileStencil == other.htileStencil && samples == other.samples && depthSwizzle == other.depthSwizzle &&
             pipeBankXor == other.pipeBankXor && firstSlice == other.firstSlice && lastSlice == other.lastSlice && iterate256 == other.iterate256 &&
             htilePipeAligned == other.htilePipeAligned && htileVrsEncoding == other.htileVrsEncoding && htileDepthOnly == other.htileDepthOnly &&
-            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
+            gcn == other.gcn && gcnTileMode == other.gcnTileMode && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident &&
             layers == other.layers && depthSlicePitch == other.depthSlicePitch && stencilSlicePitch == other.stencilSlicePitch && htileSlicePitch == other.htileSlicePitch;
     }
 };
@@ -329,6 +335,7 @@ struct ReversedBlend {
 ReversedBlend TranslateReversedBlend(std::uint32_t blendControl, std::uint8_t componentMapping, VkFormat format, bool forceDestinationAlphaOne, const std::array<float, 4>& constants);
 std::size_t CmaskBytes(std::uint32_t width, std::uint32_t height);
 std::uint32_t ColorWriteMask(const Registers& context);
+VkFormat ColorTargetDccClearFormat(const ColorTarget& color);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
 std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
