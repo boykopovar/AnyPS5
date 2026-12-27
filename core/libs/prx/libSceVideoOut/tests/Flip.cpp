@@ -565,8 +565,12 @@ void testDeferredBuffer() {
     LibcRunShutdown_nid_postfix();
 }
 
+bool cpuFlipsQueue() {
+    return APS5_ENABLE_TIMING_LOG || std::getenv("APS5_CPU_FLIP_IN_ORDER") != nullptr || std::getenv("APS5_SYNC_FLIP") != nullptr;
+}
+
 void testCpuFlipOrder() {
-    const bool inOrder = APS5_ENABLE_TIMING_LOG || std::getenv("APS5_CPU_FLIP_IN_ORDER") != nullptr;
+    const bool inOrder = cpuFlipsQueue();
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::vector<std::byte> allocation(65536 + 65535);
@@ -2333,6 +2337,10 @@ int runTests(int argc, char** argv) {
         SDL_DestroyWindow(probe);
     }
 #endif
+    if (argc == 2 && std::string_view(argv[1]).starts_with("linear_") && cpuFlipsQueue()) {
+        std::puts("skipped, CPU flips wait in queue 0 here, and a vblank wait knows a flip only once it is ready");
+        return 77;
+    }
     try {
         if (argc == 2 && std::string(argv[1]) == "decode") testDecode();
         else if (argc == 2 && std::string(argv[1]) == "controls") testControls();
