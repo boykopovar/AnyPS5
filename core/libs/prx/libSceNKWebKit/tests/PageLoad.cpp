@@ -2625,6 +2625,22 @@ void TestGoingToItems() {
         RequireEvents(scene, "\n. wAct dAct\nv2 'H/a' original 'H/a' same frame" + kIgnored);
         Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'");
     }
+    for (const auto version : {0x05000000u, 0x08000000u, 0x09000000u}) {
+        const ProgramOf program(version);
+        ItemScene scene("a load that stops while others wait for the list");
+        scene.Answer(&Wait);
+        WKPageGoBack(scene.page);
+        scene.Turn();
+        scene.TakeEvents();
+        scene.navigationType = 5;
+        scene.Answer(&Ignore);
+        WKPageStopLoading(scene.page);
+        scene.Load("<p>x", "https://example.test/#x");
+        scene.Load("<p>z", "https://example.test/z");
+        Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: a fragment of the address the page shows not implemented");
+        scene.Turn();
+        Require(scene.TakeEvents().ends_with("\nv2 'H/z' original 'H/z' same frame" + kIgnored) && ListText(scene.page) == "1/0 back 'H/y' '' 'H/y'");
+    }
     {
         ItemScene scene("back out of the start of a page");
         ListenToList(scene, &KeepItem<true>, true);
