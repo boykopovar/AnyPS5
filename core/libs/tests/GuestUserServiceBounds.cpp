@@ -223,6 +223,7 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     guard.SetFirstPageReadOnly(false);
     std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
+    Require(presets.this_size == 0x5A5A5A5A5A5A5A5Aull, "GamePresets other size kept");
     Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
     std::memset(&presets, 0x5A, sizeof(presets));
     presets.this_size = sizeof(presets);
