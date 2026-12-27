@@ -1049,6 +1049,12 @@ void TestHtileClearFollowsBinding(const Context& context) {
     NoteDepthMetadataFill(first.htileAddress, bytes, 0xffffffffu);
     Require(!clears(first), "a shader clear of an HTILE was applied after a later fill of that HTILE without a clear");
 
+    start(none);
+    NoteHtileDepthClear(first.htileAddress, 2u * bytes);
+    NoteDepthMetadataFill(first.htileAddress, bytes, 0xffffffffu);
+    Require(!clears(first), "a shader clear of two HTILEs was applied to the one that a later fill without a clear had replaced");
+    Require(clears(second), "a fill of one HTILE without a clear ended a shader clear of the HTILE behind it");
+
     auto sharer = first;
     sharer.address = 0x36000000;
     for (const bool sharedBefore : {true, false}) {
