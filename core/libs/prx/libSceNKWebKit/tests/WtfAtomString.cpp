@@ -6,13 +6,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -202,6 +211,167 @@ void TestReleasedAtomsEndWithTheirThread() {
     Require(base.impl->refCount == 2);
 }
 
+void TestFoundWhileAnotherThreadReleases() {
+    String released = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("found meanwhile"), 15);
+    StringImpl* const impl = std::exchange(released.impl, nullptr);
+    {
+        const String found = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("found meanwhile"), 15);
+        Require(found.impl == impl && impl->refCount == 4);
+        std::thread([&] { _ZN3WTF10StringImpl7destroyEPS0_(impl); }).join();
+        Require(impl->refCount == 2);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes("found meanwhile"), 15).impl == impl);
+    }
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes("found meanwhile"), 15).impl);
+}
+
+struct AddingFree : NKWebKit::WtfAbi::ExternalStringFreeCallable {
+    std::string text;
+    String added;
+};
+
+void APS5_VABI DestroyAddingFree(NKWebKit::WtfAbi::ExternalStringFreeCallable*) {}
+
+void APS5_VABI AddText(NKWebKit::WtfAbi::ExternalStringFreeCallable* self, NKWebKit::WtfAbi::ExternalStringImpl*, void*, unsigned) {
+    auto& free = *static_cast<AddingFree*>(self);
+    free.added = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size()));
+}
+
+constexpr NKWebKit::WtfAbi::ExternalStringFreeVtable AddingFreeVtable{DestroyAddingFree, DestroyAddingFree, AddText};
+
+void ReleaseAnAtomThatAdds(AddingFree& free) {
+    NKWebKit::WtfAbi::ExternalStringFreeFunction function{&free};
+    String external = _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE(Bytes("external"), 8, &function);
+    Require(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(external.impl).impl == external.impl);
+    std::thread([&] { external = String(); }).join();
+    Require(!free.added.impl);
+}
+
+void AddUntilTheSweepAddsToo() {
+    AddingFree free{{&AddingFreeVtable}, {}, {}};
+    ReleaseAnAtomThatAdds(free);
+    std::vector<String> atoms;
+    while (!free.added.impl && atoms.size() < 5000) {
+        free.text = "swept " + std::to_string(atoms.size());
+        atoms.push_back(_ZN3WTF14AtomStringImpl3addEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size())));
+    }
+    Require(free.added.impl && atoms.back().impl == free.added.impl);
+    Require(IsAtom(free.added, free.text) && free.added.impl->refCount == 4);
+    atoms.clear();
+    free.added = String();
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size())).impl);
+}
+
+void TestReleaseThatAddsText() {
+    std::thread(&AddUntilTheSweepAddsToo).join();
+
+    AddingFree free{{&AddingFreeVtable}, "added at the end", {}};
+    std::thread([&] { ReleaseAnAtomThatAdds(free); }).join();
+    Require(EqualsLiteral(free.added.impl, "added at the end") && free.added.impl->refCount == 2);
+    Require(!(free.added.impl->hashAndFlags & StringImplIsAtom));
+}
+
+class PageEnd {
+public:
+    PageEnd() {
+#ifdef _WIN32
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous = 0;
+        Require(pages && VirtualProtect(pages + size, size, PAGE_NOACCESS, &previous));
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        pages = static_cast<unsigned char*>(mapped);
+        Require(!mprotect(pages + size, size, PROT_NONE));
+#endif
+    }
+    PageEnd(const PageEnd&) = delete;
+    PageEnd& operator=(const PageEnd&) = delete;
+
+    ~PageEnd() {
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, 2 * size);
+#endif
+    }
+
+    template <typename TUnit>
+    const TUnit* Put(std::string_view text) {
+        auto* units = reinterpret_cast<TUnit*>(pages + size) - text.size();
+        for (std::size_t index = 0; index < text.size(); ++index) units[index] = static_cast<TUnit>(text[index]);
+        return units;
+    }
+
+private:
+    std::size_t size{};
+    unsigned char* pages{};
+};
+
+template <typename TCall>
+bool IsUnreadable(TCall&& call) {
+    try {
+        static_cast<void>(call());
+    } catch (const std::invalid_argument& error) {
+        return std::strstr(error.what(), ": unreadable characters");
+    }
+    return false;
+}
+
+void TestTextAtTheEndOfMemory(const std::string& text) {
+    PageEnd latin1Page;
+    PageEnd utf16Page;
+    const auto* bytes = latin1Page.Put<unsigned char>(text);
+    const auto* chars = reinterpret_cast<const char*>(bytes);
+    const auto* units = utf16Page.Put<char16_t>(text);
+    const auto length = static_cast<unsigned>(text.size());
+    static StringImpl latin1;
+    static StringImpl utf16;
+    static StringImpl longLatin1;
+    static StringImpl longUtf16;
+    latin1 = {1, length, bytes, StringImplIs8Bit};
+    utf16 = {1, length, units, 0};
+    longLatin1 = {1, length + 1, bytes, StringImplIs8Bit};
+    longUtf16 = {1, length + 1, units, 0};
+    {
+        const String atom = _ZN3WTF14AtomStringImpl3addEPKhj(bytes, length);
+        Require(IsAtom(atom, text));
+        Require(_ZN3WTF14AtomStringImpl3addEPKDsj(units, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl10addLiteralEPKcj(chars, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(&latin1).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl14lookUpSlowCaseERNS_10StringImplE(&utf16).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(bytes, length).impl == atom.impl);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKDsj(units, length).impl == atom.impl);
+        Require(_ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(chars, chars + length).string.impl == atom.impl);
+        const String part = _ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(&latin1, 1, length);
+        Require(IsAtom(part, std::string_view(text).substr(1)));
+        Require(_ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(&longUtf16, 1, length - 1).impl == part.impl);
+    }
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKhj(bytes, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKDsj(units, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKhj(bytes, std::numeric_limits<unsigned>::max()); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl10addLiteralEPKcj(chars, length + 1); }));
+    for (StringImpl* string : {&longLatin1, &longUtf16}) {
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl14lookUpSlowCaseERNS_10StringImplE(string); }));
+        Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl3addEPNS_10StringImplEjj(string, 1, length); }));
+        const AtomString mixed{String(string)};
+        string->refCount += 2;
+        Require(IsUnreadable([&] { return _ZNK3WTF10AtomString23convertToASCIILowercaseEv(&mixed); }));
+        Require(IsUnreadable([&] { return _ZNK3WTF10AtomString23convertToASCIIUppercaseEv(&mixed); }));
+    }
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKhj(bytes, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKDsj(units, length + 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF14AtomStringImpl6lookUpEPKhj(nullptr, 1); }));
+    Require(IsUnreadable([&] { return _ZN3WTF10AtomString16fromUTF8InternalEPKcS2_(chars, chars + length + 1); }));
+}
+
 struct ThreadExitMemory {
     ~ThreadExitMemory() {
         static std::vector<std::vector<unsigned char>> blocks;
@@ -283,6 +453,10 @@ int main() {
     TestReleaseOfAtomsHoldingAtoms();
     TestReleasedAtomIsUsedAgain();
     TestReleasedAtomsEndWithTheirThread();
+    TestFoundWhileAnotherThreadReleases();
+    TestReleaseThatAddsText();
+    TestTextAtTheEndOfMemory("end of a page");
+    TestTextAtTheEndOfMemory(std::string(300, 'x') + "end of a page");
     TestThreadExit();
     TestStaticString();
     TestSymbol();
