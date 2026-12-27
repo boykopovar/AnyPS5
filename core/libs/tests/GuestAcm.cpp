@@ -575,6 +575,117 @@ static void TestAudio3dChainEncoders() {
     Require(sceAcmChain_Audio3dPO2_RenderDelay(&nullBufBatch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer && nullBufBatch.offset == 0 && nullBufBatch.buffer_size == sizeof(commands));
 }
 
+struct PausedContextCreate {
+    std::uintptr_t target;
+    bool protectReadOnly;
+    bool hit = false;
+    std::promise<void> entered;
+    std::future<void> resume;
+};
+
+static PausedContextCreate* pausedCreate;
+
+static void PauseContextCreateWrite(std::uintptr_t address, std::size_t) {
+    auto* const state = pausedCreate;
+    if (!state || state->hit || address != state->target) return;
+    state->hit = true;
+    state->entered.set_value();
+    state->resume.wait();
+    if (state->protectReadOnly) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const auto pageMask = ~(static_cast<std::uintptr_t>(info.dwPageSize) - 1);
+        auto* const page = reinterpret_cast<void*>(address & pageMask);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(page, info.dwPageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        auto* const page = reinterpret_cast<void*>(address & ~(pageSize - 1));
+        Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+    }
+}
+
+static void TestContextCreatePublicationAndBounds() {
+    using namespace std::chrono_literals;
+    constexpr std::uint32_t noBatch = 0xFFFFFFFFu;
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const pages = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long nativePage = sysconf(_SC_PAGESIZE);
+    Require(nativePage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(nativePage);
+    auto* const pages = static_cast<std::byte*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const straddling = pages + pageSize - sizeof(AcmContextId) / 2;
+    straddling[0] = std::byte{0xAB};
+    straddling[1] = std::byte{0xCD};
+    errno = 71;
+    Require(sceAcmContextCreate(reinterpret_cast<AcmContextId*>(straddling)) == BadPointer);
+    Require(errno == 71);
+    Require(straddling[0] == std::byte{0xAB} && straddling[1] == std::byte{0xCD});
+
+    AcmContextId probe = 0;
+    Require(sceAcmContextCreate(&probe) == 0 && probe != 0);
+    Require(sceAcmContextDestroy(probe) == 0);
+
+    auto* const created = reinterpret_cast<AcmContextId*>(pages);
+    const auto runPaused = [&](AcmContextId expectedId, bool protectReadOnly, AcmContextId sentinel) {
+        *created = sentinel;
+        std::promise<void> resume;
+        PausedContextCreate pause{reinterpret_cast<std::uintptr_t>(created), protectReadOnly, false, {}, resume.get_future()};
+        auto entered = pause.entered.get_future();
+        pausedCreate = &pause;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseContextCreateWrite);
+        int createErrno = 0;
+        auto creator = std::async(std::launch::async, [&] {
+            errno = 73;
+            const int rc = sceAcmContextCreate(created);
+            createErrno = errno;
+            return rc;
+        });
+        const auto reached = entered.wait_for(5s);
+        const int waitWhilePaused = sceAcmBatchWait(expectedId, noBatch, 0);
+        resume.set_value();
+        const int createResult = creator.get();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        pausedCreate = nullptr;
+        Require(reached == std::future_status::ready);
+        Require(waitWhilePaused == 0);
+        Require(createErrno == 73);
+        return createResult;
+    };
+
+    AcmContextId expectedId = probe + 1;
+    if (expectedId == 0) expectedId = 1;
+    Require(runPaused(expectedId, false, 0xDEADBEEFu) == 0);
+    Require(*created == expectedId);
+    Require(sceAcmBatchWait(expectedId, noBatch, 0) == 0);
+    Require(sceAcmContextDestroy(expectedId) == 0);
+
+    expectedId = expectedId + 1;
+    if (expectedId == 0) expectedId = 1;
+    Require(runPaused(expectedId, true, 0xCAFEBABEu) == BadPointer);
+    Require(*created == 0xCAFEBABEu);
+    Require(sceAcmBatchWait(expectedId, noBatch, 0) == BadContext);
+    Require(sceAcmContextDestroy(expectedId) == BadContext);
+
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * pageSize);
+#endif
+}
+
 int main() {
     TestForwardTransformExecution();
     TestHalfOutputRounding();
@@ -583,6 +694,7 @@ int main() {
     TestInverseTransformExecution(true, true);
     TestIndependentContexts(false);
     TestIndependentContexts(true);
+    TestContextCreatePublicationAndBounds();
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
