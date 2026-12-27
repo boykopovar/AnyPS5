@@ -255,7 +255,7 @@ void DatedCurrencies() {
 void MissingDatesFault() {
     std::array<char16_t, 4> buffer{};
     std::int32_t status = 0;
-    for (const char* locale : {"en_US", "de_CH", "es_MX", "zh_CN"}) {
+    for (const char* locale : {"en_US", "de_CH", "es_MX", "zh_CN", "es_VE"}) {
         RequireFault([&] { ucurr_countCurrencies_nid_postfix(locale, Year2023, &status); });
         Require(ucurr_forLocaleAndDate_nid_postfix(locale, Year2023, 1, buffer.data(), 4, &status) == 3 && status == 0);
         RequireFault([&] { ucurr_forLocaleAndDate_nid_postfix(locale, Year2023, 2, buffer.data(), 4, &status); });

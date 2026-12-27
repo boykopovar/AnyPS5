@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
 #include "unicode/decimfmt.h"
 #include "unicode/numfmt.h"
@@ -20,6 +21,7 @@ void* Open(std::int32_t style, const char16_t* pattern, std::int32_t patternLeng
         std::memcpy(&hostParseError, parseError, sizeof(hostParseError));
         parseErrorPtr = &hostParseError;
     }
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     UNumberFormat* fmt = unum_open(static_cast<UNumberFormatStyle>(style), pattern, patternLength, locale,
                                    parseErrorPtr, &local);
     if (fmt) {
@@ -43,6 +45,7 @@ void Close(void* fmt) {
 
 void* Clone(const void* fmt, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     UNumberFormat* cloned = unum_clone(static_cast<const UNumberFormat*>(fmt), &local);
     *status = static_cast<std::int32_t>(local);
     return cloned;
@@ -85,6 +88,7 @@ std::int32_t FormatDecimal(const void* fmt, const char* number, std::int32_t len
         std::memcpy(&hostPos, position, sizeof(hostPos));
         posPtr = &hostPos;
     }
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     const std::int32_t len = unum_formatDecimal(static_cast<const UNumberFormat*>(fmt), number, length, result,
                                                 resultLength, posPtr, &local);
     if (position) {
@@ -114,12 +118,14 @@ std::int32_t GetTextAttribute(const void* fmt, std::int32_t tag, char16_t* resul
 }
 
 void SetAttribute(void* fmt, std::int32_t attr, std::int32_t newValue) {
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     unum_setAttribute(static_cast<UNumberFormat*>(fmt), static_cast<UNumberFormatAttribute>(attr), newValue);
 }
 
 void SetTextAttribute(void* fmt, std::int32_t tag, const char16_t* newValue, std::int32_t newValueLength,
                       std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     unum_setTextAttribute(static_cast<UNumberFormat*>(fmt), static_cast<UNumberFormatTextAttribute>(tag),
                           newValue, newValueLength, &local);
     *status = static_cast<std::int32_t>(local);

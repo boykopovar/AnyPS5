@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
 #include "unicode/brkiter.h"
 #include "unicode/locid.h"
@@ -11,6 +12,7 @@ namespace Icu::RelativeDateTimeFormatterBackend {
 void* Open(const char* locale, void* nfToAdopt, std::int32_t width, std::int32_t capitalizationContext,
            std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     URelativeDateTimeFormatter* fmt = ureldatefmt_open(
         locale, static_cast<UNumberFormat*>(nfToAdopt), static_cast<UDateRelativeDateTimeFormatterStyle>(width),
         static_cast<UDisplayContext>(capitalizationContext), &local);

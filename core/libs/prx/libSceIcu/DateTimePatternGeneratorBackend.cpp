@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/DateTimePatternGeneratorBackend.hpp"
 #include "unicode/udatpg.h"
 #include "unicode/uloc.h"
@@ -13,6 +14,7 @@ bool SetDefaultLocale(const char* locale) {
 
 void* Open(const char* locale, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     UDateTimePatternGenerator* generator = udatpg_open(locale, &local);
     *status = static_cast<std::int32_t>(local);
     return generator;

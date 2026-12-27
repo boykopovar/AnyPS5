@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/CurrencyBackend.hpp"
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/HostEnumeration.hpp"
 #include "charstr.h"
 #include "ureslocs.h"
@@ -9,6 +10,7 @@
 #include "uresimp.h"
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 namespace Icu::CurrencyBackend {
 
@@ -96,6 +98,7 @@ std::int32_t CountCurrencies(const char* locale, double date, std::int32_t* stat
 }
 
 std::int32_t ForLocale(const char* locale, char16_t* buffer, std::int32_t capacity, std::int32_t* status) {
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     return Call(status, [&](UErrorCode* local) { return ucurr_forLocale(locale, buffer, capacity, local); });
 }
 
@@ -138,6 +141,7 @@ const void* Register(const char16_t* currency, const char* locale, std::int32_t*
 }
 
 bool Unregister(const void* key, std::int32_t* status) {
+    const std::lock_guard lock(Icu::hostCurrencyRegistryMutex);
     return Call(status, [&](UErrorCode* local) { return ucurr_unregister(key, local) != 0; });
 }
 

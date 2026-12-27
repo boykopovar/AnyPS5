@@ -23,8 +23,6 @@ constexpr char16_t Unwritten = 0xffff;
 
 using CurrencyCode = std::array<char16_t, CodeLength + 1>;
 
-std::mutex g_registryMutex;
-
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
@@ -150,7 +148,6 @@ std::int32_t APS5_VABI ucurr_forLocale_nid_postfix(const char* locale, char16_t*
     std::int32_t outgoing = incoming;
     const auto length = WriteCode(buffer, capacity, incoming, outgoing, __func__,
                                   [&](char16_t* text, std::int32_t available, std::int32_t* local) {
-                                      const std::lock_guard lock(g_registryMutex);
                                       return Backend::ForLocale(name.c_str(), text, available, local);
                                   });
     WriteStatus(status, incoming, outgoing, __func__);
@@ -281,7 +278,6 @@ std::int8_t APS5_VABI ucurr_unregister_nid_postfix(UCurrRegistryKey key, std::in
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
     auto outgoing = incoming;
-    const std::lock_guard lock(g_registryMutex);
     return Backend::Unregister(key, &outgoing) ? 1 : 0;
 }
 

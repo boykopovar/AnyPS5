@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/CurrencyRegistry.hpp"
 #include "prx/libSceIcu/NumberFormatterBackend.hpp"
 #include "unicode/unumberformatter.h"
 #include <cstdint>
@@ -30,6 +31,7 @@ void CloseResult(void* result) {
 void FormatDecimal(const void* formatter, const char* value, std::int32_t valueLen, void* result,
                    std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     unumf_formatDecimal(static_cast<const UNumberFormatter*>(formatter), value, valueLen,
                         static_cast<UFormattedNumber*>(result), &local);
     *status = static_cast<std::int32_t>(local);
@@ -37,6 +39,7 @@ void FormatDecimal(const void* formatter, const char* value, std::int32_t valueL
 
 void FormatDouble(const void* formatter, double value, void* result, std::int32_t* status) {
     auto local = static_cast<UErrorCode>(*status);
+    const auto registrations = Icu::KeepCurrencyRegistrations();
     unumf_formatDouble(static_cast<const UNumberFormatter*>(formatter), value,
                        static_cast<UFormattedNumber*>(result), &local);
     *status = static_cast<std::int32_t>(local);

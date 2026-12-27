@@ -3,6 +3,7 @@
 #include "unicode/udata.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -470,12 +471,68 @@ void TestGermanLocaleAndHostCompat() {
 #endif
 }
 
+bool FormatWithDefaultCurrency() {
+    constexpr std::int32_t PatternDecimal = 0;
+    constexpr std::int32_t MaximumFractionDigits = 6;
+    constexpr std::int32_t InternationalCurrencySymbol = 9;
+    const auto expected = [](const std::array<char16_t, 4>& code) {
+        const std::u16string_view text(code.data(), 3);
+        return code[3] == 0 && (text == u"NZD" || text == u"XTA" || text == u"XTB");
+    };
+    std::int32_t status = 0;
+    std::array<char16_t, 4> code{};
+    std::array<char16_t, 32> text{};
+    auto* const format = unum_open_nid_postfix(PatternDecimal, u"\u00a4\u00a40.00", -1, "en_NZ", nullptr, &status);
+    if (!format || status > 0) return false;
+    bool valid = unum_getSymbol_nid_postfix(format, InternationalCurrencySymbol, code.data(), 4, &status) == 3 && expected(code);
+    unum_setAttribute_nid_postfix(format, MaximumFractionDigits, 1);
+    auto* const clone = unum_clone_nid_postfix(format, &status);
+    valid = valid && clone && unum_formatDouble_nid_postfix(clone, 1.5, text.data(), 32, nullptr, &status) > 0;
+    unum_close_nid_postfix(clone);
+    unum_close_nid_postfix(format);
+
+    auto* const formatter = unumf_openForSkeletonAndLocale_nid_postfix(u"", 0, "en_NZ", &status);
+    auto* const result = unumf_openResult_nid_postfix(&status);
+    unumf_formatDouble_nid_postfix(formatter, 1.5, result, &status);
+    valid = valid && unumf_resultToString_nid_postfix(result, text.data(), 32, &status) > 0;
+    unumf_closeResult_nid_postfix(result);
+    unumf_close_nid_postfix(formatter);
+    return valid && status <= 0;
+}
+
+void TestFormattingWhileUnregisteringCurrencies() {
+    Require(FormatWithDefaultCurrency(), "formatters use the default currency of the locale");
+    std::atomic<bool> failed = false;
+    std::atomic<std::int32_t> formatting = 3;
+    std::vector<std::thread> threads;
+    for (std::int32_t worker = 0; worker < 3; ++worker) {
+        threads.emplace_back([&] {
+            for (std::int32_t round = 0; round < 1000 && !failed; ++round) {
+                if (!FormatWithDefaultCurrency()) failed = true;
+            }
+            --formatting;
+        });
+    }
+    for (const char16_t* code : {u"XTA", u"XTB"}) {
+        threads.emplace_back([&, code] {
+            while (formatting > 0) {
+                std::int32_t status = 0;
+                const auto key = ucurr_register_nid_postfix(code, "en_NZ", &status);
+                if (!key || ucurr_unregister_nid_postfix(key, &status) != 1 || status != 0) failed = true;
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Require(!failed, "formatters survive a concurrent ucurr_unregister");
+}
+
 }
 
 int main() {
     InstallTestLocaleData();
     TestEnglishAndPatternBehavior();
     TestGermanLocaleAndHostCompat();
+    TestFormattingWhileUnregisteringCurrencies();
     std::printf("ICU NumberFormat behavior tests passed\n");
     return 0;
 }
