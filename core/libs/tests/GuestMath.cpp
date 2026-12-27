@@ -1294,6 +1294,33 @@ static void CheckNearbyintl() {
     Require(std::fetestexcept(FE_INEXACT) == 0);
 }
 
+static void CheckFmodFinite() {
+    const RestoreFloatingPointState saved;
+    constexpr std::uint64_t cases[][3] = {
+        {1, 2, 1},
+        {0x8000000000000003ull, 2, 0x8000000000000001ull},
+        {0x8000000000000004ull, 0x8000000000000002ull, 0x8000000000000000ull},
+        {0x0010000000000001ull, 0x0010000000000000ull, 1},
+        {0x001fffffffffffffull, 0x0010000000000000ull, 0x000fffffffffffffull},
+        {0x0020000000000001ull, 0x000fffffffffffffull, 4},
+        {0x3ff0000000000000ull, 3, 1},
+        {0x7fefffffffffffffull, 5, 2},
+        {0xc00c000000000000ull, 0xbff4000000000000ull, 0xbff0000000000000ull},
+    };
+    for (const auto& [x, y, expected] : cases) {
+        for (const auto mode : {0x1f84u, 0x3fc4u, 0xdf84u, 0xffc4u}) {
+            asm volatile("fnclex");
+            _mm_setcsr(mode);
+            errno = 37;
+            const auto result = fmod_nid_postfix(std::bit_cast<double>(x), std::bit_cast<double>(y));
+            Require(std::bit_cast<std::uint64_t>(result) == expected);
+            Require(errno == 37);
+            Require(_mm_getcsr() == mode);
+            Require((X87StatusWord() & 0x3f) == 0);
+        }
+    }
+}
+
 static void CheckFmodErrno() {
     errno = 0;
     (void)fmod_nid_postfix(1.0, 0.0);
@@ -6357,6 +6384,7 @@ int main() {
     CheckLdexpfErrno();
     CheckFloatScalingEnvironment();
     CheckDoubleScalingEnvironment();
+    CheckFmodFinite();
     CheckFmodErrno();
     CheckFmodfErrno();
     CheckDoubleClassification();
