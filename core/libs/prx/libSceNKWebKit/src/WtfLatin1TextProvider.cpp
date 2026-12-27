@@ -52,6 +52,7 @@ std::int64_t NativeLength(UText* text) {
 
 UBool Access(UText* text, std::int64_t index, UBool forward) {
     const std::int64_t length = text->a;
+    index = std::clamp<std::int64_t>(index, 0, length);
     if (forward) {
         if (index < text->chunkNativeLimit && index >= text->chunkNativeStart) {
             text->chunkOffset = static_cast<std::int32_t>(index - text->chunkNativeStart);
@@ -73,7 +74,7 @@ UBool Access(UText* text, std::int64_t index, UBool forward) {
             text->chunkOffset = 0;
             return false;
         }
-        text->chunkNativeLimit = std::min(index, length);
+        text->chunkNativeLimit = index;
         text->chunkNativeStart = std::max<std::int64_t>(text->chunkNativeLimit - Latin1TextBufferCapacity, 0);
         text->chunkOffset = static_cast<std::int32_t>(index - text->chunkNativeStart);
     }
