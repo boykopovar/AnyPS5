@@ -1553,7 +1553,10 @@ std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std
     auto& source = *static_cast<FaultingMovie*>(object);
     if (source.holdRead) {
         source.reading = true;
-        if (!WaitFor([&] { return !source.holdRead; })) return -1;
+        if (!WaitFor([&] { return !source.holdRead; })) {
+            ++source.failedReads;
+            return -1;
+        }
     }
     if (source.empty) {
         ++source.failedReads;
@@ -2849,6 +2852,7 @@ void TestBufferedAudioEof() {
         Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
         Check(events.Count(EventWarning, LoopingBack) == 1, "unexpected late loop warning count");
         close(player);
+        if (rewind == Rewind::CancelDuringRead) Check(movie.failedReads == 0, "loop read timed out during cancellation");
     }
 }
 
