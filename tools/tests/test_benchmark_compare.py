@@ -207,6 +207,17 @@ class BenchmarkCompareTests(unittest.TestCase):
         self.assertEqual(metrics["mean_frame_ms"], 0)
         self.assertEqual(metrics["frame_ms"]["max"], 0)
 
+    def test_saturation_only_censors_quantiles_in_the_saturated_tail(self):
+        frames = [0, 0] + [10000] * 89 + [20000] * 7 + [4294967295] * 2
+        result = self.summarize(benchmark_capture([benchmark_interval(frames, end=10000)]))
+        metrics = result["metrics"]
+        self.assertEqual(metrics["frame_ms"], {"p50": 10, "p90": 10, "p99": None, "max": None})
+        self.assertIsNone(metrics["mean_frame_ms"])
+        self.assertEqual(metrics["zero_frames"], 2)
+        self.assertEqual(metrics["saturated_frames"], 2)
+        self.assertAlmostEqual(metrics["fps"], 0.01)
+
+
     def test_saturation_censors_raw_metrics_but_keeps_wall_fps(self):
         result = self.summarize(benchmark_capture([benchmark_interval([1000, 4294967295], end=4300)]))
         metrics = result["metrics"]
