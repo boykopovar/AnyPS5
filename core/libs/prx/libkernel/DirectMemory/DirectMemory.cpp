@@ -669,6 +669,7 @@ struct DirectMemoryState {
 #endif
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
+    bool gpuMapped = false;
     std::mutex reservationLock;
     ReservationRanges reservations;
     ReservationRanges poolCommits;
@@ -693,6 +694,7 @@ auto& g_mapHolds = MemoryState().mapHolds;
 auto& g_physicalSpans = MemoryState().physicalSpans;
 auto& g_protectionLock = MemoryState().protectionLock;
 auto& g_protections = MemoryState().protections;
+auto& g_gpuMapped = MemoryState().gpuMapped;
 auto& g_reservationLock = MemoryState().reservationLock;
 auto& g_reservations = MemoryState().reservations;
 auto& g_poolCommits = MemoryState().poolCommits;
@@ -1571,7 +1573,9 @@ void RecordProtection(const void* addr, size_t len, int prot) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
     std::lock_guard lock(g_protectionLock);
     EraseProtections(start, start + len);
-    if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
+    if (prot < 0) return;
+    g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
+    if (len != 0 && (prot & GuestProtGpuReadWrite) != 0) g_gpuMapped = true;
 }
 
 std::map<std::uintptr_t, std::uintptr_t>& SharedMappings() {
@@ -1888,6 +1892,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
                 throw std::system_error(static_cast<int>(error), std::system_category(), "Guest stack replacement commit failed");
             }
             g_protections.swap(replacement);
+            if ((prot & GuestProtGpuReadWrite) != 0) g_gpuMapped = true;
             EraseSharedMappingsLocked(start, start + len);
             DropRangeNames(start, len);
             result = 0;
@@ -2592,6 +2597,8 @@ bool GuestProtection(uintptr_t addr, int* prot) {
 
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, std::uint64_t* gpuEntries) {
     constexpr std::uint64_t GpuDirectorySpan = 1ULL << 30;
+    constexpr std::uint64_t FirstGpuMappingCpuEntries = 1;
+    constexpr std::uint64_t FirstGpuMappingGpuEntries = 3;
     struct DirectSpan {
         std::uintptr_t start;
         std::uintptr_t end;
@@ -2632,8 +2639,8 @@ void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpuEntries, s
         }
         gpuNext = std::max(gpuNext, last + 1);
     }
-    *cpuEntries = cpu;
-    *gpuEntries = gpu;
+    *cpuEntries = cpu + (g_gpuMapped ? FirstGpuMappingCpuEntries : 0);
+    *gpuEntries = gpu + (g_gpuMapped ? FirstGpuMappingGpuEntries : 0);
 }
 
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
