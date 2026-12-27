@@ -207,7 +207,7 @@ static void TestTimes() {
     Require(!Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response).hasValue);
 
     fixture.Set(HTTPHeaderName::Date, Text("Sun, 06 Nov 1994 08:49:37 GMT"));
-    fixture.Set(HTTPHeaderName::Expires, Text(u"Sunday, 06-Nov-94 08:49:37 GMT"));
+    fixture.Set(HTTPHeaderName::Expires, Text(u"Sunday, 06-Nov-94 08:49:38 GMT"));
     fixture.Set(HTTPHeaderName::LastModified, Text("Thu, 01 Jan 1970 00:00:00 GMT"));
     fixture.Set(HTTPHeaderName::Age, Text(u"  -2.5"));
     const auto date = Read(_ZNK7WebCore20ResourceResponseBase4dateEv, *response);
@@ -215,7 +215,7 @@ static void TestTimes() {
     const auto modified = Read(_ZNK7WebCore20ResourceResponseBase12lastModifiedEv, *response);
     const auto age = Read(_ZNK7WebCore20ResourceResponseBase3ageEv, *response);
     Require(date.hasValue && date.value == 784111777);
-    Require(expires.hasValue && expires.value == date.value);
+    Require(expires.hasValue && expires.value == 784111778);
     Require(modified.hasValue && modified.value == 0);
     Require(age.hasValue && age.value == -2.5);
 
