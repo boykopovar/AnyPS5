@@ -185,6 +185,9 @@ static void CheckCreatePreservesLiveContext() {
         std::memcpy(handleSlot, &liveHandle, sizeof(liveHandle));
         PngEncContextMirror expected{};
         std::memcpy(&expected, ctxAddr, sizeof(expected));
+        expected.size = 0xCAFEBABEu;
+        expected.reserved = 0x12345678u;
+        std::memcpy(ctxAddr, &expected, sizeof(expected));
 
         gCreateRollbackHook = CreateRollbackHookState{nullptr, &workMem, reinterpret_cast<std::uintptr_t>(ctxAddr), 1, 1, 0, true};
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(CreateRollbackWriteHook);
