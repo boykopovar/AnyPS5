@@ -31,11 +31,13 @@ static void Require(bool value, std::source_location location = std::source_loca
 }
 
 template<typename TCall>
-static bool Faults(TCall call) {
+static bool Faults(TCall call, const char* function = nullptr) {
     try {
         call();
     } catch (const std::runtime_error& error) {
-        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        const std::string_view message(error.what());
+        return message.find("faults on") != std::string_view::npos &&
+            (function == nullptr || message.starts_with(std::string(function) + " called with"));
     }
     return false;
 }
@@ -1254,7 +1256,8 @@ int main(int argc, char** argv) {
     Require(sceRtcGetCurrentTick(reinterpret_cast<RtcTick*>(0x10)) == invalidPointer);
     Require(sceRtcGetCurrentNetworkTick(reinterpret_cast<RtcTick*>(0x10)) == invalidPointer);
     Require(sceRtcGetCurrentClock(reinterpret_cast<RtcDateTime*>(0x10), 0) == invalidPointer);
-    Require(sceRtcGetCurrentClockLocalTime(reinterpret_cast<RtcDateTime*>(0x10)) == invalidPointer);
+    errno = 71;
+    Require(Faults([] { sceRtcGetCurrentClockLocalTime(reinterpret_cast<RtcDateTime*>(8)); }, "sceRtcGetCurrentClockLocalTime") && errno == 71);
     Require(sceRtcGetCurrentClockUtc(reinterpret_cast<RtcDateTime*>(0x10)) == invalidPointer);
     Require(sceRtcGetCurrentRawNetworkTick(reinterpret_cast<RtcTick*>(0x10)) == invalidPointer);
     Require(sceRtcGetCurrentAdNetworkTick(reinterpret_cast<RtcTick*>(0x10)) == invalidPointer);
@@ -1269,20 +1272,31 @@ int main(int argc, char** argv) {
         char untouchedText[40];
         std::memset(untouchedText, 'x', sizeof(untouchedText));
         errno = 71;
-        Require(sceRtcCompareTick(unreadableTick, &validTick) == invalidPointer);
-        Require(sceRtcCompareTick(&validTick, unreadableTick) == invalidPointer);
+        Require(Faults([&] { sceRtcCompareTick(unreadableTick, &validTick); }, "sceRtcCompareTick"));
+        Require(Faults([&] { sceRtcCompareTick(&validTick, unreadableTick); }, "sceRtcCompareTick"));
+        Require(Faults([&] { sceRtcCompareTick(unreadableTick, unreadableTick); }, "sceRtcCompareTick"));
         Require(sceRtcConvertUtcToLocalTime(unreadableTick, &untouched) == invalidPointer && untouched.tick == 123);
         Require(sceRtcConvertUtcToLocalTime(&validTick, unwritableTick) == invalidPointer);
         Require(sceRtcConvertLocalTimeToUtc(unreadableTick, &untouched) == invalidPointer && untouched.tick == 123);
         Require(sceRtcConvertLocalTimeToUtc(&validTick, unwritableTick) == invalidPointer);
-        Require(sceRtcFormatRFC3339(untouchedText, unreadableTick, 0) == invalidPointer);
-        Require(sceRtcFormatRFC3339(unwritableText, &validTick, 0) == invalidPointer);
-        Require(sceRtcFormatRFC3339LocalTime(untouchedText, unreadableTick) == invalidPointer);
-        Require(sceRtcFormatRFC3339LocalTime(unwritableText, &validTick) == invalidPointer);
-        Require(sceRtcFormatRFC2822(untouchedText, unreadableTick, 0) == invalidPointer);
-        Require(sceRtcFormatRFC2822(unwritableText, &validTick, 0) == invalidPointer);
-        Require(sceRtcFormatRFC2822LocalTime(untouchedText, unreadableTick) == invalidPointer);
-        Require(sceRtcFormatRFC2822LocalTime(unwritableText, &validTick) == invalidPointer);
+        Require(Faults([&] { sceRtcFormatRFC3339(untouchedText, unreadableTick, 0); }, "sceRtcFormatRFC3339"));
+        Require(Faults([&] { sceRtcFormatRFC3339(unwritableText, &validTick, 0); }, "sceRtcFormatRFC3339"));
+        Require(Faults([&] { sceRtcFormatRFC3339(unwritableText, unreadableTick, 0); }, "sceRtcFormatRFC3339"));
+        Require(sceRtcFormatRFC3339(unwritableText, &validTick, 1440) == invalidValue);
+        Require(Faults([&] { sceRtcFormatRFC3339(untouchedText, unreadableTick, 1440); }, "sceRtcFormatRFC3339"));
+        Require(Faults([&] { sceRtcFormatRFC3339(unwritableText, unreadableTick, 1440); }, "sceRtcFormatRFC3339"));
+        Require(Faults([&] { sceRtcFormatRFC3339LocalTime(untouchedText, unreadableTick); }, "sceRtcFormatRFC3339LocalTime"));
+        Require(Faults([&] { sceRtcFormatRFC3339LocalTime(unwritableText, &validTick); }, "sceRtcFormatRFC3339LocalTime"));
+        Require(Faults([&] { sceRtcFormatRFC3339LocalTime(unwritableText, unreadableTick); }, "sceRtcFormatRFC3339LocalTime"));
+        Require(Faults([&] { sceRtcFormatRFC2822(untouchedText, unreadableTick, 0); }, "sceRtcFormatRFC2822"));
+        Require(Faults([&] { sceRtcFormatRFC2822(unwritableText, &validTick, 0); }, "sceRtcFormatRFC2822"));
+        Require(Faults([&] { sceRtcFormatRFC2822(unwritableText, unreadableTick, 0); }, "sceRtcFormatRFC2822"));
+        Require(sceRtcFormatRFC2822(unwritableText, &validTick, 1440) == invalidValue);
+        Require(sceRtcFormatRFC2822(untouchedText, unreadableTick, 1440) == invalidValue);
+        Require(sceRtcFormatRFC2822(unwritableText, unreadableTick, 1440) == invalidValue);
+        Require(Faults([&] { sceRtcFormatRFC2822LocalTime(untouchedText, unreadableTick); }, "sceRtcFormatRFC2822LocalTime"));
+        Require(Faults([&] { sceRtcFormatRFC2822LocalTime(unwritableText, &validTick); }, "sceRtcFormatRFC2822LocalTime"));
+        Require(Faults([&] { sceRtcFormatRFC2822LocalTime(unwritableText, unreadableTick); }, "sceRtcFormatRFC2822LocalTime"));
         Require(sceRtcFormatRFC3339Precise(untouchedText, unreadableTick, 0, 6) == invalidPointer);
         Require(sceRtcFormatRFC3339Precise(unwritableText, &validTick, 0, 6) == invalidPointer);
         Require(sceRtcFormatRFC3339PreciseLocalTime(untouchedText, unreadableTick, 6) == invalidPointer);
