@@ -39,7 +39,7 @@ static int SetOption(int socket, int level, int option, const void* value, std::
     return result;
 }
 
-static void CheckIgnoredOptions(int stream, int datagram) {
+static void CheckIgnoredOptions(int stream, int datagram, int stream6) {
     struct Case {
         int option;
         int value;
@@ -48,12 +48,13 @@ static void CheckIgnoredOptions(int stream, int datagram) {
     constexpr int level = 0xffff;
     constexpr int fault = 14;
     constexpr int invalid = 22;
+    constexpr int unsupported = 45;
     constexpr std::array cases{Case{0x20000, 1, 0}, Case{0x20000, -1, 0}, Case{0x20000, 0, 0}, Case{0x20000, 4, 0}, Case{0x20000, 0x100, 0},
         Case{0x1108, 1, 0}, Case{0x1108, -1, 0}, Case{0x1108, 0, 0}, Case{0x1108, 4, 0}, Case{0x1108, 0x100, 0},
         Case{0x1201, 1, 0}, Case{0x1201, -1, 0}, Case{0x1201, 0, 0}, Case{0x1201, 4, 0}, Case{0x1201, 0x100, invalid},
         Case{0x1202, 1, 0}, Case{0x1202, -1, 0}, Case{0x1202, 0, 0}, Case{0x1202, 4, 0}, Case{0x1202, 0x100, 0},
         Case{0x1203, 1, 0}, Case{0x1203, 4, 0}, Case{0x1203, -1, invalid}, Case{0x1203, 0, invalid}, Case{0x1203, 0x100, invalid},
-        Case{0x1017, 1, 0}};
+        Case{0x1017, 1, 0}, Case{0x1201, 2, unsupported}, Case{0x1203, 2, unsupported}, Case{0x1017, 2, unsupported}};
     for (const auto& item : cases) {
         const int result = SetOption(stream, level, item.option, &item.value, sizeof(item.value));
         if (item.error == 0) Require(result == 0);
@@ -75,6 +76,11 @@ static void CheckIgnoredOptions(int stream, int datagram) {
         Require(SetOption(datagram, level, option, pair.data(), sizeof(int)) == 0);
         RequireError(SetOption(datagram, level, option, pair.data(), 0), invalid);
         RequireError(SetOption(datagram, level, option, nullptr, 0), invalid);
+    }
+    RequireError(SetOption(datagram, level, 0x1201, pair.data(), sizeof(int)), unsupported);
+    if (stream6 < 0) return;
+    for (const int option : {0x1201, 0x1202}) {
+        RequireError(SetOption(stream6, level, option, pair.data(), sizeof(int)), unsupported);
     }
 }
 
@@ -240,7 +246,7 @@ int main() {
         const std::array<int, 2> value{one, 0};
         Require(SetOption(stream, socketLevel, option, value.data(), sizeof(value)) == 0);
     }
-    CheckIgnoredOptions(stream, datagram);
+    CheckIgnoredOptions(stream, datagram, stream6);
     RequireError(SetOption(stream, socketLevel, 4, unmapped, sizeof(one)), fault);
     RequireError(SetOption(stream, socketLevel, 4, unmapped, 0), invalid);
     RequireError(SetOption(stream, socketLevel, 0x7777, unmapped, sizeof(one)), noOption);
