@@ -1,4 +1,5 @@
 import gzip
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +35,117 @@ class TrackerTests(unittest.TestCase):
         for malformed in ("|a|Function|||", "||a|Function||", "||b|Data||"):
             with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 2"):
                 tracker.tracker_rows("|valid|Data| |\n" + malformed)
+
+    def test_escaped_link_label_delimiter_stays_inside_the_data_cell(self):
+        rows = tracker.tracker_rows(
+            "| `symbol` | Data | [two\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |\n"
+            "|neighbor|Data||"
+        )
+        report = tracker.import_retest(rows, {}, "a" * 40, None)
+        serialized = json.loads(json.dumps(report))
+        self.assertEqual(serialized["counts"], {"manual-data": 2})
+        self.assertEqual(serialized["imports"][0]["links"], [7])
+        self.assertEqual(serialized["imports"][1]["line"], 2)
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("`symbol` | 1 | manual-data", output)
+        for malformed in (
+            "| symbol | Data | [two| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+            "| symbol | Data | [two\\\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+        ):
+            with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 1"):
+                tracker.tracker_rows(malformed)
+
+    def test_commented_candidate_links_are_excluded_and_live_lines_are_preserved(self):
+        text = (
+            "<!-- retired https://github.com/boykopovar/AnyPS5/pull/6 --> "
+            "| live | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "<!-- retired table\n"
+            "| old | Data | https://github.com/boykopovar/AnyPS5/pull/8 |\n"
+            "-->\n"
+            "| current | Data | <https://github.com/boykopovar/AnyPS5/pull/9> |"
+        )
+        rows = tracker.tracker_rows(text)
+        self.assertEqual(rows["live"]["links"], [7])
+        self.assertEqual(rows["current"], {"line": 5, "kind": "Data", "links": [9]})
+        pulls = tracker.pull_snapshot([
+            dict(number=n, state="OPEN", mergeable="MERGEABLE", body="") for n in (6, 7, 8, 9)
+        ])
+        report = tracker.import_retest(rows, pulls, "a" * 40, None)
+        self.assertEqual(set(report["pulls"]), {7, 9})
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("#7 OPEN MERGEABLE", output)
+        self.assertNotIn("#6", output)
+        self.assertNotIn("#8", output)
+
+    def test_unterminated_html_comment_is_rejected_with_its_source_line(self):
+        with self.assertRaisesRegex(ValueError, "unterminated HTML comment at line 2"):
+            tracker.tracker_rows("heading\n<!-- unfinished\n| hidden | Data | |")
+
+    def test_prerequisite_states_come_from_the_saved_snapshot_only(self):
+        rows = tracker.tracker_rows(
+            "| first | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "| second | Data | https://github.com/boykopovar/AnyPS5/pull/8 |"
+        )
+        records = [
+            dict(number=7, state="OPEN", mergeable="CONFLICTING", body="- [x] Depends on: #4, #5"),
+            dict(number=8, state="MERGED", mergeable="UNKNOWN", body="- [x] Depends on: #4"),
+            dict(number=4, state="CLOSED", mergeable="UNKNOWN", body="- [x] Depends on: #7"),
+            dict(number=10, state="OPEN", mergeable="MERGEABLE", body=""),
+        ]
+        report = tracker.import_retest(rows, tracker.pull_snapshot(records), "a" * 40, None)
+        serialized = json.loads(json.dumps(report))
+        self.assertEqual(serialized["counts"], {"manual-data": 2})
+        self.assertEqual(set(map(int, serialized["pulls"])), {7, 8})
+        self.assertEqual(serialized["prerequisites"], {
+            "4": {"state": "CLOSED"},
+            "5": {"state": "unknown"},
+        })
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("#7 OPEN CONFLICTING depends on #4 CLOSED, #5 unknown", output)
+        self.assertIn("#8 MERGED depends on #4 CLOSED", output)
+        self.assertNotIn("#10", output)
+
+    def test_optional_pull_summary_groups_unique_symbols_by_kind(self):
+        rows = tracker.tracker_rows(
+            "| A | Function | https://github.com/boykopovar/AnyPS5/pull/7 "
+            "https://github.com/boykopovar/AnyPS5/pull/9 |\n"
+            "| B | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "| C | Function | |"
+        )
+        with patch.object(tracker.pr_overlap, "main_status", return_value={}):
+            report = tracker.import_retest(rows, {}, "a" * 40, None)
+        self.assertEqual(report["by_pull"], {
+            7: {"Function": ["A"], "Data": ["B"]},
+            9: {"Function": ["A"], "Data": []},
+        })
+        self.assertEqual(report["unlinked"], 1)
+        ordinary = "\n".join(tracker.markdown(report))
+        self.assertNotIn("Pull request | Functions | Data", ordinary)
+        grouped = "\n".join(tracker.markdown(report, by_pr=True))
+        self.assertIn("| #7 | `A` | `B` |", grouped)
+        self.assertIn("| #9 | `A` | — |", grouped)
+        self.assertIn("Unlinked imports: 1", grouped)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tracker.md"
+            path.write_text(
+                "| A | Data | https://github.com/boykopovar/AnyPS5/pull/7 "
+                "https://github.com/boykopovar/AnyPS5/pull/9 |\n"
+                "| B | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+                "| C | Data | |\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, tracker.__file__, str(path), "--by-pr"],
+                cwd=Path(tracker.__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| #7 | — | `A`, `B` |", result.stdout)
+        self.assertIn("Unlinked imports: 1", result.stdout)
 
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
