@@ -640,6 +640,34 @@ class EnvReferenceTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("not allowed with argument", errors.getvalue())
 
+    def test_check_and_header_run_together_and_share_one_scan(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "core"
+            root.mkdir()
+            doc = Path(directory) / "ENVIRONMENT.md"
+            header = Path(directory) / "Names.hpp"
+            header.write_text('inline constexpr BootFeatureSwitch Names[] = {\n    {"APS5_A", "string"},\n};\n', encoding="utf-8")
+            cases = (("", '    {"APS5_A", "string"},', 1, "APS5_A is read at core/A.cpp:1 but has no row"),
+                     ("| Name | Kind |\n|------|------|\n| `APS5_A` | string |\n", "", 1, "APS5_A is read at core/A.cpp:1 but is not listed"),
+                     ("| Name | Kind |\n|------|------|\n| `APS5_A` | string |\n", '    {"APS5_A", "string"},', 0, "1 name(s), all listed"))
+            for doc_text, header_row, code, message in cases:
+                with self.subTest(doc_text=bool(doc_text), header_row=bool(header_row)):
+                    doc.write_text(doc_text, encoding="utf-8")
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + header_row + "\n};\n", encoding="utf-8")
+                    with mock.patch.object(env_reference, "reads", return_value=found) as scan, contextlib.redirect_stdout(io.StringIO()) as output:
+                        result = env_reference.main(["--check", "--header", str(header), "--doc", str(doc), "--root", str(root)])
+                    self.assertEqual(result, code)
+                    self.assertIn(message, output.getvalue())
+                    scan.assert_called_once()
+
+    def test_table_and_header_are_rejected_explicitly(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            env_reference.main(["--table", "--header", "Names.hpp"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--header cannot be combined with --table", errors.getvalue())
+
     def test_main_check_rejects_an_undocumented_spaced_read(self):
         root = self.fixture()
         (root / "core" / "Sample.cpp").write_text('auto value = !std::getenv \t("APS5_UNDOCUMENTED");\n', encoding="utf-8")
