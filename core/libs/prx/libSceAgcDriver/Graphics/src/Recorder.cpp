@@ -35,6 +35,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/RunReport.hpp"
@@ -75,6 +76,8 @@ namespace {
 
 Recorder* activeRecorder = nullptr;
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
+std::atomic<std::uint64_t> dispatchArgumentChunkCount{0};
+std::atomic<std::uint64_t> dispatchArgumentSliceCount{0};
 
 bool DrawProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -226,7 +229,28 @@ constexpr std::uint32_t DumpFoldCapacity = 1024;
 constexpr std::uint32_t SampleDumpBytes = 15 * 16 + 8;
 constexpr VkDeviceSize DumpListOffset = 16 + 8 * SegmentFoldCapacity;
 constexpr std::uint32_t SampleDumpPushBytes = 40;
+constexpr std::uint32_t ShaderSampleSlots = 256;
+constexpr std::size_t ShaderSampleTracePrograms = 8;
 std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0};
+std::atomic<std::int64_t> traceShaderSamplesLeft{[] {
+    const char* text = std::getenv("APS5_TRACE_SHADER_SAMPLES");
+    return text != nullptr ? static_cast<std::int64_t>(std::strtoll(text, nullptr, 10)) : std::int64_t{0};
+}()};
+
+bool TracingShaderSamples() {
+    return traceShaderSamplesLeft.load(std::memory_order_relaxed) > 0;
+}
+
+std::string CountedProgramList(std::span<const std::uint64_t> programs) {
+    if (programs.empty()) return " none";
+    std::string text;
+    for (const auto program : programs) {
+        char entry[24];
+        std::snprintf(entry, sizeof(entry), " 0x%llx", static_cast<unsigned long long>(program));
+        text += entry;
+    }
+    return text;
+}
 
 struct SamplePoolCache {
     VkDevice device;
@@ -563,6 +587,8 @@ constexpr std::int64_t NoPendingLabel = std::numeric_limits<std::int64_t>::min()
 constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
+std::atomic<std::int64_t> pendingUncoveredLabelSince{NoPendingLabel};
+std::mutex pendingLabelMutex;
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -578,6 +604,19 @@ std::atomic<std::uint64_t> fencesKept{0};
 std::atomic<std::uint64_t> writeBacksOverLabels{0};
 // Completion labels that entered the pending count at a write-back (see NoteWrittenBack).
 std::atomic<std::uint64_t> completionLabelsCountedLate{0};
+
+void notePendingLabel(bool covered) {
+    std::lock_guard lock(pendingLabelMutex);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingLabelSince.store(now, std::memory_order_release);
+    if (!covered && pendingUncoveredLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingUncoveredLabelSince.store(now, std::memory_order_release);
+}
+
+void resetPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
+    pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
+}
 
 void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     auto current = counter.load(std::memory_order_acquire);
@@ -609,6 +648,7 @@ AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedOpenFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
+std::atomic<bool> refusedGpuSampleCounter{false};
 std::atomic<unsigned> injectedSecondaryRetentionFailures{0};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
@@ -1634,7 +1674,8 @@ Recorder::~Recorder() {
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         openPendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
-        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+        resetPendingLabels();
+        LabelDemand::ReleaseAll();
         completionLabels.store(0, std::memory_order_release);
         completionStores.store(0, std::memory_order_release);
         writeBackCompletions.store(0, std::memory_order_release);
@@ -1703,6 +1744,21 @@ std::optional<std::chrono::steady_clock::time_point> Recorder::PendingLabelSince
     const auto since = pendingLabelSince.load(std::memory_order_acquire);
     if (since == NoPendingLabel) return std::nullopt;
     return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
+}
+
+std::optional<std::chrono::steady_clock::time_point> Recorder::PendingUncoveredLabelSince() {
+    const auto since = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    if (since == NoPendingLabel) return std::nullopt;
+    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(since));
+}
+
+bool Recorder::UncoverPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
+    const auto since = pendingLabelSince.load(std::memory_order_acquire);
+    if (since == NoPendingLabel) return false;
+    const auto current = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    if (current == NoPendingLabel || current > since) pendingUncoveredLabelSince.store(since, std::memory_order_release);
+    return true;
 }
 
 std::uint64_t Recorder::WriteGeneration() {
@@ -2389,6 +2445,10 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
+void Recorder::DestroyThreadDeferred() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess, VkPipelineStageFlags* coveredStages) {
     ensureOpen();
     flushDeferredDispatch();
@@ -2481,6 +2541,16 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
 void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
     Require(RenderPassOpen(), "work after a render pass without an open render pass");
     open->renderPass.afterEnd.push_back(std::move(work));
+}
+
+bool Recorder::DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work) {
+    if (open == nullptr || !open->renderPass.open || writes.first >= writes.second || open->renderPass.afterPass || open->renderPass.deferredPastPass >= MaxDeferredPastPass) return false;
+    const PassAccess access{{}, std::span(&writes, 1), {}, {}, false, false};
+    if (open->passHazards.Check(access, false) != PassHazard::None) return false;
+    open->passHazards.Add(access);
+    open->renderPass.afterEnd.push_back(std::move(work));
+    ++open->renderPass.deferredPastPass;
+    return true;
 }
 
 void Recorder::SealPassWriteOnly() {
@@ -3459,7 +3529,7 @@ void Recorder::KeepStorePagePool(std::unique_ptr<Buffer> pool) {
 void Recorder::CountSamples() {
     GuestMemory::AssertGpuLockHeld("Recorder::CountSamples");
     gpuSampleCounter();
-    countingSamples = true;
+    startCounting();
     if (segmentMode() || open == nullptr || open->samples != VK_NULL_HANDLE) return;
     if (open->renderPass.open) endOpenRenderPass(PassBreak::Samples);
     beginSamples(*open);
@@ -3470,14 +3540,72 @@ std::uint64_t Recorder::SamplesTotal() {
     if (segmentMode() && !Idle()) Sync();
     std::uint64_t total = 0;
     std::memcpy(&total, sampleCounter->Bytes().data(), sizeof(total));
+    std::uint64_t hardware = 0, shader = 0;
+    std::size_t hardwareSegments = 0, shaderReads = 0;
     for (const auto& segment : pendingSamples) {
-        std::uint64_t samples = 0;
-        Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
-        total += samples;
+        const bool counted = segment.counted != VK_NULL_HANDLE;
+        (counted ? shader : hardware) += segmentSamples(segment);
+        ++(counted ? shaderReads : hardwareSegments);
     }
     pendingSamples.clear();
+    if (shaderSamplesDirty && context.shaderSampleCounter != nullptr) {
+        const auto counted = context.shaderSampleCounter->Bytes().first(sizeof(std::uint64_t));
+        std::uint64_t samples = 0;
+        std::memcpy(&samples, counted.data(), sizeof(samples));
+        if (countingSamples) {
+            shader += samples;
+            ++shaderReads;
+        }
+        std::memset(counted.data(), 0, counted.size());
+        shaderSamplesDirty = false;
+    }
+    total += hardware + shader;
     std::memcpy(sampleCounter->Bytes().data(), &total, sizeof(total));
+    const auto dump = sampleDumps++;
+    if (TracingShaderSamples()) {
+        if (shaderReads != 0 && traceShaderSamplesLeft.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[shader samples] dump %llu (CPU total): occlusion query segments %llu samples in %zu, shader counter %llu samples in %zu reads, total %llu, counted programs%s\n", static_cast<unsigned long long>(dump), static_cast<unsigned long long>(hardware), hardwareSegments, static_cast<unsigned long long>(shader), shaderReads, static_cast<unsigned long long>(total), CountedProgramList(shaderCountedPrograms).c_str());
+        }
+        shaderCountedPrograms.clear();
+    }
     return total;
+}
+
+std::uint64_t Recorder::segmentSamples(const SampleSegment& segment) {
+    std::uint64_t samples = 0;
+    if (segment.counted != VK_NULL_HANDLE) {
+        const auto slots = static_cast<Buffer*>(segment.pool.get())->Bytes();
+        std::memcpy(&samples, slots.data() + sizeof(samples) * segment.slot, sizeof(samples));
+        return samples;
+    }
+    Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
+    return samples;
+}
+
+void Recorder::traceShaderSamples(std::uint64_t dump, VkDeviceAddress target, std::uint64_t address, std::uint32_t blocks, std::size_t first) {
+    auto programs = std::move(shaderCountedPrograms);
+    shaderCountedPrograms.clear();
+    const auto begin = pendingSamples.begin() + static_cast<std::ptrdiff_t>(std::min(first, pendingSamples.size()));
+    if (std::none_of(begin, pendingSamples.end(), [](const SampleSegment& segment) { return segment.counted != VK_NULL_HANDLE; })) return;
+    if (traceShaderSamplesLeft.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
+    const auto enabled = blocks & 0xffffu;
+    const auto word = address != 0 && enabled != 0u ? address + 16u * static_cast<std::uint64_t>(std::countr_zero(enabled)) : 0u;
+    open->completions.push_back([this, dump, target, address, word, segments = std::vector<SampleSegment>(begin, pendingSamples.end()), programs = std::move(programs)] {
+        std::uint64_t hardware = 0, shader = 0;
+        std::size_t hardwareSegments = 0, shaderReads = 0;
+        for (const auto& segment : segments) {
+            const bool counted = segment.counted != VK_NULL_HANDLE;
+            (counted ? shader : hardware) += segmentSamples(segment);
+            ++(counted ? shaderReads : hardwareSegments);
+        }
+        char written[48] = "unreadable";
+        if (word != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(word), 2 * sizeof(std::uint32_t))) {
+            std::array<std::uint32_t, 2> value{};
+            std::memcpy(value.data(), reinterpret_cast<const void*>(word), sizeof(value));
+            std::snprintf(written, sizeof(written), "%llu%s", static_cast<unsigned long long>(value[0] | (static_cast<std::uint64_t>(value[1] & 0x7fffffffu) << 32u)), (value[1] & 0x80000000u) != 0u ? "" : " (not ready)");
+        }
+        std::fprintf(stderr, "[shader samples] dump %llu (GPU) to 0x%llx (device 0x%llx): occlusion query segments %llu samples in %zu, shader counter %llu samples in %zu reads, total written %s, counted programs%s\n", static_cast<unsigned long long>(dump), static_cast<unsigned long long>(address), static_cast<unsigned long long>(target), static_cast<unsigned long long>(hardware), hardwareSegments, static_cast<unsigned long long>(shader), shaderReads, written, CountedProgramList(programs).c_str());
+    });
 }
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
@@ -3492,6 +3620,54 @@ void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
+}
+
+void Recorder::NoteShaderCountedDraw(VkCommandBuffer commands, std::uint64_t program) {
+    if (context.shaderSampleCounter == nullptr) return;
+    shaderSamplesDirty = true;
+    if (TracingShaderSamples() && shaderCountedPrograms.size() < ShaderSampleTracePrograms && std::ranges::find(shaderCountedPrograms, program) == shaderCountedPrograms.end()) shaderCountedPrograms.push_back(program);
+    if (open == nullptr) return;
+    open->shaderSamples = true;
+    if (countingSamples && segmentMode() && commands == open->commands && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CountsShaderSamples() const {
+    return context.shaderSampleCounter != nullptr && segmentMode();
+}
+
+void Recorder::startCounting() {
+    if (!countingSamples) {
+        settleShaderSamples();
+        shaderCountedPrograms.clear();
+    }
+    countingSamples = true;
+}
+
+void Recorder::settleShaderSamples() {
+    if (!shaderSamplesDirty || context.shaderSampleCounter == nullptr || !segmentMode()) return;
+    const auto commands = Commands();
+    const auto counter = context.shaderSampleCounter->Handle();
+    recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    std::uint32_t barriers = 2;
+    if (countingSamples) {
+        if (shaderSlots == nullptr || shaderSlotNext == ShaderSampleSlots) {
+            shaderSlots = std::make_shared<Buffer>(context, sizeof(std::uint64_t) * ShaderSampleSlots, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            shaderSlotNext = 0;
+        }
+        const auto slot = shaderSlotNext++;
+        const VkBufferCopy region{0, sizeof(std::uint64_t) * static_cast<VkDeviceSize>(slot), sizeof(std::uint64_t)};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, counter, shaderSlots->Handle(), 1, &region);
+        recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0);
+        ++barriers;
+        reserveSampleRestore(*open);
+        pendingSamples.push_back({shaderSlots, VK_NULL_HANDLE, slot, open->sampleBatch, shaderSlots->Handle()});
+    }
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, counter, 0, sizeof(std::uint64_t), 0u);
+    recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    CountBarriers(CommandClass::Copy, barriers);
+    open->shaderSamples = true;
+    if (!countingSamples) open->countingStarted = true;
+    shaderSamplesDirty = false;
 }
 
 void Recorder::NoteDrawTraceToken(std::uint64_t token) noexcept {
@@ -3519,7 +3695,7 @@ void Recorder::NoteFaultToken(AgcDriver::FaultToken token) noexcept {
 bool Recorder::gpuSampleCounter() {
     if (sampleCounterState != 0) return sampleCounterState > 0;
     sampleCounterState = -1;
-    if (!context.bufferDeviceAddress) return false;
+    if (!context.bufferDeviceAddress || refusedGpuSampleCounter.load(std::memory_order_relaxed)) return false;
     VkShaderModule module = VK_NULL_HANDLE;
     try {
         sampleCounter = std::make_unique<Buffer>(context, DumpListOffset + 16 * DumpFoldCapacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -3743,14 +3919,23 @@ void Recorder::endSegment(Batch& batch) {
 
 void Recorder::copySegments(VkCommandBuffer commands, std::uint32_t count) {
     Require(count <= pendingSamples.size() && count <= SegmentFoldCapacity, "occlusion segments exceed the fold capacity");
-    const auto copy = function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults");
     for (std::uint32_t i = 0; i < count;) {
         const auto& first = pendingSamples[i];
         std::uint32_t run = 1;
-        while (i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
-        copy(commands, first.handle, first.slot, run, sampleCounter->Handle(), 16 + 8 * static_cast<VkDeviceSize>(i), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        while (first.counted == VK_NULL_HANDLE && i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
+        copySegment(commands, first, i, run);
         i += run;
     }
+}
+
+void Recorder::copySegment(VkCommandBuffer commands, const SampleSegment& segment, std::uint32_t index, std::uint32_t run) {
+    const auto target = 16 + 8 * static_cast<VkDeviceSize>(index);
+    if (segment.counted != VK_NULL_HANDLE) {
+        const VkBufferCopy region{sizeof(std::uint64_t) * static_cast<VkDeviceSize>(segment.slot), target, sizeof(std::uint64_t)};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, segment.counted, sampleCounter->Handle(), 1, &region);
+        return;
+    }
+    function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults")(commands, segment.handle, segment.slot, run, sampleCounter->Handle(), target, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 }
 
 void Recorder::reserveSampleRestore(const Batch& batch) {
@@ -3842,7 +4027,6 @@ void Recorder::endSamples(Batch& batch) {
 
 void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t blocks) {
     const auto commands = batch.commands;
-    const auto copy = function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults");
     const auto push = function(cmdPushConstants, "vkCmdPushConstants");
     const auto dispatch = function(cmdDispatch, "vkCmdDispatch");
     const auto bindCompute = context.ComputeBinding();
@@ -3852,7 +4036,7 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
         if (done != 0) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto& segment = pendingSamples[done + i];
-            copy(commands, segment.handle, segment.slot, 1, sampleCounter->Handle(), 16 + 8 * i, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            copySegment(commands, segment, i);
             if (segment.pool != nullptr) batch.kept.push_back(segment.pool);
         }
         done += count;
@@ -3889,12 +4073,21 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
 bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::uint32_t blocks) {
     GuestMemory::AssertGpuLockHeld("Recorder::DumpSamples");
     if (target == 0 || !gpuSampleCounter()) return false;
-    countingSamples = true;
+    startCounting();
     flushDeferredDispatch();
+    const auto dump = sampleDumps++;
     if (segmentMode()) {
         ensureOpen();
+        settleShaderSamples();
         if (address != 0 && LabelRunsPerBatch() && pendingSamples.size() < SegmentFoldCapacity && open->queuedDumps < DumpFoldCapacity) {
             if (open->segmentActive) endSegment(*open);
+            if (TracingShaderSamples()) {
+                std::size_t first = 0;
+                for (const auto& earlier : open->run.queued) {
+                    if (earlier.dumpTarget != 0) first = earlier.dumpSegments;
+                }
+                traceShaderSamples(dump, target, address, blocks, first);
+            }
             if (open->renderPass.open) dumpsQueuedInPass.fetch_add(1, std::memory_order_relaxed);
             if (open->run.queued.empty()) storeRuns.fetch_add(1, std::memory_order_relaxed);
             auto& queued = open->run.queued.emplace_back();
@@ -3908,6 +4101,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
         }
         FlushStores();
         Commands();
+        if (TracingShaderSamples()) traceShaderSamples(dump, target, address, blocks, 0);
         foldSamples(*open, target, blocks);
         dumpsAtOnce.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -4146,6 +4340,17 @@ void Recorder::readSamples(Batch& batch) {
     samplesPassed.fetch_add(total + samples, std::memory_order_acq_rel);
 }
 
+std::uint64_t Recorder::TimestampTicks(std::uint64_t begin, std::uint64_t end) {
+    return end > begin ? end - begin : 0;
+}
+
+Recorder::GpuTimingTotals Recorder::GpuTimingTotalsForTest() {
+    std::lock_guard lock(timingMutex);
+    const auto copy = timingByKey.find(ClassKey(CommandClass::Copy));
+    const auto copies = copy != timingByKey.end() ? copy->second : TimingTotals{};
+    return {copies.count, copies.ms, timingClassMs, timingUnionMs, timingBatchMs + timingUnsampledBatchMs};
+}
+
 void Recorder::readGpuTiming(Batch& batch) {
     if (batch.queries == VK_NULL_HANDLE || batch.timedKeys.empty()) return;
     std::vector<std::uint64_t> stamps(batch.timedKeys.size() * 2);
@@ -4171,15 +4376,19 @@ void Recorder::readGpuTiming(Batch& batch) {
     // its class range) against the batch span gives what no range covers.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
     intervals.reserve(batch.timedKeys.size());
+    bool batchOrdered = false;
     std::unique_lock lock(timingMutex);
     for (std::size_t i = 0; i < batch.timedKeys.size(); ++i) {
-        const auto ns = static_cast<double>(stamps[i * 2 + 1] - stamps[i * 2]) * period;
+        const bool ordered = stamps[i * 2 + 1] >= stamps[i * 2];
+        const auto ns = static_cast<double>(TimestampTicks(stamps[i * 2], stamps[i * 2 + 1])) * period;
         if (i == batch.batchTiming) {
+            batchOrdered = ordered;
+            if (!ordered) continue;
             // The whole batch: apart from the per-program totals it contains.
             batch.gpuStartNs = static_cast<double>(stamps[i * 2]) * period;
             batch.gpuEndNs = static_cast<double>(stamps[i * 2 + 1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
-            if (stamps[i * 2 + 1] >= stamps[i * 2]) noteStampedBatch(ns);
+            noteStampedBatch(ns);
             (batch.classTimed ? timingBatchMs : timingUnsampledBatchMs) += ns / 1e6;
             AgcDriver::PerformanceCounters::AddGpuNanoseconds(static_cast<std::uint64_t>(ns));
             continue;
@@ -4187,9 +4396,9 @@ void Recorder::readGpuTiming(Batch& batch) {
         const auto key = batch.timedKeys[i];
         const auto beginNs = static_cast<double>(stamps[i * 2]) * period;
         const auto endNs = static_cast<double>(stamps[i * 2 + 1]) * period;
-        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
+        if (ordered && key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
             PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], beginNs, endNs, batch.traceId);
-        } else if (BatchDetailEnabled() && batch.traceId != 0) {
+        } else if (ordered && BatchDetailEnabled() && batch.traceId != 0) {
             PerformanceTrace::GpuRange("program " + TimingKeyLabel(key), beginNs, endNs, batch.traceId);
         }
         auto& totals = timingByKey[key];
@@ -4197,7 +4406,7 @@ void Recorder::readGpuTiming(Batch& batch) {
         totals.ms += ns / 1e6;
         totals.bytes += batch.timedBytes[i];
         (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count) ? timingClassMs : timingProgramMs) += ns / 1e6;
-        intervals.emplace_back(stamps[i * 2], stamps[i * 2 + 1]);
+        if (ordered) intervals.emplace_back(stamps[i * 2], stamps[i * 2 + 1]);
     }
     std::sort(intervals.begin(), intervals.end());
     std::uint64_t coveredTicks = 0, unionEnd = 0;
@@ -4206,7 +4415,7 @@ void Recorder::readGpuTiming(Batch& batch) {
         if (end > from) coveredTicks += end - from;
         unionEnd = std::max(unionEnd, end);
     }
-    timingUnionMs += static_cast<double>(coveredTicks) * period / 1e6;
+    if (batchOrdered) timingUnionMs += static_cast<double>(coveredTicks) * period / 1e6;
     if (batch.classTimed) ++timingBatches;
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport < std::chrono::seconds(10)) return;
@@ -4357,7 +4566,36 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.insert(owner).second) open->keptBytes += bytes;
+    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+}
+
+void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
+    GuestMemory::AssertGpuLockHeld("Recorder::CountRetainedBytes");
+    if (owner == nullptr || bytes == 0) return;
+    const auto count = [&](Batch& batch) -> std::size_t {
+        if (batch.keptOwners.contains(owner)) return 0;
+        if (std::none_of(batch.kept.begin(), batch.kept.end(), [owner](const auto& kept) { return kept.get() == owner; })) return 0;
+        batch.keptOwners.emplace(owner, bytes);
+        batch.keptBytes += bytes;
+        return bytes;
+    };
+    if (open != nullptr) count(*open);
+    for (auto& batch : inFlight) inFlightKeptBytes += count(*batch);
+}
+
+void Recorder::ForgetKeptBytes(const void* owner) {
+    GuestMemory::AssertGpuLockHeld("Recorder::ForgetKeptBytes");
+    if (owner == nullptr) return;
+    const auto forget = [&](Batch& batch) {
+        const auto found = batch.keptOwners.find(owner);
+        if (found == batch.keptOwners.end()) return std::size_t{0};
+        const auto bytes = found->second;
+        batch.keptOwners.erase(found);
+        batch.keptBytes -= bytes;
+        return bytes;
+    };
+    if (open != nullptr) forget(*open);
+    for (auto& batch : inFlight) inFlightKeptBytes -= forget(*batch);
 }
 
 void Recorder::BoundKeptBytes() {
@@ -4627,6 +4865,31 @@ Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
     return {drawUpload, offset, drawUpload->Bytes().data() + offset};
 }
 
+Recorder::DispatchArgumentSlice Recorder::DispatchArguments(std::size_t bytes) {
+    Require(bytes != 0, "zero-sized dispatch argument slice");
+    ensureOpen();
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
+    auto& ring = open->dispatchArguments;
+    auto& used = open->dispatchArgumentsUsed;
+    auto offset = (used + alignment - 1) & ~(alignment - 1);
+    if (ring == nullptr || offset + bytes > ring->Size()) {
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        const VkMemoryPropertyFlags properties = CheckpointMarkersEnabled() ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        auto chunk = std::make_shared<Buffer>(context, std::max(DispatchArgumentChunk, bytes), usage, properties);
+        Keep(chunk, chunk->Size());
+        ring = std::move(chunk);
+        offset = 0;
+        dispatchArgumentChunkCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    used = offset + bytes;
+    dispatchArgumentSliceCount.fetch_add(1, std::memory_order_relaxed);
+    return {ring, offset, ring->DeviceAddress() + offset};
+}
+
+Recorder::DispatchArgumentStatistics Recorder::DispatchArgumentCounts() {
+    return {dispatchArgumentChunkCount.load(std::memory_order_relaxed), dispatchArgumentSliceCount.load(std::memory_order_relaxed)};
+}
+
 void Recorder::retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp) {
     if (stamp == unwrittenStamp) return;
     unwrittenSnapshots.clear();
@@ -4723,7 +4986,7 @@ std::shared_ptr<Buffer> Recorder::containingDrawSnapshot(std::uint64_t address, 
     for (std::size_t probe = 0; probe < ContainingSnapshotProbes && entry != drawSnapshots.begin(); ++probe) {
         --entry;
         const auto& [start, use, held] = entry->first;
-        if (use != SnapshotUse::Storage || start + held < address + bytes || (address - start) % alignment != 0) continue;
+        if (use != SnapshotUse::Storage || !entry->second.owned.words.empty() || start + held < address + bytes || (address - start) % alignment != 0) continue;
         if (!MappingUnchanged(entry->second.forgetSerial, address, bytes) || !GuestMemory::UnchangedSince(address, bytes, entry->second.generation)) continue;
         auto& recency = drawSnapshotPools[SnapshotPool(use)].recency;
         recency.splice(recency.end(), recency, entry->second.recent);
@@ -4761,8 +5024,11 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     }
     while (!pool.recency.empty() && (pool.bytes + bytes > budget || pool.recency.size() >= maxEntries)) {
         const auto victim = drawSnapshots.find(pool.recency.front());
-        if (!storage) {
-            const bool ownedVictim = !victim->second.owned.words.empty();
+        const bool ownedVictim = !victim->second.owned.words.empty();
+        if (storage) {
+            OwnedDrawTraceCount(ownedVictim ? "OwnedStorage.evicted_owned" : "OwnedStorage.evicted_other");
+            if (ownedInsertion) OwnedDrawTraceCount(ownedVictim ? "OwnedStorage.evicted_owned_by_owned" : "OwnedStorage.evicted_other_by_owned");
+        } else {
             OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned" : "OwnedDraw.evicted_other");
             if (ownedInsertion) OwnedDrawTraceCount(ownedVictim ? "OwnedDraw.evicted_owned_by_owned" : "OwnedDraw.evicted_other_by_owned");
         }
@@ -4779,18 +5045,18 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
     pool.bytes += bytes;
 }
 
-Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address, std::size_t bytes) const {
+Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use) const {
     GuestMemory::AssertGpuLockHeld("arm owned draw input");
-    OwnedDrawTraceCount("OwnedDraw.arm_attempt");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_attempt" : "OwnedDraw.arm_attempt");
     if (bytes == 0 || bytes > DrawInputBudget || bytes > std::numeric_limits<std::uint64_t>::max() - address || !GuestMemory::WriteWatched() || PendingWriteOverlaps(address, bytes)) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
     OwnedDrawInputProof proof;
     proof.words.resize((address + bytes - 1) / 65536 - address / 65536 + 1);
-    OwnedDrawTraceCount("OwnedDraw.arm_blocks_requested", proof.words.size());
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_blocks_requested" : "OwnedDraw.arm_blocks_requested", proof.words.size());
     if (!GuestArena::GuestArenaArmOwned_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, proof.words.data(), proof.words.size(), 1)) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
     proof.registry = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -4798,31 +5064,30 @@ Recorder::OwnedDrawInputProof Recorder::ArmOwnedDrawInput(std::uint64_t address,
     proof.since = GuestMemory::TrackerGeneration();
     proof.note = NewestWriteNote(address, bytes);
     if (proof.since == 0 || (proof.forget & 1u) != 0) {
-        OwnedDrawTraceCount("OwnedDraw.arm_refused");
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_refused" : "OwnedDraw.arm_refused");
         return {};
     }
-    OwnedDrawTraceCount("OwnedDraw.arm_success");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arm_success" : "OwnedDraw.arm_success");
     return proof;
 }
 
-bool Recorder::ownedDrawInputHolds(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof) const {
+bool Recorder::ownedDrawInputHolds(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, SnapshotUse use) const {
     GuestMemory::AssertGpuLockHeld("check owned draw input");
-    OwnedDrawTraceCount("OwnedDraw.proof_check");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.proof_check" : "OwnedDraw.proof_check");
     if (proof.words.empty() || proof.since == 0 || (proof.forget & 1u) != 0 || !GuestMemory::WriteWatched()) return false;
     if (proof.registry != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || proof.forget != GuestMemory::ForgetSerial()) return false;
     if (PendingWriteOverlaps(address, bytes) || proof.note != NewestWriteNote(address, bytes) || GuestMemory::NewestStamp(address, bytes) > proof.since) return false;
-    OwnedDrawTraceCount("OwnedDraw.arena_check");
-    OwnedDrawTraceCount("OwnedDraw.check_blocks_requested", proof.words.size());
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.arena_check" : "OwnedDraw.arena_check");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.check_blocks_requested" : "OwnedDraw.check_blocks_requested", proof.words.size());
     return GuestArena::GuestArenaOwnedUnchanged_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, proof.words.data(), proof.words.size());
 }
 
 std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from, std::uint32_t* lowest) {
     GuestMemory::AssertGpuLockHeld("reuse owned draw input");
-    Require(use != SnapshotUse::Storage, "an owned draw input is a vertex or index buffer");
     const auto found = drawSnapshots.find({address, use, bytes});
     if (found == drawSnapshots.end() || found->second.owned.words.empty() || found->second.from > from) return {};
-    if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
-        OwnedDrawTraceCount("OwnedDraw.invalidated");
+    if (!ownedDrawInputHolds(address, bytes, found->second.owned, use)) {
+        OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.invalidated" : "OwnedDraw.invalidated");
         eraseDrawSnapshot(found, MirrorDrop::Owned);
         return {};
     }
@@ -4834,7 +5099,7 @@ std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, 
             return {};
         }
         const bool equal = GuestMemory::EqualsCommittedUnsynced(address + held, found->second.buffer->Bytes().subspan(held, bytes - held));
-        if (!ownedDrawInputHolds(address, bytes, found->second.owned)) {
+        if (!ownedDrawInputHolds(address, bytes, found->second.owned, use)) {
             eraseDrawSnapshot(found, MirrorDrop::Owned);
             return {};
         }
@@ -4844,13 +5109,12 @@ std::shared_ptr<Buffer> Recorder::ReusableOwnedDrawInput(std::uint64_t address, 
     recency.splice(recency.end(), recency, found->second.recent);
     if (derived != nullptr) *derived = found->second.derived;
     if (lowest != nullptr) *lowest = found->second.lowest;
-    OwnedDrawTraceCount("OwnedDraw.reused");
+    OwnedDrawTraceCount(use == SnapshotUse::Storage ? "OwnedStorage.reused" : "OwnedDraw.reused");
     return found->second.buffer;
 }
 
 void Recorder::KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest) {
-    Require(use != SnapshotUse::Storage, "an owned draw input is a vertex or index buffer");
-    if (buffer == nullptr || buffer->Bytes().size() < bytes || from > bytes || !ownedDrawInputHolds(address, bytes, proof)) return;
+    if (buffer == nullptr || buffer->Bytes().size() < bytes || from > bytes || !ownedDrawInputHolds(address, bytes, proof, use)) return;
     auto kept = proof;
     KeepDrawSnapshot(address, bytes, proof.since, proof.forget, std::move(buffer), use, derived, from, lowest, true);
     if (const auto found = drawSnapshots.find({address, use, bytes}); found != drawSnapshots.end()) {
@@ -5283,6 +5547,10 @@ bool Recorder::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const
     return bytes != 0 && open != nullptr && overlaps(*open, address, address + bytes);
 }
 
+bool Recorder::OpenCompletionPending() const {
+    return open != nullptr && (open->writeBackCompletionCount != 0 || open->validationCount != 0);
+}
+
 std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0) return 0;
     const auto end = address + bytes;
@@ -5694,7 +5962,7 @@ void Recorder::markBehindCompletion(const Batch& batch, std::uint64_t begin, std
     }
 }
 
-void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool covered) {
     ensureOpen();
     // The table entry before the write note: the note bumps the write generation a poller
     // watches, and a poller that sees the bump then finds the label without the GPU mutex.
@@ -5709,9 +5977,7 @@ void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes
         wideLabelBytes = std::max<std::uint64_t>(wideLabelBytes, bytes.size());
         recordedWideLabels.store(wideLabels.size(), std::memory_order_relaxed);
     }
-    if (activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (activeRecorder == this) notePendingLabel(covered);
     noteWriteOn(*open, address, bytes.size(), true);
 }
 
@@ -5852,9 +6118,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
     // poller that sees the bump then finds the label without the GPU mutex.
     noteLabelOn(batch, address, bytes, stamp, queue, behindCompletion);
     noteWriteOn(batch, address, bytes.size(), true);
-    if (&batch == open.get() && activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (&batch == open.get() && activeRecorder == this) notePendingLabel(false);
 }
 
 bool Recorder::AfterRecordedWork(std::function<void()> action) {
@@ -5864,9 +6128,7 @@ bool Recorder::AfterRecordedWork(std::function<void()> action) {
     batch.completions.push_back(std::move(action));
     ++batch.completionLabelCount;
     completionLabels.fetch_add(1, std::memory_order_acq_rel);
-    if (&batch == open.get() && activeRecorder == this && pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) {
-        pendingLabelSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
-    }
+    if (&batch == open.get() && activeRecorder == this) notePendingLabel(false);
     return true;
 }
 
@@ -5938,6 +6200,10 @@ void Recorder::HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value) {
 
 bool Recorder::SubmitHeld() const {
     return submitHold != VK_NULL_HANDLE || (heldSerial != 0 && unsignaled(heldSerial));
+}
+
+void Recorder::RefuseGpuSampleCounterForTest(bool refuse) {
+    refusedGpuSampleCounter.store(refuse, std::memory_order_relaxed);
 }
 
 void Recorder::FailNextSubmitsForTest(unsigned count) {
@@ -6117,7 +6383,10 @@ void Recorder::Submit() {
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        resetPendingLabels();
+        LabelDemand::ReleaseSubmitted(*this);
+    }
 }
 
 std::uint64_t Recorder::SubmitAndEpoch() {
@@ -6928,6 +7197,8 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    if (batch->shaderSamples) shaderSamplesDirty = true;
+    if (batch->countingStarted) countingSamples = false;
     AgcDriver::FaultTokenRing::Instance().Discard(batch->firstToken, batch->lastToken, id);
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
@@ -6951,7 +7222,10 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);
     if (batch->writeBackCompletionCount != 0) SubtractCount(writeBackCompletions, batch->writeBackCompletionCount);
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
-    if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    if (activeRecorder == this) {
+        resetPendingLabels();
+        LabelDemand::ReleaseSubmitted(*this);
+    }
     release(*batch);
     try {
         publishPendingWrites();

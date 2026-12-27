@@ -599,7 +599,21 @@ int APS5_VABI getpid_nid_postfix(void) {
 int APS5_VABI sceKernelGetProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
-    throw std::runtime_error("sceKernelGetProcessAbiType: unsupported process id " + std::to_string(pid));
+    if (pid > 0 && pid == getppid_nid_postfix()) return 1;
+    switch (pid) {
+        case 1:
+        case 50:
+            return 1;
+        case 2:
+        case 3:
+        case 4:
+        case 5:
+        case 10:
+            return 0;
+        default:
+            *__error_nid_postfix() = errnoNoSuchProcess;
+            return SCE_KERNEL_ERROR_ESRCH;
+    }
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {
@@ -920,10 +934,12 @@ int APS5_VABI setrlimit_nid_postfix(int resource, const GuestResourceLimit* limi
         guestProcessResourceLimit = requested;
         return 0;
     }
-    if (resource == guestRlimitCore && requested.rlim_max == current.rlim_max) {
+    if (resource == guestRlimitCore) {
         std::lock_guard lock(coreLimitMutex);
-        guestCoreLimit.rlim_cur = requested.rlim_cur;
-        return 0;
+        if (requested.rlim_max <= guestCoreLimit.rlim_max) {
+            guestCoreLimit = requested;
+            return 0;
+        }
     }
     if ((resource == guestRlimitData || resource == guestRlimitStack) && requested.rlim_cur == current.rlim_cur && requested.rlim_max > current.rlim_max)
         return 0;
@@ -1579,13 +1595,17 @@ int APS5_VABI sceKernelHasTrinityMode(void) {
 }
 
 void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
-    if (!mode || !submode)
-        throw std::invalid_argument("sceKernelGetOperationMode: null output");
+    constexpr int invalidMode = -1;
+    if (!mode || !GuestWritable_nid_no_patch(mode, sizeof(invalidMode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &invalidMode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
+    if (!submode || !GuestWritable_nid_no_patch(submode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
     constexpr int guestMode = 2;
     constexpr int guestSubmode = 0;
-    if (!GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)) ||
-        !GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)))
-        throw std::invalid_argument("sceKernelGetOperationMode: output is not writable");
+    if (!GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)))
+        GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI seteuid_nid_postfix(std::uint32_t euid) {

@@ -4,6 +4,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -516,6 +517,101 @@ void CheckFailedRequestPublishesNothing() {
     Require(CollectWrites(address + Page, Page) != 0 && OsWalks() == before + 1, "a block of an incomplete request was answered without a walk");
 }
 
+#ifdef _WIN32
+void CheckRefusedRequestIsWalkedOnce() {
+    BumpCollectEpoch();
+    const auto address = Base + 126 * Block;
+    const auto refused = [&] { return Observe(address, 4 * Block).status == Observation::Status::Refused; };
+    const auto walksOf = [&] {
+        const auto before = OsWalks();
+        Require(refused(), "a request past the committed range was not refused");
+        return OsWalks() - before;
+    };
+    const auto start = TrackerGeneration();
+    Store(address + Page);
+    Require(walksOf() != 0, "the first refused request was not walked");
+    Require(!UnchangedSince(address, Block, start), "a refused walk did not report the store beside the missing range");
+    Require(walksOf() == 0, "a refused request was walked again in the same epoch");
+    Require(CollectWrites(address, 2 * Block) != 0, "the committed part of a refused request was refused");
+    Require(Observe(address, 5 * Block).status == Observation::Status::Refused, "a longer request past the committed range was not refused");
+
+    const auto later = TrackerGeneration();
+    Store(address + Page);
+    BumpCollectEpoch();
+    Require(walksOf() != 0, "a refused request was not walked in a new epoch");
+    Require(!UnchangedSince(address, Block, later), "a store before the new epoch was not found beside the missing range");
+    Require(walksOf() == 0, "the walk of the new epoch was not remembered");
+
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(Base + 100 * Block), Page);
+    Require(walksOf() != 0, "a mapping change did not force a refused request to be walked");
+
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}), "read traps are not available");
+    const auto trapped = static_cast<std::uintptr_t>(Base + 90 * Block);
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped, Block), "the read trap was not set");
+    Require(walksOf() == 0, "setting a read trap forgot the refused request");
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, Block);
+    Require(walksOf() != 0, "a released read trap did not force a refused request to be walked");
+}
+
+struct SharedBlock {
+    static constexpr std::size_t Bytes = 4 * Block;
+    std::uint8_t* memory = nullptr;
+    HANDLE section = nullptr;
+    SharedBlock() {
+        memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Block));
+        Require(memory != nullptr, "the shared block allocation failed");
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, Block, nullptr);
+        if (section == nullptr) {
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+            throw std::runtime_error("the shared block backing failed");
+        }
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory, Block, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaMapDirect_nid_postfix(memory + 3 * Block, Block, section, 0, PAGE_READWRITE);
+        GuestArena::GuestArenaCompareWhenShared_nid_no_patch(reinterpret_cast<std::uintptr_t>(memory), Block);
+    }
+    ~SharedBlock() {
+        GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+    SharedBlock(const SharedBlock&) = delete;
+    SharedBlock& operator=(const SharedBlock&) = delete;
+};
+
+void CheckEarlierComparedPagesDoNotBlockMemo() {
+    const SharedBlock shared;
+    const auto address = reinterpret_cast<std::uint64_t>(shared.memory);
+    const auto comparedPages = [&] {
+        std::array<void*, Block / Page> pages{};
+        auto count = pages.size();
+        GuestArena::GuestArenaComparedPages_nid_no_patch(static_cast<std::uintptr_t>(address), Block, pages.data(), &count);
+        return count;
+    };
+    const auto walksOf = [&] {
+        const auto before = OsWalks();
+        Require(Observe(address, 2 * Block).status == Observation::Status::Refused, "a request past the shared block was not refused");
+        return OsWalks() - before;
+    };
+    Require(comparedPages() == Block / Page, "a block mapped twice is not compared memory");
+    BumpCollectEpoch();
+    const auto start = TrackerGeneration();
+    Require(walksOf() != 0, "the first request over compared pages was not walked");
+    Require(!UnchangedSince(address, Block, start), "a refused walk reported compared pages as unchanged");
+    const auto repeated = TrackerGeneration();
+    Require(walksOf() != 0, "a refusal over compared pages was remembered");
+    Require(!UnchangedSince(address, Block, repeated), "a repeated request reported compared pages as unchanged");
+
+    GuestArena::GuestArenaReset_nid_postfix(shared.memory, Block);
+    GuestArena::GuestArenaCommit_nid_postfix(shared.memory, Block, PAGE_READWRITE, Block);
+    Require(comparedPages() == 0, "a block with memory of its own is still compared memory");
+    BumpCollectEpoch();
+    Require(walksOf() != 0, "the first request after the pages were replaced was not walked");
+    Require(walksOf() == 0, "an earlier refusal over compared pages kept a later refusal from being remembered");
+}
+#endif
+
 void CheckPartialGroupIsNotAHit() {
     for (std::uint64_t offset = 0; offset < 64; ++offset) {
         BumpCollectEpoch();
@@ -821,6 +917,10 @@ int main(int argc, char** argv) {
         CheckWaiterNeedingLaterTickWalks();
         CheckMappingChangeForcesWalk();
         CheckFailedRequestPublishesNothing();
+#ifdef _WIN32
+        CheckRefusedRequestIsWalkedOnce();
+        CheckEarlierComparedPagesDoNotBlockMemo();
+#endif
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();

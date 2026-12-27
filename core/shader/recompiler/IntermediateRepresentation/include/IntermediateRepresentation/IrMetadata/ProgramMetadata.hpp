@@ -42,6 +42,8 @@ struct IrProgramMetadata {
     bool barycentricBuiltinsUnnormalized = false;
     bool barycentricBuiltinsReadFragCoord = false;
     bool invalidatesCaches = false;
+    bool scalarMemoryAtomics = false;
+    bool scalarMemoryAtomics64 = false;
     std::vector<IrValue*> dynamicReads;
     std::vector<NanSpeculationCheck> nanSpeculationChecks;
     std::vector<IrValue*> nanSpeculationLaneWrites;
@@ -64,6 +66,8 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    std::vector<std::uint32_t> liftedOffsets;
+    std::vector<std::uint32_t> liftedOffsetValues;
     bool wholeWaveWorkgroup = false;
     std::uint32_t tessellationControlStride = 0;
     std::uint32_t tessellationPatchStride = 0;
