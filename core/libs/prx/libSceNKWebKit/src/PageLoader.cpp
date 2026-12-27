@@ -572,7 +572,11 @@ PageLoader::Load PageLoader::readLoad(const std::vector<std::uint8_t>& data, con
 }
 
 void PageLoader::StopLoading() {
-    if (hasRunningProcess()) postToWebPage([](PageLoader& loader) { loader.webPageStopLoading([](PageLoader&) {}); });
+    if (!hasRunningProcess()) return;
+    postToWebPage([](PageLoader& loader) {
+        loader.webPageReloads = false;
+        loader.webPageStopLoading([](PageLoader&) {});
+    });
 }
 
 void PageLoader::CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context) {
@@ -859,6 +863,7 @@ void PageLoader::resetStateAfterProcessExited() {
     provisionalLoad = nullptr;
     documentLoad = nullptr;
     currentItem = nullptr;
+    webPageReloads = false;
     endQuestions();
     pageLoadState.Reset();
 }
@@ -1149,12 +1154,15 @@ void PageLoader::webPageLoadData(const Load& load) {
     requireNoWebPageDiagnostics();
     if (documentLoad && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(documentLoad->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
-    load->reloadsCurrentItem = currentItem && (load->url == currentItem->url || load->url == currentItem->originalURL);
+    const auto isOfCurrentItem = [this](const std::optional<std::string>& url) { return currentItem && (url == currentItem->url || url == currentItem->originalURL); };
+    load->reloadsCurrentItem = isOfCurrentItem(load->url);
     if (load->IsAlternate()) {
-        if (policyLoad && policyLoad->targetItem && load->unreachableURL == policyLoad->url) load->targetItem = policyLoad->targetItem;
-        else if (documentLoad && documentLoad->targetItem && (load->unreachableURL == currentItem->url || load->unreachableURL == currentItem->originalURL)) load->targetItem = currentItem;
+        const auto& waitingLoad = policyLoad ? policyLoad : provisionalLoad;
+        const auto nextItem = waitingLoad && waitingLoad->targetItem ? waitingLoad->targetItem : currentItem;
+        const bool reloadsItemOfQuestion = policyLoad && policyLoad->targetItem && load->unreachableURL == policyLoad->url;
+        if (reloadsItemOfQuestion || (webPageReloads && !load->reloadsCurrentItem && isOfCurrentItem(load->unreachableURL))) load->targetItem = nextItem;
     }
-    policyLoad = load;
+    if (std::exchange(policyLoad, load)) webPageReloads = false;
     webPageCancelProvisionalLoad();
     if (load->IsAlternate()) {
         webPageTellWaitingTitle();
@@ -1196,6 +1204,7 @@ void PageLoader::webPageLoadItem(const Load& load) {
 
 void PageLoader::webPageIgnorePolicyLoad(Message next) {
     const auto ignored = std::exchange(policyLoad, nullptr);
+    if (ignored) webPageReloads = false;
     if (ignored && ignored->targetItem && currentItem) webPageMoveList(currentItem, std::move(next));
     else next(*this);
 }
@@ -1221,6 +1230,7 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     if (load->targetItem && !load->IsAlternate()) NotImplemented_nid_no_patch("NKWebKit page load: the address of a back-forward list item");
     policyLoad = nullptr;
     provisionalLoad = load;
+    webPageReloads = static_cast<bool>(load->targetItem);
     post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(true); });

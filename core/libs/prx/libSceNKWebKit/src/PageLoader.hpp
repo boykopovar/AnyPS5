@@ -271,6 +271,7 @@ private:
     Load documentLoad;
     Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
+    bool webPageReloads = false;
 };
 
 }  // namespace NKWebKit

@@ -2661,6 +2661,67 @@ void TestGoingToItems() {
         scene.Turn();
         Require(ListText(scene.page) == "2/0 back 'H/z' '' 'H/z'");
     }
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        const auto keepsItem = [](ItemScene& scene, const Scene::Hook& between) {
+            scene.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+            WKPageGoBack(scene.page);
+            scene.Turn();
+            Require(ListText(scene.page) == "0/1 forward 'H/x' '' 'H/x'");
+            between(scene);
+            scene.Turn();
+            scene.TakeEvents();
+            LoadAlternate(scene, "", "https://example.test/3", "https://example.test/x");
+            scene.Turn();
+            const bool keeps = scene.TakeEvents().find("\nkeep") == std::string::npos;
+            Require(ListText(scene.page) == (keeps ? "0/1 forward 'H/x' '' 'H/x'" : "1/0 back 'H/x' '' 'H/x'"));
+            return keeps;
+        };
+        const auto between = [&](const char* name, const Scene::Hook& hook) {
+            ItemScene scene(name);
+            return keepsItem(scene, hook);
+        };
+        const auto alternate = [](const char* base) { return [base](Scene& at) { LoadAlternate(at, "", base, "https://example.test/x"); }; };
+        Require(between("two alternate pages for an item", &Wait));
+        Require(between("three alternate pages for an item", alternate("https://example.test/4")));
+        Require(!between("alternate page with the address of its item", alternate("https://example.test/x")));
+        Require(!between("stop between two alternate pages for an item", [](Scene& at) { WKPageStopLoading(at.page); }));
+        Require(!between("ignored way forward between two alternate pages for an item", [](Scene& at) {
+            at.hooks[Policy] = &Ignore;
+            WKPageGoForward(at.page);
+        }));
+        const auto load = [](Scene& at) {
+            static_cast<ItemScene&>(at).navigationType = 5;
+            at.hooks[Policy] = &Wait;
+            at.Load("", "https://example.test/5");
+            at.Turn();
+        };
+        Require(between("alternate page for an item over an open question", load));
+        Require(!between("alternate page for an item over the second open question", [&](Scene& at) {
+            load(at);
+            load(at);
+        }));
+
+        ItemScene moved("alternate page for the shown item while the list has moved on");
+        moved.Answer([](Scene& at) { LoadAlternate(at, "", "https://example.test/2", "https://example.test/x"); });
+        WKPageGoBack(moved.page);
+        moved.Turn();
+        moved.Answer(&Wait);
+        WKPageGoForward(moved.page);
+        moved.Turn();
+        LoadAlternate(moved, "<title>new</title>", "https://example.test/3", "https://example.test/x");
+        moved.Turn();
+        Require(ListText(moved.page) == "1/0 back 'H/y' 'new' 'H/y'" && ItemText(moved.Item(-1)) == "'H/x' '' 'H/x'");
+
+        ItemScene twice("alternate pages for both items over the question");
+        twice.Answer(&Wait);
+        WKPageGoBack(twice.page);
+        twice.Turn();
+        LoadAlternate(twice, "<title>one</title>", "https://example.test/2", "https://example.test/x");
+        LoadAlternate(twice, "<title>two</title>", "https://example.test/3", "https://example.test/y");
+        twice.Turn();
+        Require(ListText(twice.page) == "0/1 forward 'H/x' 'two' 'H/x'" && ItemText(twice.Item(1)) == "'H/y' '' 'H/y'");
+    }
     {
         ItemScene scene("another alternate page while the question is open");
         scene.Answer(&Wait);
