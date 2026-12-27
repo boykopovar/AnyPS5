@@ -1016,6 +1016,27 @@ def check(found, doc, prefixes, out):
     return 0
 
 
+def report_conflicts(found, out):
+    conflicts = 0
+    for name in sorted(found):
+        sites = found[name]
+        kinds = {site[2] for site in sites}
+        defaults = [(source, number, default) for source, number, _, default in sites if default]
+        if len(kinds) > 1:
+            details = ", ".join(f"{source}:{number} ({kind})" for source, number, kind, _ in sites)
+            out.write(f"error: {name} has conflicting kinds: {details}\n")
+            conflicts += 1
+        if len({default for _, _, default in defaults}) > 1:
+            details = ", ".join(f"{source}:{number} ({default})" for source, number, default in defaults)
+            out.write(f"error: {name} has conflicting explicit defaults: {details}\n")
+            conflicts += 1
+    if conflicts:
+        out.write(f"{conflicts} conflict(s) found\n")
+        return 1
+    out.write("No conflicting environment kinds or explicit defaults\n")
+    return 0
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1052,6 +1073,8 @@ def report(argv):
                         help="compare the names the code reads with the document and fail on a mismatch")
     output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
+    output.add_argument("--conflicts", action="store_true",
+                        help="report conflicting kinds or explicit defaults across read sites")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
     parser.add_argument("--header", default=None,
                         help="compare the names the code reads with the quoted names of a generated header")
@@ -1078,6 +1101,8 @@ def report(argv):
     if args.table:
         table(found, sys.stdout)
         return 0
+    if args.conflicts:
+        return report_conflicts(found, sys.stdout)
     list_names(found, sys.stdout)
     return 0
 
