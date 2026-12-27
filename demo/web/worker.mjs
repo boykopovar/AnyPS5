@@ -101,7 +101,9 @@ async function convertInput(item, index, native, libraries, data, destination, d
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
     const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel) };
-    const options = inputs.length > 1 ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt } : { receipt };
+    const options = inputs.length > 1
+      ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
+      : { receipt, expandedLibraryBytes: libraries.expandedBytes };
     await packageArchive(current, converted, input.outputName, libraries.file, destination, itemReport, directory, options, locale);
     return input.outputName;
   } catch (error) {
