@@ -153,9 +153,9 @@ public:
 
     ~AtomTable() {
         const std::vector<StringImpl*> released = takeReleasedAtoms();
-        for (StringImpl* impl : atoms) impl->hashAndFlags &= ~StringImplIsAtom;
-        atoms.clear();
+        unmarkAtoms();
         for (StringImpl* impl : released) FreeStringImpl(impl);
+        unmarkAtoms();
     }
 
     StringImpl* Find(const StringView& view) const {
@@ -163,11 +163,14 @@ public:
         return found == atoms.end() ? nullptr : *found;
     }
 
+    void Sweep() {
+        if (atoms.size() < sizeAtNextSweep) return;
+        const std::vector<StringImpl*> released = takeReleasedAtoms();
+        sizeAtNextSweep = std::max(MinimumSweepSize, atoms.size() * 2);
+        for (StringImpl* impl : released) FreeStringImpl(impl);
+    }
+
     void Insert(StringImpl* impl) {
-        if (atoms.size() >= sizeAtNextSweep) {
-            for (StringImpl* released : takeReleasedAtoms()) FreeStringImpl(released);
-            sizeAtNextSweep = std::max(MinimumSweepSize, atoms.size() * 2);
-        }
         atoms.insert(impl);
         impl->hashAndFlags |= StringImplIsAtom;
     }
@@ -192,6 +195,11 @@ private:
         return released;
     }
 
+    void unmarkAtoms() {
+        for (StringImpl* impl : atoms) impl->hashAndFlags &= ~StringImplIsAtom;
+        atoms.clear();
+    }
+
     std::size_t sizeAtNextSweep{MinimumSweepSize};
     std::unordered_set<StringImpl*, AtomHash, AtomEqual> atoms;
 };
@@ -203,7 +211,7 @@ AtomTable& CurrentAtomTable() {
 }
 
 String Retained(StringImpl* impl) {
-    impl->refCount += 2;
+    std::atomic_ref(impl->refCount).fetch_add(2, std::memory_order_acq_rel);
     return String(impl);
 }
 
@@ -216,7 +224,9 @@ String InsertNewAtom(String string) {
 template <typename TCreate>
 String FindOrInsert(const StringView& view, TCreate create) {
     if (!view.length) return String(EmptyStringImpl());
-    if (StringImpl* existing = CurrentAtomTable().Find(view)) return Retained(existing);
+    AtomTable& table = CurrentAtomTable();
+    table.Sweep();
+    if (StringImpl* existing = table.Find(view)) return Retained(existing);
     return InsertNewAtom(create());
 }
 
@@ -303,7 +313,7 @@ String AtomUppercase(const String& atom) {
 
 void DestroyAtom(StringImpl* impl) {
     if (CurrentAtomTable().Remove(impl)) FreeStringImpl(impl);
-    else std::atomic_ref(impl->refCount).store(0, std::memory_order_release);
+    else std::atomic_ref(impl->refCount).fetch_sub(2, std::memory_order_acq_rel);
 }
 
 bool EqualStrings(const StringImpl* left, const StringImpl* right) {

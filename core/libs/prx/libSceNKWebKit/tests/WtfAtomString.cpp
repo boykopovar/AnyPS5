@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -202,6 +203,65 @@ void TestReleasedAtomsEndWithTheirThread() {
     Require(base.impl->refCount == 2);
 }
 
+void TestFoundWhileAnotherThreadReleases() {
+    String released = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("found meanwhile"), 15);
+    StringImpl* const impl = std::exchange(released.impl, nullptr);
+    {
+        const String found = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("found meanwhile"), 15);
+        Require(found.impl == impl && impl->refCount == 4);
+        std::thread([&] { _ZN3WTF10StringImpl7destroyEPS0_(impl); }).join();
+        Require(impl->refCount == 2);
+        Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes("found meanwhile"), 15).impl == impl);
+    }
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes("found meanwhile"), 15).impl);
+}
+
+struct AddingFree : NKWebKit::WtfAbi::ExternalStringFreeCallable {
+    std::string text;
+    String added;
+};
+
+void APS5_VABI DestroyAddingFree(NKWebKit::WtfAbi::ExternalStringFreeCallable*) {}
+
+void APS5_VABI AddText(NKWebKit::WtfAbi::ExternalStringFreeCallable* self, NKWebKit::WtfAbi::ExternalStringImpl*, void*, unsigned) {
+    auto& free = *static_cast<AddingFree*>(self);
+    free.added = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size()));
+}
+
+constexpr NKWebKit::WtfAbi::ExternalStringFreeVtable AddingFreeVtable{DestroyAddingFree, DestroyAddingFree, AddText};
+
+void ReleaseAnAtomThatAdds(AddingFree& free) {
+    NKWebKit::WtfAbi::ExternalStringFreeFunction function{&free};
+    String external = _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE(Bytes("external"), 8, &function);
+    Require(_ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(external.impl).impl == external.impl);
+    std::thread([&] { external = String(); }).join();
+    Require(!free.added.impl);
+}
+
+void AddUntilTheSweepAddsToo() {
+    AddingFree free{{&AddingFreeVtable}, {}, {}};
+    ReleaseAnAtomThatAdds(free);
+    std::vector<String> atoms;
+    while (!free.added.impl && atoms.size() < 5000) {
+        free.text = "swept " + std::to_string(atoms.size());
+        atoms.push_back(_ZN3WTF14AtomStringImpl3addEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size())));
+    }
+    Require(free.added.impl && atoms.back().impl == free.added.impl);
+    Require(IsAtom(free.added, free.text) && free.added.impl->refCount == 4);
+    atoms.clear();
+    free.added = String();
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes(free.text.c_str()), static_cast<unsigned>(free.text.size())).impl);
+}
+
+void TestReleaseThatAddsText() {
+    std::thread(&AddUntilTheSweepAddsToo).join();
+
+    AddingFree free{{&AddingFreeVtable}, "added at the end", {}};
+    std::thread([&] { ReleaseAnAtomThatAdds(free); }).join();
+    Require(EqualsLiteral(free.added.impl, "added at the end") && free.added.impl->refCount == 2);
+    Require(!(free.added.impl->hashAndFlags & StringImplIsAtom));
+}
+
 struct ThreadExitMemory {
     ~ThreadExitMemory() {
         static std::vector<std::vector<unsigned char>> blocks;
@@ -283,6 +343,8 @@ int main() {
     TestReleaseOfAtomsHoldingAtoms();
     TestReleasedAtomIsUsedAgain();
     TestReleasedAtomsEndWithTheirThread();
+    TestFoundWhileAnotherThreadReleases();
+    TestReleaseThatAddsText();
     TestThreadExit();
     TestStaticString();
     TestSymbol();
