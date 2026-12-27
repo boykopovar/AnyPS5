@@ -969,6 +969,13 @@ struct RwlockWait {
     std::uintptr_t key;
     std::uint32_t waiterBit;
 
+    void WakeEligibleReaders() const {
+        constexpr auto waiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+        if ((std::atomic_ref<std::uint32_t>(rwlock->state).load() & waiterState) == URWLOCK_READ_WAITERS) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+        }
+    }
+
     void Finish(bool woken) const {
         std::atomic_ref<std::uint32_t> state(rwlock->state);
         std::uint32_t left;
@@ -984,12 +991,7 @@ struct RwlockWait {
                 }
             }
         }
-        if (!woken) {
-            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
-            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
-                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
-            }
-        }
+        if (!woken && writer && left == 0) WakeEligibleReaders();
     }
 };
 
@@ -998,7 +1000,8 @@ void RemoveRwlockWaiterOnThreadExit(void* raw) {
 }
 
 void PassRwlockWakeOnThreadExit(void* raw) {
-    WakeAddress(static_cast<RwlockWait*>(raw)->key, 1, false);
+    const auto& wait = *static_cast<RwlockWait*>(raw);
+    if (WakeAddress(wait.key, 1, false) == 0) wait.WakeEligibleReaders();
 }
 
 int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, const void* sizeArgument, const void* timeArgument, const void* caller) {
