@@ -306,6 +306,34 @@ class StripCommentsAndRawTests(unittest.TestCase):
 
 
 class PackageHeadersPublicAndResolvedTests(unittest.TestCase):
+    def test_portable_header_name_validation_rejects_case_collisions_only(self):
+        with self.assertRaisesRegex(RuntimeError, r"prx/lib/Type\.hpp and prx/lib/type\.hpp"):
+            package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/type.hpp"))
+        package_headers.validate_portable_header_names(("prx/a/Type.hpp", "prx/b/type.hpp"))
+        package_headers.validate_portable_header_names(("prx/lib/Type.hpp", "prx/lib/Type.hpp"))
+
+    @unittest.skipIf(os.name == "nt", "case-distinct files cannot coexist on Windows")
+    def test_case_collision_is_rejected_before_existing_archives_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "core/libs/prx/libSample"
+            library.mkdir(parents=True)
+            (root / "LICENSE").write_text("license\n", encoding="utf-8")
+            (library / "libSample.hpp").write_text(
+                '#include "Type.hpp"\n#include "type.hpp"\n', encoding="utf-8")
+            (library / "Type.hpp").write_text("struct TypeUpper {};\n", encoding="utf-8")
+            (library / "type.hpp").write_text("struct TypeLower {};\n", encoding="utf-8")
+            output = root / "out"
+            output.mkdir()
+            zip_path = output / "prx-headers-v1.zip"
+            tar_path = output / "prx-headers-v1.tar.gz"
+            zip_path.write_bytes(b"old zip")
+            tar_path.write_bytes(b"old tar")
+            with self.assertRaisesRegex(RuntimeError, "case-insensitive filesystems"):
+                package_headers.package(root, output, "v1")
+            self.assertEqual(zip_path.read_bytes(), b"old zip")
+            self.assertEqual(tar_path.read_bytes(), b"old tar")
+
     def test_public_headers_requires_some_library_headers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

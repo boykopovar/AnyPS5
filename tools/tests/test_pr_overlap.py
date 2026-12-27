@@ -875,6 +875,32 @@ class SubdirectoryTests(unittest.TestCase):
 
 
 class MarkdownCellTests(unittest.TestCase):
+    def test_overlaps_are_checked_for_two_missing_authors(self):
+        prs = {
+            1: {"author": None, "depends": set(), "added": set(), "exports": {"libSceExample"},
+                "fixes": {88}, "tree": True},
+            2: {"author": None, "depends": set(), "added": set(), "exports": {"libSceExample"},
+                "fixes": {88}, "tree": True},
+        }
+        with patch.object(pr_overlap, "conflicts", return_value={}):
+            found = pr_overlap.overlaps(prs, 1, 2)
+        self.assertEqual(found["exports"], {"libSceExample"})
+        self.assertEqual(found["issues"], {88})
+
+    def test_unknown_authors_are_not_treated_as_the_same_person(self):
+        self.assertTrue(pr_overlap.different_authors(None, None))
+        self.assertTrue(pr_overlap.different_authors(None, "author"))
+        self.assertTrue(pr_overlap.different_authors(pr_overlap.LOCAL_AUTHOR, None))
+        self.assertFalse(pr_overlap.different_authors("author", "author"))
+        self.assertTrue(pr_overlap.different_authors("author", "other"))
+
+    def test_lookup_report_uses_a_readable_fallback_for_missing_authors(self):
+        report = pr_overlap.lookup_report(
+            {"sceExample": {5}}, {"sceExample": {5}}, {}, {5: {"author": None, "title": "fix: example"}},
+            "https://example.invalid/blob/base",
+        )
+        self.assertIn("by unknown author: fix: example", report)
+
     def test_regular_filename_is_unchanged(self):
         self.assertEqual(
             pr_overlap.cell({"normal.cpp"}),
