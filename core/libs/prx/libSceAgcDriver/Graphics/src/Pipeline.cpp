@@ -1123,13 +1123,15 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     }
     try {
         PipelineLibraryShaderBytes shaderBytes;
+        std::vector<ShaderRecompiler::SharedSpirv::Lease> leases;
+        leases.reserve(shaders.size());
         const bool quantizeDepth16 = QuantizesDepth16(context, state);
         const bool maskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
         Require(!quantizeDepth16 || !maskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is not implemented on a 16-bit depth target with stencil that the device stores in another depth format");
         for (std::uint32_t i = 0; i < shaders.size(); ++i) {
             const auto& shader = *shaders[i].program;
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
-            const auto leased = shader.spirv.Words();
+            const auto& leased = leases.emplace_back(shader.spirv.Words());
             const auto patched = forwardsLayer && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? ShaderRecompiler::RelocateVertexLayerOutput(leased) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i], leased) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(leased) : std::vector<std::uint32_t>{};
             const std::span<const std::uint32_t> words = patched.empty() ? std::span<const std::uint32_t>(leased) : std::span<const std::uint32_t>(patched);
             _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");

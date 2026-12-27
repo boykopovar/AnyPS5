@@ -19281,6 +19281,7 @@ void tracedStageHandoffTests() {
         Require(on != off && off == traced(nullptr, true), "the traced pixel stage does not tell a counting draw from one that counts no samples: \"" + on + "\", then \"" + off + "\"");
         context.shaderSampleCounter = nullptr;
     }
+    context.bufferPool.reset();
     Require(mock.live == 0, "traced stage handoff tests leaked Vulkan objects");
 }
 
