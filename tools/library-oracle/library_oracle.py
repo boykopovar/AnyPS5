@@ -116,12 +116,24 @@ def is_known(entry, kind, detail):
     return bool(values) and re.fullmatch(values, different_values(detail)) is not None
 
 
-def write_known(path, known, findings, ran_cases):
+def known_rows(known, findings, ran_cases):
     rows = {key: value for key, value in known.items() if value[0] == "skip" or key not in ran_cases}
     for case, (kind, detail) in findings.items():
         entry = known.get(case)
         values = entry[2] if is_known(entry, kind, detail) else different_values(detail) if kind == "diff" else ""
         rows[case] = (kind, entry[1] if entry else "", values)
+    return rows
+
+
+def known_changes(known, findings, ran_cases):
+    rows = known_rows(known, findings, ran_cases)
+    old_ids, new_ids = set(known), set(rows)
+    return dict(added=sorted(new_ids - old_ids), removed=sorted(old_ids - new_ids),
+                modified=sorted(case for case in old_ids & new_ids if known[case] != rows[case]))
+
+
+def write_known(path, known, findings, ran_cases):
+    rows = known_rows(known, findings, ran_cases)
     lines = ["\t".join((case, *row)).rstrip("\t") for case, row in sorted(rows.items())]
     with path.open("w", encoding="utf-8", newline="\n") as output:
         output.write("".join(line + "\n" for line in lines))
@@ -198,6 +210,11 @@ def classify(known, findings, ran_cases):
     return new, expected, stale
 
 
+def expected_transitions(known, findings):
+    return [(case, known[case][0], kind) for case, (kind, detail) in sorted(findings.items())
+            if case in known and known[case][0] != kind and is_known(known[case], kind, detail)]
+
+
 def case_ids(golden):
     ids = set()
     for line in Path(golden).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -264,8 +281,11 @@ def main(argv=None):
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
+    parser.add_argument("--preview-known", action="store_true", help="list known finding changes without writing them")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
+    if args.preview_known and args.write_known:
+        parser.error("--preview-known and --write-known cannot be used together")
     unknown = sorted(set(args.families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
@@ -302,7 +322,19 @@ def main(argv=None):
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
         return SKIPPED if offline else 0
+    if args.preview_known:
+        if idle:
+            print("Preview unavailable: no case was compared")
+        else:
+            changes = known_changes(known, findings, ran_cases)
+            for change in ("added", "removed", "modified"):
+                for case in changes[change]:
+                    print(f"{change.upper()}\t{case}")
+            if not any(changes.values()):
+                print("No known finding changes")
     new, expected, stale = classify(known, findings, ran_cases)
+    for case, old_kind, new_kind in expected_transitions(known, findings):
+        print(f"TRANSITION\t{case}\t{old_kind} -> {new_kind}")
     for case, kind, detail, note in new:
         print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else, {note})" if note else ""))
     for case, kind, reason in stale:
