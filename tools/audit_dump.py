@@ -193,8 +193,13 @@ def comparison_path(path, links=frozenset(), missing=None):
             except FileNotFoundError:
                 resetting = False
             if resetting:
-                normalized = Path(os.path.abspath(path))
-                return normalized if normalized.parts == path.parts else comparison_path(normalized, links, missing)
+                current = prefix
+                remaining = iter(path.relative_to(prefix).parts)
+                for part in remaining:
+                    if part == ".." and current == prefix:
+                        return comparison_path(prefix.parent.joinpath(*remaining), links, missing)
+                    current = current.parent if part == ".." else current / part
+                return current
         if not prefix.is_symlink():
             continue
         identity = (prefix.parent.resolve() / prefix.name).parts

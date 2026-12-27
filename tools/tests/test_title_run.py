@@ -2318,8 +2318,23 @@ class PadTests(unittest.TestCase):
         self.assertFalse(title_run.pad_paths_match(external, saved, work))
         self.assertTrue(title_run.pad_paths_match(external, saved))
 
+    @unittest.skipIf(os.name == "nt", "POSIX parent traversal through a directory symlink")
+    def test_replay_follows_surviving_links_before_parent_traversal(self):
+        work = self.work.resolve()
+        sibling = work.parent / "sibling"
+        external = work.parent / "external"
+        sibling.mkdir()
+        (external / "sub").mkdir(parents=True)
+        (sibling / "link").symlink_to(external / "sub", target_is_directory=True)
+        recording = external / "record.txt"
+        recording.write_bytes(b"previous")
+        replay = work / "../sibling/link/../record.txt"
+        self.assertTrue(replay.samefile(recording))
+        self.assertTrue(title_run.pad_paths_match(replay, recording, work))
+        self.assertFalse(title_run.pad_paths_match(replay, sibling / "record.txt", work))
+        self.assertTrue(title_run.pad_paths_match(work / "app0/../../sibling/link/../record.txt", recording, work))
+
     def test_replay_reset_distinguishes_windows_directory_identities(self):
-        import ntpath
         from pathlib import PureWindowsPath
 
         class WindowsPath(PureWindowsPath):
@@ -2341,12 +2356,11 @@ class PadTests(unittest.TestCase):
         recording = work / "record.txt"
         external = self.work.parent / "external"
         external.mkdir()
-        with patch("audit_dump.Path", WindowsPath), patch.object(os.path, "abspath", ntpath.abspath):
-            for reset, other in ((self.work, external), (self.work, self.work), (self.work.parent / "missing", external)):
-                directories = {work.parts: reset, sibling.parts: other}
-                for replay in (alias, work / ".." / sibling.name / "alias"):
-                    with self.subTest(reset=reset, other=other, replay=replay):
-                        self.assertEqual(title_run.pad_paths_match(replay, recording, work), other == external)
+        for reset, other in ((self.work, external), (self.work, self.work), (self.work.parent / "missing", external)):
+            directories = {work.parts: reset, sibling.parts: other}
+            for replay in (alias, work / ".." / sibling.name / "alias"):
+                with self.subTest(reset=reset, other=other, replay=replay):
+                    self.assertEqual(title_run.pad_paths_match(replay, recording, work), other == external)
 
     def test_replay_case_variants_follow_the_volume(self):
         replay = self.work / "Pad.txt"
