@@ -2,6 +2,7 @@ import { abortAndDiscardOutput, OutputDirectoryTransaction } from "./output-dire
 import { batchMemoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
 import { FAILURE_LOG_TAIL, failureReport } from "./failure-report.mjs";
 import { apply, current, locales, pluralCount, set as setLocale, translate } from "./i18n.mjs";
+import { releaseAsset, validReleaseInfo } from "./release-manifest.mjs";
 
 const $ = id => document.getElementById(id);
 let locale = current();
@@ -154,6 +155,8 @@ function update() {
   const target = document.querySelector('input[name="target"]:checked').value;
   const multi = selectedInputs.length > 1;
   const inspected = inspectionComplete && summaries.length === selectedInputs.length;
+  const selectedAsset = releaseAsset(release, target);
+  const invalidTargetAsset = Boolean(release && !selectedAsset);
   const blockers = inspected ? summaries.map(summary => itemBlockingReasons(summary, target)) : [];
   if (inspected) renderSelection(target, blockers);
   $("patch-options").hidden = !inspected || multi;
@@ -167,7 +170,7 @@ function update() {
   const patch = inspected && !multi && $("patch").files?.[0];
   $("patch-active").hidden = !patch;
   $("patch-active").textContent = patch ? patch.name : "";
-  const libraryBytes = release?.platforms[target]?.expandedBytes;
+  const libraryBytes = selectedAsset?.expandedBytes;
   const minimum = inspected && summaries.some(summary => summary.pendingSelf) ? "≥ " : "";
   const selectedBytes = inspected ? sum(summaries.map(summary => target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)) : null;
   const conversionTooLarge = blockers.some(reasons => reasons.some(reason => reason.key === "conversionTooLargeHint"));
@@ -220,7 +223,7 @@ function update() {
     : tooLarge ? translate(locale, "memoryBlockedHint")
     : translate(locale, "browserDefault");
   const needsAcknowledgement = inspected && warningsFor(target).length > 0 && !$("acknowledge").checked;
-  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || needsAcknowledgement;
+  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !selectedAsset || conversionBlocked || memoryBlocked || folderBlocked || needsAcknowledgement;
   $("ready-note").textContent = inspected
     ? (folderBlocked && multi ? translate(locale, "readyFolderBlockedBatch")
       : folderBlocked ? translate(locale, "readyFolderBlockedWindows")
@@ -232,8 +235,10 @@ function update() {
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
-  $("release-failure").hidden = !inspected || !releaseFailure;
-  $("release-message").textContent = inspected && releaseFailure ? messageText(releaseFailure) : "";
+  $("release-failure").hidden = !inspected || (!releaseFailure && !invalidTargetAsset);
+  $("release-message").textContent = inspected
+    ? releaseFailure ? messageText(releaseFailure) : invalidTargetAsset ? translate(locale, "invalidReleaseInfo") : ""
+    : "";
   $("ready-note").hidden = !$("release-failure").hidden;
   renderProgress();
   renderLogOmissions();
@@ -948,7 +953,8 @@ updateLocaleLabels();
 update();
 lock(false);
 $("retry-release").onclick = () => {
-  if (!inspectionComplete || working || !releaseFailure || releaseRequest) return;
+  const target = document.querySelector('input[name="target"]:checked').value;
+  if (!inspectionComplete || working || (!releaseFailure && (!release || releaseAsset(release, target))) || releaseRequest) return;
   const restoreFocus = document.activeElement === $("retry-release");
   loadReleaseInfo();
   update();
@@ -962,10 +968,7 @@ function loadReleaseInfo() {
   const version = ++releaseVersion;
   releaseRequest = fetch("./release.json", { cache: "no-cache" }).then(response => { if (!response.ok) throw localizedError(() => translate(locale, "cannotLoadReleaseInfo", { status: response.status, hint: response.status === 404 ? translate(locale, "cannotLoadReleaseInfoHint") : "" })); return response.json(); }).then(value => {
     if (version !== releaseVersion) return;
-    if (!value || typeof value !== "object" || typeof value.tag !== "string" || !/^v[0-9A-Za-z][0-9A-Za-z._-]*$/u.test(value.tag) || value.tag.endsWith(".") || !["windows", "linux"].every(target => {
-      const size = value.platforms?.[target]?.expandedBytes;
-      return Number.isSafeInteger(size) && size >= 0 && size <= 512 * 1024 * 1024;
-    })) throw localizedError(() => translate(locale, "invalidReleaseInfo"));
+    if (!validReleaseInfo(value)) throw localizedError(() => translate(locale, "invalidReleaseInfo"));
     release = value;
     update();
   }).catch(error => {

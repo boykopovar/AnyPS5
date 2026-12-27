@@ -1,6 +1,7 @@
 import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
 import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
+import { releaseAsset } from "./release-manifest.mjs";
 
 let archive;
 let inputs = [];
@@ -37,12 +38,8 @@ export async function downloadLibraries(target, locale = "en") {
   const response = await fetch("./release.json", { cache: "no-cache" });
   if (!response.ok) throw new Error(translate(locale, "cannotLoadManifest", { status: response.status }));
   const release = await response.json();
-  const asset = release?.platforms?.[target];
-  if (!release || typeof release.tag !== "string" || !/^v[0-9A-Za-z][0-9A-Za-z._-]*$/u.test(release.tag) || release.tag.endsWith(".")
-      || !asset || typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(asset.sha256)
-      || asset.path !== `libraries/${target}-${asset.sha256}.zip`
-      || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 512 * 1024 * 1024
-      || !Number.isSafeInteger(asset.expandedBytes) || asset.expandedBytes < 0 || asset.expandedBytes > 512 * 1024 * 1024) throw new Error(translate(locale, "invalidReleaseManifest"));
+  const asset = releaseAsset(release, target);
+  if (!asset) throw new Error(translate(locale, "invalidReleaseManifest"));
   const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
