@@ -1400,6 +1400,7 @@ public:
         const auto aspects = pendingClear & (VK_IMAGE_ASPECT_DEPTH_BIT | (target.stencilAddress != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
         pendingClear = 0;
         if (aspects == 0) return;
+        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) stencilReload = false;
         RecordClear(aspects);
     }
 
@@ -2390,12 +2391,12 @@ public:
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
-        const bool changed = stencilLeftToGuest || (GuestMemory::Watched(resource.baseAddress, bytes) ?
+        const bool changed = stencilReload || (GuestMemory::Watched(resource.baseAddress, bytes) ?
             stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) &&
                 !GuestMemory::OnlyRewatchedSince(resource.baseAddress, bytes, stencilGeneration) :
             stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline));
         const auto previousGeneration = stencilGeneration;
-        const bool previousLeft = std::exchange(stencilLeftToGuest, false);
+        const bool previousReload = std::exchange(stencilReload, false);
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
         auto previousBaseline = std::move(stencilBaseline);
@@ -2418,7 +2419,7 @@ public:
             stencilMirror = {};
             stencilBaseline = std::move(previousBaseline);
             stencilGeneration = previousGeneration;
-            stencilLeftToGuest = previousLeft;
+            stencilReload = previousReload;
             stencilStale = previousStale;
             throw;
         }
@@ -2431,22 +2432,18 @@ public:
         copyPlane(stencilMirror, stencilMirror.storage, true, true, true);
         stencilMirror.storage->MarkWholeWritten();
         stencilStale = false;
+        stencilReload = true;
         return stencilMirror.storage;
     }
 
-    void NoteStencilStored(std::uint64_t generation) {
+    void NoteStencilStored(std::uint64_t generation, bool leftToGuest) {
+        if (!leftToGuest) stencilReload = false;
         stencilGeneration = generation;
         if (StencilMirrorable()) TakeStencilBaseline();
     }
 
-    void NoteStencilLeftToGuest() {
-        if (stencilStale) return;
-        stencilLeftToGuest = true;
-        if (StencilMirrorable()) TakeStencilBaseline();
-    }
-
     bool stencilStale = false;
-    bool stencilLeftToGuest = false;
+    bool stencilReload = false;
     std::uint64_t stencilGeneration = 0;
     std::vector<std::byte> stencilBaseline;
 
@@ -3972,7 +3969,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
         if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->StencilMirrorable()) {
             surface.stencilBaseline = owner->stencilBaseline;
             surface.stencilGeneration = owner->stencilGeneration;
-            surface.stencilLeftToGuest = owner->stencilLeftToGuest;
+            surface.stencilReload = owner->stencilReload;
         }
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
@@ -5282,7 +5279,7 @@ void settleUntouchedPages(DepthSurface& surface) {
 }
 
 bool stencilWrittenSinceBaseline(const DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
-    if (surface.stencilLeftToGuest) return true;
+    if (surface.stencilReload && (surface.pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) == 0u) return true;
     if (GuestMemory::Watched(begin, bytes)) {
         GuestMemory::CollectWritesUncached(begin, bytes);
         return surface.stencilGeneration != 0u && GuestMemory::WrittenSince(begin, bytes, surface.stencilGeneration);
@@ -5308,12 +5305,8 @@ void storeStaleStencil(DepthSurface& surface) {
     const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
     forgetStaleStencil(surface);
     if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store")) return;
-    if (anyUnit(unitsLeftToGuest(*mirror))) {
-        surface.NoteStencilLeftToGuest();
-        return;
-    }
     GuestMemory::CollectWrites(begin, bytes);
-    surface.NoteStencilStored(GuestMemory::TrackerGeneration());
+    surface.NoteStencilStored(GuestMemory::TrackerGeneration(), anyUnit(unitsLeftToGuest(*mirror)));
 }
 
 void retire(DepthSurface& surface) {
@@ -5672,7 +5665,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     auto* surface = drawnDepths.size() == 1u ? drawnDepths.front() : nullptr;
-    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
+    if (surface == nullptr || target.samples != 1u || surface->retired || surface->syncing || surface->stencilReload || surface->pendingClear != 0u || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire) || !sameSurface(surface->target, target)) return VK_NULL_HANDLE;
     surface->written = ++depthWrites;
     if (depthWritten && mirrorable(target)) {
         surface->NoteDepthWork();
@@ -6358,12 +6351,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     std::lock_guard lock(surfacesMutex());
     for (const auto& entry : storedStencils) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
-        if (anyUnit(unitsLeftToGuest(*entry.mirror))) {
-            entry.surface->NoteStencilLeftToGuest();
-            continue;
-        }
         GuestMemory::CollectWrites(entry.begin, static_cast<std::size_t>(entry.end - entry.begin));
-        entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration());
+        entry.surface->NoteStencilStored(GuestMemory::TrackerGeneration(), anyUnit(unitsLeftToGuest(*entry.mirror)));
     }
     for (auto& entry : stored) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
