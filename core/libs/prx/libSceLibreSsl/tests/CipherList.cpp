@@ -426,6 +426,8 @@ static void TestInvalidCommand() {
         Require(existing.OrderedNames() == std::vector<std::string>{"AES256-SHA", "AES128-SHA"});
         RequireShape(existing);
     }
+    Fixture unknownKeyword;
+    RequireList(unknownKeyword, "AES128-SHA:TLSv1.3+", {"AES128-SHA"});
 }
 
 static void TestOrdering() {
