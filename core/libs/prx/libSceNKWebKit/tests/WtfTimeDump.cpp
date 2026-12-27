@@ -2,12 +2,21 @@
 #include "prx/libc/include/Api.hpp"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -17,6 +26,17 @@ static void Check(bool value, int line) {
 }
 
 #define Require(value) Check((value), __LINE__)
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 struct TestStream {
     void* const* vtable;
@@ -57,6 +77,12 @@ static void APS5_VABI Flush(TestStream*) {
     std::abort();
 }
 
+static void APS5_VABI ThrowingEnd(TestStream* self) {
+    *self->log += self->tag;
+    *self->log += '!';
+    throw std::invalid_argument("end failed");
+}
+
 static TestStream* APS5_VABI Begin(TestStream* self) {
     *self->log += '<';
     *self->log += self->tag;
@@ -75,6 +101,42 @@ static void* const testVtable[] = {
     reinterpret_cast<void*>(&Flush),
     reinterpret_cast<void*>(&Begin),
     reinterpret_cast<void*>(&End),
+};
+
+static void* const badBeginVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+    reinterpret_cast<void*>(&End),
+};
+
+static void* const badEndVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+};
+
+static void* const badVprintfVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(std::uintptr_t{0x10}),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(&End),
+};
+
+static void* const throwingEndVtable[] = {
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Destroy),
+    reinterpret_cast<void*>(&Vprintf),
+    reinterpret_cast<void*>(&Flush),
+    reinterpret_cast<void*>(&Begin),
+    reinterpret_cast<void*>(&ThrowingEnd),
 };
 
 struct Streams {
@@ -213,6 +275,157 @@ int main() {
         Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(nullptr, streams.Out()); }));
         Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, nullptr); }));
         Require(streams.log.empty());
+    }
+
+    {
+        Streams streams;
+        auto* const unmappedStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(std::uintptr_t{0x10});
+        auto* const unmappedSeconds = reinterpret_cast<const WTF::Seconds*>(std::uintptr_t{0x10});
+        auto* const unmappedWall = reinterpret_cast<const WTF::WallTime*>(std::uintptr_t{0x10});
+        auto* const unmappedMonotonic = reinterpret_cast<const WTF::MonotonicTime*>(std::uintptr_t{0x10});
+        auto* const unmappedDynamic = reinterpret_cast<const WTF::TimeWithDynamicClockType*>(std::uintptr_t{0x10});
+        auto* const unmappedMedia = reinterpret_cast<const WTF::MediaTime*>(std::uintptr_t{0x10});
+        auto* const unmappedLiteral = reinterpret_cast<const NKWebKit::HttpAbi::ASCIILiteral*>(std::uintptr_t{0x10});
+        WTF::Seconds seconds{1.0};
+        WTF::WallTime wall{1.0};
+        WTF::MonotonicTime monotonic{1.0};
+        WTF::TimeWithDynamicClockType time{1.0, WTF::ClockType::Wall};
+        WTF::MediaTime media(1, 1, WTF::MediaTime::Valid);
+        NKWebKit::HttpAbi::ASCIILiteral literal{"x"};
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(unmappedSeconds, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF8WallTime4dumpERNS_11PrintStreamE(unmappedWall, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF13MonotonicTime4dumpERNS_11PrintStreamE(unmappedMonotonic, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(unmappedDynamic, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(unmappedMedia, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(unmappedLiteral, streams.Out()); }));
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF8WallTime4dumpERNS_11PrintStreamE(&wall, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF13MonotonicTime4dumpERNS_11PrintStreamE(&monotonic, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(&time, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF9MediaTime4dumpERNS_11PrintStreamE(&media, unmappedStream); }));
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, unmappedStream); }));
+        Require(streams.log.empty());
+    }
+
+    {
+        Streams streams;
+        WTF::Seconds seconds{1.0};
+        TestStream badBegin{badBeginVtable, &streams.log, 'C', &streams.inner};
+        TestStream badEnd{badEndVtable, &streams.log, 'C', &streams.inner};
+        auto* const beginStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badBegin);
+        auto* const endStream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badEnd);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, beginStream); }));
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, endStream); }));
+        Require(streams.log.empty());
+    }
+
+    {
+        std::string log;
+        TestStream badInner{badVprintfVtable, &log, 'B', nullptr};
+        badInner.target = &badInner;
+        TestStream outer{testVtable, &log, 'A', &badInner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        Require(Throws([&] { _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream); }));
+        Require(log == "<AA>");
+    }
+
+    {
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral unmapped{reinterpret_cast<const char*>(std::uintptr_t{0x10})};
+        Require(Throws([&] { _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&unmapped, streams.Out()); }));
+        Require(streams.log == "<AA>");
+    }
+
+    {
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral nullString{nullptr};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&nullString, streams.Out());
+        Require(streams.log == "<A[B:(null)]A>");
+    }
+
+    {
+        const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr);
+#else
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        auto* pages = static_cast<unsigned char*>(mapped);
+#endif
+        std::memcpy(pages + pageSize - 6, "abcde", 6);
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral literal{reinterpret_cast<const char*>(pages + pageSize - 6)};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, streams.Out());
+        Require(streams.log == "<A[B:abcde]A>");
+#ifdef _WIN32
+        Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(pages, pageSize * 2) == 0);
+#endif
+    }
+
+    {
+        const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr);
+#else
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        auto* pages = static_cast<unsigned char*>(mapped);
+#endif
+        std::memcpy(pages + pageSize - 4, "abcdefgh", 9);
+        Streams streams;
+        NKWebKit::HttpAbi::ASCIILiteral literal{reinterpret_cast<const char*>(pages + pageSize - 4)};
+        _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(&literal, streams.Out());
+        Require(streams.log == "<A[B:abcdefgh]A>");
+#ifdef _WIN32
+        Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(pages, pageSize * 2) == 0);
+#endif
+    }
+
+    {
+        std::string log;
+        TestStream inner{testVtable, &log, 'B', nullptr};
+        inner.target = &inner;
+        TestStream outer{throwingEndVtable, &log, 'A', &inner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        std::string message;
+        try {
+            _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream);
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        Require(message == "end failed");
+        Require(log == "<A[B:1.000000][B: sec]A!");
+    }
+
+    {
+        std::string log;
+        TestStream badInner{badVprintfVtable, &log, 'B', nullptr};
+        badInner.target = &badInner;
+        TestStream outer{throwingEndVtable, &log, 'A', &badInner};
+        WTF::Seconds seconds{1.0};
+        auto* const stream = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&outer);
+        std::string message;
+        try {
+            _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(&seconds, stream);
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        Require(message == "WTF::PrintStream::vprintf: WTF::PrintStream vtable slot is not executable");
+        Require(log == "<AA!");
     }
 
     std::puts("libSceNKWebKit WTF time dumps passed");

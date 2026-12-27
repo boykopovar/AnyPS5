@@ -76,7 +76,7 @@ bool precheckMemoEnabled() {
 
 bool primitiveRestartEnabled(const QueueState& queue) {
     const auto restart = queue.userConfig.find(0x24b);
-    return restart != queue.userConfig.end() && restart->second != 0;
+    return restart != queue.userConfig.end() && (restart->second & 1u) != 0;
 }
 
 RestartInputs restartInputs(const QueueState& queue, const Pm4::DrawParameters& drawParameters) {
@@ -125,7 +125,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     if (!metadata) expand = Graphics::DecodeDepthExpandPass(queue);
     if (metadata || expand) {
         require(!metadata || !drawParameters.indirect, "indirect CB metadata passes are unsupported");
-        if (expand && !drawParameters.indirect && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
+        if (!drawParameters.indirect && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
         if (metadata && DrawPipeline::Active() && DrawPipeline::MetadataPassesPipelined() && deferredLabels().labels.empty()) {
             auto writes = Graphics::PipelinedColorMetadataPassWrites(*metadata);
             const auto localDevice = device.Load();
@@ -188,8 +188,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
         }
     }
     if (drawParameters.indexed) {
-        const auto restart = queue.userConfig.find(0x24b);
-        if (restart != queue.userConfig.end() && restart->second != 0) {
+        if (primitiveRestartEnabled(queue)) {
             const auto resetIndex = queue.context.find(0x103);
             const auto primitive = queue.userConfig.find(0x242);
             const std::uint32_t allOnes = drawParameters.indexSize == 2 ? 0xffffu : 0xffffffffu;

@@ -67,8 +67,6 @@ const char* KindOf(const void* const* vtable) {
 }
 
 void CheckLocaleIds() {
-    const std::array<unsigned char, 16> zero{};
-    for (const auto* id : exportedIds) Require(std::memcmp(id, zero.data(), zero.size()) == 0);
     for (std::size_t index = 0; index < std::size(exportedIds); ++index)
         Require(_ZNSt3__16locale2id5__getEv_nid_postfix(exportedIds[index]) == static_cast<std::int64_t>(index));
     for (std::size_t index = std::size(exportedIds); index-- > 0;)
@@ -87,10 +85,10 @@ void CheckLocaleIds() {
     }
     start.store(true, std::memory_order_release);
     for (auto& thread : threads) thread.join();
-    for (const auto result : results) Require(result == 8);
+    for (const auto result : results) Require(result == 9);
     GuestLocale::LibcxxLocaleId next{};
-    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&next) == 9);
-    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&raced) == 8);
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&next) == 10);
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&raced) == 9);
 
     RequireInvalid([] { _ZNSt3__16locale2id5__getEv_nid_postfix(nullptr); });
     alignas(8) std::array<unsigned char, 24> storage{};
@@ -101,7 +99,7 @@ void CheckLocaleIds() {
     RequireInvalid([&] { _ZNSt3__16locale2id5__getEv_nid_postfix(&corrupt); });
     Require(corrupt.flag == 5 && corrupt.id == 7);
     GuestLocale::LibcxxLocaleId after{};
-    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&after) == 10);
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&after) == 11);
 }
 
 void CheckFacetLifetime() {
@@ -266,7 +264,7 @@ void CheckGuardedPointers() {
     Require(_ZNSt3__16locale2id5__getEv_nid_postfix(readOnlyCompleteId) == 41 && errno == EAGAIN);
 
     GuestLocale::LibcxxLocaleId fresh{};
-    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&fresh) == 11 && errno == EAGAIN);
+    Require(_ZNSt3__16locale2id5__getEv_nid_postfix(&fresh) == 12 && errno == EAGAIN);
 }
 
 }

@@ -386,6 +386,24 @@ class FrameReplayReportTests(unittest.TestCase):
             self.assertEqual(parsed["environment"], {"ANYPS5_GPU": "", "APS5_TRACE": "", "ANYPS5_HOST_REPORT": "1"})
             self.assertEqual(parsed["raw"], raw)
 
+        with self.subTest("memory facts are optional and complete"):
+            memory = "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            raw = HOST + memory
+            parsed = report.parse_replay_host_report(raw, COMMIT)
+            self.assertEqual(parsed["raw"], raw)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertNotIn("memory", report.parse_replay_host_report(HOST, COMMIT))
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
+                report.parse_replay_host_report(raw.replace("placed_maps: unsupported\n", ""), COMMIT)
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
+                report.parse_replay_host_report(raw.replace("placed_maps", "resizable_bar"), COMMIT)
+
+        with self.subTest("a diagnostic after the memory facts ends the host report"):
+            raw = HOST + "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            parsed = report.parse_replay_host_report(raw + "[float-controls] f16 to f32 NaN results: preserved; f32 to f16 NaN results: preserved (3 ms)\n", COMMIT)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertEqual(parsed["raw"], raw)
+
         with self.subTest("a diagnostic after the environment ends the host report"):
             parsed = report.parse_replay_host_report(HOST + "agc_frame_replay: the GPU lacks shaderInt64\n", COMMIT)
             self.assertEqual(parsed["environment"], {"ANYPS5_HOST_REPORT": "1"})
@@ -849,6 +867,14 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             sweep._arm_settings(recipe, "candidate")
         self.assertEqual(str(raised.exception), "device selection must be shared by both arms: VK_DEVICE_SELECT")
+
+    def test_profiles_are_refused_as_unpinned_inputs(self):
+        for key in ("ANYPS5_PROFILES", "ANYPS5_PROFILE_USER"):
+            for recipe in ({"environment": {key: "profiles"}, "arms": {"candidate": ARM}},
+                           {"arms": {"candidate": {**ARM, "environment": {key: "profiles"}}}}):
+                with self.assertRaises(ValueError) as raised:
+                    sweep._arm_settings(recipe, "candidate")
+                self.assertEqual(str(raised.exception), f"profile files are read outside the pinned inputs: {key}")
 
     def test_staged_inputs_select_one_directory_by_whole_name(self):
         sealed = {"artifacts": [{"path": "capture/b.bin", "bytes": 1, "sha256": "b"},
