@@ -2505,6 +2505,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
+            if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
@@ -2514,7 +2515,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
         if (!eviction.resourcesRemoved) SharedResourceCache().RemoveImage(image.get(), &evictedResources);
-        if (recording && image.use_count() > 1) recorder->KeepBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recording) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
     }
     if (recording) {
         for (auto& resource : evictedResources) {
@@ -2763,7 +2768,13 @@ void ClearCachedTextures(VkDevice device) {
     for (const auto& image : cleared) {
         std::vector<std::shared_ptr<ShaderResources>> resources;
         SharedResourceCache().RemoveImage(image.get(), &resources);
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+        auto* recorder = Recorder::Active();
+        if (recorder != nullptr && image.use_count() > 1) {
+            const auto bytes = static_cast<std::size_t>(heldBytes(*image));
+            if (recorder->Recording()) recorder->KeepBytes(image.get(), bytes);
+            if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->CountRetainedBytes(image.get(), bytes);
+        }
+        if (recorder != nullptr && recorder->Recording()) {
             for (auto& resource : resources) {
                 resource->KeepStorageImageBytes(*recorder);
                 recorder->Keep(std::move(resource));
@@ -2963,10 +2974,17 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                         }
                         std::vector<std::shared_ptr<ShaderResources>> resources;
                         const bool removed = SharedResourceCache().TryRemoveImage(image.get(), &resources);
-                        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
-                            for (auto& resource : resources) recorder->Keep(std::move(resource));
+                        auto* recorder = Recorder::Active();
+                        if (recorder != nullptr && recorder->Recording()) {
+                            for (auto& resource : resources) {
+                                resource->KeepStorageImageBytes(*recorder);
+                                recorder->Keep(std::move(resource));
+                            }
                         }
                         resources.clear();
+                        if (recorder != nullptr && image.use_count() > 1) {
+                            recorder->CountRetainedBytes(image.get(), static_cast<std::size_t>(heldBytes(*image)));
+                        }
                         ++storageEntries;
                         image.reset();
                         freed = ImageMemoryReleasedBytes() - releasedBefore;
@@ -3141,7 +3159,9 @@ ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler:
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
-        if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (image == nullptr) return;
+        recorder.Retain(image);
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -5932,6 +5952,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
+        recorder->Retain(textures[i]->SharedStorageSource());
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);

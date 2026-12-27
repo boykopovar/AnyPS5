@@ -1091,6 +1091,35 @@ static void CheckExpCoshOverflowRounding() {
     }
 }
 
+static void CheckNearbyintSubnormals() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto round, auto tiny, auto one) {
+        using Bits = decltype(tiny);
+        using Value = decltype(one);
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        for (const auto direction : {0u, 0x2000u, 0x4000u, 0x6000u}) {
+            for (const auto control : {0x1f84u, 0x1fc4u, 0x9f84u, 0x9fc4u}) {
+                const bool daz = (control & 0x40) != 0;
+                for (const Bits s : {Bits{0}, sign}) {
+                    asm volatile("fnclex");
+                    _mm_setcsr(control | direction);
+                    errno = 37;
+                    const Value result = round(std::bit_cast<Value>(s | tiny));
+                    Bits expected = s;
+                    if (!daz && s && direction == 0x2000) expected = std::bit_cast<Bits>(-one);
+                    if (!daz && !s && direction == 0x4000) expected = std::bit_cast<Bits>(one);
+                    Require(std::bit_cast<Bits>(result) == expected);
+                    Require(errno == 37);
+                    Require(_mm_getcsr() == (control | direction | (daz ? 0u : 0x20u)));
+                    Require((X87StatusWord() & 0x3f) == 0);
+                }
+            }
+        }
+    };
+    for (const auto bits : {1u, 0x007fffffu}) check(nearbyintf_nid_postfix, bits, 1.0f);
+    for (const auto bits : {1ull, 0x000fffffffffffffull}) check(nearbyint_nid_postfix, bits, 1.0);
+}
+
 static void CheckNearbyintEnvironment() {
     const RestoreFloatingPointState saved;
     const struct {
@@ -1292,6 +1321,39 @@ static void CheckNearbyintl() {
     Require(nearbyintl_nid_postfix(INFINITY) == INFINITY && nearbyintl_nid_postfix(-INFINITY) == -INFINITY);
     Require(std::isnan(nearbyintl_nid_postfix(NAN)));
     Require(std::fetestexcept(FE_INEXACT) == 0);
+}
+
+static void CheckFmodFinite() {
+    const RestoreFloatingPointState saved;
+    constexpr std::uint64_t cases[][3] = {
+        {1, 2, 1},
+        {0x8000000000000003ull, 2, 0x8000000000000001ull},
+        {0x8000000000000004ull, 0x8000000000000002ull, 0x8000000000000000ull},
+        {0x0010000000000001ull, 0x0010000000000000ull, 1},
+        {0x001fffffffffffffull, 0x0010000000000000ull, 0x000fffffffffffffull},
+        {0x0020000000000001ull, 0x000fffffffffffffull, 4},
+        {0x3ff0000000000000ull, 3, 1},
+        {0x7fefffffffffffffull, 5, 2},
+        {0xc00c000000000000ull, 0xbff4000000000000ull, 0xbff0000000000000ull},
+    };
+    for (const auto& [x, y, expected] : cases) {
+        for (const auto mode : {0x1f84u, 0x3fc4u, 0xdf84u, 0xffc4u}) {
+            for (const unsigned sticky : {0u, 5u, 0x3fu}) {
+                std::uint32_t environment[7];
+                asm volatile("fnstenv %0" : "=m"(environment));
+                environment[1] = (environment[1] & ~0x3fu) | sticky;
+                asm volatile("fldenv %0" : : "m"(environment));
+                Require((X87StatusWord() & 0x3f) == sticky);
+                _mm_setcsr(mode);
+                errno = 37;
+                const auto result = fmod_nid_postfix(std::bit_cast<double>(x), std::bit_cast<double>(y));
+                Require(std::bit_cast<std::uint64_t>(result) == expected);
+                Require(errno == 37);
+                Require(_mm_getcsr() == mode);
+                Require((X87StatusWord() & 0x3f) == sticky);
+            }
+        }
+    }
 }
 
 static void CheckFmodErrno() {
@@ -2487,6 +2549,50 @@ static void CheckHypotfConsoleBits() {
         Require(std::bit_cast<std::uint32_t>(hypotf_nid_postfix(std::bit_cast<float>(item.y), std::bit_cast<float>(item.x))) == item.expected || std::isnan(std::bit_cast<float>(item.expected)));
     }
 }
+static void CheckTrigDomainFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto input, auto expected, bool domain, unsigned invalid) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(input);
+        const auto mxcsr = _mm_getcsr() & 0x3f;
+        const auto status = X87StatusWord() & 0x3f;
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == (domain ? EDOM : 37));
+        Require(mxcsr == (4u | invalid));
+        Require(status == (domain ? 1 : 0));
+    };
+    const auto checkPair = [](auto function, auto input, auto expected) {
+        decltype(input) sine, cosine;
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        function(input, &sine, &cosine);
+        Require(std::bit_cast<decltype(expected)>(sine) == expected);
+        Require(std::bit_cast<decltype(expected)>(cosine) == expected);
+        Require(errno == EDOM);
+        Require((_mm_getcsr() & 0x3f) == 5);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    checkPair(sincos_nid_postfix, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull);
+    checkPair(sincos_nid_postfix, std::bit_cast<double>(0x7ff0000000000042ull), 0x7ff8000000000042ull);
+    checkPair(sincosf_nid_postfix, -std::numeric_limits<float>::infinity(), 0xffc00000u);
+    for (auto function : {sin_nid_postfix, cos_nid_postfix, tan_nid_postfix}) {
+        check(function, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, -std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000000000001ull), 0x7ff8000000000001ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000100000000ull), 0x7ff8000100000000ull, false, 1);
+        check(function, std::bit_cast<double>(0x7ff8000000000001ull), 0x7ff8000000000001ull, false, 0);
+    }
+    for (auto function : {sinf_nid_postfix, cosf_nid_postfix, tanf_nid_postfix}) {
+        check(function, std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, -std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, std::bit_cast<float>(0x7f800001u), 0x7fc00001u, false, 1);
+        check(function, std::bit_cast<float>(0x7fc00001u), 0x7fc00001u, false, 0);
+    }
+}
+
 static void CheckTrigConsoleBits() {
     constexpr struct {
         std::uint64_t input;
@@ -3202,6 +3308,40 @@ static void CheckTrigfConsoleBits() {
 
         Require(std::bit_cast<std::uint32_t>(sine) == item.sine && std::bit_cast<std::uint32_t>(cosine) == item.cosine);
     }
+}
+
+static void CheckRemainderFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto one, auto infinity, auto quiet, auto signaling) {
+        using Value = decltype(one);
+        using Bits = decltype(infinity);
+        const auto run = [function](Value x, Value y, bool daz, Bits bits, int error, unsigned mx, unsigned x87) {
+            asm volatile("fnclex");
+            const auto control = daz ? 0x9fc4u : 0x1f84u;
+            _mm_setcsr(control);
+            errno = 37;
+            const auto result = function(x, y);
+            Require(std::bit_cast<Bits>(result) == bits);
+            Require(errno == error);
+            Require(_mm_getcsr() == (control | mx));
+            Require((X87StatusWord() & 0x3f) == x87);
+        };
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        const Value tiny = std::bit_cast<Value>(Bits{1});
+        run(one, 0, false, sign | quiet, EDOM, 1, 1);
+        run(std::bit_cast<Value>(infinity), one, false, sign | quiet, EDOM, 1, 1);
+        run(one, std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), 0, false, quiet, 37, 0, 0);
+        run(std::bit_cast<Value>(quiet), std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), tiny, false, quiet, 37, 2, 2);
+        run(std::bit_cast<Value>(quiet), tiny, true, quiet, 37, 0, 2);
+        run(one, tiny, false, 0, 37, 2, 2);
+        run(one, tiny, true, 0, EDOM, 1, 3);
+        run(-tiny, tiny, true, sign, EDOM, 1, 3);
+        run(tiny, one, true, 1, 37, 0, 2);
+    };
+    check(remainder_nid_postfix, 1.0, 0x7ff0000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull);
+    check(remainderf_nid_postfix, 1.0f, 0x7f800000u, 0x7fc00000u, 0x7f800001u);
 }
 
 static void CheckRemainderf() {
@@ -4675,6 +4815,34 @@ static void CheckLongDoubleFunctions() {
     Require(std::isnan(y0f_nid_postfix(-1.0f)));
 }
 
+static void CheckLgammaLargeFractions() {
+    const RestoreFloatingPointState saved;
+    constexpr struct {
+        std::uint64_t bits;
+        int sign;
+    } cases[] = {
+        {0xc310000000000001ull, -1}, {0xc310000000000003ull, -1},
+        {0xc310000000000005ull, 1}, {0xc310000000000007ull, 1},
+        {0xc31fffffffffffffull, 1}, {0xc320000000000001ull, -1},
+        {0xc32fffffffffffffull, 1},
+    };
+    for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        for (const auto& test : cases) {
+            for (const auto call : {lgamma_r_nid_postfix, gamma_r_nid_postfix}) {
+                int sign = 0;
+                asm volatile("fnclex");
+                _mm_setcsr(_mm_getcsr() & ~0x3fu);
+                errno = 37;
+                const double result = call(std::bit_cast<double>(test.bits), &sign);
+                Require(std::isfinite(result) && result < 0);
+                Require(sign == test.sign && errno == 37);
+                Require(((_mm_getcsr() | X87StatusWord()) & 0x05u) == 0);
+            }
+        }
+    }
+}
+
 static void CheckLgammaNanFlags() {
     static constexpr std::uint64_t Quiet = 0x0008000000000000ull;
     for (const std::uint64_t bits : {0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0xfff8000000000123ull, 0x7ff0000000000123ull, 0xfff0000000000123ull}) {
@@ -4695,6 +4863,26 @@ static void CheckLgammaNanFlags() {
     }
     asm volatile("fnclex");
     _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
+static void CheckTrueGammaPoles() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto value, auto expected) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(value);
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == EDOM);
+        Require(_mm_getcsr() == 0x1f85);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    for (const double value : {-1.0, -2.0, -171.0, -0x1p53, -0x1p1023}) {
+        check(tgamma_nid_postfix, value, 0xfff8000000000000ull);
+    }
+    for (const float value : {-1.0f, -2.0f, -171.0f, -0x1p24f, -0x1p127f}) {
+        check(tgammaf_nid_postfix, value, 0xffc00000u);
+    }
 }
 
 static void CheckTrueGammaRounding() {
@@ -5794,7 +5982,9 @@ int main() {
     Require(lgamma_nid_postfix(1.) == 0. && lgamma_nid_postfix(2.) == 0. && std::isinf(lgamma_nid_postfix(0.)));
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
+    CheckLgammaLargeFractions();
     CheckLgammaNanFlags();
+    CheckTrueGammaPoles();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
     Require(std::abs(tgamma_nid_postfix(0.5) - 1.7724538509055160) < 1e-15);
@@ -6012,6 +6202,7 @@ int main() {
     CheckExactOperations();
     CheckIlogbReadsTheBits();
     CheckNearbyint();
+    CheckNearbyintSubnormals();
     CheckNearbyintEnvironment();
     CheckFegetenv();
     CheckRemquoGuestPointers();
@@ -6039,6 +6230,7 @@ int main() {
     CheckLog1pConsoleBits();
     CheckNextafterConsoleBits();
     CheckNexttowardAndNextafterlBits();
+    CheckRemainderFlags();
     CheckRemainderf();
     CheckLroundRoundingModes();
     CheckTanhConsoleBits();
@@ -6056,6 +6248,7 @@ int main() {
     CheckFmodConsoleBits();
     CheckFmodEdgeFlags();
     CheckHypotfConsoleBits();
+    CheckTrigDomainFlags();
     CheckTrigConsoleBits();
     CheckAtanhConsoleBits();
     CheckAtanhDomainEnvironment();
@@ -6357,6 +6550,7 @@ int main() {
     CheckLdexpfErrno();
     CheckFloatScalingEnvironment();
     CheckDoubleScalingEnvironment();
+    CheckFmodFinite();
     CheckFmodErrno();
     CheckFmodfErrno();
     CheckDoubleClassification();
