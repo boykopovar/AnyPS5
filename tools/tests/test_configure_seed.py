@@ -110,6 +110,45 @@ class ConfigureSeedStdoutTests(unittest.TestCase):
                     self.assertEqual(cache.read_bytes(), original)
                     self.assertEqual(list(root.iterdir()), [cache])
 
+    def test_explain_omitted_reports_architecture_and_filter_reasons_to_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "CMakeCache.txt"
+            cache.write_text("//CHECK_TYPE_SIZE: sizeof(size_t)\nSIZE:INTERNAL=0\n"
+                             "//Result of TRY_COMPILE\nFEATURE:INTERNAL=TRUE\n"
+                             "//Test STILL\nSTILL:INTERNAL=1\n"
+                             "//Test DROP\nDROP:INTERNAL=2\n", encoding="utf-8")
+            cases = (
+                (("--stdout", "--explain-omitted"),
+                 'set("DROP" "2" CACHE INTERNAL "Test DROP")\n'
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted SIZE: architecture-dependent type-size result",
+                  "omitted FEATURE: TRY_COMPILE result omitted because architecture-dependent sizes are not reusable")),
+                (("--stdout", "--explain-omitted", "--include", "STILL"),
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted DROP: matched no --include pattern",)),
+                (("--stdout", "--explain-omitted", "--exclude", "DROP"),
+                 'set("STILL" "1" CACHE INTERNAL "Test STILL")\n',
+                 ("omitted DROP: matched an --exclude pattern",)),
+            )
+            for arguments, expected_seed, explanations in cases:
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run([sys.executable, str(TOOL), str(cache), *arguments],
+                                            capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected_seed)
+                    for explanation in explanations:
+                        self.assertIn(explanation, result.stderr)
+                    self.assertNotIn("set(", result.stderr)
+                    self.assertNotIn("omitted ", result.stdout)
+            seed = root / "seed.cmake"
+            result = subprocess.run([sys.executable, str(TOOL), str(cache), str(seed), "--explain-omitted"],
+                                    capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "2 check results\n")
+            self.assertIn("omitted SIZE:", result.stderr)
+            self.assertEqual(seed.read_text(encoding="utf-8"), cases[0][1])
+
 
 class ConfigureSeedPathTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
