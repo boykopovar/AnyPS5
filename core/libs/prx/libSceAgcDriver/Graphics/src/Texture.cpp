@@ -3633,7 +3633,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
                 CaptureTrace::Log("drop-unit image=%llx unit=%u generation=%llu stamped=%d keys=%d", static_cast<unsigned long long>(descriptor.baseAddress), layer, static_cast<unsigned long long>(layerGeneration[layer]), layer < stampedBlocks.size() && stampedBlocks[layer] != 0, static_cast<int>(keys));
                 layerPending[layer] = false;
                 dropped = true;
-                lost = lost || !(keysChanged && IsDccClear(keys));
+                lost = lost || !((keysChanged && IsDccClear(keys)) || unitUnmapped(layer));
                 continue;
             }
         } else if (direct || selectedCpu) {
@@ -8154,15 +8154,8 @@ bool StorageTexture::evictStale(std::uint64_t address, std::size_t bytes, std::s
             if (!blockKeptByCpu(layer, at)) return false;
         }
     }
-    const bool lost = [&] {
-        if (!anyUnmapped.load(std::memory_order_acquire)) return true;
-        auto& pending = Pending();
-        std::lock_guard lock(pending.mutex);
-        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-            if (selected(layer) && (layer >= layerUnmapped.size() || !layerUnmapped[layer])) return true;
-        }
-        return false;
-    }();
+    bool lost = false;
+    for (std::uint32_t layer = 0; layer < trackedLayers && !lost; ++layer) lost = selected(layer) && !unitUnmapped(layer);
     // As the empty write-back leaves the layers: no results pending, the generation unchanged (the
     // stamps make their next Refresh re-upload), `original` no longer vouching for the bytes.
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
@@ -9719,6 +9712,13 @@ bool StorageTexture::blockKeptByCpu(std::uint32_t unit, std::uint64_t at) const 
     const auto bytes = static_cast<std::size_t>(to - from);
     const auto generation = unitBlockGeneration(unit, at);
     return GuestMemory::WrittenSince(from, bytes, generation) && !GuestMemory::OnlyRewatchedSince(from, bytes, generation) && stampedKeptByCpu(unit, from, to);
+}
+
+bool StorageTexture::unitUnmapped(std::uint32_t unit) const {
+    if (!anyUnmapped.load(std::memory_order_acquire)) return false;
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return unit < layerUnmapped.size() && layerUnmapped[unit];
 }
 
 std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vector<bool>& layers) {

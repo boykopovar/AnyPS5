@@ -874,6 +874,7 @@ private:
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
     void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
     bool hasTiledReadbackEdges() const;
+    bool unitUnmapped(std::uint32_t unit) const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();

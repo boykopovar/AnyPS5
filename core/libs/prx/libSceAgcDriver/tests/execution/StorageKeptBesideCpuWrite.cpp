@@ -35,6 +35,8 @@ using AgcDriver::Graphics::StorageTexture;
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t FormatRgba16Float = 71;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Linear = 0;
+constexpr std::uint32_t Standard64KB = 9;
 constexpr std::size_t RowBytes = Width * 8u;
 constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::size_t SurfaceBytes = 2 * BlockBytes;
@@ -46,20 +48,20 @@ constexpr std::uint8_t CpuByte = 0x5a;
 
 alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u, 0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u};
 
-std::array<std::uint32_t, 8> LinearDescriptor(const void* texels, std::uint32_t height) {
+std::array<std::uint32_t, 8> Descriptor(const void* texels, std::uint32_t height, std::uint32_t swizzle) {
     const auto address = reinterpret_cast<std::uintptr_t>(texels);
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (FormatRgba16Float << 20u) | (((Width - 1u) & 3u) << 30u),
         ((Width - 1u) >> 2u) | ((height - 1u) << 14u),
-        0xfacu | (Type2D << 28u),
+        0xfacu | (swizzle << 20u) | (Type2D << 28u),
         0u, 0u, 0u, 0u,
     };
 }
 
-void Dispatch(std::uint8_t* texels, std::uint32_t height) {
+void Dispatch(std::uint8_t* texels, std::uint32_t height, std::uint32_t swizzle = Linear) {
     std::vector<std::uint32_t> data;
-    const auto texture = LinearDescriptor(texels, height);
+    const auto texture = Descriptor(texels, height, swizzle);
     data.insert(data.end(), texture.begin(), texture.end());
     data.resize(14, 0u);
     data[13] = 7u;
@@ -217,6 +219,20 @@ bool CpuBytesSurviveOverImage(const Image& image, bool requireWarning, bool unma
     return Report(std::string(image.name) + (unmapped ? ", unmapped and written over" : ", written over"), FirstDifference(guest + image.readFrom, expected.data(), bytes, "written by the CPU was overwritten"));
 }
 
+void DropsAtNextBind(bool requireWarning, bool unmapped) {
+    GuestSurface surface;
+    auto* guest = surface.Data();
+    Dispatch(guest, SmallHeight, Standard64KB);
+    Require(std::all_of(guest, guest + SurfaceBytes, [](std::uint8_t byte) { return byte == 0; }), "storage kept beside a CPU write: the tiled results reached guest memory before the CPU's write, so none was pending");
+    if (unmapped) StorageTexture::NoteUnmapped(reinterpret_cast<std::uint64_t>(guest), SurfaceBytes);
+    std::memset(guest, CpuByte, BlockBytes);
+    const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
+    Dispatch(guest, SmallHeight, Standard64KB);
+    const bool counted = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) != warned;
+    Require(unmapped || !requireWarning || counted, "storage kept beside a CPU write: results dropped when a tiled image was bound again were not counted as a warning");
+    Require(!unmapped || !counted, "storage kept beside a CPU write: results in unmapped memory, dropped when a tiled image was bound again, were counted as a warning");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -249,6 +265,7 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             for (const bool unmapped : {false, true}) passed = CpuBytesSurviveOverImage(image, requireWarning, unmapped) && passed;
         }
+        for (const bool unmapped : {false, true}) DropsAtNextBind(requireWarning, unmapped);
         AgcDriverShutdown_nid_postfix();
         if (passed) std::puts("storage kept beside a CPU write tests passed");
         return passed ? 0 : 1;
