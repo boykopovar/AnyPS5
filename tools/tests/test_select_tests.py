@@ -51,6 +51,50 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_explain_indexes_direct_inputs_and_separates_fixture_additions(self):
+        graph = {"closures": {"shared": ["include/shared.h"], "unrelated": []}, "tests": {
+            "alpha": {"target": "shared", "arguments": [], "registered": [], "sets": ["data"], "requires": [], "depends": []},
+            "beta": {"target": "shared", "arguments": [], "registered": [], "sets": [], "requires": [], "depends": []},
+            "consumer": {"target": "unrelated", "arguments": [], "registered": [], "sets": [], "requires": ["data"], "depends": []}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["include/shared.h"], details=details)
+        self.assertEqual(full, [])
+        self.assertEqual(picked, {"alpha", "beta", "consumer"})
+        self.assertEqual(details["direct_tests"], ["alpha", "beta"])
+        self.assertEqual(details["transitive_tests"], ["consumer"])
+        self.assertEqual(details["by_input"]["include/shared.h"],
+                         {"direct": ["alpha", "beta"], "directory_fallback": [], "unmatched": []})
+
+        fallback = {}
+        select_tests.select(graph, ["include/new.h"], details=fallback)
+        self.assertEqual(fallback["by_input"]["include/new.h"],
+                         {"direct": [], "directory_fallback": ["alpha", "beta"], "unmatched": []})
+
+    def test_explain_reports_only_unresolved_dependencies_of_selected_tests(self):
+        graph = {"closures": {"selected": [], "helper": [], "unrelated": []}, "tests": {
+            "selected": {"target": "selected", "arguments": ["src/selected.c"], "registered": [],
+                         "sets": [], "requires": [], "depends": ["helper", "obsolete"]},
+            "helper": {"target": "helper", "arguments": [], "registered": [],
+                       "sets": [], "requires": [], "depends": []},
+            "unrelated": {"target": "unrelated", "arguments": ["src/unrelated.c"], "registered": [],
+                          "sets": [], "requires": [], "depends": ["unlisted"]}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["src/selected.c"], details=details)
+        expected = [{"dependency": "obsolete", "required_by": "selected"}]
+        self.assertEqual(picked, {"selected", "helper"})
+        self.assertEqual(full, [])
+        self.assertEqual(details["unresolved_dependencies"], expected)
+        with tempfile.TemporaryDirectory() as directory:
+            graph_path = Path(directory) / "graph.json"
+            changed_path = Path(directory) / "changed.txt"
+            graph_path.write_text(json.dumps(graph), encoding="utf-8")
+            changed_path.write_text("src/selected.c\n", encoding="utf-8")
+            report = json.loads(subprocess.run(
+                [sys.executable, str(TOOL), "explain", str(graph_path), str(changed_path)],
+                check=True, capture_output=True, text=True, encoding="utf-8").stdout)
+        self.assertEqual(report["tests"], ["helper", "selected"])
+        self.assertEqual(report["unresolved_dependencies"], expected)
+
     def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
         graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}"],
@@ -155,6 +199,53 @@ class SelectTests(SelectFixture):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
+
+
+class DuplicateRegistrationTests(SelectFixture):
+    def test_same_named_tests_keep_both_indices_inputs_and_targets_in_either_order(self):
+        root_cmake = self.source / "CMakeLists.txt"
+        alpha_cmake = self.source / "alpha/CMakeLists.txt"
+        beta_cmake = self.source / "beta/CMakeLists.txt"
+        originals = [path.read_text(encoding="utf-8") for path in (root_cmake, alpha_cmake, beta_cmake)]
+        alpha_cmake.write_text(originals[1] +
+                               "add_test(NAME shared_smoke COMMAND alpha_tests ${CMAKE_SOURCE_DIR}/alpha/alpha.h)\n"
+                               "set_tests_properties(shared_smoke PROPERTIES FIXTURES_SETUP alpha_smoke)\n",
+                               encoding="utf-8")
+        beta_cmake.write_text(originals[2] +
+                              "add_test(NAME shared_smoke COMMAND beta_tests ${CMAKE_SOURCE_DIR}/beta/main.c)\n"
+                              "set_tests_properties(shared_smoke PROPERTIES FIXTURES_SETUP beta_smoke)\n",
+                              encoding="utf-8")
+        configure = ["cmake", "-S", str(self.source), "-B", str(self.build), "-G", "Ninja"]
+        try:
+            for directories in (("alpha", "beta"), ("beta", "alpha")):
+                with self.subTest(directories=directories):
+                    ordered = originals[0].replace(
+                        "add_subdirectory(alpha)\nadd_subdirectory(beta)",
+                        f"add_subdirectory({directories[0]})\nadd_subdirectory({directories[1]})",
+                    )
+                    root_cmake.write_text(ordered, encoding="utf-8")
+                    subprocess.run(configure, check=True, capture_output=True)
+                    graph_path = self.build / "duplicate-graph.json"
+                    self.tool("dump", self.build, graph_path)
+                    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+                    shared = graph["tests"]["shared_smoke"]
+                    self.assertIsNone(shared["target"])
+                    self.assertEqual(set(shared["registered"]), {"alpha/CMakeLists.txt", "beta/CMakeLists.txt"})
+                    self.assertEqual(set(shared["arguments"]), {"alpha/alpha.h", "beta/main.c"})
+                    self.assertEqual(set(shared["sets"]), {"alpha_smoke", "beta_smoke"})
+                    picked, full = select_tests.select(graph, ["alpha/main.c"])
+                    self.assertEqual(full, [])
+                    run, targets, _ = select_tests.plan(select_tests.Build(self.build), graph, picked)
+                    indices = [index for index, name in run.items() if name == "shared_smoke"]
+                    self.assertEqual(len(indices), 2)
+                    target_names = {Path(target).stem for target in targets}
+                    self.assertIn("alpha_tests", target_names)
+                    self.assertIn("beta_tests", target_names)
+                    self.assertNotIn("fixture_prepare_tests", target_names)
+        finally:
+            for path, content in zip((root_cmake, alpha_cmake, beta_cmake), originals):
+                path.write_text(content, encoding="utf-8")
+            subprocess.run(configure, check=True, capture_output=True)
 
 @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
                      "needs CMake, Ninja and a C compiler")
@@ -523,6 +614,7 @@ class SelectArgumentTests(SelectFixture):
                                         "add_test(NAME alpha_tool_direct COMMAND alpha_tool)\n"
                                         "add_test(NAME alpha_tool_argument COMMAND alpha_tests $<TARGET_FILE:alpha_tool>)\n"
                                         "add_test(NAME alpha_tool_definition COMMAND alpha_tests -DTOOL=$<TARGET_FILE:alpha_tool>)\n"
+                                        "add_test(NAME alpha_tool_long_option COMMAND alpha_tests --tool=$<TARGET_FILE:alpha_tool>)\n"
                                         "add_test(NAME alpha_not_built COMMAND alpha_tests ${CMAKE_BINARY_DIR}/missing.txt ${CMAKE_BINARY_DIR})\n",
                              encoding="utf-8")
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
@@ -532,7 +624,8 @@ class SelectArgumentTests(SelectFixture):
             for changed in ("alpha/tool.c", "alpha/tool.h"):
                 with self.subTest(changed=changed):
                     self.assertEqual(self.select(changed, graph=graph)[1],
-                                     {"alpha_tool_direct", "alpha_tool_argument", "alpha_tool_definition", "script"})
+                                     {"alpha_tool_direct", "alpha_tool_argument", "alpha_tool_definition",
+                                      "alpha_tool_long_option", "script"})
             self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
         finally:
             cmake.write_text(original, encoding="utf-8")
@@ -575,8 +668,12 @@ class SelectArgumentTests(SelectFixture):
                     if path == "alpha/alpha.h":
                         self.assertIn("input: alpha/alpha.h", report["reasons"]["alpha"])
                         self.assertIn("no build executable", report["reasons"]["script"])
+                        self.assertEqual(report["by_input"][path]["direct"], ["alpha", "alpha_data"])
+                        self.assertIn("script", report["by_input"][path]["unmatched"])
                     elif path == "beta/main.c":
                         self.assertIn("fixture setup for: beta", report["reasons"]["beta_setup"])
+                        self.assertIn("beta", report["direct_tests"])
+                        self.assertIn("beta_setup", report["transitive_tests"])
         finally:
             saved.rename(cache)
 
@@ -629,6 +726,28 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertIn("beta_cleanup", output)
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
+
+    def test_cleanup_change_selects_fixture_consumers_and_explains_the_edge(self):
+        graph = select_tests.load_graph(self.graph)
+        reasons = {}
+        picked, full = select_tests.select(graph, ["cleanup/main.c"], reasons)
+        self.assertEqual(full, [])
+        self.assertTrue({"beta_cleanup", "beta", "beta_setup"} <= picked)
+        self.assertNotIn("alpha", picked)
+        self.assertIn("fixture consumer of cleanup: beta_cleanup", reasons["beta"])
+        output = self.run_selected("cleanup/main.c", self.graph)
+        for name in ("beta_setup", "beta", "beta_cleanup"):
+            self.assertIn(name, output)
+        self.assertNotIn("alpha", output)
+
+    def test_load_graph_defaults_missing_cleanup_lists_for_older_graphs(self):
+        graph = json.loads(self.graph.read_text(encoding="utf-8"))
+        for test in graph["tests"].values():
+            test.pop("cleanups", None)
+        older = self.build / "older-cleanup-graph.json"
+        older.write_text(json.dumps(graph), encoding="utf-8")
+        loaded = select_tests.load_graph(older)
+        self.assertTrue(all(test["cleanups"] == [] for test in loaded["tests"].values()))
 
     def test_targets_builds_cleanup_for_an_exact_regex(self):
         marker = self.build / "cleanup/cleanup.ran"
@@ -1025,18 +1144,24 @@ class ReferenceTests(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             subprocess.run(["git", "add", "core"], cwd=root, check=True)
             (root / "core/libs/tests/untracked.cpp").write_text("probe();", encoding="utf-8")
-            graph = {"tests": {"z": {"target": "bin/run"}, "a": {"target": "bin/run"},
-                               "other": {"target": "other"}, "script": {"target": None}},
+            graph = {"tests": {"z": {"target": "bin/run", "arguments": []},
+                               "a": {"target": "bin/run", "arguments": []},
+                               "other": {"target": "other", "arguments": []},
+                               "script": {"target": None, "arguments": [shared]},
+                               "unrelated_wrapper": {"target": None, "arguments": ["core/libs/tests/Other.cpp"]}},
                      "closures": {"bin/run": [shared, shared], "other": [shared]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": local, "lines": [1], "executables": []},
+                {"path": local, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": shared, "lines": [1, 3], "executables": [
-                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}]}])
+                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}],
+                 "argument_tests": ["script"]}])
             self.assertEqual(select_tests.test_references(root, "absent", graph)["references"], [])
-            self.assertIsNone(select_tests.test_references(root, "probe", None)["references"][0]["executables"])
+            unknown = select_tests.test_references(root, "probe", None)["references"][0]
+            self.assertIsNone(unknown["executables"])
+            self.assertIsNone(unknown["argument_tests"])
             for test in graph["tests"].values():
-                test.update(registered=[], arguments=[], sets=[], requires=[], depends=[])
+                test.update(registered=[], sets=[], requires=[], depends=[])
             saved = root / "graph.json"
             saved.write_text(json.dumps(graph), encoding="utf-8")
             subprocess.run(["git", "config", "grep.column", "true"], cwd=root, check=True)
@@ -1080,10 +1205,12 @@ class ReferenceTests(unittest.TestCase):
                      "closures": {"bin/unit": [header, c_source], "bin/other": [header]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}]},
-                {"path": c_header, "lines": [1], "executables": []},
+                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []},
+                {"path": c_header, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": header, "lines": [1], "executables": [
-                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}]}])
+                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []}])
 
 
 class GitChangedPathTests(unittest.TestCase):
@@ -1244,6 +1371,190 @@ class ChunkTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
 class CTestIndexFileTests(unittest.TestCase):
+    def filter_fixture(self, root):
+        runner = Path(sys.executable).as_posix()
+        failed = root / "failed.py"
+        passed = root / "passed.py"
+        failed.write_text("from pathlib import Path\nPath('failed.ran').write_text('yes')\nraise SystemExit(1)\n",
+                          encoding="utf-8")
+        passed.write_text("from pathlib import Path\nPath('passed.ran').write_text('yes')\n", encoding="utf-8")
+        (root / "CTestTestfile.cmake").write_text(
+            f'add_test(failed "{runner}" "{failed.as_posix()}")\n'
+            f'add_test(passed "{runner}" "{passed.as_posix()}")\n'
+            'set_tests_properties(failed PROPERTIES LABELS chosen)\n'
+            'set_tests_properties(passed PROPERTIES LABELS other)\n', encoding="utf-8")
+        (root / "select.tests").write_text('{"1":"failed","2":"passed"}\n', encoding="utf-8")
+
+    def run_filtered_selection(self, root, *arguments):
+        return subprocess.run([sys.executable, str(TOOL), "ctest", str(root), *arguments], cwd=root,
+                              capture_output=True, text=True)
+
+    def test_saved_selection_applies_name_and_label_filters_at_original_indices(self):
+        for filter_args in (("-R", "^failed$"), ("-L", "^chosen$")):
+            with self.subTest(filter_args=filter_args), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.filter_fixture(root)
+                result = self.run_filtered_selection(root, *filter_args)
+                self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                self.assertRegex(result.stdout, r"Start\s+1: failed")
+                self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
+                self.assertTrue((root / "failed.ran").is_file())
+                self.assertFalse((root / "passed.ran").exists())
+
+    def test_unmatched_filter_does_not_run_an_unrelated_saved_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            result = self.run_filtered_selection(root, "-R", "^unmatched$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+            self.assertFalse((root / "failed.ran").exists())
+            self.assertFalse((root / "passed.ran").exists())
+
+    def test_union_filters_are_resolved_before_saved_indices_are_executed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            result = self.run_filtered_selection(root, "-U", "-I", "1", "-R", "^passed$")
+            self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: failed")
+            self.assertRegex(result.stdout, r"Start\s+2: passed")
+            self.assertTrue((root / "failed.ran").is_file())
+            self.assertTrue((root / "passed.ran").is_file())
+
+    def test_preset_filters_are_applied_before_execution_with_original_indices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.filter_fixture(root)
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [{"name": "passed", "configurePreset": "config",
+                                 "filter": {"include": {"name": "^passed$"}}}],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            result = self.run_filtered_selection(root, "--preset", "passed")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+2: passed")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+: failed")
+            self.assertFalse((root / "failed.ran").exists())
+            self.assertTrue((root / "passed.ran").is_file())
+
+    def test_filtered_saved_selection_keeps_automatic_fixture_expansion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            setup = root / "setup.py"
+            consumer = root / "consumer.py"
+            setup.write_text("from pathlib import Path\nPath('setup.ran').write_text('yes')\n", encoding="utf-8")
+            consumer.write_text("from pathlib import Path\nPath('consumer.ran').write_text('yes')\n", encoding="utf-8")
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(setup "{runner}" "{setup.as_posix()}")\n'
+                f'add_test(consumer "{runner}" "{consumer.as_posix()}")\n'
+                'set_tests_properties(setup PROPERTIES FIXTURES_SETUP data)\n'
+                'set_tests_properties(consumer PROPERTIES FIXTURES_REQUIRED data)\n', encoding="utf-8")
+            (root / "select.tests").write_text('{"1":"setup","2":"consumer"}\n', encoding="utf-8")
+            result = self.run_filtered_selection(root, "-R", "^consumer$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: setup")
+            self.assertRegex(result.stdout, r"Start\s+2: consumer")
+            self.assertTrue((root / "setup.ran").is_file())
+            self.assertTrue((root / "consumer.ran").is_file())
+
+    def test_filter_maps_same_named_registrations_by_their_properties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            for name in ("left", "right"):
+                subdir = root / name
+                subdir.mkdir()
+                script = subdir / "run.py"
+                script.write_text(f"from pathlib import Path\nPath('{name}.ran').write_text('yes')\n", encoding="utf-8")
+                label = "chosen" if name == "left" else "other"
+                (subdir / "CTestTestfile.cmake").write_text(
+                    f'add_test(shared "{runner}" "{script.as_posix()}")\n'
+                    f'set_tests_properties(shared PROPERTIES LABELS {label})\n', encoding="utf-8")
+            (root / "CTestTestfile.cmake").write_text('subdirs(left right)\n', encoding="utf-8")
+            (root / "select.tests").write_text('{"1":"shared","2":"shared"}\n', encoding="utf-8")
+            result = self.run_filtered_selection(root, "-L", "^chosen$")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: shared")
+            self.assertNotRegex(result.stdout, r"Start\s+2: shared")
+            self.assertTrue((root / "left/left.ran").is_file())
+            self.assertFalse((root / "right/right.ran").exists())
+
+    def test_filter_mapping_rejects_a_partial_match_for_identical_registrations(self):
+        registry = [{"name": "shared", "command": ["runner"], "properties": []},
+                    {"name": "shared", "command": ["runner"], "properties": []}]
+        with self.assertRaisesRegex(ValueError, "cannot be mapped unambiguously"):
+            select_tests.ctest_filtered_indices(registry, registry[:1])
+
+    def run_saved_selection_text(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "select.tests").write_text(text, encoding="utf-8")
+            with mock.patch.object(select_tests, "read_cmake_cache", return_value={}), \
+                    mock.patch.object(select_tests, "ctest_program", return_value="ctest"), \
+                    mock.patch.object(select_tests.subprocess, "run") as run, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                try:
+                    result = select_tests.main(["ctest", directory])
+                except SystemExit as error:
+                    result = error.code
+                return result, stderr.getvalue(), run
+
+    def test_ctest_rejects_repeated_saved_indices_before_running_tests(self):
+        for text in ('{"1":"alpha","1":"beta"}\n', '{"1":"alpha","1":"alpha"}\n'):
+            with self.subTest(selection=text):
+                result, stderr, run = self.run_saved_selection_text(text)
+                self.assertEqual(result, 2)
+                self.assertIn("duplicate test index: 1", stderr)
+                self.assertIn("Run select again to regenerate the test selection", stderr)
+                run.assert_not_called()
+
+    def test_saved_selection_allows_one_name_at_distinct_indices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "select.tests")
+            path.write_text('{"1":"smoke","2":"smoke"}\n', encoding="utf-8")
+            self.assertEqual(select_tests.read_test_selection(path), {"1": "smoke", "2": "smoke"})
+
+    def run_saved_listing(self, listing, selection):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "select.tests").write_text(json.dumps(selection) + "\n", encoding="utf-8")
+            with mock.patch.object(select_tests, "read_cmake_cache", return_value={}), \
+                    mock.patch.object(select_tests, "ctest_program", return_value="ctest"), \
+                    mock.patch.object(select_tests.shutil, "which", return_value="ctest"), \
+                    mock.patch.object(select_tests, "ctest_listing", return_value=listing), \
+                    mock.patch.object(select_tests.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                try:
+                    result = select_tests.main(["ctest", directory])
+                except SystemExit as error:
+                    result = error.code
+                return result, stderr.getvalue(), run
+
+    def test_ctest_rejects_malformed_saved_registration_listings_without_running_tests(self):
+        invalid = [
+            ({}, "expected an object with a tests array"),
+            ({"tests": None}, "expected an object with a tests array"),
+            ({"tests": [None]}, "test entry 0 must be an object"),
+            ({"tests": [{}]}, "test entry 0 must have a nonblank string name"),
+            ({"tests": [{"name": "  "}]}, "test entry 0 must have a nonblank string name"),
+        ]
+        for listing, diagnostic in invalid:
+            with self.subTest(listing=listing):
+                result, stderr, run = self.run_saved_listing(listing, {"1": "alpha"})
+                self.assertEqual(result, 2)
+                self.assertIn("could not read the CTest test listing", stderr)
+                self.assertIn(diagnostic, stderr)
+                run.assert_not_called()
+
+    def test_ctest_keeps_duplicate_display_names_in_valid_saved_listings(self):
+        result, stderr, run = self.run_saved_listing(
+            {"tests": [{"name": "shared"}, {"name": "shared"}]}, {"1": "shared", "2": "shared"})
+        self.assertEqual(result, 0, stderr)
+        run.assert_called_once()
+
     def test_full_ctest_fails_without_registered_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "CTestTestfile.cmake").touch()
@@ -1705,7 +2016,12 @@ class PathHelperTests(unittest.TestCase):
 
     def test_paths_yields_only_absolute_values_including_defines(self):
         absolute = os.path.abspath(os.path.join(os.sep, "tmp", "x"))
-        self.assertEqual(list(select_tests.paths(["-DX=" + absolute, "rel/x", absolute])), [absolute, absolute])
+        embedded_equals = absolute + "=part"
+        self.assertEqual(
+            list(select_tests.paths(["-DX=" + absolute, "--tool=" + embedded_equals,
+                                     "--tool=relative", "rel/x", absolute])),
+            [absolute, embedded_equals, absolute],
+        )
 
     def test_relative_returns_a_slash_separated_path_under_the_root(self):
         root = os.path.abspath(os.path.join(os.sep, "r"))
