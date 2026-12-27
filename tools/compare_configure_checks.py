@@ -19,6 +19,8 @@ def main(argv=None):
                         help="compare matching check names only; repeat to include several patterns")
     parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                         help="omit matching check names after inclusion; patterns are case-sensitive")
+    parser.add_argument("--values-only", action="store_true",
+                        help="ignore CMake help text changes when comparing check results")
     args = parser.parse_args(argv)
     def load(path):
         try:
@@ -32,7 +34,8 @@ def main(argv=None):
     added = [{"name": name, **record(after[name])} for name in sorted(after.keys() - before.keys())]
     removed = [{"name": name, **record(before[name])} for name in sorted(before.keys() - after.keys())]
     changed = [{"name": name, "before": record(before[name]), "after": record(after[name])}
-               for name in sorted(before.keys() & after.keys()) if before[name] != after[name]]
+               for name in sorted(before.keys() & after.keys())
+               if (before[name][0] != after[name][0] if args.values_only else before[name] != after[name])]
     output = json.dumps({"added": added, "removed": removed, "changed": changed}, ensure_ascii=False, indent=2)
     try:
         print(output)
