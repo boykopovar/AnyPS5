@@ -263,6 +263,21 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         fac_json = json.loads(self.run_cli("--facility", "0x80BB", "--json"))
         self.assertEqual(len(fac_json), 2)
 
+    def test_cli_exact_name_matches_only_the_pasted_identifier(self):
+        extra = self.root / "libSceAlpha" / "BusyRetry.hpp"
+        extra.write_text("constexpr int SCE_ALPHA_ERROR_BUSY_RETRY = 0x80AA0002;\n", encoding="utf-8")
+        substring = json.loads(self.run_cli("SCE_ALPHA_ERROR_BUSY", "--json"))
+        self.assertEqual({item["name"] for item in substring[0]["matches"]},
+                         {"SCE_ALPHA_ERROR_BUSY", "SCE_ALPHA_ERROR_BUSY_RETRY"})
+        exact = json.loads(self.run_cli("SCE_ALPHA_ERROR_BUSY", "--exact-name", "--json"))
+        self.assertEqual([item["name"] for item in exact[0]["matches"]], ["SCE_ALPHA_ERROR_BUSY"])
+        facility = json.loads(self.run_cli("SCE_ALPHA_ERROR_BUSY", "--exact-name", "--facility", "0x0AA", "--json"))
+        self.assertEqual([item["name"] for item in facility[0]["matches"]], ["SCE_ALPHA_ERROR_BUSY"])
+        excluded = json.loads(self.run_cli("SCE_ALPHA_ERROR_BUSY", "--exact-name", "--facility", "0x0BB", "--json"))
+        self.assertEqual(excluded[0]["matches"], [])
+        case_sensitive = json.loads(self.run_cli("sce_alpha_error_busy", "--exact-name", "--json"))
+        self.assertEqual(case_sensitive[0]["matches"], [])
+
     def test_cli_facilities_summary(self):
         rows = json.loads(self.run_cli("--facilities", "--json"))
         self.assertEqual([row["facility"] for row in rows], ["0x0AA", "0x0BB"])
