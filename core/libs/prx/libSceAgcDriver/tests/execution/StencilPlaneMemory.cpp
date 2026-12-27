@@ -351,6 +351,92 @@ int CheckGuestWriteDuringStore(AgcDriver::VulkanDevice& device) {
     return 0;
 }
 
+constexpr VkExtent2D PartlyWatchedExtent{512, 256};
+constexpr std::size_t PartlyWatchedTexels = static_cast<std::size_t>(PartlyWatchedExtent.width) * PartlyWatchedExtent.height;
+constexpr std::size_t PartlyWatchedStencilBytes = 2u * Block;
+constexpr std::size_t PartlyWatchedDepthBytes = 8u * Block;
+constexpr std::size_t LateGuestBytes = 256;
+alignas(256) std::array<std::byte, PartlyWatchedTexels * 4u> PartlyWatchedColors{};
+std::uint8_t* lateGuestWrite = nullptr;
+
+void GuestWritesOneUnitDuringStore(std::uint64_t address, std::size_t) {
+    if (lateGuestWrite == nullptr || address != reinterpret_cast<std::uintptr_t>(lateGuestWrite)) return;
+    std::fill(lateGuestWrite, lateGuestWrite + LateGuestBytes, std::uint8_t{0x01});
+    lateGuestWrite = nullptr;
+}
+
+enum class AfterPartialStore { Draw, OtherSurface, GuestClear, GuestClearAfterRetire, Clear, UnboundClear };
+
+void CheckPartlyWatchedStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, AfterPartialStore after) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(2u * PartlyWatchedDepthBytes + PartlyWatchedStencilBytes + Block));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + 2u * PartlyWatchedDepthBytes);
+    auto* htile = reinterpret_cast<std::uint32_t*>(blocks + 2u * PartlyWatchedDepthBytes + PartlyWatchedStencilBytes);
+    const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(PartlyWatchedExtent);
+    Require(htileBytes <= Block, "the partly watched plane's clear metadata does not fit its allocation");
+    const auto fill = [&](std::uint8_t value) {
+        std::fill(stencil, stencil + PartlyWatchedStencilBytes, value);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    const auto holding = [&](std::uint8_t value) { return static_cast<std::size_t>(std::count(stencil, stencil + PartlyWatchedStencilBytes, value)); };
+    std::fill(reinterpret_cast<float*>(blocks), reinterpret_cast<float*>(blocks + 2u * PartlyWatchedDepthBytes), 1.0f);
+    std::fill(htile, htile + htileBytes / sizeof(*htile), 0xffffffffu);
+    fill(0u);
+    const auto depthBase = reinterpret_cast<std::uintptr_t>(blocks);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    AgcDriver::GuestMemory::Unwatch(stencilBase + Block, Block);
+    Require(AgcDriver::GuestMemory::Watched(stencilBase, Block) && !AgcDriver::GuestMemory::Watched(stencilBase, PartlyWatchedStencilBytes), "the stencil plane is not partly write-watched");
+    const bool clears = after == AfterPartialStore::Clear || after == AfterPartialStore::UnboundClear;
+    Surface surface{depthBase, stencilBase, clears ? reinterpret_cast<std::uintptr_t>(htile) : 0u, clears, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+    const auto draw = [&](const DrawOptions& options) { return Draw(device, shaders, surface, options, PartlyWatchedExtent, PartlyWatchedColors); };
+    Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}) == PartlyWatchedTexels, "the draw writing stencil into a partly watched plane did not cover it");
+    lateGuestWrite = stencil;
+    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(GuestWritesOneUnitDuringStore);
+    if (after == AfterPartialStore::GuestClearAfterRetire) static_cast<void>(AgcDriver::Graphics::RetireDepthSurfaces(device.graphicsContext().device, depthBase, PartlyWatchedDepthBytes));
+    else Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, PartlyWatchedStencilBytes).empty(), "a read of the partly watched stencil plane stored nothing");
+    AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    Require(lateGuestWrite == nullptr, "the partly watched stencil store made no round trip through the CPU");
+    device.WaitIdle();
+    Require(holding(0x01u) == LateGuestBytes, "a store of a partly watched stencil plane replaced the guest's write made during it");
+    if (clears) {
+        std::fill(htile, htile + htileBytes / sizeof(*htile), 0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, htileBytes, 0u);
+        const bool bound = after == AfterPartialStore::Clear;
+        if (bound) Require(draw({.depthTest = false, .stencilTest = false}) == PartlyWatchedTexels, "the draw after a clear of a partly watched stencil plane did not cover it");
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(stencilBase, PartlyWatchedStencilBytes));
+        device.WaitIdle();
+        if (bound) Require(holding(0u) == PartlyWatchedStencilBytes, "a stencil clear drawn over after a store that left a guest write alone did not reach guest memory");
+        else Require(holding(0x01u) == LateGuestBytes, "a stencil clear replaced a guest write that the store before it had left alone");
+        return;
+    }
+    const bool guestClears = after == AfterPartialStore::GuestClear || after == AfterPartialStore::GuestClearAfterRetire;
+    if (guestClears) fill(0u);
+    if (after == AfterPartialStore::OtherSurface) surface.depth += PartlyWatchedDepthBytes;
+    const auto covered = draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, guestClears ? 0u : 0x01u)});
+    Require(covered == (guestClears ? PartlyWatchedTexels : LateGuestBytes), guestClears ? "a draw kept the old stencil after the guest cleared a plane whose store had left a guest write alone" : "a draw does not see the guest write that a stencil store left alone");
+}
+
+int CheckGuestWriteLeftPartlyWatched(AgcDriver::VulkanDevice& device) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) return VulkanTestSkipped;
+    const auto shaders = Compile(device);
+    constexpr std::array<std::pair<AfterPartialStore, const char*>, 6> cases{{{AfterPartialStore::Draw, "draw"}, {AfterPartialStore::OtherSurface, "draw through another surface"}, {AfterPartialStore::GuestClear, "guest clear"}, {AfterPartialStore::GuestClearAfterRetire, "guest clear after a retire"}, {AfterPartialStore::Clear, "metadata clear and draw"}, {AfterPartialStore::UnboundClear, "metadata clear alone"}}};
+    int failed = 0;
+    for (const auto& [after, name] : cases) {
+        try {
+            CheckPartlyWatchedStore(device, shaders, after);
+            std::printf("%s: passed\n", name);
+        } catch (const std::exception& error) {
+            std::printf("%s: %s\n", name, error.what());
+            ++failed;
+        }
+        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        lateGuestWrite = nullptr;
+    }
+    Require(failed == 0, "a partly watched stencil plane lost a guest write or a clear after a store");
+    std::puts("stencil plane guest write left by a partly watched store test passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -358,6 +444,7 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") return CheckGuestWriteDuringStore(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-left-partly-watched") return CheckGuestWriteLeftPartlyWatched(*device);
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == DepthBytes && AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 1u) == StencilBytes, "the 256x256 planes are not four and one 64 KiB tiles");
         auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
         auto* depthPlane = reinterpret_cast<float*>(blocks);
