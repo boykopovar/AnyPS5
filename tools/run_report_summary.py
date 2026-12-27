@@ -309,7 +309,7 @@ def triage_count(value, field, minimum=0):
     return value
 
 
-def triage_record(report):
+def triage_record(report, *, validate_red_zone=True):
     validate_report(report)
     build = report.get("anyps5")
     if not isinstance(build, dict):
@@ -355,16 +355,17 @@ def triage_record(report):
         coverage = "complete"
     rz = run.get("redZone")
     red_zone = None
-    if isinstance(rz, dict):
-        values = []
-        for key in ("leaves", "unframed", "imagesWithoutBounds"):
-            parsed = red_zone_count(rz.get(key))
-            if parsed is None:
-                raise ValueError(f"invalid report field 'run.redZone.{key}'")
-            values.append(parsed)
-        red_zone = tuple(values)
-    elif rz is not None:
-        raise ValueError("invalid report field 'run.redZone'")
+    if validate_red_zone:
+        if isinstance(rz, dict):
+            values = []
+            for key in ("leaves", "unframed", "imagesWithoutBounds"):
+                parsed = red_zone_count(rz.get(key))
+                if parsed is None:
+                    raise ValueError(f"invalid report field 'run.redZone.{key}'")
+                values.append(parsed)
+            red_zone = tuple(values)
+        elif rz is not None:
+            raise ValueError("invalid report field 'run.redZone'")
     return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions, red_zone)
 
 

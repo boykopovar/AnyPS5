@@ -37,6 +37,11 @@ class InvestigationTests(unittest.TestCase):
         self.assertNotIn(self.recipe["run"]["id"], json.dumps(out))
         self.assertEqual(out["runs"][0]["recording"], "supplied")
 
+    def test_malformed_red_zone_does_not_block_investigation(self):
+        self.report["run"]["redZone"] = {"leaves": "bad", "unframed": -1, "imagesWithoutBounds": None}
+        out = tool.report_matrix([self.inputs(1)])
+        self.assertEqual(len(out["runs"]), 1)
+
     def test_mismatch(self):
         for change in (dict(version=True), dict(version=2), dict(run=dict(id="b" * 32)), dict(anyps5=dict(commit=None))):
             with self.assertRaises(ValueError):

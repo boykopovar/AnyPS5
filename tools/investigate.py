@@ -61,7 +61,7 @@ def investigation_recipe(recipe, run, commit):
 def observation(paths):
     raw = read_capture(paths[0])
     report = document(raw)
-    run, identity, record = triage_record(report)
+    run, identity, record = triage_record(report, validate_red_zone=False)
     title, version, commit, _, modified = identity
     outcome, coverage, recovered, incomplete, functions, *_ = record
     exit_kind, stage, stop_kind, stop_reason = outcome
