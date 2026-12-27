@@ -1040,7 +1040,9 @@ public:
 
     void Flush() {
         std::unique_lock lock(mutex);
-        idle.wait(lock, [&] { return queue.empty() && !writing; });
+        flushing = true;
+        wake.notify_one();
+        idle.wait(lock, [&] { return queue.empty() && !writing && !flushing; });
     }
 
     PipelineJournalCounters Totals() const {
@@ -1080,6 +1082,7 @@ private:
         std::vector<std::byte> payload;
         std::function<void()> input;
         std::size_t inputBytes = 0;
+        bool retried = false;
     };
 
     static constexpr std::size_t MaxBacklog = 1024;
@@ -1281,14 +1284,17 @@ private:
     void run() {
         for (;;) {
             std::optional<Pending> pending;
+            bool drain = false;
             {
                 std::unique_lock lock(mutex);
-                const auto arrived = [&] { return !queue.empty(); };
+                const auto arrived = [&] { return !queue.empty() || flushing; };
                 if (backlog.empty()) wake.wait(lock, arrived);
-                else wake.wait_for(lock, RetryDelay, arrived);
+                else wake.wait_until(lock, retryAt, arrived);
                 if (!queue.empty()) {
                     pending = std::move(queue.front());
                     queue.pop_front();
+                } else {
+                    drain = std::exchange(flushing, false);
                 }
                 writing = true;
             }
@@ -1301,13 +1307,12 @@ private:
                     if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
                     pending->input();
                 }));
-            } else {
-                if (pending) {
-                    if (backlog.size() == MaxBacklog) backlog.pop_front();
-                    backlog.push_back(std::move(*pending));
-                }
-                while (!backlog.empty() && attempt([&] { write(backlog.front()); })) backlog.pop_front();
+            } else if (pending) {
+                if (backlog.size() == MaxBacklog) backlog.pop_front();
+                backlog.push_back(std::move(*pending));
+                drain = true;
             }
+            if (drain || std::chrono::steady_clock::now() >= retryAt) writeBacklog();
             pending.reset();
             {
                 std::lock_guard lock(mutex);
@@ -1315,6 +1320,17 @@ private:
                 writing = false;
                 if (queue.empty()) idle.notify_all();
             }
+        }
+    }
+
+    void writeBacklog() {
+        while (!backlog.empty()) {
+            if (!attempt([&] { write(backlog.front()); })) {
+                for (auto& waiting : backlog) waiting.retried = true;
+                retryAt = std::chrono::steady_clock::now() + RetryDelay;
+                return;
+            }
+            backlog.pop_front();
         }
     }
 
@@ -1476,12 +1492,16 @@ private:
             retryable = true;
             return true;
         }
+        bool foreign = false;
         const auto ownHeader = [&] {
             const JournalFile current(path);
             FileHeader onDisk{};
-            return current.Open() && current.ReadValue(0, onDisk) && isCurrentHeader(onDisk, device.load(std::memory_order_relaxed));
+            if (!current.Open() || !current.ReadValue(0, onDisk)) return false;
+            foreign = onDisk.magic == FileMagic && !isCurrentHeader(onDisk, device.load(std::memory_order_relaxed));
+            return isCurrentHeader(onDisk, device.load(std::memory_order_relaxed));
         };
         const bool headerOk = ownHeader();
+        if (pending.retried && foreign) return true;
         bool fresh = false;
         bool replaced = false;
         bool overCap = false;
@@ -1585,6 +1605,8 @@ private:
     std::set<ShaderRecompiler::PipelineIdentity> writtenModules;
     std::map<std::uint64_t, std::uint64_t> writtenRecipes;
     std::deque<Pending> backlog;
+    std::chrono::steady_clock::time_point retryAt{};
+    bool flushing = false;
     bool retryable = false;
     Counters counters;
     std::atomic<double> loadMs{0};

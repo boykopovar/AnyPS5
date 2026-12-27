@@ -1330,14 +1330,6 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
-std::vector<std::byte> ReadJournalBytes(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    const std::vector<char> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    std::vector<std::byte> file(bytes.size());
-    std::memcpy(file.data(), bytes.data(), bytes.size());
-    return file;
-}
-
 void ReplacedJournalAtTheCapStartsOver() {
     using namespace NarrowConstantStoreFixture;
     constexpr std::size_t SourceVersionOffset = 16;
@@ -1596,6 +1588,105 @@ void FailedAppendIsRetried() {
     Require(std::ranges::find(identities, later) != identities.end(), "the pipeline recorded after the journal could be locked again is missing");
     Require(std::ranges::find(identities, failed) != identities.end(), "a pipeline whose append failed while the journal could not be locked was not recorded once it could be");
     Require(std::ranges::find(identities, failed) < std::ranges::find(identities, later), "a retried record was written after a pipeline used later");
+}
+
+struct ParkedRecord {
+    std::filesystem::path lock = AgcDriver::Graphics::PipelineJournalPath().string() + ".lock";
+    ShaderRecompiler::PipelineIdentity identity;
+
+    ParkedRecord(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> words, std::uint32_t salt) {
+        AgcDriver::Graphics::FlushPipelineJournal();
+        identity = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(device, ComputeCode(salt), words, 32));
+        std::error_code error;
+        std::filesystem::remove(lock, error);
+        Require(std::filesystem::create_directory(lock, error) && !error, "cannot put a directory where the journal lock goes");
+        const auto before = Snapshot();
+        DispatchCode(device, words, salt);
+        device.WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+        Require(Snapshot().journal.writeFailures > before.journal.writeFailures, "an append while the journal could not be locked was not reported as failed");
+    }
+
+    void Unlock() const {
+        std::error_code error;
+        std::filesystem::remove(lock, error);
+        Require(!error, "cannot remove the directory at the journal lock");
+    }
+};
+
+void FlushWritesParkedRecords() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the flushed retry test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    const ParkedRecord parked(*device, words, 60);
+    parked.Unlock();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto identities = ReadJournalComputeIdentities(AgcDriver::Graphics::PipelineJournalPath());
+    Require(std::ranges::find(identities, parked.identity) != identities.end(), "flushing the journal left a record whose append had failed unwritten");
+}
+
+void InputTrafficKeepsRetrying() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the input traffic test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    const ParkedRecord parked(*device, words, 61);
+    const auto before = Snapshot();
+    parked.Unlock();
+    const auto done = std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::uint64_t submitted = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (Snapshot().journal.recordedCompute == before.journal.recordedCompute && std::chrono::steady_clock::now() < deadline) {
+        while (submitted - done->load() < 8u) {
+            Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([done] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                done->fetch_add(1);
+            }, 1u), "the journal writer refused an input job");
+            ++submitted;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(Snapshot().journal.recordedCompute == before.journal.recordedCompute + 1, "a record whose append had failed was not retried while input jobs kept arriving");
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto identities = ReadJournalComputeIdentities(AgcDriver::Graphics::PipelineJournalPath());
+    Require(std::ranges::find(identities, parked.identity) != identities.end(), "the record retried between input jobs is missing from the journal");
+}
+
+void RetryKeepsAnotherRunsJournal(std::size_t headerOffset, const std::string& owner, std::uint32_t salt) {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the foreign journal retry test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    DispatchCode(*device, words, salt);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const ParkedRecord parked(*device, words, salt + 1u);
+    auto file = ReadJournal(path);
+    std::uint64_t field = 0;
+    std::memcpy(&field, file.data() + headerOffset, sizeof(field));
+    field ^= 1u;
+    std::memcpy(file.data() + headerOffset, &field, sizeof(field));
+    AppendJournalRecord(file, JournalModuleRecord, JournalModulePayload(4000u, 1024u));
+    AppendJournalRecord(file, JournalComputeRecord, JournalComputePayload(4000u, 0u));
+    WriteJournal(path, file);
+    parked.Unlock();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(ReadJournal(path) == file, "retrying a failed append replaced the journal of " + owner);
+    const auto live = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(salt + 2u), words, 32));
+    DispatchCode(*device, words, salt + 2u);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto identities = ReadJournalComputeIdentities(path);
+    Require(std::ranges::find(identities, live) != identities.end(), "a new pipeline did not start the journal of " + owner + " over");
+    Require(std::ranges::find(identities, parked.identity) == identities.end(), "a record dropped for the journal of " + owner + " was written later");
 }
 
 void ForeignDeviceHeaderStartsOver() {
@@ -2499,8 +2590,21 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--append-retry") {
+            DeletedJournalStartsOverWithItsModules();
             FailedAppendIsRetried();
+            FlushWritesParkedRecords();
             std::puts("pipeline journal append retry passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--append-retry-input-traffic") {
+            InputTrafficKeepsRetrying();
+            std::puts("pipeline journal append retry between input jobs passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--append-retry-foreign") {
+            RetryKeepsAnotherRunsJournal(24u, "another device", 62u);
+            RetryKeepsAnotherRunsJournal(16u, "another build", 66u);
+            std::puts("pipeline journal append retry against another journal passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--foreign-device") {
