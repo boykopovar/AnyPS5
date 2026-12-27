@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -62,6 +63,11 @@ bool keepsDrawFinisher(std::uint32_t header, std::uint32_t opcode) {
         case 0x10: return ((header >> 2u) & 0x3fu) == 0;
         default: return false;
     }
+}
+
+bool skippedDispatch(const QueueState& queue) {
+    const auto program = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
+    return SkippedShader(program) || RefusedDispatch(program);
 }
 
 bool waitTakesPendingLabel(std::span<const std::uint32_t> packet) {
@@ -398,7 +404,12 @@ void Driver::execute(Submission& submission) {
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
+        auto* const observer = packetObserver.load(std::memory_order_acquire);
+        const auto observePacket = [&] {
+            if (observer != nullptr) observer->BeforePacket({submission.queue, submission.serial, cursor, packet, queue, header == FlipPacketHeader || submission.flips.contains(cursor)});
+        };
         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
+            observePacket();
             traceLabel(packet, submission.queue);
             recent.Record(cursor);
             cursor = nextCursor;
@@ -456,6 +467,12 @@ void Driver::execute(Submission& submission) {
         if (opcode == 0x3f) {
             cursor = nextCursor;
             continue;
+        }
+        if (observer != nullptr) {
+            const bool inUse = deviceUse.owns_lock();
+            if (inUse) deviceUse.unlock();
+            observePacket();
+            if (inUse) deviceUse.lock();
         }
 
         const auto flushStart = profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -596,6 +613,7 @@ void Driver::execute(Submission& submission) {
             Pm4::NoteDispatchRegisters(packet, queue);
             Graphics::Recorder::CountRecordedWork();
             finishDispatchPacket(opcode == 0x16);
+            if (observer != nullptr) observer->AfterWork(submission.queue, skippedDispatch(queue) ? WorkOutcome::Skipped : WorkOutcome::Ran);
         } else if (opcode == 0x3c || opcode == 0x93) {
             static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
             const auto waitStart = traceGpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -619,6 +637,7 @@ void Driver::execute(Submission& submission) {
             packetCounters.CountDraw();
             DrawnSinceSeal::Set(true);
             bool drawn = false;
+            bool empty = false;
             timed(&WorkerProfile::drawMs, [&] {
                 static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
                 static const bool profileDraws = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -634,6 +653,7 @@ void Driver::execute(Submission& submission) {
                     auto verdict = draw(queue, packet, submission, cursor, rejected, split);
                     if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
+                    empty = verdict == DrawVerdict::Nothing;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());
                     if (verdict == DrawVerdict::Rejected) {
                         countSkip(Graphics::DrawSkip::Prechecked);
@@ -657,6 +677,7 @@ void Driver::execute(Submission& submission) {
                 }
             });
             finishDrawPacket(drawn);
+            if (observer != nullptr) observer->AfterWork(submission.queue, drawn ? WorkOutcome::Ran : empty ? WorkOutcome::Empty : WorkOutcome::Skipped);
         } else if (opcode == 0x22) {
             landPendingWaits(submission.queue);
             recordQueuedLabelsBeforeRead(submission.queue);
@@ -734,6 +755,7 @@ void Driver::execute(Submission& submission) {
     }
 
     stateCount.Flush();
+    if (auto* const observer = packetObserver.load(std::memory_order_acquire)) observer->EndSubmission(submission.queue, submission.serial);
     if (submission.queue == 0) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");
         DrawFinisher::Get().Drain();
