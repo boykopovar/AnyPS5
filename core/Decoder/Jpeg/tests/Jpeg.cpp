@@ -168,6 +168,26 @@ static void RequireHalfWidthChromaInterpolation() {
     }
 }
 
+static void RequireDecodeIntoMetadataPublishedOnSuccess(const std::vector<std::uint8_t>& jpeg, std::uint32_t width, std::uint32_t height) {
+    for (const std::uint32_t denominator : {1u, 2u, 4u, 8u}) {
+        const std::uint32_t scaledWidth = Decoder::Jpeg::ScaledDimension(width, denominator);
+        const std::uint32_t scaledHeight = Decoder::Jpeg::ScaledDimension(height, denominator);
+        const std::uint32_t shortPitch = scaledWidth * 4 - 1;
+        std::vector<std::uint8_t> output(static_cast<std::size_t>(shortPitch) * scaledHeight, 0x55);
+        std::uint32_t decodedWidth = 0x11111111;
+        std::uint32_t decodedHeight = 0x22222222;
+        std::uint32_t decodedChannels = 0x33333333;
+        Require(!Decoder::Jpeg::DecodeInto(jpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, output, shortPitch,
+                                           decodedWidth, decodedHeight, decodedChannels));
+        Require(decodedWidth == 0x11111111 && decodedHeight == 0x22222222 && decodedChannels == 0x33333333);
+        const std::uint32_t fullPitch = scaledWidth * 4;
+        std::vector<std::uint8_t> fullOutput(static_cast<std::size_t>(fullPitch) * scaledHeight, 0x55);
+        Require(Decoder::Jpeg::DecodeInto(jpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, fullOutput, fullPitch,
+                                          decodedWidth, decodedHeight, decodedChannels));
+        Require(decodedWidth == scaledWidth && decodedHeight == scaledHeight && decodedChannels == 3);
+    }
+}
+
 int main() {
     constexpr std::uint32_t width = 32;
     constexpr std::uint32_t height = 24;
@@ -183,6 +203,7 @@ int main() {
     }
 
     const std::vector<std::uint8_t> rgbJpeg = Decoder::Jpeg::Encode(rgb, width, height, 3, 90);
+    RequireDecodeIntoMetadataPublishedOnSuccess(rgbJpeg, width, height);
     Require(IsJpeg(rgbJpeg));
     Require(ReadFrame(rgbJpeg).components == 3 && ReadFrame(rgbJpeg).sampling == 0x11);
     const auto rgbImage = Decoder::Jpeg::Decode(rgbJpeg);
@@ -431,24 +452,6 @@ int main() {
     Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Gray, decodedGray, 0, outW, outH, outC));
     Require(outW == width && outH == height && outC == 1);
     Require(decodedGray == grayImage->pixels);
-
-    for (const std::uint32_t denominator : {1u, 2u, 4u, 8u}) {
-        const std::uint32_t scaledWidth = Decoder::Jpeg::ScaledDimension(width, denominator);
-        const std::uint32_t scaledHeight = Decoder::Jpeg::ScaledDimension(height, denominator);
-        const std::uint32_t shortPitch = scaledWidth * 4 - 1;
-        std::vector<std::uint8_t> output(static_cast<std::size_t>(shortPitch) * scaledHeight, 0x55);
-        outW = 0x11111111;
-        outH = 0x22222222;
-        outC = 0x33333333;
-        Require(!Decoder::Jpeg::DecodeInto(rgbJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, output, shortPitch, outW, outH, outC));
-        Require(outW == 0x11111111 && outH == 0x22222222 && outC == 0x33333333);
-        const std::uint32_t fullPitch = scaledWidth * 4;
-        std::vector<std::uint8_t> fullOutput(static_cast<std::size_t>(fullPitch) * scaledHeight, 0x55);
-        Require(Decoder::Jpeg::DecodeInto(rgbJpeg, denominator, Decoder::Jpeg::PixelFormat::Rgba, fullOutput, fullPitch, outW, outH, outC));
-        Require(outW == scaledWidth && outH == scaledHeight && outC == 3);
-
-    }
-
 
     return 0;
 }
