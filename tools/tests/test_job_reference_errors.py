@@ -66,19 +66,23 @@ class CaseSelectionTests(unittest.TestCase):
             return launched, summary["excluded_cases"]
 
     def test_host_suite_covers_registered_cases(self):
-        cmake = runner.ROOT / "core/libs/prx/libSceJobManager/CMakeLists.txt"
-        registered = re.search(r"foreach\(testCase IN ITEMS ([^)]+)\)", cmake.read_text(encoding="utf-8"))
-        self.assertIsNotNone(registered)
+        guest = runner.ROOT / "core/libs/tests/GuestJobManager.cpp"
+        dispatched = re.findall(r'name == "([a-z0-9_]+)"', guest.read_text(encoding="utf-8"))
         for options in ((), ("--suite", "all")):
             with self.subTest(options=options):
                 launched, excluded = self.run_suite(*options)
-                self.assertCountEqual(launched, registered.group(1).split())
+                self.assertCountEqual(launched, dispatched)
                 self.assertEqual(excluded, [])
+
+    def test_unrecognized_registration_is_not_an_empty_suite(self):
+        with mock.patch.object(Path, "read_text", return_value="foreach(testCase IN ITEMS memory)"):
+            with self.assertRaisesRegex(ValueError, "CPU JobManager cases"):
+                runner.host_cases()
 
     def test_explicit_shutdown_case_selection(self):
         launched, excluded = self.run_suite("--cases", "shutdown_queued")
         self.assertEqual(launched, ["shutdown_queued"])
-        self.assertCountEqual(excluded, [name for name in runner.HOST_CASES if name != "shutdown_queued"])
+        self.assertCountEqual(excluded, [name for name in runner.host_cases() if name != "shutdown_queued"])
         with self.assertRaises(SystemExit) as error:
             self.run_suite("--cases", "shutdown_queued", host=False)
         self.assertEqual(error.exception.code, 2)
@@ -90,7 +94,7 @@ class CaseSelectionTests(unittest.TestCase):
         for host in (False, True):
             launched, excluded = self.run_suite("--suite", "parity", host=host)
             self.assertEqual(launched, [case for case in shared.split() if case not in ("node_pool", "worker_wait")])
-            self.assertCountEqual(excluded, [case for case in (runner.HOST_CASES if host else shared.split()) if case not in launched])
+            self.assertCountEqual(excluded, [case for case in (runner.host_cases() if host else shared.split()) if case not in launched])
 
 
 class CaseLogTests(unittest.TestCase):

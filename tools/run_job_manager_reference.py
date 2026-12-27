@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -19,10 +20,16 @@ sys.path.insert(0, str(ROOT / "core/relinker/relinker/tests"))
 from guest_import_fixtures import executable
 
 CASES = ("memory", "owned_state", "concurrent_wait", "validation", "dispatch", "ordering", "nested", "limits", "node_pool", "priority", "shutdown", "worker_policy", "worker_wake", "worker_wait", "worker_count", "worker_spin")
-HOST_ONLY_CASES = ("sequence_create", "shutdown_running", "shutdown_waiter", "shutdown_queued", "shutdown_destroy",
-                   "shutdown_partial", "shutdown_cross_wait")
-HOST_CASES = CASES + HOST_ONLY_CASES
 PARITY_CASES = tuple(case for case in CASES if case not in ("node_pool", "worker_wait"))
+
+
+def host_cases():
+    cmake = ROOT / "core/libs/prx/libSceJobManager/CMakeLists.txt"
+    lists = re.findall(r"^\s*foreach\s*\(\s*testCase\s+IN\s+ITEMS\s+([a-z0-9_\s]+)\)", cmake.read_text(encoding="utf-8"), re.MULTILINE)
+    registered = lists[0].split() if len(lists) == 1 else []
+    if not set(CASES).issubset(registered) or len(set(registered)) != len(registered):
+        raise ValueError(f"Cannot determine the CPU JobManager cases from {cmake}")
+    return CASES + tuple(case for case in registered if case not in CASES)
 
 
 def resolve_cli_path(path):
@@ -75,7 +82,9 @@ def runtime_environment(libraries):
     return environment
 
 
-def run(args, directory):
+def run(args, directory, available=None):
+    if available is None:
+        available = host_cases() if args.host else CASES
     libraries = directory / "libs"
     libraries.mkdir()
     helper = args.build / "tests/job_manager_reference.prx"
@@ -142,7 +151,7 @@ def run(args, directory):
         write_stdout(json.dumps(results[-1]) + "\n")
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
-               "excluded_cases": [case for case in (HOST_CASES if args.host else CASES) if case not in args.cases], "cases": results}
+               "excluded_cases": [case for case in available if case not in args.cases], "cases": results}
     (directory / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0 if all(result["status"] == "passed" for result in results) else 1
 
@@ -185,12 +194,17 @@ def main():
     parser.add_argument("--relinker", type=Path, required=True)
     parser.add_argument("--toolchain", type=Path, help="Directory containing the matching compiler runtime DLLs (required on Windows)")
     parser.add_argument("--output", type=Path, help="New directory for staged modules, per-case logs and results.json; defaults to a temporary directory")
+    try:
+        registered = host_cases()
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--cases", nargs="+", choices=HOST_CASES, help="Host-only cases: " + ", ".join(HOST_ONLY_CASES))
+    selection.add_argument("--cases", nargs="+", choices=registered,
+                           help="Host-only cases: " + ", ".join(case for case in registered if case not in CASES))
     selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case for the provider (default); parity runs shared cases except node_pool and worker_wait")
     parser.add_argument("--timeout", type=float, default=20)
     args = parser.parse_args()
-    available = HOST_CASES if args.host else CASES
+    available = registered if args.host else CASES
     if args.cases is None:
         args.suite = args.suite or "all"
         args.cases = list(PARITY_CASES if args.suite == "parity" else available)
@@ -213,7 +227,7 @@ def main():
         if args.output:
             directory.mkdir(parents=True, exist_ok=False)
         write_stdout(f"Artifacts: {directory}\n")
-        return run(args, directory)
+        return run(args, directory, available)
     except (AuditError, OSError, Refused, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
