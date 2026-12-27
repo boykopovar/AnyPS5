@@ -36,6 +36,7 @@ const uint SlotWord = 16u;
 const uint ModeWord = 17u;
 const uint FaultWord = 18u;
 const uint SamplerSlotWord = 19u;
+const uint TableSamplerClass = 0x80000000u;
 const uint TableImageKeyClass = 0xa0000000u;
 const uint TableSamplerKeyClass = 0x90000000u;
 const uint NoSamplerVariant = 0x40u;
@@ -123,6 +124,8 @@ void main() {
         uint modeWord = 0u;
         if (p.mode == 1u) {
             slot = Words(p.slots).words[record];
+        } else if (p.mode == 6u) {
+            slot = record + 1u;
         } else {
             uint key[15];
             Words descriptor = Words(p.descriptors + uint64_t(record) * 32ul);
@@ -132,6 +135,11 @@ void main() {
             key[8] = p.interfaceLow;
             key[9] = p.interfaceHigh;
             for (uint word = 10u; word < KeyWords; ++word) key[word] = 0u;
+            if (p.mode == 5u) {
+                key[10] = TableSamplerClass;
+                Words samplerWords = Words(p.samplers + uint64_t(record) * 16ul);
+                for (uint word = 0u; word < 4u; ++word) key[11u + word] = samplerWords.words[word];
+            }
             uint reported[15] = key;
             if (p.mode == 4u) {
                 key[10] = TableImageKeyClass;
@@ -143,6 +151,10 @@ void main() {
             bool found = lookup(key, reported, hit);
             slot = hit.x & SlotMask;
             modeWord = hit.y;
+            if (p.mode == 5u) {
+                if (!found || hit.z != 0u) continue;
+                modeWord += (hit.w & SlotMask) << 16u;
+            }
             if (p.mode == 4u) {
                 if (!found || hit.z != 0u) continue;
                 if ((hit.w & NoSamplerVariant) == 0u) {

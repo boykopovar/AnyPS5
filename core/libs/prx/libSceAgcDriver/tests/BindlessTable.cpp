@@ -508,6 +508,10 @@ Table::Key PairImageKey(std::uint32_t record) {
     return Abi::MakeImageKey(Descriptor(record), {InterfaceId, Abi::TableSamplerClass, PairSampler(record)});
 }
 
+Table::Key JoinedKey(std::uint32_t record) {
+    return Abi::MakeKey(Descriptor(record), InterfaceId, Abi::TableSamplerClass, PairSampler(record));
+}
+
 Table::Key PairSamplerKey(std::uint32_t record) {
     return Abi::MakeSamplerKey(PairVariant(record), PairSampler(record));
 }
@@ -550,8 +554,12 @@ void keyTests() {
     std::cout << "bindless key tests passed\n";
 }
 
+enum class FixtureKeys { Image, Joined, Halves };
+
+constexpr VkMemoryPropertyFlags HostInputs = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
 struct Fixture {
-    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u, FixtureKeys keys = FixtureKeys::Image, VkMemoryPropertyFlags inputs = HostInputs) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
         const auto neededSlots = std::max(peakSlots, records + 1u);
         Require(capacities.sampledImages >= neededSlots, "the device's update-after-bind sampled image limit is below the test's peak slots (" + std::to_string(neededSlots) + "): " + std::to_string(capacities.sampledImages));
@@ -559,12 +567,12 @@ struct Fixture {
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         total = records + missing;
-        descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 32u, AddressUsage);
-        slotList = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 4u, AddressUsage);
-        samplerWords = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 16u, AddressUsage);
+        descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 32u, AddressUsage, inputs);
+        slotList = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 4u, AddressUsage, inputs);
+        samplerWords = std::make_shared<Buffer>(context, static_cast<std::size_t>(total) * 16u, AddressUsage, inputs);
         auto* samplerDwords = reinterpret_cast<std::uint32_t*>(samplerWords->Bytes().data());
         std::memset(samplerDwords, 0, samplerWords->Bytes().size());
-        indices = std::make_shared<Buffer>(context, static_cast<std::size_t>(list) * 4u, AddressUsage);
+        indices = std::make_shared<Buffer>(context, static_cast<std::size_t>(list) * 4u, AddressUsage, inputs);
         auto* words = reinterpret_cast<std::uint32_t*>(descriptors->Bytes().data());
         auto* slotWords = reinterpret_cast<std::uint32_t*>(slotList->Bytes().data());
         slots.assign(total, 0u);
@@ -573,7 +581,12 @@ struct Fixture {
             std::copy(descriptor.begin(), descriptor.end(), words + static_cast<std::size_t>(record) * 8u);
             if (record < records) {
                 slots[record] = table->Heap().AllocateImage(DescriptorHeap::Array::SampledImages, images->View(record % DistinctImages), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                Require(table->Insert(RecordKey(record), DeviceImageValue{slots[record], RecordMode(record), 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record was not inserted");
+                if (keys == FixtureKeys::Halves) {
+                    InsertPair(record);
+                } else {
+                    const bool joined = keys == FixtureKeys::Joined;
+                    Require(table->Insert(joined ? JoinedKey(record) : RecordKey(record), DeviceImageValue{slots[record], RecordMode(record), 0u, joined ? PairSlot(record) : 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record was not inserted");
+                }
             }
             slotWords[record] = Abi::SlotIndex(slots[record]);
             std::ranges::copy(PairSampler(record), samplerDwords + static_cast<std::size_t>(record) * Table::SamplerWords);
@@ -1188,15 +1201,14 @@ void displacementTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
-double Benchmark(const Device& device, std::uint32_t records, std::uint32_t workingSet) {
+double Benchmark(const Device& device, std::uint32_t records, std::uint32_t workingSet, VkMemoryPropertyFlags inputs) {
     constexpr std::uint32_t Groups = 16384u;
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 16u;
     constexpr std::uint32_t Repeats = 7u;
-    Require(records > 0u && records <= (DeviceImageKeys::MaxBuckets / 2u - PairSamplers * PairVariants) / 2u,
+    Require(records > 0u && records <= DeviceImageKeys::MaxBuckets / 2u - PairSamplers * PairVariants,
             "benchmark record count must be between 1 and the key table's maximum live entries");
-    Fixture fixture(device, records, 0u, 1u << 20u, workingSet);
-    const auto& context = fixture.context;
+    const auto context = device.GetContext();
     Require(device.TimestampBits() != 0u, "the compute queue has no timestamps");
     VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1214,7 +1226,7 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
     allocation.commandBufferCount = 1;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &commands), "vkAllocateCommandBuffers");
-    const auto publish = [&] {
+    const auto publish = [&](Fixture& fixture) {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         Recorder recorder(context, device.Timeline());
         recorder.Activate();
@@ -1223,25 +1235,20 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         recorder.Sync();
         recorder.FlushDeferredReleases();
     };
-    publish();
-    const std::array<const char*, 5> names{"direct binding", "nonuniform heap index (slot from a buffer)", "BDA T# load + hash + probe + nonuniform heap index", "same, key uniform per subgroup", "image half, then the sampler half of its variant"};
-    std::array<double, 5> best{};
+    const std::array<const char*, 7> names{"direct binding", "nonuniform heap index (slot from a buffer)", "BDA T# load + hash + probe + nonuniform heap index", "same, key uniform per subgroup", "image half, then the sampler half of its variant", "BDA T# and S# load + one joined key", "nonuniform heap index (slot from the record)"};
+    std::array<double, 7> best{};
     const auto period = static_cast<double>(device.Properties().limits.timestampPeriod);
-    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
-    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
-    std::vector<std::uint32_t> slotModes(fixture.total, 0u);
-    std::vector<std::uint32_t> pairModes(fixture.total, 0u);
+    std::vector<std::uint32_t> imageOf(records, ~0u);
+    std::vector<std::uint32_t> modeOf(records, 0u);
+    std::vector<std::uint32_t> slotModes(records, 0u);
+    std::vector<std::uint32_t> pairModes(records, 0u);
     for (std::uint32_t record = 0; record < records; ++record) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
         pairModes[record] = RecordMode(record) + (PairSlot(record) << 16u);
     }
-    for (std::uint32_t mode = 0; mode < names.size(); ++mode) {
+    const auto measure = [&](Fixture& fixture, std::uint32_t mode) {
         best[mode] = 1e30;
-        if (mode == 4u) {
-            for (std::uint32_t record = 0; record < records; ++record) fixture.InsertPair(record);
-            publish();
-        }
         for (std::uint32_t repeat = 0; repeat < Repeats; ++repeat) {
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1266,10 +1273,21 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
         }
         const auto samples = static_cast<double>(Threads) * Iterations;
         std::uint32_t mismatches = 0;
-        if (mode != 3u) mismatches = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, mode == 0u, imageOf, mode == 1u ? slotModes : mode == 4u ? pairModes : modeOf); }, names[mode]);
+        if (mode != 3u) mismatches = Mismatches(results->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, mode == 0u, imageOf, mode == 1u || mode == 6u ? slotModes : mode == 4u || mode == 5u ? pairModes : modeOf); }, names[mode]);
         std::printf("mode %u %-52s %9.3f ms  %7.4f ns/sample  (%u records, %u read, %s)\n", mode, names[mode], best[mode] / 1e6, best[mode] / samples, records, workingSet != 0u ? std::min(workingSet, records) : records, mode == 3u ? "not checked" : mismatches == 0u ? "results exact" : "RESULTS WRONG");
         Require(mismatches == 0u, std::string(names[mode]) + " read wrong results");
-    }
+    };
+    const auto run = [&](FixtureKeys keys, std::uint32_t entries, std::initializer_list<std::uint32_t> modes) {
+        Fixture fixture(device, records, 0u, 1u << 20u, workingSet, BindlessTable::DefaultRingCapacity, 0u, 0u, keys, inputs);
+        publish(fixture);
+        const auto buckets = fixture.table->Totals().buckets;
+        std::printf("key table: %u entries in %llu buckets, %.1f%% full\n", entries, static_cast<unsigned long long>(buckets), 100.0 * entries / static_cast<double>(buckets));
+        for (const auto mode : modes) measure(fixture, mode);
+        device.WaitIdle();
+    };
+    run(FixtureKeys::Image, records, {0u, 1u, 6u, 2u, 3u});
+    run(FixtureKeys::Joined, records, {5u});
+    run(FixtureKeys::Halves, records + std::min(records, PairSamplers * PairVariants), {4u});
     context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     device.WaitIdle();
     return (best[2] - best[0]) / (static_cast<double>(Threads) * Iterations);
@@ -1366,7 +1384,9 @@ int main(int argc, char** argv) {
             };
             const auto records = argc >= 3 ? parse(argv[2]) : 33000u;
             const auto workingSet = argc >= 4 ? parse(argv[3]) : 0u;
-            const auto extra = Benchmark(*device, records, workingSet);
+            const std::string_view placement = argc >= 5 ? argv[4] : "host";
+            Require(placement == "host" || placement == "device", "the benchmark's input buffers go in host or device memory");
+            const auto extra = Benchmark(*device, records, workingSet, placement == "device" ? HostInputs | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : HostInputs);
             std::printf("lookup overhead over a direct binding: %.4f ns/sample\n", extra);
             return 0;
         }
