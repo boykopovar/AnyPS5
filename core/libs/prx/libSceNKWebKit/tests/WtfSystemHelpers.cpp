@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -129,10 +130,13 @@ void TestDataFileMovesWhileItIsLocked(const std::filesystem::path& directory) {
     BeginDataFile();
     _ZN3WTF11setDataFileEPKc("/nkwebkit-system-helpers/moved.txt");
     std::atomic<bool> hasPrinted{false};
+    std::latch aboutToPrint{1};
     std::thread other([&] {
+        aboutToPrint.count_down();
         Print("other");
         hasPrinted = true;
     });
+    aboutToPrint.wait();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     const bool hasPrintedWhileLocked = hasPrinted;
     Print("own ");
