@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import performance_capture
 import trace_digest
 
 
@@ -54,8 +55,8 @@ def _rank(edge):
 
 def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        value = performance_capture.strict_json(Path(path).read_bytes(), str(path))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
     return validate_graph(value, path, limit=limit, consumer=consumer, provider=provider, library=library,
                           unresolved_only=unresolved_only)

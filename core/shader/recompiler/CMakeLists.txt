@@ -313,6 +313,8 @@ function(add_shader_recompiler target runtimeTarget)
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
+            PipelineSpecialization::IsPipelineAddress
+            PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
@@ -363,6 +365,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderCacheDirectory
             ShaderDiskCache::Shutdown
             ShaderStage
+            SpecializationConstantName
             HashSpirvWords
             ShaderDiskCache::DecodeResult
             ShaderDiskCache::Enabled
@@ -449,6 +452,8 @@ function(add_shader_recompiler target runtimeTarget)
             SPIRV
             SPIRV-Tools-static
     )
+    target_link_libraries(${target} PRIVATE libzstd_static)
+    target_include_directories(${target} SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/3rdparty/zstd/lib")
 
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
         target_link_libraries(${target} PRIVATE SPIRV-Tools-opt)

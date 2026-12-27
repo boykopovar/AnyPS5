@@ -32,11 +32,14 @@ int main() {
     Require(update.Refresh(start + 1s), "a refresh without a flip for the interval must push the title");
     Require(!update.Refresh(start + 1500ms), "a refresh must not push again before the interval");
     Require(update.Flip(1, start + 1600ms), "the first flip must push the initial title");
+    Require(update.FpsUpdated(), "the first flip must mark the FPS update");
     auto now = start + 1600ms;
     for (std::uint64_t frame = 2; frame <= 120; ++frame) {
         now += 20ms;
         const bool pushed = update.Flip(frame, now);
+        Require(update.FpsUpdated() == pushed, "a flip must report only its own FPS update");
         Require(pushed == (frame == 101) && !update.Refresh(now + 10ms), "steady-state flips must push only when the fps window closes and refreshes must not push");
+        Require(!update.FpsUpdated(), "an early refresh must clear the FPS update flag");
         if (pushed) Require(update.Fps() > 49.0 && update.Fps() < 51.0, "the fps window must count the flips it saw");
     }
     const auto lastFlip = now;

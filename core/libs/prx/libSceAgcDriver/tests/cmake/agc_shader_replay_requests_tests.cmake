@@ -15,4 +15,13 @@ if(BUILD_TESTING)
         set_tests_properties(agc_shader_replay_requests agc_shader_replay_tool PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME agc_shader_replay_compare COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/shader_compare.py
+                "${agcShaderReplayCapture}/inactive.req" --baseline $<TARGET_FILE:agc_shader_replay> --candidate $<TARGET_FILE:agc_shader_replay> --expect-identical)
+        set_tests_properties(agc_shader_replay_compare PROPERTIES FIXTURES_REQUIRED agc_shader_replay_capture TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(agc_shader_replay_compare PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
 endif()

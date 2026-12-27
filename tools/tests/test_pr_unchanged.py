@@ -73,8 +73,27 @@ class CandidateTests(unittest.TestCase):
         self.assertIsNone(pr_unchanged.candidate(node(merge=False))["base"])
 
     def test_a_missing_number_is_rejected(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "positive integer number"):
             pr_unchanged.candidate({"labels": {"nodes": []}})
+
+    def test_nonpositive_and_boolean_numbers_are_rejected(self):
+        for number in (True, False, 0, -7, 7.0):
+            with self.subTest(number=number), self.assertRaisesRegex(ValueError, "positive integer number"):
+                pr_unchanged.candidate({"number": number, "labels": {"nodes": []}})
+
+    def test_a_null_pull_request_node_is_rejected_contextually(self):
+        with self.assertRaisesRegex(ValueError, "pull request node must be an object"):
+            pr_unchanged.candidate(None)
+
+    def test_malformed_nested_nodes_are_rejected_contextually(self):
+        cases = (
+            ({"number": 7, "labels": None, "potentialMergeCommit": None}, "pull request labels connection"),
+            ({"number": 7, "labels": {"nodes": [None]}, "potentialMergeCommit": None}, "malformed label node"),
+            ({"number": 7, "labels": {"nodes": []}, "potentialMergeCommit": {"tree": {"oid": "t"}, "parents": {"nodes": [None]}}}, "malformed first merge parent"),
+        )
+        for value, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                pr_unchanged.candidate(value)
 
 
 class ConfirmTests(unittest.TestCase):
@@ -146,6 +165,16 @@ class MainTests(unittest.TestCase):
             except SystemExit as exit:
                 code = exit.code
         return code, out.getvalue(), err.getvalue()
+
+    def test_malformed_pull_request_nodes_fail_before_any_write(self):
+        for item in (None, node(number=True), node(number=0), node(number=-7)):
+            with self.subTest(item=item):
+                api = Api([item])
+                code, out, err = self.run_main(api)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn("cannot read pull requests: pull request", err)
+                self.assertEqual(api.calls, [])
 
     def test_a_confirmed_pull_request_is_labeled_and_commented_once(self):
         api = Api([node()])
