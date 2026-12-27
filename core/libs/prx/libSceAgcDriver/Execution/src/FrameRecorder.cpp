@@ -376,7 +376,6 @@ void FrameRecorder::writeReferenceFrames() {
         warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
-    const GuestClockHold clock;
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
         try {
@@ -588,6 +587,7 @@ bool FrameRecorder::settle(std::optional<std::uint32_t> releasing) {
 }
 
 void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing, std::span<const Shader* const> shaders) {
+    const GuestClockHold clock;
     if (abandonIfDiskLow()) return;
     auto& driver = DriverDetail::Driver::Get();
     const struct Hold {
@@ -856,12 +856,8 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
             }
         }
     };
-    if (!releasing) {
-        const GuestClockHold clock;
-        collectBlocks();
-    }
+    if (!releasing) collectBlocks();
     if ((!blocks.empty() || !deferred.empty() || !hostSpans.empty()) && !settle(releasing)) return;
-    const GuestClockHold clock;
     auto& driver = DriverDetail::Driver::Get();
     const auto [accepted, completed] = driver.SerialProgress();
     std::vector<std::array<std::uint64_t, 4>> parked;
@@ -1198,6 +1194,7 @@ bool FrameRecorder::NotingGpuStoresForTest() {
 }
 
 void FrameRecorder::start() {
+    const GuestClockHold clock;
     constexpr std::uint64_t MaxStartAttempts = 600;
     constexpr std::uint64_t WaitingReportEvery = 50;
     ++startAttempts;
@@ -1217,7 +1214,6 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
-    const GuestClockHold clock;
     releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
@@ -1287,6 +1283,7 @@ void FrameRecorder::start() {
 }
 
 void FrameRecorder::finish() {
+    const GuestClockHold clock;
     emitDelta();
     GuestMemory::SetOwnStoreCompare(false);
     GuestMemory::SetLeftWatchCompare(false);
@@ -1296,10 +1293,7 @@ void FrameRecorder::finish() {
     std::tie(end.accepted, end.completed) = DriverDetail::Driver::Get().SerialProgress();
     writer->WriteCall(end);
     writeReferenceFrames();
-    {
-        const GuestClockHold clock;
-        writer->Finish(header());
-    }
+    writer->Finish(header());
     const auto costs = writer->Costs();
     std::fprintf(stderr, "[frame-capture] delta costs: %.1f MiB of unwatched pages changed, found by compares taking %.2f s, %llu repeated parts compared in %.2f s, %llu parts evicted from the delta cache\n",
                  static_cast<double>(unwatchedChangedBytes) / (1024.0 * 1024.0), unwatchedCompareSeconds, static_cast<unsigned long long>(costs.compared), costs.compareSeconds,
