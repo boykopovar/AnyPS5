@@ -257,7 +257,9 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
     const bool takenBack = mode == "leaves_watch_cpu_taken_back";
     const bool handedOn = mode == "leaves_watch_cpu_handed_on" || takenBack;
     if (mode == "leaves_watch_cpu_before" || complement || handedOn || mode.starts_with("leaves_watch_cpu_other_swizzle")) store();
+    if (mode == "leaves_watch_cpu_during") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes) { std::memset(reinterpret_cast<void*>(address), 5, bytes); });
     AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    AgcDriver::Graphics::SetStencilUnwatchHookForTest(nullptr);
     Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
     if (again) {
         if (mode == "leaves_watch_again_cpu") store();
@@ -281,12 +283,23 @@ void LeavesWatch(Fixture& fixture, std::string_view mode) {
     }
     if (mode.starts_with("leaves_watch_cpu_other_swizzle")) {
         const bool drawn = mode.ends_with("_drawn");
-        auto other = fixture.Surface(0u);
+        const bool cleared = mode.ends_with("_cleared");
+        auto other = fixture.Surface(1u);
         other.swizzle = 0u;
-        const std::uint8_t newest = drawn ? 91u : 5u;
+        if (cleared) {
+            other.htile = fixture.Stencil(3u);
+            std::memset(reinterpret_cast<void*>(other.htile), 0xff, Block);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            other.htileStencil = true;
+        }
+        const std::uint8_t newest = drawn ? 91u : cleared ? 0u : 5u;
         static_cast<void>(fixture.Draw(other, Fixture::Options(91u, drawn)));
+        if (cleared) {
+            AgcDriver::Graphics::NoteDepthMetadataFill(other.htile, Block, 0u);
+            Require(fixture.Draw(other, Fixture::Options(0u, false)) == Texels, "the surface with another swizzle does not hold its HTILE clear");
+        }
         const auto tested = fixture.Draw(fixture.Surface(0u), Fixture::Options(newest, false));
-        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see " + (drawn ? "the draw of a surface with another swizzle" : "a CPU store") + " once the first surface has a stencil plane back that left the write watch");
+        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see " + (drawn ? "the draw of a surface with another swizzle" : cleared ? "the HTILE clear of a surface with another swizzle" : "a CPU store") + " once the first surface has a stencil plane back that left the write watch");
         return;
     }
     if (mode == "leaves_watch_cpu_after") store();

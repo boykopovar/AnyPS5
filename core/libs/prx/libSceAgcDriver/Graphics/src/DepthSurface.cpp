@@ -1567,21 +1567,27 @@ public:
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) stencilFill.reset();
     }
 
-    void TakeStencilBaseline(bool leavingWatch = false) {
+    void TakeStencilBaseline() {
         const auto [begin, end] = staleStencilRange(*this);
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if ((!leavingWatch && GuestMemory::Watched(begin, bytes)) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
+        if (GuestMemory::Watched(begin, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes)) {
             StorageTexture::InstallUnwatchHook();
             stencilBaseline.clear();
             return;
         }
         stencilBaseline.resize(bytes);
-        if (leavingWatch) GuestMemory::ReadCommittedUnsynced(begin, stencilBaseline);
-        else GuestMemory::Read(begin, stencilBaseline);
+        GuestMemory::Read(begin, stencilBaseline);
+    }
+
+    void DropStencilReload() {
+        if (!StencilMirrorable()) unloadedPlanes &= ~static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT);
     }
 
     void MarkStencilStale(bool written = false) {
-        if (written) stencilWrittenSinceClear = true;
+        if (written) {
+            stencilWrittenSinceClear = true;
+            DropStencilReload();
+        }
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
@@ -1610,6 +1616,7 @@ public:
         }
         if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
             MarkStencilStale();
+            DropStencilReload();
             stencilWrittenSinceClear = false;
         }
     }
@@ -6545,6 +6552,12 @@ bool StencilUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64
     return std::ranges::any_of(ranges, [](const auto& range) { return range.first < range.second && overlapsStalePlane(range.first, range.second); });
 }
 
+static std::atomic<void (*)(std::uint64_t address, std::size_t bytes)> stencilUnwatchHookForTest{nullptr};
+
+void SetStencilUnwatchHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    stencilUnwatchHookForTest.store(hook, std::memory_order_release);
+}
+
 void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
     const auto end = address + bytes;
     if (!overlapsStalePlane(address, end)) return;
@@ -6556,13 +6569,20 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
         const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
         const auto stencilBytes = static_cast<std::size_t>(stencilEnd - stencilBegin);
         if (stencilBegin >= end || address >= stencilEnd || !GuestMemory::Watched(stencilBegin, stencilBytes)) continue;
-        if (stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes)) {
-            retireStencil(*surface);
-            surface->TakeStencilBaseline(true);
-            surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
-        } else if (const auto* recorder = Recorder::Active(); recorder == nullptr || !recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
-            surface->TakeStencilBaseline(true);
+        std::vector<std::byte> leaving;
+        if (GuestMemory::Accessible(reinterpret_cast<const void*>(stencilBegin), stencilBytes)) {
+            leaving.resize(stencilBytes);
+            GuestMemory::ReadCommittedUnsynced(stencilBegin, leaving);
         }
+        const bool written = stencilWrittenSinceBaseline(*surface, stencilBegin, stencilBytes);
+        if (const auto hook = stencilUnwatchHookForTest.load(std::memory_order_acquire)) hook(stencilBegin, stencilBytes);
+        if (written) {
+            retireStencil(*surface);
+            surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        } else if (const auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(stencilBegin, stencilBytes)) {
+            continue;
+        }
+        surface->stencilBaseline = std::move(leaving);
     }
 }
 
