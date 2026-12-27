@@ -53,6 +53,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalOperands.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/SharedStubData.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreOperands.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ScalarCompareOperands.cpp
@@ -70,6 +71,8 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/VariableShiftLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/GatherLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
@@ -80,6 +83,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CodeInstructionCollector.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SceCodeExtent.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/ReferencedTail.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/RelativeJumpTables.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/ReplacedPltStubs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter.cpp
@@ -121,6 +125,15 @@ if(BUILD_TESTING)
     target_include_directories(console_progress_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include)
     add_test(NAME console_progress COMMAND console_progress_tests)
     set_tests_properties(console_progress PROPERTIES TIMEOUT 20)
+
+    add_test_executable(native_modules_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/NativeModulesTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/NativeModules.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp)
+    target_link_libraries(native_modules_tests PRIVATE relinker_core)
+    target_include_directories(native_modules_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+    add_test(NAME native_modules COMMAND native_modules_tests)
+    set_tests_properties(native_modules PROPERTIES TIMEOUT 20)
 
     add_test_executable(guest_load_ranges_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/GuestLoadRangesTests.cpp)
     target_link_libraries(guest_load_ranges_tests PRIVATE relinker_core)
@@ -192,6 +205,16 @@ if(BUILD_TESTING)
     add_test(NAME widen_broadcast_lowering COMMAND widen_broadcast_lowering_tests)
     set_tests_properties(widen_broadcast_lowering PROPERTIES TIMEOUT 120)
 
+    add_test_executable(variable_shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/VariableShiftLoweringTests.cpp)
+    target_link_libraries(variable_shift_lowering_tests PRIVATE relinker_core)
+    add_test(NAME variable_shift_lowering COMMAND variable_shift_lowering_tests)
+    set_tests_properties(variable_shift_lowering PROPERTIES TIMEOUT 60)
+
+    add_test_executable(gather_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/GatherLoweringTests.cpp)
+    target_link_libraries(gather_lowering_tests PRIVATE relinker_core)
+    add_test(NAME gather_lowering COMMAND gather_lowering_tests)
+    set_tests_properties(gather_lowering PROPERTIES TIMEOUT 60)
+
     add_test_executable(f16c_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/F16cLoweringTests.cpp)
     target_link_libraries(f16c_lowering_tests PRIVATE relinker_core)
     add_test(NAME f16c_lowering COMMAND f16c_lowering_tests)
@@ -206,6 +229,11 @@ if(BUILD_TESTING)
     target_link_libraries(mulx_lowering_tests PRIVATE relinker_core)
     add_test(NAME mulx_lowering COMMAND mulx_lowering_tests)
     set_tests_properties(mulx_lowering PROPERTIES TIMEOUT 20)
+
+    add_test_executable(reciprocal_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/ReciprocalLoweringTests.cpp)
+    target_link_libraries(reciprocal_lowering_tests PRIVATE relinker_core)
+    add_test(NAME reciprocal_lowering COMMAND reciprocal_lowering_tests)
+    set_tests_properties(reciprocal_lowering PROPERTIES TIMEOUT 120)
 
     add_test_executable(relinker_conversion_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ConversionTests.cpp)
     target_link_libraries(relinker_conversion_tests PRIVATE relinker_core)
@@ -663,6 +691,7 @@ if(BUILD_TESTING)
     add_test_executable(linux_load_pages_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/LinuxLoadPageTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxElfPatcher.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/SharedStubData.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SegmentFilter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/EntryStubBuilder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/ProgramHeaderLayoutBuilder.cpp
@@ -1194,6 +1223,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_string_table_bounds.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_code_extent COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_code_extent.py $<TARGET_FILE:relinker>)
+        add_test(NAME sce_referenced_code COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_referenced_code.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_relro COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_relro.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_module_code_extent COMMAND ${Python3_EXECUTABLE}
@@ -1369,6 +1400,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ToIntelLinuxStubsTests.cpp
         )
         target_include_directories(to_intel_linux_stubs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        add_dependencies(to_intel_linux_stubs_tests relinker)
         add_test(NAME to_intel_linux_stubs COMMAND to_intel_linux_stubs_tests $<TARGET_FILE:relinker>)
 
         add_test_executable(rela_bounds_tests
@@ -1380,10 +1412,12 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SyscallScannerTests.cpp
         )
         add_test(NAME syscall_scanner COMMAND syscall_scanner_tests $<TARGET_FILE:relinker>)
+        add_dependencies(syscall_scanner_tests relinker)
         add_test_executable(guest_intel_trampolines_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/GuestIntelTrampolinesTests.cpp
         )
         target_include_directories(guest_intel_trampolines_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        add_dependencies(guest_intel_trampolines_tests relinker)
         add_test(NAME guest_intel_trampolines_execution COMMAND guest_intel_trampolines_tests $<TARGET_FILE:relinker>)
 
         add_test_executable(dynamic_table_bounds_tests

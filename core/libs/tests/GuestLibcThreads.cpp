@@ -2,6 +2,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
@@ -112,7 +113,7 @@ static void MutexBasics() {
     Require(_Mtx_unlock_nid_postfix(&unknownBitsMutex) == success);
     _Mtx_destroy_nid_postfix(&unknownBitsMutex);
 
-    RequireThrows<std::invalid_argument>([] { _Mtx_init_nid_postfix(nullptr, tryable); });
+    RequireThrows<GuestFaultError>([] { _Mtx_init_nid_postfix(nullptr, tryable); });
     RequireThrows<std::invalid_argument>([] { _Mtx_lock_nid_postfix(nullptr); });
     RequireThrows<std::invalid_argument>([] { _Mtx_unlock_nid_postfix(nullptr); });
 }
@@ -137,7 +138,7 @@ static void DefaultNameOverrideMutex() {
     Require(_Mtx_unlock_nid_postfix(&recursiveMutex) == success && _Mtx_unlock_nid_postfix(&recursiveMutex) == success);
     _Mtx_destroy_nid_postfix(&recursiveMutex);
 
-    RequireThrows<std::invalid_argument>([] { _Mtx_init_with_default_name_override_nid_postfix(nullptr, tryable, "null"); });
+    RequireThrows<GuestFaultError>([] { _Mtx_init_with_default_name_override_nid_postfix(nullptr, tryable, "null"); });
 }
 
 static void RecursiveMutex() {
@@ -273,15 +274,21 @@ static void ConditionBroadcast() {
     void* invalidCondition = nullptr;
     RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&invalidCondition); });
     RequireThrows<std::invalid_argument>([] { _Cnd_broadcast_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([] { _Cnd_init_nid_postfix(nullptr); });
+    RequireThrows<GuestFaultError>([] { _Cnd_init_nid_postfix(nullptr); });
     _Cnd_destroy_nid_postfix(&condition);
 
-    Require(condition == nullptr);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
     RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&condition); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&condition); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&condition, &mutex); });
+    _Cnd_destroy_nid_postfix(&condition);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_signal_nid_postfix(&condition) == success);
+    _Cnd_destroy_nid_postfix(&condition);
     void* emptyCondition = nullptr;
     _Cnd_destroy_nid_postfix(&emptyCondition);
 
-    RequireThrows<std::invalid_argument>([] { _Cnd_destroy_nid_postfix(nullptr); });
+    RequireThrows<GuestFaultError>([] { _Cnd_destroy_nid_postfix(nullptr); });
     _Mtx_destroy_nid_postfix(&mutex);
 
 }
@@ -685,13 +692,13 @@ static void** ReadOnlyHandleSlot(void* value) {
 static void UnusableHandlePointers() {
     auto** const unmapped = reinterpret_cast<void**>(std::uintptr_t{0x10});
     auto** const readOnlyNull = ReadOnlyHandleSlot(nullptr);
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(unmapped, plain); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(readOnlyNull, plain); });
-    RequireThrows<std::invalid_argument>([&] { _Mtx_init_with_name_nid_postfix(unmapped, plain, "unmapped"); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(unmapped); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(readOnlyNull); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_init_with_default_name_override_nid_postfix(readOnlyNull, "read-only"); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_destroy_nid_postfix(unmapped); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_nid_postfix(unmapped, plain); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<GuestFaultError>([&] { _Mtx_init_with_name_nid_postfix(unmapped, plain, "unmapped"); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_nid_postfix(unmapped); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_nid_postfix(readOnlyNull); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_init_with_default_name_override_nid_postfix(readOnlyNull, "read-only"); });
+    RequireThrows<GuestFaultError>([&] { _Cnd_destroy_nid_postfix(unmapped); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v219_Mtx_init_with_nameEPP13pthread_mutexiPKc_nid_postfix(unmapped, plain, "unmapped"); });
     RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v29_Mtx_initEPP13pthread_mutexi_nid_postfix(readOnlyNull, plain); });
     RequireThrows<std::invalid_argument>([&] { _Mtx_trylock_nid_postfix(readOnlyNull); });
@@ -705,7 +712,7 @@ static void UnusableHandlePointers() {
     Require(*static_cast<void* volatile*>(readOnlyCondition) == condition);
     Require(_Cnd_signal_nid_postfix(&condition) == success);
     _Cnd_destroy_nid_postfix(&condition);
-    Require(condition == nullptr);
+    Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
 }
 
 #ifdef _WIN32
