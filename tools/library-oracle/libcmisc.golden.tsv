@@ -1,0 +1,173 @@
+# console-oracle golden v1
+# source: libSceLibcInternal.sprx of a PS5 (firmware 11.60, homebrew payload process), 2026-11-07 to 2026-12-27; two equal runs for rand, rand48, memset_s, error and inet, one run for the cases named mtx, mtxlock, mtxowns, mtxinit, snprintf and memalign
+# successful malloc, memalign and posix_memalign calls are left out: the application heap needs a relinked executable
+# published with their probes in boykopovar/AnyPS5 #16612, #16619, #17664, #18347, #21897, #22020, #23375 and with this file
+# columns: id	lib	func	args	expect	status	ret	retn	buffers...
+libcmisc_rand_1_1_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000001851f42d	-
+libcmisc_rand_1_1_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000000b18ccf	-
+libcmisc_rand_1_1_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000000bb5f646	-
+libcmisc_rand_1_2_s	libSceLibcInternal.sprx	srand	i:0x1	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_2_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000001851f42d	-
+libcmisc_rand_1_2_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000000b18ccf	-
+libcmisc_rand_1_2_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000000bb5f646	-
+libcmisc_rand_1_3_s	libSceLibcInternal.sprx	srand	i:0x0	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_3_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000000000000	-
+libcmisc_rand_1_3_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000001851f42d	-
+libcmisc_rand_1_3_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000000b18ccf	-
+libcmisc_rand_1_4_s	libSceLibcInternal.sprx	srand	i:0x2a	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_4_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000003d720f6e	-
+libcmisc_rand_1_4_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000003800fec1	-
+libcmisc_rand_1_4_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000000f6ada53	-
+libcmisc_rand_1_5_s	libSceLibcInternal.sprx	srand	i:0x7fffffff	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_5_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000000df8cb69	-
+libcmisc_rand_1_5_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000030ba327f	-
+libcmisc_rand_1_5_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000002ebfb7d2	-
+libcmisc_rand_1_6_s	libSceLibcInternal.sprx	srand	i:0x80000000	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_6_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x00000000264abf96	-
+libcmisc_rand_1_6_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x000000001919cb21	-
+libcmisc_rand_1_6_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000039c42149	-
+libcmisc_rand_1_7_s	libSceLibcInternal.sprx	srand	i:0xffffffff	setup	ok	0x0000000000000000	-
+libcmisc_rand_1_7_r1	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000034438aff	-
+libcmisc_rand_1_7_r2	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000031820974	-
+libcmisc_rand_1_7_r3	libSceLibcInternal.sprx	rand	-	ret	ok	0x0000000027d24c4d	-
+libcmisc_rand_2_1_r1	libSceLibcInternal.sprx	rand_r	p32:0x1		ok	0x00000000000041a7	-	a0=a7410000
+libcmisc_rand_2_1_r2	libSceLibcInternal.sprx	rand_r	p32:0x41a7		ok	0x0000000010d63af1	-	a0=f13ad610
+libcmisc_rand_2_2_r1	libSceLibcInternal.sprx	rand_r	p32:0x0		ok	0x000000002ae1b767	-	a0=67b7e12a
+libcmisc_rand_2_2_r2	libSceLibcInternal.sprx	rand_r	p32:0x2ae1b767		ok	0x0000000048cfe12f	-	a0=2fe1cf48
+libcmisc_rand_2_3_r1	libSceLibcInternal.sprx	rand_r	p32:0x3039		ok	0x000000000c5dee2f	-	a0=2fee5d0c
+libcmisc_rand_2_3_r2	libSceLibcInternal.sprx	rand_r	p32:0xc5dee2f		ok	0x000000006ac05600	-	a0=0056c06a
+libcmisc_rand_2_4_r1	libSceLibcInternal.sprx	rand_r	p32:0x7fffffff		ok	0x0000000000000000	-	a0=00000000
+libcmisc_rand_2_4_r2	libSceLibcInternal.sprx	rand_r	p32:0x0		ok	0x000000002ae1b767	-	a0=67b7e12a
+libcmisc_rand_2_5_r1	libSceLibcInternal.sprx	rand_r	p32:0x80000000		ok	0x000000007fffbe58	-	a0=58beff7f
+libcmisc_rand_2_5_r2	libSceLibcInternal.sprx	rand_r	p32:0x7fffbe58		ok	0x000000006f29c50e	-	a0=0ec5296f
+libcmisc_rand_3_1_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000006b8b4567	-
+libcmisc_rand_3_1_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x00000000327b23c6	-
+libcmisc_rand_3_1_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x00000000643c9869	-
+libcmisc_rand_3_2_s	libSceLibcInternal.sprx	srandom	i:0x1	setup	ok	0x0000000000000000	-
+libcmisc_rand_3_2_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000006b8b4567	-
+libcmisc_rand_3_2_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x00000000327b23c6	-
+libcmisc_rand_3_2_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x00000000643c9869	-
+libcmisc_rand_3_3_s	libSceLibcInternal.sprx	srandom	i:0x0	setup	ok	0x0000000000000000	-
+libcmisc_rand_3_3_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x00000000226e5331	-
+libcmisc_rand_3_3_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x000000004a656e89	-
+libcmisc_rand_3_3_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x000000000b80544b	-
+libcmisc_rand_3_4_s	libSceLibcInternal.sprx	srandom	i:0x2a	setup	ok	0x0000000000000000	-
+libcmisc_rand_3_4_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000000448be46	-
+libcmisc_rand_3_4_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x000000002a3c4464	-
+libcmisc_rand_3_4_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x000000005866c031	-
+libcmisc_rand_3_5_s	libSceLibcInternal.sprx	srandom	i:0x80000000	setup	ok	0x0000000000000000	-
+libcmisc_rand_3_5_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000004fad0d5d	-
+libcmisc_rand_3_5_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x0000000048255ae0	-
+libcmisc_rand_3_5_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x0000000056402720	-
+libcmisc_rand_3_6_s	libSceLibcInternal.sprx	srandom	i:0xffffffff	setup	ok	0x0000000000000000	-
+libcmisc_rand_3_6_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000000f31db3b	-
+libcmisc_rand_3_6_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x0000000047d5b6cc	-
+libcmisc_rand_3_6_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x0000000015d2aa08	-
+libcmisc_rand_4_1	libSceLibcInternal.sprx	initstate	i:1,out:256,i:256	setup	ok	0x0000000000000000	-
+libcmisc_rand_4_2_r1	libSceLibcInternal.sprx	random	-	ret	ok	0x000000001e6fd23a	-
+libcmisc_rand_4_2_r2	libSceLibcInternal.sprx	random	-	ret	ok	0x000000002541a45c	-
+libcmisc_rand_4_2_r3	libSceLibcInternal.sprx	random	-	ret	ok	0x000000006c43a0db	-
+libcmisc_rand_4_3	libSceLibcInternal.sprx	initstate	i:1,out:64,i:7	r64,ret	ok	0x0000000000000000	-	errno=0
+libcmisc_rand48_b_s	libSceLibcInternal.sprx	seed48	in:111122223333	setup	ok	0x0000000000000000	-
+libcmisc_rand48_b_r1	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000000a7ccec1	-
+libcmisc_rand48_b_r2	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x0000000026baa198	-
+libcmisc_rand48_b_r3	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000000afbe18f	-
+libcmisc_rand48_b_r4	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000001ed69924	-
+libcmisc_rand48_b_r5	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000007a074b90	-
+libcmisc_rand48_c_1_s	libSceLibcInternal.sprx	lcong48	in:1111222233336de6ecde05000b00	setup	ok	0x0000000000000000	-
+libcmisc_rand48_c_1_r1	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000000a7ccec1	-
+libcmisc_rand48_c_1_r2	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x0000000026baa198	-
+libcmisc_rand48_c_1_r3	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000000afbe18f	-
+libcmisc_rand48_c_1_r4	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000001ed69924	-
+libcmisc_rand48_c_1_r5	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000007a074b90	-
+libcmisc_rand48_c_2_s	libSceLibcInternal.sprx	lcong48	in:1111222233330300000000000500	setup	ok	0x0000000000000000	-
+libcmisc_rand48_c_2_r1	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000004cccb333	-
+libcmisc_rand48_c_2_r2	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x0000000066661999	-
+libcmisc_rand48_c_2_r3	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x0000000033324ccb	-
+libcmisc_rand48_c_2_r4	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000001996e663	-
+libcmisc_rand48_c_2_r5	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000004cc4b32b	-
+libcmisc_rand48_d_1_s	libSceLibcInternal.sprx	srand48	i:1	setup	ok	0x0000000000000000	-
+libcmisc_rand48_d_1_r1	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x00000000055424a4	-
+libcmisc_rand48_d_1_r2	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000003a2ccef5	-
+libcmisc_rand48_d_1_r3	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000006adb4a65	-
+libcmisc_rand48_d_1_r4	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000002b019719	-
+libcmisc_rand48_d_1_r5	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000004861f4ef	-
+libcmisc_rand48_d_2_s	libSceLibcInternal.sprx	srand48	i:1	setup	ok	0x0000000000000000	-
+libcmisc_rand48_d_2_r1	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x00000000055424a4	-
+libcmisc_rand48_d_2_r2	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000003a2ccef5	-
+libcmisc_rand48_d_2_r3	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000006adb4a65	-
+libcmisc_rand48_d_2_r4	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000002b019719	-
+libcmisc_rand48_d_2_r5	libSceLibcInternal.sprx	lrand48	-	r64,ret	ok	0x000000004861f4ef	-
+libcmisc_mtx_1_1	libSceLibcInternal.sprx	_Mtx_init	out:8,i:0x1	ret	ok	0x0000000000000000	-
+libcmisc_mtx_1_2	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_1_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_1_3	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_1_1.0	ret	ok	0x0000000000000003	-
+libcmisc_mtx_1_4	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtx_1_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_1_5	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_1_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_1_7	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtx_1_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_1_8	libSceLibcInternal.sprx	_Mtx_destroy	ref:libcmisc_mtx_1_1.0	setup	ok	0x0000000000000000	-
+libcmisc_mtx_2_1	libSceLibcInternal.sprx	_Mtx_init	out:8,i:0x101	ret	ok	0x0000000000000000	-
+libcmisc_mtx_2_2	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_2_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_2_3	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_2_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_2_4	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtx_2_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_2_5	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtx_2_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_2_6	libSceLibcInternal.sprx	_Mtx_destroy	ref:libcmisc_mtx_2_1.0	setup	ok	0x0000000000000000	-
+libcmisc_mtx_3_1	libSceLibcInternal.sprx	_Mtx_init	out:8,i:0x2	ret	ok	0x0000000000000000	-
+libcmisc_mtx_3_2	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_3_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtx_3_3	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtx_3_1.0	ret	ok	0x0000000000000003	-
+libcmisc_mtx_3_4	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtx_3_1.0	setup	ok	0x0000000000000000	-
+libcmisc_mtx_3_5	libSceLibcInternal.sprx	_Mtx_destroy	ref:libcmisc_mtx_3_1.0	setup	ok	0x0000000000000000	-
+libcmisc_mtx_4_2	libSceLibcInternal.sprx	_Mtx_trylock	p64:0	ret	ok	0x0000000000000000	-
+libcmisc_memset_s_a	libSceLibcInternal.sprx	memset_s	in:1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111,i:0x40,i:0x5a,i:16	ret	ok	0x0000000000000000	-	errno=0
+libcmisc_memset_s_b_2	libSceLibcInternal.sprx	memset_s	in:1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111,i:0x10,i:0x5a,i:16	ret	ok	0x0000000000000000	-	errno=0
+libcmisc_memset_s_c_1	libSceLibcInternal.sprx	memset_s	in:1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111,i:0x0,i:0x5a,i:0		ok	0x0000000000000000	-	a0=1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111	errno=0
+libcmisc_memset_s_c_5	libSceLibcInternal.sprx	memset_s	in:1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111,i:0x1fffffffffffffff,i:0x5a,i:1	ret	ok	0x0000000000000000	-	errno=0
+libcmisc_snprintf_a_0	libSceLibcInternal.sprx	snprintf	out:16,i:0,s:%s,s:abc		ok	0x0000000000000003	-	a0=abababababababababababababababab	errno=0
+libcmisc_snprintf_a_1	libSceLibcInternal.sprx	snprintf	out:16,i:1,s:%s,s:abc		ok	0x0000000000000003	-	a0=00ababababababababababababababab	errno=0
+libcmisc_snprintf_a_2	libSceLibcInternal.sprx	snprintf	out:16,i:2,s:%s,s:abc		ok	0x0000000000000003	-	a0=6100abababababababababababababab	errno=0
+libcmisc_snprintf_a_3	libSceLibcInternal.sprx	snprintf	out:16,i:3,s:%s,s:abc		ok	0x0000000000000003	-	a0=616200ababababababababababababab	errno=0
+libcmisc_snprintf_a_4	libSceLibcInternal.sprx	snprintf	out:16,i:4,s:%s,s:abc		ok	0x0000000000000003	-	a0=61626300abababababababababababab	errno=0
+libcmisc_snprintf_a_n	libSceLibcInternal.sprx	snprintf	null,i:0,s:%s,s:abc	ret	ok	0x0000000000000003	-	errno=0
+libcmisc_snprintf_b_0	libSceLibcInternal.sprx	snprintf	out:64,i:0xffffffffffffffff,s:%s,s:abc		ok	0x0000000000000003	-	a0=61626300abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab	errno=0
+libcmisc_snprintf_b_1	libSceLibcInternal.sprx	snprintf	out:64,i:0x7fffffff,s:%s,s:abc		ok	0x0000000000000003	-	a0=61626300abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab	errno=0
+libcmisc_snprintf_c_1	libSceLibcInternal.sprx	snprintf	out:64,i:64,s:%5000d,i:7	ret	ok	0x0000000000001388	-	errno=0
+libcmisc_memalign_2_5	libSceLibcInternal.sprx	posix_memalign	out:8,i:4,i:64		ok	0x0000000000000016	-	a0=abababababababab	errno=0
+libcmisc_memalign_2_6	libSceLibcInternal.sprx	posix_memalign	out:8,i:0,i:64		ok	0x0000000000000016	-	a0=abababababababab	errno=0
+libcmisc_memalign_2_7	libSceLibcInternal.sprx	posix_memalign	out:8,i:24,i:64		ok	0x0000000000000016	-	a0=abababababababab	errno=0
+libcmisc_error_3_1	libSceLibcInternal.sprx	strerrorlen_s	i:0	r64,ret	ok	0x0000000000000008	-	errno=0
+libcmisc_error_3_2	libSceLibcInternal.sprx	strerrorlen_s	i:2	r64,ret	ok	0x0000000000000019	-	errno=0
+libcmisc_error_3_3	libSceLibcInternal.sprx	strerrorlen_s	i:22	r64,ret	ok	0x0000000000000010	-	errno=0
+libcmisc_error_3_4	libSceLibcInternal.sprx	strerrorlen_s	i:97	r64,ret	ok	0x0000000000000015	-	errno=0
+libcmisc_error_3_5	libSceLibcInternal.sprx	strerrorlen_s	i:-1	r64,ret	ok	0x0000000000000015	-	errno=0
+libcmisc_inet_5_1	libSceLibcInternal.sprx	inet_ntoa_r	i:0x100007f,out:40,i:16	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=0
+libcmisc_inet_5_2	libSceLibcInternal.sprx	inet_ntoa_r	i:0x100007f,out:40,i:15	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=0
+libcmisc_inet_5_3	libSceLibcInternal.sprx	inet_ntoa_r	i:0x100007f,out:40,i:8	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=28
+libcmisc_inet_6_1	libSceLibcInternal.sprx	__inet_ntoa_r	i:0x100007f,out:40,i:16	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=0
+libcmisc_inet_6_2	libSceLibcInternal.sprx	__inet_ntoa_r	i:0x100007f,out:40,i:15	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=0
+libcmisc_inet_6_3	libSceLibcInternal.sprx	__inet_ntoa_r	i:0x100007f,out:40,i:8	retoff:1,ret	ok	0x0000000000000000	ptr+0	errno=28
+libcmisc_mtxlock_a_1	libSceLibcInternal.sprx	_Mtx_init	p64:0,i:0x1	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_a_2	libSceLibcInternal.sprx	_Mtx_lock	ref:libcmisc_mtxlock_a_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_a_3	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtxlock_a_1.0	ret	ok	0x0000000000000003	-
+libcmisc_mtxlock_a_4	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtxlock_a_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_a_5	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtxlock_a_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_a_6	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtxlock_a_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_b_1	libSceLibcInternal.sprx	_Mtx_init	p64:0,i:0x101	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_b_2	libSceLibcInternal.sprx	_Mtx_lock	ref:libcmisc_mtxlock_b_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_b_3	libSceLibcInternal.sprx	_Mtx_trylock	ref:libcmisc_mtxlock_b_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_b_4	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtxlock_b_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxlock_b_5	libSceLibcInternal.sprx	_Mtx_unlock	ref:libcmisc_mtxlock_b_1.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxowns_a_0	libSceLibcInternal.sprx	_Mtx_init	p64:0,i:1	ret	ok	0x0000000000000000	-
+libcmisc_mtxowns_a_1	libSceLibcInternal.sprx	_Mtx_current_owns	ref:libcmisc_mtxowns_a_0.0	ret	ok	0x0000000000000001	-
+libcmisc_mtxowns_c_1	libSceLibcInternal.sprx	_Mtx_current_owns	p64:0	ret	ok	0x0000000000000001	-
+libcmisc_mtxinit_b_0	libSceLibcInternal.sprx	_Mtxinit	p64:0,s:n1_19	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_2	libSceLibcInternal.sprx	_Mtxlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_3	libSceLibcInternal.sprx	_Mtxlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_4	libSceLibcInternal.sprx	_Mtxunlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_5	libSceLibcInternal.sprx	_Mtxunlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_6	libSceLibcInternal.sprx	_Mtxunlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000001	-
+libcmisc_mtxinit_b_7	libSceLibcInternal.sprx	_Mtxdst	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_b_8	libSceLibcInternal.sprx	_Mtxlock	ref:libcmisc_mtxinit_b_0.0	ret	ok	0x0000000000000001	-
+libcmisc_mtxinit_c_0	libSceLibcInternal.sprx	_Mtxlock	p64:0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_c_2	libSceLibcInternal.sprx	_Mtxlock	ref:libcmisc_mtxinit_c_0.0	ret	ok	0x0000000000000001	-
+libcmisc_mtxinit_c_3	libSceLibcInternal.sprx	_Mtxunlock	ref:libcmisc_mtxinit_c_0.0	ret	ok	0x0000000000000000	-
+libcmisc_mtxinit_c_4	libSceLibcInternal.sprx	_Mtxunlock	ref:libcmisc_mtxinit_c_0.0	ret	ok	0x0000000000000001	-
+libcmisc_mtxinit_c_5	libSceLibcInternal.sprx	_Mtxdst	ref:libcmisc_mtxinit_c_0.0	ret	ok	0x0000000000000000	-
