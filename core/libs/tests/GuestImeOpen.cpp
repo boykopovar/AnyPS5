@@ -1337,6 +1337,41 @@ void CheckStaleOuterFilterAfterNestedCommit() {
         RequireText(Drain().at(0), EventUpdateText, u"aybz", 4, 3, 1);
         Require(sceImeClose_nid_postfix() == 0, "close after stale outer filter check");
     }
+
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&NestedCommitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for shifted key stale outer filter");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret before shifted key stale outer filter");
+    Pad(0);
+    const std::u16string lower = SelectedLabel();
+    Press(PadL2);
+    const std::u16string upper = SelectedLabel();
+    Require(upper != lower && upper != u"x" && upper != u"y" && lower != u"y" &&
+                ShiftSymbol() == ImeKeySymbol::ShiftFilled,
+            "shift activates before stale outer filter");
+    g_outerFilterResult = OuterFilterResult::Fail;
+    g_outerFilterRan = false;
+    g_nestedUpdateRc = -1;
+    Press(PadCross);
+    Publish(ImeHostInputKind::Text, "y");
+    const std::u16string expected = u"a" + upper + u"yb";
+    const auto events = Drain();
+    Require(g_outerFilterRan && g_nestedUpdateRc == 0, "shifted key outer filter ran nested commit");
+    Require(events.size() == 1, "shifted key stale outer filter emitted an extra event");
+    RequireText(events[0], EventUpdateText, expected, 3, 2, 1);
+    Require(std::u16string(buffers.text) == expected, "shifted key stale outer filter changed input buffer");
+    Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == expected,
+            "shifted key stale outer filter changed work buffer");
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline,
+            "nested commit retaining shifted key must keep one-shot shift consumed");
+    Press(PadCross);
+    RequireText(Drain().at(0), EventUpdateText, u"a" + upper + u"y" + lower + u"b", 4, 3, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close after shifted key stale outer filter");
 }
 
 void CheckGuardedFilteredEditCaretRollback() {

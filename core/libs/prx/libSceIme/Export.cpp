@@ -1324,7 +1324,9 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
                     }
-                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
+                    const bool nestedCommit = g_session->revision == sessionRevision;
+                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch,
+                                          nestedCommit && g_session->text != filterOldText);
                 }
                 RefreshProjectedAfterMutation(*g_session);
             }
