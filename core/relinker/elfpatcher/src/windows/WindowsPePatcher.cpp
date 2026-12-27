@@ -1,3 +1,5 @@
+#include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <elfpatcher/windows/WindowsElfPatcher.hpp>
 #include <elfpatcher/windows/WindowsEntryStubBuilder.hpp>
 #include <elfpatcher/windows/WindowsExportBuilder.hpp>
@@ -10,6 +12,7 @@
 #include <domain/ImportModule.hpp>
 #include <io/BufferUtils.hpp>
 #include <filesystem>
+#include <limits>
 #include <set>
 
 
@@ -143,8 +146,22 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
+    std::vector<PeRelroRange> relroRanges;
+    if (!lazyBinding) {
+        for (const auto& header : originalHeaders) {
+            if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+            if (!HasWritableLoadCoverage(originalHeaders, header)) continue;
+            if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+                throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+            const auto relroStart = header.MappedAddress & ~static_cast<std::uint64_t>(SectionAlignment - 1);
+            const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~static_cast<std::uint64_t>(SectionAlignment - 1);
+            if (relroEnd <= relroStart) continue;
+            const auto startRva = image.GetRva(header.MappedAddress, 1) & ~static_cast<std::uint32_t>(SectionAlignment - 1);
+            relroRanges.push_back({startRva, CheckedRva(relroEnd - relroStart)});
+        }
+    }
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;
