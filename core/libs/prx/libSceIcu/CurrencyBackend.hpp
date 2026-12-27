@@ -21,6 +21,7 @@ const char16_t* GetPluralName(const char16_t* currency, const char* locale, std:
 bool IsAvailable(const char16_t* currency, double from, double to, std::int32_t* status);
 const void* Register(const char16_t* currency, const char* locale, std::int32_t* status);
 bool Unregister(const void* key, std::int32_t* status);
+void UnregisterAll();
 UEnumeration* GetKeywordValuesForLocale(const char* locale, std::int8_t commonlyUsed, std::int32_t* status,
                                         const char* caller);
 

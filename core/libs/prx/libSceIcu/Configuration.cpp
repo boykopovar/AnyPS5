@@ -8,6 +8,7 @@
 //   Corporation and others.  All Rights Reserved.
 
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/CurrencyBackend.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -160,6 +161,7 @@ void APS5_VABI u_setTimeZoneFilesDirectory_nid_postfix(const char* path, std::in
 
 
 void APS5_VABI u_cleanup_nid_postfix() {
+    Icu::CurrencyBackend::UnregisterAll();
     {
         const std::lock_guard lock(MemoryLock);
         Memory = {};

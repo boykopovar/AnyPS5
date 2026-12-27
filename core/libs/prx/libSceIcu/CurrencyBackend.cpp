@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace Icu::CurrencyBackend {
 
@@ -36,6 +37,8 @@ bool ReadDate(const UResourceBundle* currency, const char* key, double& date) {
     date = static_cast<double>(static_cast<std::int64_t>(bits));
     return true;
 }
+
+std::vector<const void*> g_registrations;
 
 }
 
@@ -137,12 +140,28 @@ bool IsAvailable(const char16_t* currency, double from, double to, std::int32_t*
 }
 
 const void* Register(const char16_t* currency, const char* locale, std::int32_t* status) {
-    return Call(status, [&](UErrorCode* local) { return ucurr_register(currency, locale, local); });
+    const std::lock_guard lock(Icu::hostCurrencyRegistryMutex);
+    g_registrations.push_back(nullptr);
+    const void* key = Call(status, [&](UErrorCode* local) { return ucurr_register(currency, locale, local); });
+    if (key) g_registrations.back() = key;
+    else g_registrations.pop_back();
+    return key;
 }
 
 bool Unregister(const void* key, std::int32_t* status) {
     const std::lock_guard lock(Icu::hostCurrencyRegistryMutex);
-    return Call(status, [&](UErrorCode* local) { return ucurr_unregister(key, local) != 0; });
+    const bool removed = Call(status, [&](UErrorCode* local) { return ucurr_unregister(key, local) != 0; });
+    if (removed) std::erase(g_registrations, key);
+    return removed;
+}
+
+void UnregisterAll() {
+    const std::lock_guard lock(Icu::hostCurrencyRegistryMutex);
+    for (auto key = g_registrations.rbegin(); key != g_registrations.rend(); ++key) {
+        UErrorCode status = U_ZERO_ERROR;
+        ucurr_unregister(*key, &status);
+    }
+    g_registrations.clear();
 }
 
 UEnumeration* GetKeywordValuesForLocale(const char* locale, std::int8_t commonlyUsed, std::int32_t* status,

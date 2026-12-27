@@ -404,6 +404,23 @@ void Registration() {
     Require(buffer[0] == 0 && buffer[1] == Canary && ucurr_unregister_nid_postfix(blank, &status) == 1);
 }
 
+void CleanupDropsRegistrations() {
+    std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    const auto first = ucurr_register_nid_postfix(u"XTS", "en_GB", &status);
+    const auto removed = ucurr_register_nid_postfix(u"XTA", "en_GB", &status);
+    const auto last = ucurr_register_nid_postfix(u"XTB", "en_NZ", &status);
+    Require(first && removed && last && ucurr_unregister_nid_postfix(removed, &status) == 1 && status == 0);
+    Require(ForLocale("en_GB") == u"XTS" && ForLocale("en_NZ") == u"XTB");
+    u_cleanup_nid_postfix();
+    Require(ForLocale("en_GB") == u"GBP" && ForLocale("en_NZ") == u"NZD");
+    Require(ucurr_unregister_nid_postfix(first, &status) == 0 && ucurr_unregister_nid_postfix(last, &status) == 0);
+    u_cleanup_nid_postfix();
+    const auto again = ucurr_register_nid_postfix(u"XTS", "en_GB", &status);
+    Require(again && ForLocale("en_GB") == u"XTS" && ucurr_unregister_nid_postfix(again, &status) == 1);
+    Require(status == 0 && ForLocale("en_GB") == u"GBP");
+}
+
 void ConcurrentRegistration() {
     std::atomic<bool> failed = false;
     std::vector<std::thread> threads;
@@ -638,6 +655,7 @@ int main(int argc, char** argv) {
         Availability();
         KeywordValues();
         Registration();
+        CleanupDropsRegistrations();
         ConcurrentRegistration();
         MatchesIcu();
         InaccessibleMemoryFaults();

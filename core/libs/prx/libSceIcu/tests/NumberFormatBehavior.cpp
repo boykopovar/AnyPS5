@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -503,11 +504,15 @@ bool FormatWithDefaultCurrency() {
 void TestFormattingWhileUnregisteringCurrencies() {
     Require(FormatWithDefaultCurrency(), "formatters use the default currency of the locale");
     std::atomic<bool> failed = false;
+    constexpr std::int32_t MinimumUnregistered = 10;
     std::atomic<std::int32_t> formatting = 3;
+    std::atomic<std::int32_t> unregistered = 0;
+    std::latch ready(5);
     std::vector<std::thread> threads;
     for (std::int32_t worker = 0; worker < 3; ++worker) {
         threads.emplace_back([&] {
-            for (std::int32_t round = 0; round < 1000 && !failed; ++round) {
+            ready.arrive_and_wait();
+            for (std::int32_t round = 0; (round < 1000 || unregistered < MinimumUnregistered) && !failed; ++round) {
                 if (!FormatWithDefaultCurrency()) failed = true;
             }
             --formatting;
@@ -515,15 +520,18 @@ void TestFormattingWhileUnregisteringCurrencies() {
     }
     for (const char16_t* code : {u"XTA", u"XTB"}) {
         threads.emplace_back([&, code] {
+            ready.arrive_and_wait();
             while (formatting > 0) {
                 std::int32_t status = 0;
                 const auto key = ucurr_register_nid_postfix(code, "en_NZ", &status);
-                if (!key || ucurr_unregister_nid_postfix(key, &status) != 1 || status != 0) failed = true;
+                if (key && ucurr_unregister_nid_postfix(key, &status) == 1 && status == 0) ++unregistered;
+                else failed = true;
             }
         });
     }
     for (auto& thread : threads) thread.join();
     Require(!failed, "formatters survive a concurrent ucurr_unregister");
+    Require(unregistered >= MinimumUnregistered, "currencies were unregistered while formatting");
 }
 
 }
