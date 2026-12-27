@@ -42,6 +42,19 @@ class TimelinePreviewTests(unittest.TestCase):
         self.assertEqual([list(map(int, line.split())) for line in compiled.splitlines()[1:]],
                          [[event["at_ms"], event["hold_ms"], event["buttons"]] for event in result["events"]])
 
+    def test_start_delay_offsets_preview_once_and_preserves_repeat_period(self):
+        result = preview_pad_timeline.preview(DOCUMENT, repeat=2, gap_ms=20, start_delay_ms=500)
+        self.assertEqual([event["at_ms"] for event in result["events"]], [510, 550, 590, 630])
+        self.assertEqual(result["duration_ms"], 640)
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            cli = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                  "--gap-ms", "20", "--start-delay-ms", "500", "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), result)
+
     def test_stick_positions_are_previewed(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 300, "buttons": [], "left_stick": [255, 128]},
                                              {"at_ms": 400, "hold_ms": 100, "buttons": ["cross"]}]}
@@ -112,11 +125,32 @@ class TimelinePreviewTests(unittest.TestCase):
             with self.subTest(repeat=repeat, gap=gap), self.assertRaises(ValueError):
                 preview_pad_timeline.preview(DOCUMENT, repeat, gap)
 
+    def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
+        cases = (
+            ({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+                {"at_ms": 95, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1] [95, 105) ms overlaps events[0] [0, 100) ms by 5 ms"),
+            ({"version": 1, "events": [
+                {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
+            ]}, "one-hour limit is 3600000 ms; events[0] ends at 3600009 ms"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            for document, message in cases:
+                with self.subTest(message=message):
+                    timeline.write_text(json.dumps(document), encoding="utf-8")
+                    result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json"],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
     def test_preview_accounts_for_full_command_header(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                                                 "left_stick": [255, 255], "right_stick": [255, 255]}]}
         self.assertEqual(preview_pad_timeline.preview(document, repeat=2296, gap_ms=0)["event_count"], 2296)
-        with self.assertRaisesRegex(ValueError, "runtime reads at most 65536"):
+        with self.assertRaisesRegex(ValueError, "largest legal repeat is 2296"):
             preview_pad_timeline.preview(document, repeat=2297, gap_ms=0)
 
     def test_bad_json_and_invalid_events_return_usage_errors_without_a_preview(self):
