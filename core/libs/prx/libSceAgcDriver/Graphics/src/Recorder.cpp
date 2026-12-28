@@ -7232,9 +7232,13 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 std::lock_guard headsetLock(HeadsetQueueMutex());
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
-            Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            if (idle != VK_SUCCESS) {
+                removeLabels(*batch);
+                Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            }
         }
         if (result != VK_SUCCESS) {
+            removeLabels(*batch);
             release(*batch);
             Check(result, failedWait);
         }
