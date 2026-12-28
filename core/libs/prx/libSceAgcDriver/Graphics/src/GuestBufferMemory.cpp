@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -2005,11 +2006,17 @@ bool writableProtection(std::uint32_t protection) {
     return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_WRITECOPY;
 }
 
+bool committedPages(std::uint64_t address, MEMORY_BASIC_INFORMATION& info) {
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
+    if (info.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
+    return info.State == MEM_COMMIT;
+}
+
 ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = false) {
     ImportPages pages;
     for (std::uint64_t cursor = base; cursor < base + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        if (!committedPages(cursor, info) || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
             pages.committed = false;
             return pages;
         }
@@ -2899,7 +2906,7 @@ std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::u
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
+        if (!committedPages(cursor, info)) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
         if (!kinds.empty() && kinds.back().shared == shared) {
@@ -7919,7 +7926,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
     space = std::move(current);
     StoreDepthExpandWrites(context);
     completeSpaceWrites();
-    for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+    for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
         StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
@@ -8031,6 +8038,7 @@ void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
             std::snprintf(text, sizeof(text), "guest snapshot differs from registered memory: snapshot 0x%llx+0x%zx (%s region 0x%llx+0x%llx%s%s%s) differs first at +0x%zx", static_cast<unsigned long long>(snapshot.address), snapshot.bytes.size(), live ? "live" : "snapshot-backed", static_cast<unsigned long long>(owner->begin), static_cast<unsigned long long>(owner->end - owner->begin), owner->writable ? ", writable" : "", owner->hostBacked ? ", host-backed" : "", owner->mirror != nullptr ? ", mirrored" : "", first);
             static const bool fatal = std::getenv("APS5_SNAPSHOT_CHECK_FATAL") != nullptr;
             if (!live || fatal) throw std::runtime_error(text);
+            NoteResultWarning(ResultWarning::SnapshotChanged);
             static AgcDriver::Mutex reportMutex;
             static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
             std::lock_guard lock(reportMutex);
@@ -9131,9 +9139,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
     for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
-    for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+    for (const auto& [begin, end] : writes) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "written buffer range");
     if (addressable) {
-        for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+        for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -9312,7 +9320,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // do not read texture memory through pointers); APS5_BDA_FLUSH=1 flushes for them too.
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
-                StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "imported buffer region");
+                StorageTexture::FlushPendingForGpuAccess(region.begin, static_cast<std::size_t>(bytes), "imported buffer region");
             } else {
                 heapsBegin = std::min(heapsBegin, region.begin);
                 heapsEnd = std::max(heapsEnd, region.end);

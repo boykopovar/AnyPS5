@@ -177,6 +177,7 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    bool laneReadShuffle = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;

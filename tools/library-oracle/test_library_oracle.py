@@ -479,7 +479,8 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_a_file_another_run_stores_during_a_failed_download_is_used(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()), \
+                mock.patch.object(library_oracle.time, "sleep"):
             path = Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv"
 
             def opener(url, timeout):
@@ -577,6 +578,9 @@ class OutputTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.replay_binary = Path(directory.name) / "library_oracle_replay"
         self.replay_binary.write_bytes(b"")
+        environment = mock.patch.dict(library_oracle.os.environ, CI="")
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
@@ -605,6 +609,34 @@ class OutputTests(unittest.TestCase):
             with self.assertRaises(library_oracle.urllib.error.URLError):
                 library_oracle.main(["libc", "--replay", str(self.replay_binary)])
             replay.assert_not_called()
+
+    def test_ci_retries_an_unavailable_download_and_then_fails(self):
+        error = library_oracle.urllib.error.URLError("timed out")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep") as sleep, \
+                mock.patch.object(library_oracle, "replay") as replay, mock.patch("sys.stdout", new_callable=io.StringIO):
+            for ci, attempts in (("true", 3), ("", 1)):
+                opener = mock.Mock(side_effect=error)
+                sleep.reset_mock()
+                with self.subTest(ci=ci), mock.patch.dict(library_oracle.os.environ, CI=ci, LIBRARY_ORACLE_CACHE=directory), \
+                        mock.patch.object(library_oracle.fetch, "__defaults__", (opener,)):
+                    arguments = ["libc", "--replay", str(self.replay_binary), "--skip-offline"]
+                    if ci:
+                        with self.assertRaises(library_oracle.urllib.error.URLError):
+                            library_oracle.main(arguments)
+                    else:
+                        self.assertEqual(library_oracle.main(arguments), 77)
+                    self.assertEqual(opener.call_count, attempts)
+                    self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5][:attempts - 1])
+            replay.assert_not_called()
+
+    def test_ci_uses_a_download_that_succeeds_on_a_retry(self):
+        data = b"# console-oracle golden v1\n"
+        opener = mock.Mock(side_effect=[ConnectionResetError("reset"), io.BytesIO(data)])
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep"), \
+                mock.patch.dict(library_oracle.os.environ, CI="true"), \
+                mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()):
+            self.assertEqual(library_oracle.fetch("rtc", Path(directory), opener).read_bytes(), data)
+        self.assertEqual(opener.call_count, 2)
 
     def test_a_wrong_digest_fails_even_when_offline_skips(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
