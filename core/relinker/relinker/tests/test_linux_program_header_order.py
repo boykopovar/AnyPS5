@@ -88,6 +88,11 @@ def check_empty_load_placement(convert):
     distant = (PT_LOAD, 4, 0, 0x90000000, 0, 0, PAGE)
     aligned = (PT_LOAD, 4, 0, 0, 0, 0, 0x800000)
     zero = (PT_LOAD, 4, 0, 0, 0, 0, PAGE)
+    high_text = (*TEXT[:3], PAGE, *TEXT[4:])
+    image = multi_load_fixture([zero, high_text, DATA])
+    struct.pack_into("<Q", image, 24, PAGE)
+    output = convert("empty-only-at-zero", image, "--linux-page-zero-alias", skipped_alias=True)
+    assert not any(h[0] == PT_LOAD and h[3] == 0 for h in program_headers(output.read_bytes()))
     placements = (("distant", distant), ("aligned", aligned))
     for options, cases in (((), placements), (("--lazy-binding",), placements),
                            (("--linux-page-zero-alias",), (("zero", zero),))):
@@ -105,13 +110,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="anyps5-phdr-order-") as directory:
         work = Path(directory)
 
-        def convert(name, image, *options):
+        def convert(name, image, *options, skipped_alias=False):
             source = work / (name + ".elf")
             output = work / (name + ".out.elf")
             source.write_bytes(image)
             result = subprocess.run([str(relinker), "--skip-sce-module", *options, str(source), str(output)],
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 0, (name, result.stdout, result.stderr)
+            messages = result.stdout + result.stderr
+            assert messages.count("skipping --linux-page-zero-alias") == int(skipped_alias), (name, messages)
             return output
 
         check_empty_load_placement(convert)

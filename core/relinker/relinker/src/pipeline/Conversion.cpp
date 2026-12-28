@@ -180,6 +180,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::optional<std::uint64_t> linuxBase;
     if (!windows && !macos)
         linuxBase = options.LinuxFixedBase || options.LazyBinding ? options.LinuxFixedBase : std::optional<std::uint64_t>(Elfpatcher::Linux::DefaultFixedBase);
+    if (options.LinuxPageZeroAlias && linuxBase && *linuxBase != 0 &&
+        std::none_of(result.OriginalHeaders.begin(), result.OriginalHeaders.end(), [](const Domain::ProgramHeader& header) {
+            return header.Type == Elfpatcher::PT_LOAD && header.MappedAddress == 0 && header.MemorySize != 0;
+        }))
+        inputProgress.Message("Warning: skipping --linux-page-zero-alias because there is no nonempty PT_LOAD at address 0\n");
     if (!windows && !macos && options.LazyBinding)
         inputProgress.Message("Warning: with --lazy-binding the Linux executable stays position independent and is not placed at 0x400000; a title whose own sceLibcMspaceCreate checks the 40-bit address window stops at start-up\n");
     std::shared_ptr<Elfpatcher::IElfPatcher> patcher;
