@@ -1137,6 +1137,16 @@ void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em
     Store(self, GuestLocale::Facet{&g_timePutWideVtable.facet, static_cast<std::uint32_t>(refs), 0}, __func__, "facet");
 }
 
+void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (self == nullptr || info == nullptr) GuestFault_nid_no_patch(__func__);
+    Store(self, GuestLocale::Facet{&g_timePutWideVtable.facet, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)}, __func__, "facet");
+}
+
+void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (self == nullptr || info == nullptr) GuestFault_nid_no_patch(__func__);
+    Store(self, GuestLocale::Facet{&g_timePutWideVtable.facet, static_cast<std::uint32_t>(refs), static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)}, __func__, "facet");
+}
+
 void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage*) {
     if (self == nullptr) GuestFault_nid_no_patch(__func__);
     Store(reinterpret_cast<std::byte*>(self) + offsetof(GuestLocale::Facet, vtable), &g_timePutWideVtable.facet, __func__, "facet");

@@ -50,6 +50,7 @@ struct DriverTestAccess {
     static void UseDevice(std::shared_ptr<VulkanDevice> device) { Driver::Get().device = std::move(device); }
     static void Stop() { Driver::Get().stop(); }
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
+    static std::uint64_t BatchIdleCap() { return Driver::batchIdleCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
     static void SubmitOpenWork() { Driver::Get().submitOpenWork({}, SubmitCause::Other); }
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
@@ -231,41 +232,6 @@ void LabelDeadlineAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& 
     device.WaitIdle();
 }
 
-void CommittedWorkVisibility(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        Recorder::NoteCommittedWork();
-    }
-    Require(!Recorder::WorkSinceSubmit(), "submit causes: noting committed work without an open batch marked work since submit");
-    OpenBatch(device, block);
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        Recorder::NoteCommittedWork();
-    }
-    Require(Recorder::WorkSinceSubmit() && Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: noting committed work did not mark open work without raising the batch cap count");
-    const auto beforeDue = PerformanceTrace::SubmitWaits();
-    CommitDue(device);
-    RequireNone(Since(beforeDue), "commit due with committed work below the batch cap");
-    Require(Recorder::WorkSinceSubmit(), "submit causes: commit due cleared committed work without submitting");
-    const auto beforeOpen = PerformanceTrace::SubmitWaits();
-    DriverTestAccess::SubmitOpenWork();
-    Require(!Recorder::WorkSinceSubmit(), "submit causes: submitting committed open work left work marked");
-    RequireOne(Since(beforeOpen), SubmitCause::Other, "an open-work submit of committed work without a calling cause site");
-    device.WaitIdle();
-    const auto cap = DriverTestAccess::BatchCap();
-    OpenBatch(device, block);
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        Recorder::NoteCommittedWork();
-    }
-    for (std::uint64_t index = 0; index < cap; ++index) Recorder::CountRecordedWork();
-    const auto beforeCap = PerformanceTrace::SubmitWaits();
-    CommitDue(device);
-    Require(!Recorder::WorkSinceSubmit(), "submit causes: commit due at the batch cap left committed work marked");
-    RequireOne(Since(beforeCap), SubmitCause::BatchCap, "the batch cap at a commit with committed work");
-    device.WaitIdle();
-}
-
 void OpenWorkTakesItsCallersCause(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     Recorder::CountRecordedWork();
@@ -284,6 +250,41 @@ void FlushAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     DriverTestAccess::FlushBetweenPackets();
     Require(Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: the flush between packets did not submit the open batch at the cap");
     RequireOne(Since(before), SubmitCause::BatchCap, "the batch cap at the flush between packets");
+    device.WaitIdle();
+}
+
+void RecordGuestWork(std::uint64_t count) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    const auto commands = recorder->Commands();
+    for (std::uint64_t index = 0; index < count; ++index) Require(recorder->NoteGuestWork(commands), "submit causes: the open batch did not take the recorded work");
+}
+
+void CommittedWorkVisibility(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    OpenBatch(device, block);
+    RecordGuestWork(1);
+    Require(Recorder::HasOpenWork() && Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: committed work did not mark open work without raising the batch cap count");
+    const auto beforeDue = PerformanceTrace::SubmitWaits();
+    CommitDue(device);
+    RequireNone(Since(beforeDue), "commit due with committed work below the batch cap");
+    Require(Recorder::HasOpenWork(), "submit causes: commit due cleared committed work without submitting");
+    const auto beforeOpen = PerformanceTrace::SubmitWaits();
+    DriverTestAccess::SubmitOpenWork();
+    Require(!Recorder::HasOpenWork(), "submit causes: submitting committed open work left work marked");
+    RequireOne(Since(beforeOpen), SubmitCause::Other, "an open-work submit of committed work without a calling cause site");
+    device.WaitIdle();
+}
+
+void GpuIdle(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool packets) {
+    const auto idleCap = DriverTestAccess::BatchIdleCap();
+    Require(idleCap != 0 && idleCap < DriverTestAccess::BatchCap(), "submit causes: the idle cap is not below the batch cap");
+    OpenBatch(device, block);
+    RecordGuestWork(idleCap);
+    const auto before = PerformanceTrace::SubmitWaits();
+    if (packets) DriverTestAccess::FlushBetweenPackets();
+    else CommitDue(device);
+    Require(Recorder::OpenGuestWork() == 0, "submit causes: an idle GPU did not get the open batch at the idle cap");
+    RequireOne(Since(before), SubmitCause::GpuIdle, packets ? "the idle cap at the flush between packets" : "the idle cap at a commit");
     device.WaitIdle();
 }
 
@@ -354,6 +355,7 @@ int RunDirect() {
         BatchCap(*device, block);
         LabelDeadlineAtBatchCap(*device, block);
         FlushAtBatchCap(*device, block);
+        for (const bool packets : {false, true}) GpuIdle(*device, block, packets);
         FlushPastLabelDeadline(*device, block);
         CommittedWorkVisibility(*device, block);
         OpenWorkTakesItsCallersCause(*device, block);

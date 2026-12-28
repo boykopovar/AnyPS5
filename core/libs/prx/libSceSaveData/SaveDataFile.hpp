@@ -16,9 +16,21 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace savedata {
+
+inline bool flush_file(std::FILE* file) {
+    if (std::fflush(file) != 0) return false;
+#ifdef _WIN32
+    return ::FlushFileBuffers(reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(file)))) != 0;
+#else
+    return ::fsync(::fileno(file)) == 0;
+#endif
+}
 
 template <typename ReplaceOperation>
 inline bool replace_file_with(const std::filesystem::path& path, const void* data, std::size_t size,
@@ -67,7 +79,7 @@ inline bool replace_file_with(const std::filesystem::path& path, const void* dat
         }
     } cleanup{temporary, file};
 
-    const bool written = size == 0 || std::fwrite(data, 1, size, file) == size;
+    const bool written = (size == 0 || std::fwrite(data, 1, size, file) == size) && flush_file(file);
     const bool closed = std::fclose(file) == 0;
     file = nullptr;
     if (!written || !closed) return false;

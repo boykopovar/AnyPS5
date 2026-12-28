@@ -868,9 +868,16 @@ int FrameIndex(std::uint64_t timestamp) {
     return static_cast<int>((timestamp * FrameRate + 500) / 1000);
 }
 
+void CheckCroppedSize(const AvPlayerVideoEx& video, std::uint32_t width, std::uint32_t height) {
+    Check(video.width - video.crop_left_offset - video.crop_right_offset == width, "the crop offsets do not trim the reported width to the picture");
+    Check(video.pitch - video.crop_left_offset - video.crop_right_offset == width, "the crop offsets do not trim the pitch to the picture");
+    Check(video.height - video.crop_top_offset - video.crop_bottom_offset == height, "the crop offsets do not trim the reported height to the picture");
+}
+
 void CheckVideoPicture(const AvPlayerFrameInfoEx& info) {
     const auto& video = info.details.video;
-    Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected frame geometry");
+    CheckCroppedSize(video, Width, Height);
+    Check(video.width == Pitch && video.height == 64 && video.pitch == Pitch, "unexpected frame geometry");
     Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected crop offsets");
     Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8, "unexpected bit depth");
     Check(video.aspect_ratio == 0.0f, "unexpected aspect ratio");
@@ -885,6 +892,14 @@ void CheckVideoPicture(const AvPlayerFrameInfoEx& info) {
     }
     for (const int row : {0, 15, 31}) {
         Check(std::abs(chroma[row * Pitch + 20] - 128) <= 6 && std::abs(chroma[row * Pitch + 21] - 128) <= 6, "chroma mismatch");
+    }
+    for (const int row : {0, 31, 63}) {
+        const auto* padding = luma + row * Pitch + Width;
+        Check(std::equal(padding, padding + Pitch - Width, padding - 1), "the luma padding does not repeat the last column");
+    }
+    for (const int row : {0, 15, 31}) {
+        const auto* padding = chroma + row * Pitch + Width;
+        Check(std::equal(padding, padding + Pitch - Width, padding - 2), "the chroma padding does not repeat the last column");
     }
 }
 
@@ -947,7 +962,8 @@ void CheckStreamInfoEx(AvPlayerInternal* player) {
         if (index == VideoStream) {
             const auto& video = info.details.video;
             Check(info.type == 1, "extended video stream type");
-            Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected extended video geometry");
+            Check(video.width == Pitch && video.height == 64 && video.pitch == Pitch, "unexpected extended video geometry");
+            CheckCroppedSize(video, Width, Height);
             Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected extended crop offsets");
             Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8 && !video.video_full_range_flag, "unexpected extended video format");
             Check(video.aspect_ratio == 0.0f, "unexpected extended aspect ratio");
@@ -1002,6 +1018,7 @@ void TestPs4ResizedFrames() {
             const auto& video = frame.details.video;
             pitches.push_back(video.pitch);
             const auto width = video.pitch - video.crop_right_offset;
+            CheckCroppedSize(video, width, video.height - video.crop_bottom_offset);
             Check(video.pitch == (width + 63) / 64 * 64, "a resized PS4 frame does not have the pitch of its own width");
             const auto* luma = static_cast<const std::uint8_t*>(frame.p_data);
             for (const std::uint32_t row : {1u, 21u, 59u}) {
@@ -1132,11 +1149,13 @@ void TestPlayback() {
     Check(!sceAvPlayerGetVideoDataEx(player, &frame) && !sceAvPlayerGetAudioData(player, &sound), "data delivered while paused");
     Check(sceAvPlayerCurrentTime(player) == paused, "clock moved while paused");
     Check(sceAvPlayerIsActive(player), "inactive while paused");
-    Check(sceAvPlayerJumpToTime(player, 300) == 0, "jump while paused failed");
+    Check(sceAvPlayerJumpToTime(player, 313) == 0, "jump while paused failed");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing while paused");
+    Check(sceAvPlayerCurrentTime(player) == 313, "paused clock missed the jump target");
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame at a jump while paused");
     CheckVideoFrame(frame);
-    Check(frame.timestamp >= 300 && frame.timestamp <= 367, "paused jump landed at " + std::to_string(frame.timestamp));
+    Check(frame.timestamp == 300, "paused jump landed at " + std::to_string(frame.timestamp));
+    Check(sceAvPlayerCurrentTime(player) == 313, "reading the paused preview rewound the clock");
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Check(!sceAvPlayerGetVideoDataEx(player, &frame) && !sceAvPlayerGetAudioData(player, &sound), "data delivered after the frame at a paused jump");
     events.Clear();
@@ -1525,12 +1544,26 @@ void TestFileReplacementAutoStart() {
 
 struct FaultingMovie {
     std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
-    bool fail = false;
+    std::atomic_bool fail = false;
+    std::atomic_bool holdRead = false;
+    std::atomic_bool reading = false;
+    std::atomic_bool empty = false;
     std::atomic<unsigned> failedReads{0};
 };
 
 std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
     auto& source = *static_cast<FaultingMovie*>(object);
+    if (source.holdRead) {
+        source.reading = true;
+        if (!WaitFor([&] { return !source.holdRead; })) {
+            ++source.failedReads;
+            return -1;
+        }
+    }
+    if (source.empty) {
+        ++source.failedReads;
+        return 0;
+    }
     if (source.fail) {
         ++source.failedReads;
         return -1;
@@ -1545,8 +1578,7 @@ std::int32_t APS5_VABI OpenFaultingMovie(void*, const char*) { return 0; }
 std::int32_t APS5_VABI CloseFaultingMovie(void*) { return 0; }
 std::uint64_t APS5_VABI FaultingMovieSize(void* object) { return static_cast<FaultingMovie*>(object)->bytes.size(); }
 
-void TestReadErrorDoesNotLoop() {
-    FaultingMovie movie;
+void SeparateMovieChunks(FaultingMovie& movie) {
     constexpr std::uint32_t gap = 128 * 1024;
     constexpr std::size_t split = 3068;
     constexpr std::size_t mediaBox = 2942;
@@ -1570,6 +1602,11 @@ void TestReadErrorDoesNotLoop() {
         }
     }
     movie.bytes.insert(movie.bytes.begin() + split, gap, 0);
+}
+
+void TestReadErrorDoesNotLoop() {
+    FaultingMovie movie;
+    SeparateMovieChunks(movie);
     Events events;
     AvPlayerInitData init = InitData(&events);
     init.file_replacement = {&movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
@@ -1706,6 +1743,28 @@ void TestAutoStartKeepsStartedPlayback() {
     Check(startedByTitle, "auto-start won every race against the title's own start");
 }
 
+void TestAudioSeekSampleBoundary() {
+    constexpr std::uint32_t samplesPerFrame = 1024;
+    for (const auto position : {22u, 43u, 64u}) {
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "audio seek init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio seek add source failed");
+        Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio seek enable failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "audio seek no-sync mode rejected");
+        Check(sceAvPlayerJumpToTime(player, position) == 0, "audio seek failed");
+        Check(sceAvPlayerStart(player) == 0, "audio seek start failed");
+        AvPlayerFrameInfo audio{};
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no audio after seek");
+        CheckEnglishAudio(audio);
+        const auto expectedSamples = samplesPerFrame - position * SampleRate / 1000 % samplesPerFrame;
+        Check(audio.timestamp == position, "first sample timestamp differs from seek target");
+        Check(audio.details.audio.size == expectedSamples * 2 * sizeof(std::int16_t), "audio seek trimmed the wrong number of samples");
+        Check(sceAvPlayerClose(player) == 0, "audio seek close failed");
+    }
+}
+
 void TestNonzeroMediaOrigin() {
     auto movie = WebmMovie;
     constexpr std::array<std::uint8_t, 9> clusterTimestamp{0x1f, 0x43, 0xb6, 0x75, 0x43, 0xca, 0xe7, 0x81, 0x00};
@@ -1724,12 +1783,22 @@ void TestNonzeroMediaOrigin() {
         Check(player != nullptr, "offset media init failed");
         Check(sceAvPlayerAddSource(player, "/app0/avplayer-offset.webm") == 0, "offset media add source failed");
         Check(sceAvPlayerEnableStream(player, 0) == 0, "enable offset media video failed");
+        if (position != 0) Check(sceAvPlayerEnableStream(player, 1) == 0, "enable offset media audio failed");
         Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "offset media no-sync mode rejected");
         if (position != 0) Check(sceAvPlayerJumpToTime(player, position) == 0, "seek within offset media failed");
         Check(sceAvPlayerStart(player) == 0, "offset media start failed");
         AvPlayerFrameInfoEx frame{};
         Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "offset media did not present a frame");
         Check(frame.timestamp <= position + 35 && frame.timestamp + 35 >= position, "video timestamp is outside the source-relative frame interval");
+        if (position != 0) {
+            AvPlayerFrameInfo sound{};
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no offset audio after seek");
+            CheckEnglishAudio(sound);
+            Check(sound.timestamp == position, "audio timestamp is not relative to the source origin");
+            constexpr std::uint64_t packetEndMs = 101;
+            const auto samples = (packetEndMs - position) * SampleRate / 1000;
+            Check(sound.details.audio.size == samples * 2 * sizeof(std::int16_t), "wrong audio sample count after offset seek");
+        }
         Check(sceAvPlayerClose(player) == 0, "offset media close failed");
     }
 }
@@ -1849,6 +1918,28 @@ void TestJumpPastTheLatestTimeReportsTheDuration() {
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
+void TestPausedVideoAfterAudioFirstJump(AvPlayerInternal* player, Events& events) {
+    Check(sceAvPlayerResume(player) == 0, "resume before jump failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerJumpToTime(player, 300) == 0, "jump failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
+    AvPlayerFrameInfo audio{};
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no audio after jump");
+    Check(audio.timestamp >= 300, "audio before jump target");
+    Check(sceAvPlayerPause(player) == 0, "pause after jump failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "paused jump frame blocked after audio");
+    CheckVideoFrame(frame);
+    Check(frame.timestamp >= 300 && frame.timestamp <= 367, "paused jump landed at " + std::to_string(frame.timestamp));
+    const auto preview = frame.timestamp;
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, static_cast<double>(preview + 50));
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "second video frame delivered while paused");
+    Check(!sceAvPlayerGetAudioData(player, &audio), "audio delivered while paused");
+    Check(sceAvPlayerResume(player) == 0, "resume after jump failed");
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "video stalled after resume");
+    Check(frame.timestamp > preview, "video did not advance after resume");
+}
+
 void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Events events;
     auto init = InitData(&events);
@@ -1866,6 +1957,7 @@ void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "first video frame blocked during paused preparation after audio started");
     CheckVideoFrame(frame);
     Check(!sceAvPlayerGetVideoDataEx(player, &frame), "paused preparation delivered more than the initial video frame");
+    TestPausedVideoAfterAudioFirstJump(player, events);
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
@@ -2703,9 +2795,10 @@ void WriteShortAudioMovie() {
     Check(static_cast<bool>(file), "cannot write the short audio movie");
 }
 
-void TestAudioEofClockRebase() {
-    const auto open = [](Events& events, bool hold) {
+void TestBufferedAudioEof() {
+    const auto open = [](Events& events, bool hold, FaultingMovie* movie = nullptr) {
         AvPlayerInitData init = InitData(&events);
+        if (movie) init.file_replacement = {movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
         auto* player = sceAvPlayerInit(&init);
         Check(player != nullptr, "audio eof clock init failed");
         Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio eof clock source failed");
@@ -2772,6 +2865,51 @@ void TestAudioEofClockRebase() {
         const auto last = pullFinal(player, sound);
         Check(sceAvPlayerCurrentTime(player) == last, "clock was not reconciled when the final frame followed eof");
         close(player);
+    }
+
+    for (bool hold : {true, false}) {
+        Events events;
+        auto* player = open(events, hold);
+        leaveFinalFrame(player, !hold);
+        Check(sceAvPlayerIsActive(player), "buffered audio ended early");
+        Check(sceAvPlayerSetLooping(player, true) == 0, "buffered loop setting failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        AvPlayerFrameInfo sound{};
+        const auto last = pullFinal(player, sound);
+        Check(events.Count(EventWarning, LoopingBack) == 0, "loop reported before buffered audio finished");
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "buffered audio did not loop");
+        Check(sound.timestamp < last, "loop did not rewind");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "buffered loop warning missing");
+        close(player);
+    }
+
+    enum class Rewind { Cancel, CancelDuringRead, Empty, Failure };
+    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::Empty, Rewind::Failure}) {
+        FaultingMovie movie;
+        SeparateMovieChunks(movie);
+        Events events;
+        auto* player = open(events, true, &movie);
+        leaveFinalFrame(player, false);
+        movie.holdRead = rewind == Rewind::CancelDuringRead;
+        movie.empty = rewind == Rewind::Empty;
+        movie.fail = rewind == Rewind::Failure;
+        Check(sceAvPlayerSetLooping(player, true) == 0, "late loop request failed");
+        if (rewind == Rewind::Cancel) Check(sceAvPlayerSetLooping(player, false) == 0, "late loop cancellation failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        if (rewind == Rewind::CancelDuringRead) {
+            Check(WaitFor([&] { return movie.reading.load(); }, 1000), "loop read did not start");
+            Check(sceAvPlayerSetLooping(player, false) == 0, "in-flight cancellation failed");
+            movie.holdRead = false;
+        }
+        if (movie.empty || movie.fail) Check(WaitFor([&] { return movie.failedReads != 0; }, 1000), "rewind did not reach the replacement reader");
+        AvPlayerFrameInfo sound{};
+        pullFinal(player, sound);
+        Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000), "late loop did not finish");
+        Check(!sceAvPlayerGetAudioData(player, &sound), "late loop produced extra audio");
+        Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "unexpected late loop warning count");
+        close(player);
+        if (rewind == Rewind::CancelDuringRead) Check(movie.failedReads == 0, "loop read timed out during cancellation");
     }
 }
 
@@ -3215,6 +3353,7 @@ int main(int argc, char** argv) {
         TestHandedOutFramesStayIntact();
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
+        TestAudioSeekSampleBoundary();
         TestNonzeroMediaOrigin();
         TestCoarseVideoTimeBaseOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
@@ -3229,7 +3368,7 @@ int main(int argc, char** argv) {
         TestSyncedVideoCatchesUpAfterResume();
         TestVideoCatchesUpAfterSwitchToSyncedMode();
         TestAudioClockDriftGating();
-        TestAudioEofClockRebase();
+        TestBufferedAudioEof();
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
         TestLoopKeepsBufferedAudioGapless();

@@ -1,11 +1,13 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 #include <thread>
@@ -21,6 +23,16 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "check failed at line %u\n", static_cast<unsigned>(location.line()));
     std::abort();
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct WaitSync {
@@ -94,9 +106,9 @@ void TestInvalidPointersAndStates() {
     PthreadMutex mutex = nullptr;
     Require(pthread_mutex_init_nid_postfix(&mutex, nullptr) == 0);
 
-    Require(pthread_cond_reltimedwait_np_nid_postfix(nullptr, &mutex, 1000) == GuestEinval);
-    Require(pthread_cond_reltimedwait_np_nid_postfix(&cond, nullptr, 1000) == GuestEinval);
-    Require(pthread_cond_reltimedwait_np_nid_postfix(nullptr, nullptr, 1000) == GuestEinval);
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(nullptr, &mutex, 1000); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(&cond, nullptr, 1000); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(nullptr, nullptr, 1000); }));
 
     Require(pthread_cond_reltimedwait_np_nid_postfix(&cond, &mutex, 1000) == GuestEperm);
 

@@ -39,7 +39,7 @@ void initializeStatic(PthreadRwlock* rwlock, const char* funcName) {
 extern "C" {
 
 int APS5_VABI pthread_rwlock_destroy_nid_postfix(PthreadRwlock* rwlock) {
-    if (!rwlock) throw std::runtime_error("pthread_rwlock_destroy: null rwlock");
+    if (!rwlock) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadRwlockDestroy(rwlock));
 }
 

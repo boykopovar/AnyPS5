@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/BundleBackForwardList.hpp"
+#include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/ProtectionSpace.hpp"
 #include "prx/libSceNKWebKit/src/FrameHandle.hpp"
 #include "prx/libSceNKWebKit/src/OpenPanelParameters.hpp"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -3397,14 +3399,17 @@ static void TestFrame() {
     Require(!WKFrameIsFrameSet(ref));
 
     frame->isDisplayingStandaloneImageDocument = false;
-    frame->isMainFrame = true;
+    auto framePage = NKWebKit::Make<NKWebKit::Page>();
+    frame->page = framePage.Get();
+    Require(!WKFrameIsMainFrame(ref));
+    framePage->mainFrame = frame;
     Require(!WKFrameCanProvideSource(ref));
     Require(!WKFrameIsDisplayingMarkupDocument(ref));
     Require(!WKFrameIsDisplayingStandaloneImageDocument(ref));
     Require(WKFrameIsMainFrame(ref));
     Require(!WKFrameIsFrameSet(ref));
 
-    frame->isMainFrame = false;
+    frame->page = nullptr;
     frame->isFrameSet = true;
     Require(!WKFrameCanProvideSource(ref));
     Require(!WKFrameIsDisplayingMarkupDocument(ref));
@@ -3500,7 +3505,7 @@ static void TestFrame() {
     Require(WKGetTypeID(mainData) == WKDataGetTypeID());
 
     auto dummyPage = NKWebKit::Make<NKWebKit::ObjectOf<NKWebKit::ObjectType::Page>>();
-    frame->page = std::move(dummyPage);
+    frame->page = dummyPage.Get();
     auto* page = WKFrameGetPage(ref);
     Require(page != nullptr);
     Require(WKGetTypeID(page) == WKPageGetTypeID());
@@ -3794,12 +3799,127 @@ static void APS5_VABI RunLoopCallback2(void* ctx) {
     WKRunLoopStopMain();
 }
 
+static void APS5_VABI RunLoopStep(void* ctx) {
+    (*static_cast<std::function<void()>*>(ctx))();
+}
+
+static void ExpectReturn(const char* reason) {
+    std::fprintf(stderr, "libSceNKWebKit Base: %s; nothing after this line means that WKRunLoopRunMain hangs\n", reason);
+}
+
+static void TestRunLoopRounds() {
+    std::string order;
+    std::function<void()> later = [&] { order += 'l'; };
+    std::function<void()> stop = [&] {
+        order += 's';
+        WKRunLoopStopMain();
+        WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    WKRunLoopRunMain();
+    Require(order == "sl");
+
+    std::function<void()> nested = [&] {
+        order += 'n';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+        WKRunLoopRunMain();
+        order += 'r';
+        WKRunLoopStopMain();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &nested);
+    WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    WKRunLoopRunMain();
+    Require(order == "sllnlsr");
+    std::function<void()> stopOnly = [&] {
+        order += 'e';
+        WKRunLoopStopMain();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopRunMain();
+    Require(order == "sllnlsrle");
+
+    order.clear();
+    std::function<void()> nestedOnly = [&] {
+        order += 'n';
+        WKRunLoopRunMain();
+        order += 'r';
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &nestedOnly);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    std::function<void()> stopOuter = [&] {
+        order += 'o';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOuter);
+    ExpectReturn("a nested run finds its stop already queued");
+    WKRunLoopRunMain();
+    Require(order == "neeore");
+
+    order.clear();
+    std::function<void()> fail = [] { throw std::runtime_error("task"); };
+    WKRunLoopCallOnMainThread(RunLoopStep, &fail);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    bool failed = false;
+    try {
+        WKRunLoopRunMain();
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Require(failed && order.empty());
+    ExpectReturn("a task before this run failed and left a stop in the queue");
+    WKRunLoopRunMain();
+    Require(order == "s");
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopRunMain();
+    Require(order == "sle");
+}
+
+static void TestRunLoopThreads() {
+    std::string order;
+    std::string refusal;
+    std::function<void()> task = [&] { order += 't'; };
+    std::function<void()> stop = [&] {
+        order += 's';
+        WKRunLoopStopMain();
+    };
+    const auto runOnAnotherThread = [&] {
+        refusal.clear();
+        std::thread([&] {
+            WKRunLoopInitializeMain();
+            try {
+                WKRunLoopRunMain();
+            } catch (const std::runtime_error& error) {
+                refusal = error.what();
+            }
+        }).join();
+        Require(refusal == "WKRunLoopRunMain: the run loop of another thread than the main thread not implemented");
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    ExpectReturn("another thread asks for the run loop of the main thread");
+    runOnAnotherThread();
+    Require(order.empty());
+    std::function<void()> during = [&] {
+        order += 'd';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+        runOnAnotherThread();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &during);
+    WKRunLoopRunMain();
+    Require(order == "tds");
+
+    order.clear();
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    WKRunLoopInitializeMain();
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    WKRunLoopRunMain();
+    Require(order == "ts");
+}
+
 static void TestRunLoop() {
     WKRunLoopInitializeMain();
     WKRunLoopStopMain();
-    WKRunLoopRunMain();
-
-    WKRunLoopInitializeMain();
     s_runLoopCallCount = 0;
     s_runLoopReceivedContext = nullptr;
 
@@ -3807,6 +3927,7 @@ static void TestRunLoop() {
 
     int testContext = 42;
     WKRunLoopCallOnMainThread(RunLoopCallback1, &testContext);
+    Require(s_runLoopCallCount == 0);
 
     WKRunLoopRunMain();
 
@@ -3824,6 +3945,8 @@ static void TestRunLoop() {
     backgroundThread.join();
 
     Require(s_runLoopCallCount == 11);
+    TestRunLoopRounds();
+    TestRunLoopThreads();
 }
 
 static void TestContext() {
