@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -1583,7 +1584,7 @@ public:
         GuestMemory::Read(begin, stencilBaseline);
     }
 
-    void MarkStencilStale(bool written = false) {
+    void MarkStencilStale(bool written = false, std::optional<std::uint64_t> position = std::nullopt) {
         if (written) stencilWrittenSinceClear = true;
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
@@ -1592,6 +1593,7 @@ public:
         stencilStale = true;
         if (raised) noteDepthProducer();
         stencilMark = nextPlaneSerial();
+        stencilPosition = position.has_value() ? *position : AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
         noteStalePlane(begin, end);
     }
 
@@ -2202,14 +2204,14 @@ public:
         if (!StoresUnits(*mirror)) {
             units.assign(units.size(), true);
             copyPlane(mirrorPlane, mirror, false, true, true);
-            mirror->MarkWholeWritten();
+            mirror->MarkWholeWritten(depthPosition);
             counters.units += units.size();
             counters.bytes += planeBytes;
             return mirror;
         }
         const auto rects = mirror->UnitRects(units);
         copyPlane(mirrorPlane, mirror, false, true, true, &rects);
-        mirror->MarkUnitsWritten(units);
+        mirror->MarkUnitsWritten(units, depthPosition);
         for (std::size_t unit = 0; unit < units.size(); ++unit) {
             if (!units[unit]) continue;
             ++counters.units;
@@ -2246,6 +2248,7 @@ public:
     void NoteDepthWork() {
         depthMark = nextPlaneSerial();
         writtenSinceClear = true;
+        depthPosition = AgcDriver::DriverDetail::DrawPipeline::StreamPosition();
     }
 
     bool AllStale() const {
@@ -2585,7 +2588,7 @@ public:
         ApplyFastClear();
         if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
         copyPlane(stencilMirror, stencilMirror.storage, true, true, true);
-        stencilMirror.storage->MarkWholeWritten();
+        stencilMirror.storage->MarkWholeWritten(stencilPosition);
         stencilStale = false;
         unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
         return stencilMirror.storage;
@@ -2624,6 +2627,8 @@ public:
     std::size_t staleCount = 0;
     std::uint64_t depthMark = 0;
     std::uint64_t stencilMark = 0;
+    std::uint64_t depthPosition = 0;
+    std::uint64_t stencilPosition = 0;
     std::vector<std::uint64_t> unitBacking;
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
@@ -4212,11 +4217,13 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
                 surface.depthFill = owner->depthFill;
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
                 surface.writtenSinceClear = false;
+                surface.depthPosition = std::max(surface.depthPosition, owner->depthPosition);
             } else {
                 surface.stencilFill = owner->stencilFill;
                 if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
                 surface.stencilWrittenSinceClear = false;
+                surface.stencilPosition = std::max(surface.stencilPosition, owner->stencilPosition);
             }
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) {
                 const bool raised = (surface.pendingClear & aspect) == 0u;
@@ -4236,7 +4243,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && sameDepthPlaneLayout(surface.target, owner->target)) surface.TakeStaleUnitsFrom(*owner);
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
-        surface.MarkStencilStale();
+        surface.MarkStencilStale(false, (clearAspects & aspect) != 0 ? std::nullopt : std::optional(owner->stencilPosition));
         retireStencil(*owner);
     }
     entry = {&surface, ++planeBinds};
@@ -5681,6 +5688,11 @@ void settleUntouchedPages(DepthSurface& surface) {
     surface.settledZeroMarks = marks;
 }
 
+bool storeMirror(const StorageTexture& mirror, std::uint64_t begin, std::uint64_t end, const char* reason, PublishScope publish = PublishScope::Whole) {
+    const auto bytes = static_cast<std::size_t>(end - begin);
+    return StorageTexture::FlushPending(begin, bytes, nullptr, reason, publish) && !mirror.PendingOverlapsRange(begin, bytes);
+}
+
 bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
     if ((surface.unloadedPlanes & ~surface.pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) return true;
     if (GuestMemory::Watched(begin, bytes)) GuestMemory::CollectWritesUncached(begin, bytes);
@@ -5704,7 +5716,7 @@ void storeStaleStencil(DepthSurface& surface) {
     }
     const auto mirror = surface.StoreStencilPlane(stencilResource(surface.target));
     forgetStaleStencil(surface);
-    if (!StorageTexture::FlushPending(begin, bytes, nullptr, "stencil plane store")) return;
+    if (!storeMirror(*mirror, begin, end, "stencil plane store")) return;
     GuestMemory::CollectWrites(begin, bytes);
     surface.NoteStencilStored(GuestMemory::TrackerGeneration(), anyUnit(unitsLeftToGuest(*mirror)));
 }
@@ -5768,7 +5780,7 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     release(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
-    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(*mirror, units, GuestMemory::TrackerGeneration(), surface.depthMark, owner);
+    if (storeMirror(*mirror, begin, end, "depth plane store")) surface.NoteStored(*mirror, units, GuestMemory::TrackerGeneration(), surface.depthMark, owner);
 }
 
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
@@ -6286,7 +6298,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
         surface->NoteDrawn(NextRecordOrder());
         noteStalePlane(plane, plane + planeBytes);
     }
-    if (stencilWritten || created || stencilRebound) surface->MarkStencilStale(stencilWritten);
+    if (stencilWritten || ((created || stencilRebound) && !surface->stencilStale)) surface->MarkStencilStale(stencilWritten);
     if (stencilWritten && target.stencilAddress != 0u && !surface->StencilMirrorable()) surface->stencilUnstored = true;
 }
 
@@ -6798,8 +6810,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
         publishStaleHull(planes);
         pruneUnmappedPlanes(marked);
     }
-    for (auto& entry : stored) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "depth plane store", publish);
-    for (auto& entry : storedStencils) entry.flushed = StorageTexture::FlushPending(entry.begin, static_cast<std::size_t>(entry.end - entry.begin), nullptr, "stencil plane store", publish);
+    for (auto& entry : stored) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "depth plane store", publish);
+    for (auto& entry : storedStencils) entry.flushed = storeMirror(*entry.mirror, entry.begin, entry.end, "stencil plane store", publish);
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());

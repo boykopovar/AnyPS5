@@ -86,6 +86,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
@@ -1424,7 +1425,7 @@ struct VulkanDevice::State {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
-        check(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(device, &allocation, nullptr, &markerMemory), "vkAllocateMemory buffer markers");
+        check(Graphics::MemoryAccounting::Allocate(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory"), device, 0, allocation, &markerMemory), "vkAllocateMemory buffer markers");
         Graphics::MemoryAccounting::Record(device, markerMemory, allocation, memoryProperties, "buffer markers");
         check(DeviceFunction<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, markerBuffer, markerMemory, 0), "vkBindBufferMemory buffer markers");
         check(DeviceFunction<PFN_vkMapMemory>("vkMapMemory")(device, markerMemory, 0, buffer.size, 0, &markerMapping), "vkMapMemory buffer markers");
@@ -1459,7 +1460,7 @@ struct VulkanDevice::State {
             VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             allocation.allocationSize = requirements.size;
             allocation.memoryTypeIndex = memoryType;
-            check(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(device, &allocation, nullptr, &uploadMemory), "vkAllocateMemory display upload");
+            check(Graphics::MemoryAccounting::Allocate(DeviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory"), device, 0, allocation, &uploadMemory), "vkAllocateMemory display upload");
             Graphics::MemoryAccounting::Record(device, uploadMemory, allocation, memoryProperties, "display upload");
             check(DeviceFunction<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, uploadBuffer, uploadMemory, 0), "vkBindBufferMemory display upload");
             check(DeviceFunction<PFN_vkMapMemory>("vkMapMemory")(device, uploadMemory, 0, pixels.size(), 0, &uploadMapping), "vkMapMemory display upload");
@@ -1628,6 +1629,7 @@ struct VulkanDevice::State {
             context.bufferPool.reset();
             bufferPool.reset();
             pipelineCache.reset();
+            Graphics::MemoryAccounting::ForgetDevice(device);
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
             device = VK_NULL_HANDLE;
         }
@@ -1665,6 +1667,7 @@ struct VulkanDevice::State {
             Graphics::ClearMultisampleTargets(device);
             Graphics::ClearSampleOrders(device);
             Graphics::ClearStagedMerges(device);
+            Graphics::ClearSampleZeroColors(device);
             {
                 std::lock_guard pipelines(computePipelinesMutex);
                 computePipelines.clear();
@@ -1741,8 +1744,8 @@ struct VulkanDevice::State {
             if (settlePool != VK_NULL_HANDLE) destroyPool(device, settlePool, nullptr);
             Graphics::DestroyRecordingPools(context);
             Graphics::DestroyDeferredObjects(device);
-            destroyDevice(device, nullptr);
             Graphics::MemoryAccounting::ForgetDevice(device);
+            destroyDevice(device, nullptr);
         }
         if (instance != VK_NULL_HANDLE) {
             if (surface) reinterpret_cast<PFN_vkDestroySurfaceKHR>(instanceProc(instance, "vkDestroySurfaceKHR"))(instance, surface, nullptr);
@@ -2499,6 +2502,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
 #endif
         if (!compileOnly) Graphics::SetHostImportWindow(8ull << 20u);
         if (!compileOnly) Graphics::SetHostImportMaxBytes(maintenance3.maxMemoryAllocationSize);
+        if (!compileOnly) {
+            const char* pieceMib = std::getenv("APS5_HOST_IMPORT_PIECE_MIB");
+            Graphics::SetHostImportPieceBytes((pieceMib != nullptr ? std::strtoull(pieceMib, nullptr, 10) : 256ull) << 20u);
+        }
         if (!compileOnly) Pm4::RequestImportableGds(state->memoryPolicy.importableGds);
 #ifdef _WIN32
         if (const char* value = std::getenv("APS5_WORKING_SET_MIB"); value != nullptr && !compileOnly) {
@@ -4312,11 +4319,6 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
     const auto& recorder = *state->recorder;
     if (!recorder.PendingWriteSettled(address, bytes)) return false;
     return Graphics::Recorder::PendingCompletionLabels() == 0 || !recorder.CompletionLabelIn(address, bytes);
-}
-
-void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
-    std::lock_guard gpu(GuestMemory::GpuMutex());
-    if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
 
 bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) const {
@@ -7616,7 +7618,9 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         }
         const auto reads = resources.InPlaceReads();
         const auto images = resources.StorageImages();
-        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease()});
+        auto writes = resources.GpuWrites();
+        resources.PartialDwordStores(writes);
+        recorder.NoteAccess(CommandClass::DispatchLeading, Graphics::Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, resources.HoldsLease()});
     }
     if (argumentImport != nullptr) {
         const auto timing = recorder.BeginGpuTiming(CommandClass::IndirectArguments);

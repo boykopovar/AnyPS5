@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedSeconds.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -96,7 +97,7 @@ static void ConstructsUntracked() {
     Require(object->path.impl == path.impl && !object->replacementPath.impl);
     Require(object->size == 0 && std::isnan(object->expectedModificationTime));
     Require(_ZN7WebCore21BlobDataFileReference4pathEv(object) == &object->path);
-    const OptionalWallTime time = _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(object);
+    const OptionalWallTime time = ReturnedSeconds::Read(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv, *object);
     Require(!time.hasValue);
     Require(_ZN7WebCore21BlobDataFileReference4sizeEv(object) == 0);
     _ZN7WebCore21BlobDataFileReferenceD2Ev(object);
@@ -120,7 +121,7 @@ static void TracksTheFile(const std::filesystem::path& root) {
     _ZN7WebCore21BlobDataFileReferenceC1ERKN3WTF6StringES4_(storage.get(), &path, &replacement);
     _ZN7WebCore21BlobDataFileReference26startTrackingModificationsEv(storage.get());
     Require(storage.get()->size == 37);
-    const OptionalWallTime time = _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(storage.get());
+    const OptionalWallTime time = ReturnedSeconds::Read(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv, *storage.get());
     Require(time.hasValue && time.value == GuestModificationSeconds("/nkwebkit-blob/tracked.bin"));
     Require(time.value == std::floor(time.value));
     _ZN7WebCore21BlobDataFileReferenceD1Ev(storage.get());
@@ -150,7 +151,7 @@ static void KeepsTheTimeWhenTheReplacementIsMissing(const std::filesystem::path&
     _ZN7WebCore21BlobDataFileReferenceC1ERKN3WTF6StringES4_(storage.get(), &path, &replacement);
     _ZN7WebCore21BlobDataFileReference26startTrackingModificationsEv(storage.get());
     Require(storage.get()->size == 0);
-    Require(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(storage.get()).hasValue);
+    Require(ReturnedSeconds::Read(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv, *storage.get()).hasValue);
     _ZN7WebCore21BlobDataFileReferenceD1Ev(storage.get());
     Require(std::filesystem::exists(root / "kept.bin"));
 }
@@ -176,7 +177,7 @@ static void DirectoriesHaveNoSize(const std::filesystem::path& root) {
     _ZN7WebCore21BlobDataFileReferenceC1ERKN3WTF6StringES4_(storage.get(), &path, &replacement);
     _ZN7WebCore21BlobDataFileReference26startTrackingModificationsEv(storage.get());
     Require(storage.get()->size == 0);
-    Require(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(storage.get()).hasValue);
+    Require(ReturnedSeconds::Read(_ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv, *storage.get()).hasValue);
     _ZN7WebCore21BlobDataFileReferenceD1Ev(storage.get());
     Require(std::filesystem::exists(root / "folder" / "inside.bin"));
 }
@@ -229,12 +230,19 @@ static void RefusesNull() {
     Require(ThrowsInvalidArgument([&] { _ZN7WebCore21BlobDataFileReferenceC1ERKN3WTF6StringES4_(storage.get(), &path, nullptr); }));
     Require(ThrowsInvalidArgument([&] { _ZN7WebCore21BlobDataFileReference6createERKN3WTF6StringES4_(nullptr, &path); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore21BlobDataFileReference4pathEv(nullptr); }));
-    Require(ThrowsInvalidArgument([] { _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(nullptr, storage.get()); }));
+    _ZN7WebCore21BlobDataFileReferenceC1ERKN3WTF6StringES4_(storage.get(), &path, &path);
+    ProgramSdkVersion::Set(0x03200000);
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(&path, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { _ZN7WebCore21BlobDataFileReference24expectedModificationTimeEv(nullptr, storage.get()); }));
+    ProgramSdkVersion::Set(0);
+    _ZN7WebCore21BlobDataFileReferenceD1Ev(storage.get());
     Require(ThrowsInvalidArgument([] { _ZN7WebCore21BlobDataFileReference26startTrackingModificationsEv(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore21BlobDataFileReferenceD1Ev(nullptr); }));
 }
 
 int main() {
+    ProgramSdkVersion::Set(0);
     void* api[10] = {reinterpret_cast<void*>(&Allocate_nid_no_patch), reinterpret_cast<void*>(&Free_nid_no_patch),
         reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
         reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};

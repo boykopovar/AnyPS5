@@ -5797,6 +5797,16 @@ void multisampleTests() {
     auto packed = rasterizedResolve;
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (6u << 2u);
     expectFailure([&] { DecodeColorMetadataPass(packed); }, "CB resolves of 10_11_11 unorm color targets");
+    auto nibbles = rasterizedResolve;
+    for (const auto offset : {0x31cu, 0x32bu}) nibbles.context[offset] = (nibbles.context[offset] & ~0x41f7cu) | (19u << 2u) | (2u << 11u);
+    const auto nibblePass = DecodeColorMetadataPass(nibbles);
+    Require(nibblePass.has_value() && nibblePass->mode == ColorMetadataPass::Mode::Resolve && nibblePass->source.has_value() && nibblePass->source->packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets.size() == 1, "a CB resolve of a 4_4_4_4 unorm target was refused");
+    auto oneSample = nibbles;
+    oneSample.context[0x31d] = 0x1000u;
+    oneSample.context[0x292] &= ~1u;
+    expectFailure([&] { DecodeColorMetadataPass(oneSample); }, "4_4_4_4 unorm color target that stores one sample");
+    nibbles.context[0x32b] |= 0x40000u;
+    expectFailure([&] { DecodeColorMetadataPass(nibbles); }, "4_4_4_4 unorm color targets of different layouts or ROUND_MODE");
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (7u << 2u) | (7u << 8u) | (2u << 11u) | 0x40000u;
     const auto floatPass = DecodeColorMetadataPass(packed);
     Require(floatPass.has_value() && floatPass->mode == ColorMetadataPass::Mode::Resolve && floatPass->source.has_value() && floatPass->source->packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && floatPass->source->samples == 2 && floatPass->targets.size() == 1, "a CB resolve of an 11_11_10 float target was refused");
@@ -8675,12 +8685,9 @@ void limitDescriptorRunTests() {
 void guestBufferViewBytesTests() {
     using AgcDriver::Graphics::GuestBufferMemory;
     for (const std::uint64_t bytes : {2ull, 3ull, 4ull, 6ull, 7ull, 16ull, 4096ull, 4098ull}) {
-        for (const std::uint32_t adjustment : {0u, 4u, 16u, 256u}) {
-            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == bytes + adjustment, "a view whose adjustment is a whole number of DWORDs did not add the adjustment");
-        }
-        for (const std::uint32_t adjustment : {1u, 2u, 3u, 5u, 7u}) {
+        for (const std::uint32_t adjustment : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 16u, 256u}) {
             const auto expected = 4 * ((adjustment + bytes + 3) / 4);
-            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == expected, "an off-DWORD view did not cover every byte in its range");
+            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == expected, "a view did not cover the whole DWORDs around its bytes");
         }
     }
 }
@@ -15417,7 +15424,16 @@ void unorm10_11_11TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 10_11_11 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_11_11 unorm color targets");
+    const auto truncating = AgcDriver::Graphics::DecodeState(changed);
+    Require(truncating.color.format == state.color.format && truncating.color.componentMapping == state.color.componentMapping && truncating.color.packing == ColorExportPacking::Unorm10_11_11Truncated, "a 10_11_11 unorm target with ROUND_MODE set did not decode as a truncating packed target");
+    const std::vector<ColorExportPacking> truncatedExports{ColorExportPacking::UnormTruncated8, ColorExportPacking::UnormTruncated16, ColorExportPacking::UnormTruncated10_10_10_2, ColorExportPacking::UnormTruncated5_6_5, ColorExportPacking::UnormTruncated5_5_5_1};
+    std::vector<ColorExportPacking> classified;
+    for (std::uint32_t value = 0; value <= static_cast<std::uint32_t>(ShaderRecompiler::LastColorExportPacking); ++value) {
+        if (ShaderRecompiler::TruncatesUnorm(static_cast<ColorExportPacking>(value))) classified.push_back(static_cast<ColorExportPacking>(value));
+    }
+    Require(classified == truncatedExports, "the packings whose exports the pixel shader truncates in place are not the last five in the order the shader compares them, or include a packed word");
+    Require(ColorExportPacking::Unorm4_4_4_4Truncated < ColorExportPacking::UnormTruncated8 && ColorExportPacking::Unorm10_11_11Truncated < ColorExportPacking::UnormTruncated8, "a truncating packed word comes after UnormTruncated8, from where on the shader truncates the export in place");
+    Require(AgcDriver::Graphics::ExportPackings(truncating)[0] == ColorExportPacking::Unorm10_11_11Truncated, "export 0 of a truncating 10_11_11 unorm target did not carry its packing");
 
     constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
     const auto request = packedExportRequest(queue, state, code);
