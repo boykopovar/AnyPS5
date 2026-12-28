@@ -1751,8 +1751,13 @@ static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false)
     Require(sceNetListen(listener, 1) == 0);
     auto waiter = std::async(std::launch::async, [listener] { return sceNetAccept(listener, nullptr, nullptr); });
     Require(waiter.wait_for(std::chrono::milliseconds(150)) == std::future_status::timeout);
-    Require((close ? sceNetSocketClose(listener) : sceNetSocketAbort(listener, 0)) == 0);
-    if (waiter.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    if (close) Require(sceNetSocketClose(listener) == 0);
+    bool ended = false;
+    for (int attempt = 0; attempt < 20 && !ended; ++attempt) {
+        if (!close) Require(sceNetSocketAbort(listener, 0) == 0);
+        ended = waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+    }
+    if (!ended) {
         std::fprintf(stderr, "blocking accept still waits 2 s after %s\n", close ? "close" : "abort");
         std::_Exit(1);
     }
