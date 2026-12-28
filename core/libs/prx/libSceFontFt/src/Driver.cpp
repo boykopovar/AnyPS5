@@ -21,6 +21,7 @@
 #include <vector>
 #ifdef _WIN32
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <windows.h>
 #endif
 
@@ -277,7 +278,10 @@ void CloseMappedFile(FT_Stream stream) {
 }
 
 FT_Error OpenFileFace(FT_Library library, const char* path, FT_Long subFontIndex, FT_Face* face) {
-    const HANDLE file = CreateFileW(std::filesystem::path(reinterpret_cast<const char8_t*>(path)).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::error_code pathError;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(path)), pathError);
+    if (pathError) return FT_Err_Cannot_Open_Resource;
+    const HANDLE file = CreateFileW(nativePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return FT_Err_Cannot_Open_Resource;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > std::numeric_limits<long>::max()) {
@@ -340,6 +344,10 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
     if (!CopyInGuest(localLibrary, library) || !fontAddress || !CopyInGuest(headObj, inoutFontObj)) {
         return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
+    if (!GuestWritable_nid_no_patch(inoutFontObj, sizeof(*inoutFontObj)) ||
+        (headObj && !GuestWritable_nid_no_patch(&headObj->prev, sizeof(headObj->prev)))) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     FontMemoryInterface localIface{};
     const bool hasIface = localLibrary.iface && CopyInGuest(localIface, localLibrary.iface);
     const auto allocFn = hasIface ? localIface.alloc : nullptr;
@@ -388,6 +396,11 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
         FT_Done_Face(face);
         return SCE_FONT_ERROR_ALLOCATION_FAILED;
     }
+    if (!GuestWritable_nid_no_patch(obj, sizeof(*obj))) {
+        FT_Done_Face(face);
+        freeFn(localLibrary.alloc_ctx, obj);
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     FontObj localObj{};
     localObj.refcount = 1;
     localObj.sub_font_index = subFontIndex;
@@ -395,27 +408,38 @@ int APS5_VABI LibraryOpenFont(FontLibNative* library, std::uint32_t mode, const 
     localObj.next = headObj;
     localObj.ft_face = face;
     localObj.ft_ctx_0x58 = ftLibrary;
+    if (!CopyOutGuest(obj, localObj)) {
+        FT_Done_Face(face);
+        freeFn(localLibrary.alloc_ctx, obj);
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
+    FontObj* oldHeadPrev = nullptr;
     if (headObj) {
-        FontObj nextObj{};
-        if (!CopyInGuest(nextObj, headObj)) {
+        if (!CopyInGuest(oldHeadPrev, &headObj->prev) ||
+            !GuestWritable_nid_no_patch(&headObj->prev, sizeof(headObj->prev))) {
             FT_Done_Face(face);
             freeFn(localLibrary.alloc_ctx, obj);
             return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
-        nextObj.prev = obj;
-        if (!CopyOutGuest(headObj, nextObj)) {
+        if (!CopyOutGuest(&headObj->prev, obj)) {
+            CopyOutGuest(&headObj->prev, oldHeadPrev);
+            FontObj* restoredPrev = nullptr;
+            if (!CopyInGuest(restoredPrev, &headObj->prev) || restoredPrev != oldHeadPrev) {
+                return SCE_FONT_ERROR_INVALID_PARAMETER;
+            }
             FT_Done_Face(face);
             freeFn(localLibrary.alloc_ctx, obj);
             return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
     }
-    if (!CopyOutGuest(obj, localObj) || !CopyOutGuest(inoutFontObj, obj)) {
-        if (headObj) {
-            FontObj nextObj{};
-            if (CopyInGuest(nextObj, headObj)) {
-                nextObj.prev = nullptr;
-                CopyOutGuest(headObj, nextObj);
-            }
+    if (!CopyOutGuest(inoutFontObj, obj)) {
+        if (headObj) CopyOutGuest(&headObj->prev, oldHeadPrev);
+        CopyOutGuest(inoutFontObj, headObj);
+        FontObj* restoredOutput = nullptr;
+        FontObj* restoredPrev = nullptr;
+        if (!CopyInGuest(restoredOutput, inoutFontObj) || restoredOutput != headObj ||
+            (headObj && (!CopyInGuest(restoredPrev, &headObj->prev) || restoredPrev != oldHeadPrev))) {
+            return SCE_FONT_ERROR_INVALID_PARAMETER;
         }
         FT_Done_Face(face);
         freeFn(localLibrary.alloc_ctx, obj);
@@ -1184,8 +1208,7 @@ int APS5_VABI LibraryGetOutlineProfile(FontObj* obj, FontOutlineProfile* profile
     if (!face) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     if (!profile) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const auto* maxp = static_cast<const TT_MaxProfile*>(FT_Get_Sfnt_Table(face, FT_SFNT_MAXP));
-    if (!maxp) throw std::runtime_error("FontFt: outline profile of a face without a maxp table");
-    if (maxp->version < 0x10000) return SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
+    if (!maxp || maxp->version < 0x10000) return SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
     FontOutlineProfile localProfile{};
     localProfile.maxContours = maxp->maxContours;
     localProfile.maxPoints = maxp->maxPoints;
@@ -1204,7 +1227,6 @@ int APS5_VABI LibraryGetFontStyleInformation(FontObj* obj, FontStyleInformation*
     const FT_Face face = CopyInGuest(localObj, obj) ? FaceOf(&localObj) : nullptr;
     if (!face || !information) return SCE_FONT_ERROR_FATAL;
     const auto* header = static_cast<const TT_Header*>(FT_Get_Sfnt_Table(face, FT_SFNT_HEAD));
-    if (!header) throw std::runtime_error("FontFt: style information of a face without a head table");
     const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
     if (os2 && os2->version == 0xFFFF) os2 = nullptr;
     FontStyleInformation localInformation{};
@@ -1213,7 +1235,7 @@ int APS5_VABI LibraryGetFontStyleInformation(FontObj* obj, FontStyleInformation*
     localInformation.styleFlags = static_cast<std::uint16_t>(face->style_flags & (FT_STYLE_FLAG_ITALIC | FT_STYLE_FLAG_BOLD));
     localInformation.weight = os2 ? WeightClass(os2->usWeightClass) : 0;
     localInformation.width = os2 && os2->usWidthClass < 10 ? os2->usWidthClass : 0;
-    localInformation.layoutFlags = static_cast<std::uint16_t>(1 + (header->Font_Direction < 0 ? 1 : 0) + (FT_HAS_VERTICAL(face) ? 0x80 : 0));
+    localInformation.layoutFlags = static_cast<std::uint16_t>(1 + (header && header->Font_Direction < 0 ? 1 : 0) + (FT_HAS_VERTICAL(face) ? 0x80 : 0));
     if (!CopyOutGuest(information, localInformation)) return SCE_FONT_ERROR_FATAL;
     return SCE_FONT_OK;
 }

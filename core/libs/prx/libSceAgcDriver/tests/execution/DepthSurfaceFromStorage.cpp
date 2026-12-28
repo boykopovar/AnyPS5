@@ -56,7 +56,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 112 * PlaneBytes;
+constexpr std::size_t BlockBytes = 115 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -778,18 +778,25 @@ int main() {
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
 
-        GuestPlanePatternCase(*device, shaders, block.Plane(86), 0u, "192x136 D32 depth surface");
-        GuestPlanePatternCase(*device, shaders, block.Plane(90), 0xcf00u, "192x136 D32 depth surface with pipe/bank XOR 0xcf00");
-        IncompatibleStorageCase(*device, shaders, block.Plane(94));
-        MismatchedOwnerCase(*device, shaders, block.Plane(95));
-        OverlappedOwnerCase(*device, shaders, block.Plane(99));
-        OutOfRangePlaneCase(*device, shaders, block.Plane(103), 0x40000000u, "a new D32 depth surface over a 0.25 plane with one texel of 2.0, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
-        OutOfRangePlaneCase(*device, shaders, block.Plane(108), 0x7fc00000u, "a new D32 depth surface over a 0.25 plane with one NaN texel, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
-        PaddingOutOfRangeCase(*device, shaders, block.Plane(104), "a new 192x136 D32 depth surface with pipe/bank XOR 0xcf00 and -1.0 in its block padding, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
-        DiscardedSeedCase(*device, shaders, block.Plane(110), false);
-        DiscardedSeedCase(*device, shaders, block.Plane(111), true);
-        SeedUnderMultisampleColorCase(*device, block.Plane(109));
+        GuestPlanePatternCase(*device, shaders, block.Plane(89), 0u, "192x136 D32 depth surface");
+        GuestPlanePatternCase(*device, shaders, block.Plane(93), 0xcf00u, "192x136 D32 depth surface with pipe/bank XOR 0xcf00");
+        IncompatibleStorageCase(*device, shaders, block.Plane(97));
+        MismatchedOwnerCase(*device, shaders, block.Plane(98));
+        OverlappedOwnerCase(*device, shaders, block.Plane(102));
+        OutOfRangePlaneCase(*device, shaders, block.Plane(106), 0x40000000u, "a new D32 depth surface over a 0.25 plane with one texel of 2.0, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        OutOfRangePlaneCase(*device, shaders, block.Plane(111), 0x7fc00000u, "a new D32 depth surface over a 0.25 plane with one NaN texel, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        PaddingOutOfRangeCase(*device, shaders, block.Plane(107), "a new 192x136 D32 depth surface with pipe/bank XOR 0xcf00 and -1.0 in its block padding, bound without VK_EXT_depth_range_unrestricted, tested LESS at 0.5");
+        DiscardedSeedCase(*device, shaders, block.Plane(113), false);
+        DiscardedSeedCase(*device, shaders, block.Plane(114), true);
+        SeedUnderMultisampleColorCase(*device, block.Plane(112));
 
+        const DepthFastClearHarness::Surface clearedAfterStore{Address(block.Plane(86)), Address(block.Plane(87)), Address(block.Plane(88)), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        std::memset(block.Plane(88), 0xff, HtileBytes);
+        StoreStencilRow(*device, block.Plane(87));
+        Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(block.Plane(87)), Width * Height) != nullptr, "the stencil row stored before the HTILE clear is not pending in an R8_UINT storage image");
+        std::memset(block.Plane(88), 0, HtileBytes);
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalOne}), 0, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to the stored 1");
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalZero}), Covered, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to its clear value 0");
         if (!failures.empty()) {
             std::string text;
             for (const auto& failure : failures) text += failure + "\n";

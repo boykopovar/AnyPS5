@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -29,7 +30,7 @@ constexpr int SceKernelErrorEinval = static_cast<int>(0x80020016u);
 constexpr int SceKernelErrorEtimedout = static_cast<int>(0x8002003Cu);
 
 constexpr int ProcessPrivate = 0;
-constexpr int RwlockTypeDefault = 0;
+constexpr int RwlockTypeDefault = 1;
 constexpr int RwlockTypeShared = 1;
 constexpr int RwlockTypeExclusive = 2;
 
@@ -48,6 +49,16 @@ bool ThrowsRuntimeError(TFunc func) {
         func();
     } catch (const std::runtime_error&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TFunc>
+bool Faults(TFunc func) {
+    try {
+        func();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
 }
@@ -228,7 +239,7 @@ void TestRwlockInitAndDestroyLifecycle() {
     Require(scePthreadRwlockUnlock(&rwlock) == SceKernelErrorEinval);
 
     Require(ThrowsRuntimeError([] { return pthread_rwlock_init_nid_postfix(nullptr, nullptr); }));
-    Require(ThrowsRuntimeError([] { return pthread_rwlock_destroy_nid_postfix(nullptr); }));
+    Require(Faults([] { return pthread_rwlock_destroy_nid_postfix(nullptr); }));
     Require(ThrowsRuntimeError([] { return pthread_rwlock_rdlock_nid_postfix(nullptr); }));
     Require(ThrowsRuntimeError([] { return pthread_rwlock_wrlock_nid_postfix(nullptr); }));
     Require(ThrowsRuntimeError([] { return pthread_rwlock_tryrdlock_nid_postfix(nullptr); }));

@@ -49,17 +49,38 @@ class ReplayLifecycleTests(unittest.TestCase):
                   "    if time.monotonic() >= deadline: raise RuntimeError('descendant did not start')\n"
                   "    time.sleep(.01)\n"
                   + ("time.sleep(10)\n" if timeout else "raise SystemExit(7)\n"))
+        if timeout:
+            wait = """real_wait = subprocess.Popen.wait
+checked = False
+def wait_after_start(process, timeout=None):
+    global checked
+    if not checked and timeout is not None:
+        checked = True
+        deadline = time.monotonic() + 3
+        while not ready.exists() and process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('descendant did not start before the replay wait')
+            time.sleep(.01)
+    return real_wait(process, timeout=timeout)
+"""
+            replay = """    with patch.object(subprocess.Popen, 'wait', wait_after_start):
+        try:
+            target.run_replay(command, stdout, stderr, 0.6)
+        except subprocess.TimeoutExpired:
+            assert checked, 'timeout occurred before the replay wait'
+        else:
+            raise AssertionError('replay did not time out')
+"""
+        else:
+            wait = ""
+            replay = "    assert target.run_replay(command, stdout, stderr, 5) == 7\n"
         return (
             "ready, marker, held = (root / name for name in ('child.pid', 'late.marker', 'held.file'))\n"
             f"command = [sys.executable, '-c', {parent!r}, str(ready), str(marker), str(held), str(root / 'parent.pid')]\n"
-            "with (root / 'replay.stdout').open('wb') as stdout, (root / 'replay.stderr').open('wb') as stderr:\n"
-            "    try:\n"
-            f"        code = target.run_replay(command, stdout, stderr, {0.6 if timeout else 5})\n"
-            "    except subprocess.TimeoutExpired:\n"
-            f"        assert {timeout!r}, 'normal replay timed out'\n"
-            "    else:\n"
-            f"        assert not {timeout!r} and code == 7, code\n"
-            "assert ready.exists(), 'descendant never reached the protected region'\n"
+            + wait
+            + "with (root / 'replay.stdout').open('wb') as stdout, (root / 'replay.stderr').open('wb') as stderr:\n"
+            + replay
+            + "assert ready.exists(), 'descendant never reached the protected region'\n"
             "held.unlink()\n"
             "time.sleep(1.1)\n"
             "assert not marker.exists(), 'descendant kept running after replay returned'\n"

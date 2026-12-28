@@ -870,6 +870,7 @@ int APS5_VABI EVP_CIPHER_CTX_cleanup_nid_postfix(LibreSslEvpCipherCtx* ctx);
 int APS5_VABI EVP_CIPHER_CTX_ctrl_nid_postfix(LibreSslEvpCipherCtx* ctx, int type, int arg, void* pointer);
 void APS5_VABI EVP_CIPHER_CTX_free_nid_postfix(LibreSslEvpCipherCtx* ctx);
 void APS5_VABI EVP_CIPHER_CTX_init_nid_postfix(LibreSslEvpCipherCtx* ctx);
+void LibreSslCipherCtxClear_nid_no_patch(LibreSslEvpCipherCtx* ctx, const char* function);
 LibreSslEvpCipherCtx* APS5_VABI EVP_CIPHER_CTX_new_nid_postfix(void);
 int APS5_VABI EVP_CIPHER_CTX_set_padding_nid_postfix(LibreSslEvpCipherCtx* ctx, int pad);
 int APS5_VABI EVP_CIPHER_block_size_nid_postfix(const LibreSslEvpCipher* cipher);
@@ -968,6 +969,9 @@ int APS5_VABI PKCS12_parse_nid_postfix(void* p12, const char* pass, void** pkey,
 int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa);
 void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa);
 int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str);
+Bignum* LibreSslBinToBignum_nid_no_patch(const unsigned char* s, int len, Bignum* ret);
+EcGroup* LibreSslEcGroupNewByCurveName_nid_no_patch(int nid);
+EcKey* LibreSslEcKeyNewByCurveName_nid_no_patch(int nid);
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa);
 int LibreSslRsaSize_nid_no_patch(const LibreSslRsa* rsa);
 int LibreSslRsaFlags_nid_no_patch(const LibreSslRsa* rsa);
@@ -1210,6 +1214,6 @@ int APS5_VABI LibreSslConfModulesLoadFile_nid_no_patch(
     void (APS5_VABI* cleanupOid)(void));
 int APS5_VABI LibreSslX509PrintEx_nid_no_patch(
     LibreSsl::Bio* bio, const LibreSslX509* certificate, std::uint64_t nameFlags, std::uint64_t certFlags,
-    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*));
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*), bool libressl4);
 
 }
