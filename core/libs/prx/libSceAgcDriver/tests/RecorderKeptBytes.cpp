@@ -316,6 +316,30 @@ void ForgottenOwnerLeavesTheBudget() {
     recorder.Sync();
 }
 
+void ParkedBatchFollowsItsOwners() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Keep(std::make_shared<int>(0));
+    recorder.Submit();
+    auto counted = std::make_shared<int>(1);
+    auto later = std::make_shared<int>(2);
+    recorder.Keep(counted);
+    recorder.KeepBytes(counted.get(), Budget);
+    recorder.Keep(later);
+    Recorder::FailNextSubmitsForTest(1);
+    bool threw = false;
+    try { recorder.Submit(); }
+    catch (const std::runtime_error&) { threw = true; }
+    Expect(threw && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == Budget, "the discarded batch was not parked with its kept bytes");
+    recorder.CountRetainedBytes(later.get(), 64);
+    Expect(recorder.InFlightKeptBytes() == Budget + 64, "an owner charged after its batch was parked counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.ForgetKeptBytes(counted.get());
+    Expect(recorder.InFlightKeptBytes() == 64, "an owner forgotten after its batch was parked leaves " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.Sync();
+    Expect(recorder.InFlightKeptBytes() == 0, "the finish of a batch with a parked one left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+}
+
 void ChargeFollowsRetainingBatches() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -539,6 +563,7 @@ int main() {
         RetentionAfterFailedSubmission();
         SubmittedWorkRunningFollowsTheLastBatch();
         ForgottenOwnerLeavesTheBudget();
+        ParkedBatchFollowsItsOwners();
         ChargeFollowsRetainingBatches();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);

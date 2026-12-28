@@ -164,7 +164,7 @@ void PendingUnitCase(AgcDriver::VulkanDevice& device, const Context& context, st
     RequireStored(device, memory, 4 * UnitBytes, what);
 }
 
-void BorrowedUnitCase(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t* memory) {
+bool BorrowedUnitCase(AgcDriver::VulkanDevice& device, const Context& context, std::uint8_t* memory) {
     const std::string what = "an image that borrowed unit 0 from a pending image over the same memory";
     std::shared_ptr<StorageTexture> borrower;
     std::shared_ptr<StorageTexture> owner;
@@ -179,16 +179,17 @@ void BorrowedUnitCase(AgcDriver::VulkanDevice& device, const Context& context, s
     Refresh(*borrower);
     if (!owner->AnyLayerPending()) {
         std::printf("%s: not run, the results were stored instead of borrowed\n", what.c_str());
-        return;
+        return false;
     }
     Sweep(*borrower, memory + 3 * UnitBytes, what, [] {}, [&](float value, const std::string& at) {
         RequireUnit(device, context, *borrower, LastUnit, value, at + ", unit 3");
         RequireUnit(device, context, *borrower, FirstUnit, Results, at + ", unit 0");
     });
     RequireStored(device, memory, 4 * UnitBytes, what);
+    return true;
 }
 
-void LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_t* memory) {
+bool LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_t* memory) {
     const std::string what = "a two-layer image uploaded through a linear buffer with results pending in layer 0";
     context.singlePassStorage = false;
     std::shared_ptr<StorageTexture> texture;
@@ -197,7 +198,7 @@ void LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_
         texture = StorageTexture::Create(context, *context.detiler, Resource(memory, true), 0);
         if (ExistingHostImportFor(context, reinterpret_cast<std::uintptr_t>(memory), 2 * UnitBytes) == nullptr) {
             std::printf("%s: not run, the memory has no host import\n", what.c_str());
-            return;
+            return false;
         }
     }
     Require(!texture->BlockUnits() && texture->TrackedUnits() == 2, what + ": the image is not tracked as two layers");
@@ -209,6 +210,7 @@ void LayerCopyCase(AgcDriver::VulkanDevice& device, Context context, std::uint8_
         RequireUnit(device, context, *texture, FirstUnit, Results, at + ", layer 0");
     });
     RequireStored(device, memory, 2 * UnitBytes, what);
+    return true;
 }
 
 }
@@ -231,13 +233,14 @@ int main() {
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         PendingUnitCase(*device, context, block);
-        BorrowedUnitCase(*device, context, block + 4 * UnitBytes);
-        LayerCopyCase(*device, context, block + 8 * UnitBytes);
+        const bool borrowed = BorrowedUnitCase(*device, context, block + 4 * UnitBytes);
+        const bool layered = LayerCopyCase(*device, context, block + 8 * UnitBytes);
         device->WaitIdle();
         GuestAllocations::Mutation().Remove(block);
         ReleaseWatched(block, BlockBytes);
         for (const auto& failure : failures) std::cerr << failure << '\n';
-        return failures.empty() ? 0 : 1;
+        if (!failures.empty()) return 1;
+        return borrowed && layered ? 0 : VulkanTestSkipped;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
