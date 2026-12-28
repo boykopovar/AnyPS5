@@ -138,7 +138,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             }
             if (readable && current == newDataAddress) {
                 try {
-                    storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+                    flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
                 } catch (const std::exception&) {
                 }
             }

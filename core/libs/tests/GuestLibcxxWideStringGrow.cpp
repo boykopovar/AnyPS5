@@ -192,6 +192,48 @@ void SecondPointerWriteHook(std::uintptr_t address, std::size_t) {
     ProtectPage(secondPointerPage);
 }
 
+std::uintptr_t gapDescriptor = 0;
+void* gapFlagPage = nullptr;
+void* gapPointerPage = nullptr;
+unsigned gapFlagWrites = 0;
+unsigned gapPointerWrites = 0;
+bool gapPointerProtected = false;
+
+void GapWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == gapDescriptor + 16) {
+        ++gapPointerWrites;
+        if (gapPointerWrites == 2 && !gapPointerProtected) {
+            gapPointerProtected = true;
+            ProtectPage(gapPointerPage);
+        }
+        return;
+    }
+    if (address != gapDescriptor) return;
+    ++gapFlagWrites;
+    if (!snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(gapDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+    }
+    if (gapFlagWrites == 1) ProtectPage(gapFlagPage);
+    else if (gapFlagWrites == 2) UnblockPage(gapFlagPage);
+}
+
+std::uintptr_t restoreFlagDescriptor = 0;
+void* restoreFlagPage = nullptr;
+unsigned restoreFlagWrites = 0;
+
+void RestoreFlagWriteHook(std::uintptr_t address, std::size_t) {
+    if (address != restoreFlagDescriptor) return;
+    ++restoreFlagWrites;
+    if (!snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(restoreFlagDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+    }
+    if (restoreFlagWrites == 2) ProtectPage(restoreFlagPage);
+}
+
 void TestReadOnlyDescriptor() {
     alignas(8) static constexpr Representation readOnly{2, 0x41};
     auto* const descriptor = const_cast<Character*>(readOnly.data());
@@ -661,6 +703,122 @@ void TestUnreadableFlagFreed() {
 #endif
 }
 
+void TestRepublishedShortString() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    Representation storage{};
+    storage[0] = 20;
+    storage[1] = 0x4142;
+    storage[2] = 0x4344;
+    storage[3] = 0x4546;
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, storage.data(), sizeof(storage));
+    gapDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    gapFlagPage = bytes;
+    gapPointerPage = bytes + pageSize;
+    gapFlagWrites = 0;
+    gapPointerWrites = 0;
+    gapPointerProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(GapWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 45, 10, 0, 0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    UnblockPage(bytes);
+    UnblockPage(bytes + pageSize);
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != 0 && gapPointerProtected && gapFlagWrites == 3);
+    std::uint64_t flag = 0;
+    std::memcpy(&flag, descriptor, sizeof(flag));
+    Require(flag == (56 | 1));
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    Require(IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
+void TestRefusedFlagRestore() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* const characters = static_cast<Character*>(_Znwm_nid_postfix(24 * sizeof(Character)));
+    for (std::size_t index = 0; index < 24; ++index) characters[index] = static_cast<Character>(0x700 + index);
+    const LongString before{25, 20, characters};
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, &before, sizeof(before));
+    restoreFlagDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    restoreFlagPage = bytes;
+    restoreFlagWrites = 0;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    {
+        const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false);
+        Require(pin != nullptr);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RestoreFlagWriteHook);
+        bool rejected = false;
+        try {
+            _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+                descriptor, 23, 30, 20, 0, 0, 4);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected);
+    }
+    UnblockPage(bytes);
+    Require(snapshotTaken && snapshotDataAddress != 0 && restoreFlagWrites == 2);
+    std::uint64_t flag = 0;
+    std::memcpy(&flag, descriptor, sizeof(flag));
+    Require(flag == (56 | 1));
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    Require(IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x700 + index));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+    _ZdlPv_nid_postfix(characters);
+}
+
 }
 
 int main() {
@@ -675,5 +833,7 @@ int main() {
     TestUnreadableFlagString();
     TestPinRefusedPointerRestore();
     TestUnreadableFlagFreed();
+    TestRepublishedShortString();
+    TestRefusedFlagRestore();
     return 0;
 }
