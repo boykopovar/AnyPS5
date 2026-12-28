@@ -456,7 +456,7 @@ The file accepts `ANYPS5_FULLSCREEN`, `ANYPS5_WINDOW_MODE`, `ANYPS5_WINDOW_SIZE`
 
 - A variable that is already set in the environment wins over the file.
 - The file is read once, when the app starts, so a change applies at the next start. A program that the app starts inherits the values, so it reports them as already set and does not see an edit made while the app runs.
-- An unknown name, a repeated name, a missing value or any other invalid line stops the app at start with an error that names the file and the line.
+- An unknown name, a repeated name, a missing value or any other invalid line stops the app at start with an error that names the file and the line. Values are not checked at that point: a wrong value has the same effect as in the environment variable.
 - `APS5_OUTPUT_RESOLUTION` only sets the display class that the app is told about. The app chooses its own render size and can ignore it.
 
 When the file is loaded, the app writes a line such as `[settings] anyps5-settings.ini: ANYPS5_FULLSCREEN=1 applied, ANYPS5_UPSCALE already set` to standard error, which a `--windows-gui` build started from Explorer writes to `anyps5.log`. If that line is missing, check that the file is beside the executable and that Windows did not save it as `anyps5-settings.ini.txt`.
