@@ -317,7 +317,12 @@ int APS5_VABI scePthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 }
 
 int APS5_VABI scePthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex, KernelUseconds usec) {
-    return waitUntil(resolveCond(cond), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
+    auto condition = resolveCond(cond);
+    if (!condition)
+        return SCE_KERNEL_ERROR_EINVAL;
+    if (!mutex)
+        GuestFault_nid_no_patch(__func__);
+    return waitUntil(std::move(condition), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
 }
 
 }

@@ -2138,17 +2138,28 @@ static void CheckConnectWaitsPastSendTimeout() {
     const int sendTimeout = 100000;
     Require(timed >= 0 && sceNetSetsockopt(timed, 0xffff, 0x1105, &sendTimeout, sizeof(sendTimeout)) == 0);
     sockets.push_back(timed);
-    auto accepting = std::async(std::launch::async, [listener, count = sockets.size()] {
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    std::atomic<bool> connected{false};
+    auto accepting = std::async(std::launch::async, [listener, &connected] {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         std::vector<int> accepted;
-        while (accepted.size() < count) accepted.push_back(sceNetAccept(listener, nullptr, nullptr));
+        while (!connected.load()) {
+            const int descriptor = sceNetAccept(listener, nullptr, nullptr);
+            if (descriptor >= 0) {
+                accepted.push_back(descriptor);
+                continue;
+            }
+            Require(Failed(descriptor, 35));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         return accepted;
     });
-    Require(sceNetConnect(timed, address.data(), address.size()) == 0);
-    for (const int descriptor : accepting.get()) {
-        Require(descriptor >= 0);
-        sockets.push_back(descriptor);
-    }
+    const int result = sceNetConnect(timed, address.data(), address.size());
+    connected.store(true);
+    Require(result == 0);
+    const std::vector<int> accepted = accepting.get();
+    Require(!accepted.empty());
+    sockets.insert(sockets.end(), accepted.begin(), accepted.end());
     sockets.push_back(listener);
     for (const int descriptor : sockets) Require(sceNetSocketClose(descriptor) == 0);
 }

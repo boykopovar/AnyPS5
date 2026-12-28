@@ -704,6 +704,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
 }
 
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
+    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(d));
     return File::RunKernelFileCall([&] { return KernelRead(d, buf, nbytes); });
 }
 

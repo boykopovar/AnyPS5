@@ -828,6 +828,103 @@ void CheckUnsignedPacked32(AgcDriver::VulkanDevice& device, std::uint8_t* texels
     std::cout << label << " loads, samples, stores and guards passed\n";
 }
 
+struct ScaledPackedLayout {
+    std::array<std::uint32_t, 4> widths;
+    std::array<std::uint32_t, 4> offsets;
+    std::uint32_t components;
+};
+
+ScaledPackedLayout ScaledLayout(std::uint32_t format) {
+    if (format == 46u || format == 47u) return ScaledPackedLayout{{2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u};
+    if (format == 39u || format == 40u) return ScaledPackedLayout{{10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u};
+    return ScaledPackedLayout{{11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u};
+}
+
+std::uint32_t ScaledTexel(std::uint32_t index, const ScaledPackedLayout& layout) {
+    if (index < 32u) return 1u << index;
+    if (index == 32u) return 0u;
+    if (index == 33u) return 0xffffffffu;
+    std::uint32_t value = 0u;
+    for (std::uint32_t channel = 0u; channel < layout.components; ++channel) {
+        const auto maximum = (1u << layout.widths[channel]) - 1u;
+        const std::array boundaries{0u, 1u, maximum - 1u, maximum, maximum / 2u, maximum / 2u + 1u};
+        value |= boundaries[(index + channel) % boundaries.size()] << layout.offsets[channel];
+    }
+    return value;
+}
+
+Expected ScaledSelected(std::uint32_t texel, const ScaledPackedLayout& layout, std::uint32_t selector, bool sscaled) {
+    if (selector == 0u) return {0u, 0u};
+    if (selector == 1u) return {0x3f800000u, 0u};
+    const auto channel = (selector - 4u) % layout.components;
+    const auto maximum = (1u << layout.widths[channel]) - 1u;
+    const auto field = (texel >> layout.offsets[channel]) & maximum;
+    if (!sscaled) return {std::bit_cast<std::uint32_t>(static_cast<float>(field)), 0u};
+    const auto signedField = static_cast<std::int32_t>(field | ((field & (1u << (layout.widths[channel] - 1u))) != 0u ? ~maximum : 0u));
+    return {std::bit_cast<std::uint32_t>(static_cast<float>(signedField)), 0u};
+}
+
+void CheckScaledPacked32(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t format) {
+    const auto layout = ScaledLayout(format);
+    const bool sscaled = format == 33u || format == 40u || format == 47u;
+    const auto identity = layout.components == 3u ? SwizzleXYZ1 : SwizzleXYZW;
+    const auto reverse = layout.components == 3u ? SwizzleZYX1 : 0x977u;
+    const auto label = "scaled packed32 format " + std::to_string(format);
+    alignas(256) static constexpr std::array sampleCenters{SampleAtCode(0x3a000000u, 0x39800000u), SampleAtCode(0x3a000000u, 0x3c820000u)};
+    for (std::uint32_t index = 0u; index < LoadWidth; ++index) {
+        const auto value = ScaledTexel(index, layout);
+        std::memcpy(texels + index * 4u, &value, 4u);
+    }
+    const auto check = [&](std::uint32_t swizzle, std::uint32_t mask, const std::string& operation, std::uint32_t count = LoadWidth, std::uint32_t first = 0u) {
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            std::uint32_t slot = 0u;
+            for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+                if ((mask & (1u << channel)) == 0u) continue;
+                const auto expected = ScaledSelected(ScaledTexel(index + first, layout), layout, (swizzle >> (channel * 3u)) & 7u, sscaled);
+                const auto actual = Output[index * 4u + slot++];
+                Require(actual == expected.bits, label + " " + operation + " texel " + std::to_string(index) + " channel " + std::to_string(channel) + " is " + Hex(actual) + ", expected " + Hex(expected.bits));
+            }
+        }
+    };
+    for (const auto swizzle : {identity, reverse, SwizzleX011}) {
+        Run(device, LoadXyzw, TextureDescriptor(texels, format, swizzle, LoadWidth), {}, LoadGroups);
+        check(swizzle, 0xfu, "load");
+        Run(device, LoadXy, TextureDescriptor(texels, format, swizzle, LoadWidth), {}, LoadGroups);
+        check(swizzle, 0x3u, "load DMASK");
+        for (std::uint32_t pass = 0u; pass < sampleCenters.size(); ++pass) {
+            Run(device, sampleCenters[pass], TextureDescriptor(texels, format, swizzle, LoadWidth), PointSampler, 1u);
+            check(swizzle, 0xfu, "point sample", Threads, pass * Threads);
+        }
+    }
+    Run(device, SampleOffGrid, TextureDescriptor(texels, format, reverse, LoadWidth), BilinearSampler, 1u);
+    for (std::uint32_t index = 0u; index < Threads; ++index) {
+        const auto coordinate = (static_cast<double>(index) * std::bit_cast<float>(OffGridStep) + std::bit_cast<float>(SampleStart)) * LoadWidth - 0.5;
+        const auto left = static_cast<std::uint32_t>(std::floor(coordinate));
+        const auto weight = std::nearbyint((coordinate - std::floor(coordinate)) * 256.0) / 256.0;
+        for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+            const auto selector = (reverse >> (channel * 3u)) & 7u;
+            const auto a = std::bit_cast<float>(ScaledSelected(ScaledTexel(std::min(left, LoadWidth - 1u), layout), layout, selector, sscaled).bits);
+            const auto b = std::bit_cast<float>(ScaledSelected(ScaledTexel(std::min(left + 1u, LoadWidth - 1u), layout), layout, selector, sscaled).bits);
+            const auto expected = a + (b - a) * weight;
+            const auto tolerance = a == b ? 0.0 : SampleTolerance * std::max({1.0, std::abs(static_cast<double>(a)), std::abs(static_cast<double>(b))});
+            const auto actual = std::bit_cast<float>(Output[index * 4u + channel]);
+            Require(std::abs(actual - expected) <= tolerance, label + " bilinear sample texel " + std::to_string(index) + " channel " + std::to_string(channel) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+    }
+    if (layout.components == 3u) {
+        Run(device, LoadXyzw, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+        check(SwizzleXYZW, 0xfu, "load of the missing W through an identity DST_SEL");
+        Run(device, LoadXy, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
+        check(SwizzleXYZW, 0x3u, "load DMASK through an identity DST_SEL that selects the missing W");
+    }
+    RequireRefused(device, GatherHorizontal, texels, identity, PointSampler, "horizontally gathering", label + " image_gather4h", format);
+    RequireRefused(device, GetLod, texels, identity, PointSampler, "querying LOD of a converted image", label + " image_get_lod", format);
+    alignas(256) static constexpr auto storeAll = StoreCode(0xfu, 0u);
+    Input.fill(0u);
+    RequireRefused(device, storeAll, texels + StoreOffset, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "converted scaled image", label + " store", format);
+    std::cout << label << " loads and samples passed, stores refused\n";
+}
+
 void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t format) {
     const std::array<std::uint32_t, 4> widths = format == 133u ? std::array{5u, 6u, 5u, 0u} : format == 134u ? std::array{5u, 5u, 5u, 1u} : format == 135u ? std::array{1u, 5u, 5u, 5u} : std::array{4u, 4u, 4u, 4u};
     const std::array<std::uint32_t, 4> offsets = format == 133u ? std::array{0u, 5u, 11u, 0u} : format == 134u ? std::array{0u, 5u, 10u, 15u} : format == 135u ? std::array{0u, 1u, 6u, 11u} : std::array{0u, 4u, 8u, 12u};
@@ -1330,12 +1427,18 @@ struct PlaneFormat {
     std::uint32_t components;
 };
 
-constexpr std::array<PlaneFormat, 5> PlaneFormats{{
+constexpr std::array<PlaneFormat, 11> PlaneFormats{{
     {AlphaFloatFormat, SwizzleXYZW, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
     {AlphaFloatFormat, SwizzleWZYX, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, 4u},
     {UnormFormat, SwizzleXYZ1, {11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u},
     {37u, SwizzleZYX1, {10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u},
     {44u, SwizzleXYZW, {2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u},
+    {32u, SwizzleXYZ1, {11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u},
+    {33u, SwizzleZYX1, {11u, 11u, 10u, 0u}, {0u, 11u, 22u, 0u}, 3u},
+    {39u, SwizzleZYX1, {10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u},
+    {40u, SwizzleXYZ1, {10u, 11u, 11u, 0u}, {0u, 10u, 21u, 0u}, 3u},
+    {46u, SwizzleXYZW, {2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u},
+    {47u, SwizzleWZYX, {2u, 10u, 10u, 10u}, {0u, 2u, 12u, 22u}, 4u},
 }};
 
 struct PlaneCoordinates {
@@ -1343,12 +1446,20 @@ struct PlaneCoordinates {
     float startV;
 };
 
+bool ScaledPlane(const PlaneFormat& layout) {
+    return layout.format == 32u || layout.format == 33u || layout.format == 39u || layout.format == 40u || layout.format == 46u || layout.format == 47u;
+}
+
 double PlaneChannel(const PlaneFormat& layout, std::uint32_t texel, std::uint32_t component) {
     const auto selector = (layout.swizzle >> (component * 3u)) & 7u;
     if (selector < 2u) return selector;
     const auto source = selector - 4u;
     const auto maximum = (1u << layout.bits[source]) - 1u;
     const auto field = (texel >> layout.shifts[source]) & maximum;
+    if (ScaledPlane(layout)) {
+        const bool negative = (layout.format == 33u || layout.format == 40u || layout.format == 47u) && (field >> (layout.bits[source] - 1u)) != 0u;
+        return static_cast<double>(field) - (negative ? static_cast<double>(maximum) + 1.0 : 0.0);
+    }
     return layout.format == AlphaFloatFormat && source < 3u ? AlphaFloatChannel(field) : static_cast<double>(field) / maximum;
 }
 
@@ -1402,18 +1513,19 @@ void CheckPlaneAccess(AgcDriver::VulkanDevice& device, std::uint8_t* texels, con
             }
             for (std::uint32_t component = 0; component < 4u; ++component) {
                 const auto actual = static_cast<double>(std::bit_cast<float>(Output[tid * 4u + component]));
-                Require(std::fabs(actual - expected[component]) <= 1.0e-6 * std::max(1.0, std::fabs(expected[component])), what + " of format " + std::to_string(layout.format) + ": channel " + std::to_string(channel) + " thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
+                Require(std::fabs(actual - expected[component]) <= 1.0e-6 * std::max(ScaledPlane(layout) ? 2047.0 : 1.0, std::fabs(expected[component])), what + " of format " + std::to_string(layout.format) + ": channel " + std::to_string(channel) + " thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected[component]));
             }
         }
     }
 }
 
-void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+void CheckPlanes(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t scaledFormat = 0u) {
     constexpr PlaneCoordinates inside{0.3f / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates outside{-7.7f / PlaneWidth, -1.2f / PlaneHeight};
     constexpr PlaneCoordinates distant{(32769.0f + 127.0f / 256.0f) / PlaneWidth, 0.7f / PlaneHeight};
     constexpr PlaneCoordinates belowCentre{2.499f / PlaneWidth, 1.499f / PlaneHeight};
     for (const auto& layout : PlaneFormats) {
+        if ((ScaledPlane(layout) ? layout.format : 0u) != scaledFormat) continue;
         CheckPlaneAccess(device, texels, layout, OpGatherLz, PointSampler, inside, "image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, WrapBilinearSampler, outside, "wrapped image_gather4_lz");
         CheckPlaneAccess(device, texels, layout, OpGatherLz, BilinearSampler, belowCentre, "image_gather4_lz just below a texel centre");
@@ -1450,6 +1562,12 @@ int main(int argc, char** argv) {
             CheckUnsignedPacked32(*device, texels, format);
             return 0;
         }
+        if (argc == 3 && std::string(argv[1]) == "--scaled-packed32") {
+            const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            Require(format == 32u || format == 33u || format == 39u || format == 40u || format == 46u || format == 47u, "unsupported scaled packed32 test format");
+            CheckScaledPacked32(*device, texels, format);
+            return 0;
+        }
         const std::array packedCases{
             std::pair{"--packed16-fallback", PackedStorageCase::Fallback},
             std::pair{"--packed16-refuse", PackedStorageCase::Refuse},
@@ -1482,6 +1600,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--alpha-float") {
             CheckAlphaFloat(*device, texels);
             std::cout << "R10_G10_B10_A2_FLOAT image tests passed\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--scaled-planes") {
+            const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            Require(format == 32u || format == 33u || format == 39u || format == 40u || format == 46u || format == 47u, "unsupported scaled plane test format");
+            CheckPlanes(*device, texels, format);
+            std::cout << "scaled image sample and gather tests of format " << format << " passed\n";
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--planes") {
