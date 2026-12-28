@@ -120,6 +120,15 @@ void testTrailingTransferDestinationRequiresEveryAccessBit() {
     for (const auto access : required) {
         Expect(!OrderedByTrailing(Full & ~access, transfer, transferDestination), "a transfer-only destination still requires every shader/transfer access bit");
     }
+
+    constexpr VkPipelineStageFlags indirectTransfer = Transfer | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    constexpr VkAccessFlags indirectRead = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    constexpr BarrierMask indirectDestination{All, indirectTransfer, 0, TR | indirectRead};
+    Expect(!OrderedByTrailing(Full, indirectTransfer, indirectDestination), "an indirect destination requires the indirect-read access bit");
+    Expect(OrderedByTrailing(Full | indirectRead, indirectTransfer, indirectDestination), "the indirect-read access bit orders an indirect transfer destination");
+    for (const auto access : required) {
+        Expect(!OrderedByTrailing((Full | indirectRead) & ~access, indirectTransfer, indirectDestination), "an indirect destination still requires every shader/transfer access bit");
+    }
 }
 
 }
