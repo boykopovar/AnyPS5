@@ -1518,7 +1518,7 @@ void* APS5_VABI sceSslGetSubjectName(int sslCtxId, void* sslCert) {
 
 int APS5_VABI CA_MGMT_extractKeyBlobEx(int, const void* keyBlob, std::uint32_t, void* key) {
     if (key == nullptr || keyBlob == nullptr) return ErrorInvalidArg;
-    if (!CopyGuestOut(static_cast<unsigned char*>(key) + 8, keyBlob)) return ErrorInvalidArg;
+    if (!CopyGuestOut(static_cast<unsigned char*>(key) + 8, keyBlob)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1534,7 +1534,7 @@ int APS5_VABI CA_MGMT_freeKeyBlob() {
 
 int APS5_VABI CRYPTO_initAsymmetricKey(void* key) {
     const std::uint32_t initialized = 1;
-    if (!CopyGuestOut(key, initialized)) return ErrorInvalidArg;
+    if (!CopyGuestOut(key, initialized)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1557,7 +1557,7 @@ int APS5_VABI sceSslCheckRecvPending(int sslConnectionId, std::uint8_t* pending)
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(pending, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) return ErrorInvalidValue;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(State().mutex);
     return FindConnection(sslConnectionId) ? 0 : ErrorInvalidId;
 }
@@ -1596,7 +1596,7 @@ int APS5_VABI sceSslEnableOptionInternal() {
 }
 
 int APS5_VABI sceSslGetNanoSSLModuleId(int sslCtxId, int* moduleId) {
-    if (moduleId != nullptr && !CopyGuestOut(moduleId, sslCtxId)) return ErrorInvalidArg;
+    if (moduleId != nullptr && !CopyGuestOut(moduleId, sslCtxId)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

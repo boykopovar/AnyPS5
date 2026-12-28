@@ -118,7 +118,6 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     // ANISO_BIAS only tune how many anisotropic taps the hardware takes; the host filter picks its own.
     static_cast<void>(perfMip);
     static_cast<void>(perfZ);
-    static_cast<void>(truncCoord);
     static_cast<void>(anisoThreshold);
     static_cast<void>(anisoBias);
     const auto reductionMode = toVkReductionMode(filterMode);
@@ -170,11 +169,16 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.addressModeU = toVkAddressMode(clampX);
     result.addressModeV = toVkAddressMode(clampY);
     result.addressModeW = toVkAddressMode(clampZ);
+    if (!aniso && xyMagFilter == 0u && xyMinFilter == 0u) {
+        if (clampX == 4u) result.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (clampY == 4u) result.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
     result.anisotropyEnable = aniso;
     result.maxAnisotropy = anisoRatio;
     result.minLod = minLod;
     result.maxLod = maxLod;
     result.lodBias = toSignedLodBias(lodBiasRaw);
+    result.truncCoord = truncCoord;
     result.borderColor = border;
     if (border == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) result.customBorderColor = *tableColor;
     result.reductionMode = reductionMode;

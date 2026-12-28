@@ -68,6 +68,7 @@ struct DrawPlanVerifyCounts {
 DrawPlanVerifyCounts ReadDrawPlanVerifyCounts();
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const PreparedDraw* prepared = nullptr, const std::function<bool()>& deviceCurrent = {});
+bool RequestDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders, const std::function<bool(std::function<void()>)>& submit);
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 
 struct PixelFunctionLdsLayouts {
@@ -197,6 +198,7 @@ std::uint64_t EmptyIndirectDrawCount();
 void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
 bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
+std::uint64_t IndirectRecordCheckCountForTest();
 
 struct DrawPassCounts {
     std::uint64_t draws = 0;
@@ -241,6 +243,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);
 bool DrawPipelineEnabled();
 bool CommitTrims();
+bool PassAttachmentMemoEnabled();
 struct FragmentOutputLookups {
     std::uint64_t last = 0;
     std::uint64_t memo = 0;
