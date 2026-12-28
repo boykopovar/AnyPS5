@@ -170,6 +170,26 @@ def documented_pattern(prefixes):
     return re.compile(r"^\|[ \t]*`(" + _name(prefixes) + r")`[ \t]*\|", re.M)
 
 
+def documented_names(text, prefixes=PREFIXES):
+    names = set()
+    pattern = documented_pattern(prefixes)
+    fence = None
+    for line in text.splitlines():
+        if fence:
+            closing = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
+                fence = None
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening and not (opening.group(1)[0] == "`" and "`" in opening.group(2)):
+            fence = (opening.group(1)[0], len(opening.group(1)))
+            continue
+        match = pattern.match(line)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
 def kind_of(reader, window):
     if reader == "IsEnvironmentSet":
         return "presence"
@@ -416,6 +436,20 @@ class _NamedRead:
 
     def groupdict(self):
         return {}
+
+
+def adjacent_getenv_reads(text, prefixes=PREFIXES):
+    literal = r'"(?:\\.|[^"\\])*"'
+    pattern = re.compile(r'(?<![\w:])(?:std::)?getenv\s*\(\s*' + literal
+                         + r'(?P<tail>(?:\s*' + literal + r')+)\s*\)')
+    prefix = re.compile(r"^(?:" + "|".join(re.escape(item) for item in prefixes) + r")[A-Za-z0-9_]+$")
+    reads = []
+    for match in pattern.finditer(text):
+        parts = re.findall(r'"((?:\\.|[^"\\])*)"', match.group(0))
+        name = "".join(parts)
+        if prefix.fullmatch(name):
+            reads.append(("getenv", _NamedRead(match, name)))
+    return reads
 
 
 @functools.lru_cache(maxsize=None)
@@ -794,13 +828,13 @@ def identifier_reads(code, constants, shadowed, prefixes=PREFIXES):
 
 def reads(roots, prefixes=PREFIXES):
     raw_sources = []
-    for root in roots:
-        for path in source_files(root):
-            try:
-                raw = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as error:
-                raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
-            raw_sources.append((path, raw))
+    paths = dict.fromkeys(path for root in roots for path in source_files(root))
+    for path in paths:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
+        raw_sources.append((path, raw))
     return reads_from_sources(raw_sources, prefixes)
 
 
@@ -861,6 +895,8 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
         has_literal = ((quoted_prefixes is None or any(prefix in raw for prefix in quoted_prefixes))
                        and any(token in raw for token in ALL_READER_TOKENS))
         matches = line_reads(text_of(path), prefixes) if has_literal else []
+        if has_literal and path.suffix != ".py":
+            matches += adjacent_getenv_reads(text_of(path), prefixes)
         if has_literal and "to_string" in raw:
             matches += computed_reads(raw if path.suffix != ".py" else text_of(path), prefixes)
         code = None
@@ -919,7 +955,7 @@ def reads_with_includes(seeds, paths, load):
 
 def documented(path, prefixes=PREFIXES):
     try:
-        return set(documented_pattern(prefixes).findall(Path(path).read_text(encoding="utf-8")))
+        return documented_names(Path(path).read_text(encoding="utf-8"), prefixes)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -1016,6 +1052,27 @@ def check(found, doc, prefixes, out):
     return 0
 
 
+def report_conflicts(found, out):
+    conflicts = 0
+    for name in sorted(found):
+        sites = found[name]
+        kinds = {site[2] for site in sites}
+        defaults = [(source, number, default) for source, number, _, default in sites if default]
+        if len(kinds) > 1:
+            details = ", ".join(f"{source}:{number} ({kind})" for source, number, kind, _ in sites)
+            out.write(f"error: {name} has conflicting kinds: {details}\n")
+            conflicts += 1
+        if len({default for _, _, default in defaults}) > 1:
+            details = ", ".join(f"{source}:{number} ({default})" for source, number, default in defaults)
+            out.write(f"error: {name} has conflicting explicit defaults: {details}\n")
+            conflicts += 1
+    if conflicts:
+        out.write(f"{conflicts} conflict(s) found\n")
+        return 1
+    out.write("No conflicting environment kinds or explicit defaults\n")
+    return 0
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1052,6 +1109,8 @@ def report(argv):
                         help="compare the names the code reads with the document and fail on a mismatch")
     output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
+    output.add_argument("--conflicts", action="store_true",
+                        help="report conflicting kinds or explicit defaults across read sites")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
     parser.add_argument("--header", default=None,
                         help="compare the names the code reads with the quoted names of a generated header")
@@ -1060,6 +1119,8 @@ def report(argv):
     parser.add_argument("--prefix", action="append", default=None,
                         help="name prefix to scan (default: %s); repeatable" % ", ".join(PREFIXES))
     args = parser.parse_args(argv)
+    if args.table and args.header:
+        parser.error("--header cannot be combined with --table")
     roots = args.root if args.root else ROOTS
     prefixes = tuple(args.prefix) if args.prefix else PREFIXES
     for root in roots:
@@ -1071,13 +1132,18 @@ def report(argv):
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    if args.header:
-        return check_header(found, args.header, prefixes, sys.stdout)
+    results = []
     if args.check:
-        return check(found, args.doc, prefixes, sys.stdout)
+        results.append(check(found, args.doc, prefixes, sys.stdout))
+    if args.header:
+        results.append(check_header(found, args.header, prefixes, sys.stdout))
+    if results:
+        return max(results)
     if args.table:
         table(found, sys.stdout)
         return 0
+    if args.conflicts:
+        return report_conflicts(found, sys.stdout)
     list_names(found, sys.stdout)
     return 0
 

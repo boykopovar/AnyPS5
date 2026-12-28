@@ -2788,7 +2788,10 @@ static bool OnlyCompared(const IrValue& value) {
 
 std::uint32_t EmitConvertF32F16(SpirvEmitterState& state, const IrValue& inst, std::uint32_t bits) {
     if (NarrowF16Field(*inst.Argument(0))) return EmitF16BitsToF32Decoded(state, bits);
-    return inst.Flags<FloatConvertFlags>().nanPayloadUnused || OnlyCompared(inst) ? EmitF16BitsToF32AnyNan(state, bits) : EmitF16BitsToF32(state, bits);
+    if (!inst.Flags<FloatConvertFlags>().nanPayloadUnused && !OnlyCompared(inst)) return EmitF16BitsToF32(state, bits);
+    const IrValue* half = inst.Argument(0)->Resolve();
+    const bool constantNan = half->HasImmediate() && (half->ImmediateF16Bits() & 0x7fffu) > 0x7c00u;
+    return constantNan ? EmitF16BitsToF32Decoded(state, bits) : EmitF16BitsToF32AnyNan(state, bits);
 }
 
 std::uint32_t EmitCompositeExtractU32x2(SpirvEmitterState& state, std::uint32_t arg0, const IrValue* arg1) {

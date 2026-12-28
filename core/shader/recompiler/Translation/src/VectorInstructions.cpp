@@ -63,6 +63,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return floatMode.has_value() && ((floatMode->floatMode >> 4u) & 2u) != 0u ? 0u : 2u;
     case RdnaOpcode::VMinF32:
     case RdnaOpcode::VMaxF32:
+    case RdnaOpcode::VMinLegacyF32:
+    case RdnaOpcode::VMaxLegacyF32:
     case RdnaOpcode::VMin3F32:
     case RdnaOpcode::VMax3F32:
     case RdnaOpcode::VMed3F32:
@@ -99,12 +101,9 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
                 return denormals == 1u || denormals == 2u;
             };
             if (!isMode1Or2(declaredFloatMode) && !isMode1Or2(floatMode)) return 0u;
-            if (directedF32Rounding()) {
-                throw std::runtime_error("f32 multiply-add at pc " + std::to_string(inst.programCounter) + " in f32 denormal mode 1 or 2 with FLOAT_MODE rounding " + std::to_string(floatMode->floatMode & 3u) + " needs f32 directed rounding, which is not implemented");
-            }
             return 3u;
         }
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {
                 if (!float32DenormPreserve || float32FlushToZero) {
@@ -1107,6 +1106,18 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
         return floatUnary(inst, IrOpcode::FPRecipSqrt32);
     case RdnaOpcode::VRsqClampF32:
         return floatUnaryClampInfinity(inst, IrOpcode::FPRecipSqrt32);
+    case RdnaOpcode::VRcpClampF32:
+        return floatUnaryClampInfinity(inst, IrOpcode::FPRecip32);
+    case RdnaOpcode::VLogClampF32:
+        return floatUnaryClampInfinity(inst, IrOpcode::FPLog2);
+    case RdnaOpcode::VRcpLegacyF32:
+        return floatUnaryZeroInfinity(inst, IrOpcode::FPRecip32);
+    case RdnaOpcode::VRsqLegacyF32:
+        return floatUnaryZeroInfinity(inst, IrOpcode::FPRecipSqrt32);
+    case RdnaOpcode::VMinLegacyF32:
+        return legacyMinMaxF32(inst, IrOpcode::FPOrdLessThan32);
+    case RdnaOpcode::VMaxLegacyF32:
+        return legacyMinMaxF32(inst, IrOpcode::FPOrdGreaterThanEqual32);
     case RdnaOpcode::VSqrtF32:
         return floatUnary(inst, IrOpcode::FPSqrt);
     case RdnaOpcode::VSinF32:

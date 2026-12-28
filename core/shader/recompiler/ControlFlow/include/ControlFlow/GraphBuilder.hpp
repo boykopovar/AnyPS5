@@ -5,6 +5,7 @@
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include "SplitStateAbi.hpp"
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -63,6 +64,7 @@ struct TableCall {
 struct TableCallee {
     std::uint64_t target = 0;
     std::vector<std::uint32_t> code;
+    std::optional<std::uint64_t> codeHash;
 };
 
 [[nodiscard]] std::optional<std::uint32_t> UnresolvableSwappcTarget(const RdnaProgram& program, const SwappcInfo* swappc);
@@ -88,7 +90,7 @@ struct SplitTableCallProgram {
 
 struct SplitTableCallPrograms {
     SplitTableCallProgram entry;
-    std::vector<SplitTableCallProgram> callees;
+    std::vector<std::shared_ptr<const SplitTableCallProgram>> callees;
     SplitTableCallProgram repeat;
     SplitTableCallProgram resume;
     std::uint32_t stateVectors = 0;

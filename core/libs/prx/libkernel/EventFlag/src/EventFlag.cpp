@@ -5,6 +5,7 @@
 #include <atomic>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
@@ -146,6 +147,11 @@ bool RetireEventFlag(KernelEventFlag handle, const std::shared_ptr<EventFlagHand
 
 }
 
+static int FailWithErrno(int result) {
+    *__error_nid_postfix() = result & 0xffff;
+    return result;
+}
+
 static bool TraceSync() {
     static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr && SyncTraceRingMode_nid_no_patch() == 0;
     return enabled;
@@ -186,6 +192,11 @@ static bool LoadGuest(KernelUseconds* source, KernelUseconds& value) {
 
 static int ReportPattern(uint64_t* destination, uint64_t value, int result) {
     return destination && !StoreGuest(destination, value) ? SCE_KERNEL_ERROR_EFAULT : result;
+}
+
+static int FailWithPattern(uint64_t* destination, uint64_t value, int result) {
+    const int reported = ReportPattern(destination, value, result);
+    return reported == result ? FailWithErrno(result) : reported;
 }
 
 static bool WritableForWait(void* destination, std::size_t bytes) {
@@ -255,12 +266,13 @@ extern "C" {
 
 int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr, uint64_t init_pattern, const void* param) {
     (void)param;
-    if (!ef || !name) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & EVF_ATTR_SINGLE) && (attr & EVF_ATTR_MULTI)) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & EVF_ATTR_TH_FIFO) && (attr & EVF_ATTR_TH_PRIO)) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & ~(EVF_ATTR_TH_FIFO | EVF_ATTR_TH_PRIO | EVF_ATTR_SINGLE | EVF_ATTR_MULTI | EVF_ATTR_SHARED)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (!ef) return SCE_KERNEL_ERROR_EINVAL;
+    if (!name) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & EVF_ATTR_SINGLE) && (attr & EVF_ATTR_MULTI)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & EVF_ATTR_TH_FIFO) && (attr & EVF_ATTR_TH_PRIO)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & ~(EVF_ATTR_TH_FIFO | EVF_ATTR_TH_PRIO | EVF_ATTR_SINGLE | EVF_ATTR_MULTI | EVF_ATTR_SHARED)) != 0) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     std::string nameCopy;
-    if (const int error = CopyEventFlagName(name, nameCopy)) return error;
+    if (const int error = CopyEventFlagName(name, nameCopy)) return error == SCE_KERNEL_ERROR_ENAMETOOLONG ? FailWithErrno(error) : error;
     KernelEventFlag handle = nullptr;
     std::shared_ptr<KernelEventFlagPrivate> flag;
     try {
@@ -336,6 +348,7 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
 
 int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     const auto entry = ResolveEventFlag(ef);
+    if (!ef) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
     if (!entry) return SCE_KERNEL_ERROR_ESRCH;
     KernelEventFlagPrivate* flag = entry->flag.get();
     std::lock_guard lock(flag->_mutex);
@@ -378,24 +391,24 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
 
 int APS5_VABI sceKernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat) {
     const auto entry = ResolveEventFlag(ef);
-    if (!entry) return SCE_KERNEL_ERROR_ESRCH;
-    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!entry) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     KernelEventFlagPrivate* flag = entry->flag.get();
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) {
-        if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;
+        if (!entry->opened) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
         return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
     if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
-    if (!IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) return ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_EBUSY);
+    if (!IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) return FailWithPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_EBUSY);
     if (!Consume(flag, bit_pattern, wait_mode, result_pat)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat, KernelUseconds* timeout) {
     const auto entry = ResolveEventFlag(ef);
-    if (!entry) return SCE_KERNEL_ERROR_ESRCH;
-    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!entry) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     KernelEventFlagPrivate* flag = entry->flag.get();
 #ifndef _WIN32
     struct DeliverAfterUnlock {
@@ -405,7 +418,7 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
 #endif
     std::unique_lock lock(flag->_mutex);
     if (flag->_deleted) {
-        if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;
+        if (!entry->opened) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
         return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
     if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
@@ -471,7 +484,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         pattern = flag->_pattern;
     }
     result = ReportPattern(result_pat, pattern, result);
-    return remainingStored ? result : SCE_KERNEL_ERROR_EFAULT;
+    if (!remainingStored) return SCE_KERNEL_ERROR_EFAULT;
+    return result == SCE_KERNEL_ERROR_ETIMEDOUT ? FailWithErrno(result) : result;
 }
 
 }

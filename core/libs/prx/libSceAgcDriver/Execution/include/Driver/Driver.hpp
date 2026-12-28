@@ -191,6 +191,16 @@ private:
         RecaptureScope(const RecaptureScope&) = delete;
         RecaptureScope& operator=(const RecaptureScope&) = delete;
     };
+    class SpecializedSelectorsScope {
+    public:
+        SpecializedSelectorsScope();
+        ~SpecializedSelectorsScope();
+        SpecializedSelectorsScope(const SpecializedSelectorsScope&) = delete;
+        SpecializedSelectorsScope& operator=(const SpecializedSelectorsScope&) = delete;
+    private:
+        bool previous;
+    };
+    static bool& specializedImageSelectors();
     friend class SampledReadScope;
     friend struct PendingView;
     friend struct PacketTimer;
@@ -260,6 +270,7 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
     static void noteCensusCommands(Submission& submission);
     static QueueCensusSegment censusSegment(const Submission& submission);
     static void censusFailureReport() noexcept;

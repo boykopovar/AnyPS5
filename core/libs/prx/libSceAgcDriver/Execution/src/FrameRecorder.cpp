@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
@@ -10,6 +11,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -383,7 +385,6 @@ void FrameRecorder::writeReferenceFrames() {
         warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
-    const GuestClockHold clock;
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
         try {
@@ -467,14 +468,14 @@ void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
             bool finished = false;
         };
         auto finishing = std::make_shared<Finishing>();
-        std::thread([finishing, error] {
+        Libc::StartDetachedHostThread([finishing, error] {
             finishAfterFailure(error);
             {
                 std::lock_guard lock(finishing->mutex);
                 finishing->finished = true;
             }
             finishing->done.notify_all();
-        }).detach();
+        });
         std::unique_lock lock(finishing->mutex);
         if (!finishing->done.wait_for(lock, FailFinishLimit, [&] { return finishing->finished; })) {
             std::fprintf(stderr, "[frame-capture] the capture was left unfinished: finishing it took more than %lld s after the failure\n", static_cast<long long>(FailFinishLimit.count()));
@@ -610,6 +611,7 @@ bool FrameRecorder::settle(std::optional<std::uint32_t> releasing) {
 }
 
 void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing, std::span<const Shader* const> shaders) {
+    const GuestClockHold clock;
     if (abandonIfDiskLow()) return;
     auto& driver = DriverDetail::Driver::Get();
     const struct Hold {
@@ -878,12 +880,8 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
             }
         }
     };
-    if (!releasing) {
-        const GuestClockHold clock;
-        collectBlocks();
-    }
+    if (!releasing) collectBlocks();
     if ((!blocks.empty() || !deferred.empty() || !hostSpans.empty()) && !settle(releasing)) return;
-    const GuestClockHold clock;
     auto& driver = DriverDetail::Driver::Get();
     const auto [accepted, completed] = progress();
     std::vector<std::array<std::uint64_t, 4>> parked;
@@ -1162,6 +1160,22 @@ void FrameRecorder::updateCapturedBytes(std::uint64_t address, std::span<const s
     }
 }
 
+void FrameRecorder::recordHostDepthPlanes() {
+    if (abandonIfDiskLow()) return;
+    const auto completed = progress().second;
+    const auto group = deltaGroups + 1;
+    const auto planes = Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+        writer->WriteDelta(group, completed, address, bytes);
+        depthPlaneBytes += bytes.size();
+    });
+    depthPlanes = planes.read;
+    depthPlanesLeft = planes.left;
+    if (depthPlaneBytes == 0) return;
+    depthPlaneGroup = group;
+    deltaGroups = group;
+    deltaBytes += depthPlaneBytes;
+}
+
 void FrameRecorder::snapshot(Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect) {
     writeRange(range);
     if (!range.readable) {
@@ -1216,6 +1230,10 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
+void FrameRecorder::SetBeforeSnapshotForTest(std::function<void()> observer) {
+    beforeSnapshotForTest = std::move(observer);
+}
+
 void FrameRecorder::SetAdmissionWaitForTest(std::function<void()> wait) {
     admissionWaitForTest = std::move(wait);
 }
@@ -1245,6 +1263,7 @@ void FrameRecorder::refuseStart(StartRefusal kind, const std::string& reason) {
 }
 
 void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
+    const GuestClockHold clock;
     ++startAttempts;
     auto& driver = DriverDetail::Driver::Get();
     const bool busy = busyStart.count() != 0;
@@ -1295,7 +1314,6 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
             return;
         }
     }
-    const GuestClockHold clock;
     const auto commandOrdinal = ordinal;
     const auto reportedTailFlips = rewindTailFlips;
     const auto discardStart = [&] {
@@ -1308,6 +1326,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         hostPageHashes.clear();
         finishedBeforeStart.clear();
         inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
+        depthPlanes = depthPlaneBytes = depthPlaneGroup = depthPlanesLeft = deltaGroups = deltaBytes = 0;
         ordinal = commandOrdinal;
         rewindTailFlips = reportedTailFlips;
     };
@@ -1337,6 +1356,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         if (collectsDeltas(range)) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
+    if (beforeSnapshotForTest) beforeSnapshotForTest();
     struct SnapshotCommandRange {
         DriverDetail::CaptureCommandRange expected;
         std::uint64_t read = 0;
@@ -1403,6 +1423,8 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
             ranges.push_back(range);
         }
     }
+    recordHostDepthPlanes();
+    if (!writer) return;
     if (busy) {
         std::vector<DriverDetail::ParkedSubmission> still;
         std::string refusal;
@@ -1455,6 +1477,18 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
     std::tie(begin.accepted, begin.completed) = progress();
     begin.values = {boundaries};
     writer->WriteCall(begin);
+    if (depthPlaneGroup != 0) {
+        auto planes = make(FrameCallKind::Memory);
+        planes.ordinal = ++ordinal;
+        planes.accepted = begin.accepted;
+        planes.completed = begin.completed;
+        planes.values = {depthPlaneGroup, 0};
+        writer->WriteCall(planes);
+    }
+    if (depthPlanes != 0 || depthPlanesLeft != 0) {
+        std::fprintf(stderr, "[frame-capture] %llu depth and stencil planes (%.1f MiB) were only in the host's images and are recorded as the first memory delta; %llu are left out\n", static_cast<unsigned long long>(depthPlanes),
+                     static_cast<double>(depthPlaneBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(depthPlanesLeft));
+    }
     writer->Publish();
     rollback.published = true;
     prologueHostPages.clear();
@@ -1466,6 +1500,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
 }
 
 void FrameRecorder::finish() {
+    const GuestClockHold clock;
     emitDelta();
     GuestMemory::SetOwnStoreCompare(false);
     GuestMemory::SetLeftWatchCompare(false);
@@ -1475,10 +1510,7 @@ void FrameRecorder::finish() {
     std::tie(end.accepted, end.completed) = progress();
     writer->WriteCall(end);
     writeReferenceFrames();
-    {
-        const GuestClockHold clock;
-        writer->Finish(header());
-    }
+    writer->Finish(header());
     const auto costs = writer->Costs();
     std::fprintf(stderr, "[frame-capture] delta costs: %.1f MiB of unwatched pages changed, found by compares taking %.2f s, %llu repeated parts compared in %.2f s, %llu parts evicted from the delta cache\n",
                  static_cast<double>(unwatchedChangedBytes) / (1024.0 * 1024.0), unwatchedCompareSeconds, static_cast<unsigned long long>(costs.compared), costs.compareSeconds,
@@ -1502,6 +1534,7 @@ std::string FrameRecorder::header() const {
     text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"in_flight_at_start\":" + std::to_string(inFlightAtStart) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
+    text += ",\"depth_planes\":" + std::to_string(depthPlanes) + ",\"depth_plane_bytes\":" + std::to_string(depthPlaneBytes) + ",\"depth_plane_group\":" + std::to_string(depthPlaneGroup) + ",\"depth_planes_left\":" + std::to_string(depthPlanesLeft);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes) + ",\"gpu_store_bytes\":" + std::to_string(gpuStoreBytes) + ",\"shared_delta_bytes\":" + std::to_string(writer->SharedBytes());
     text += ",\"capture_seconds\":" + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
     text += ",\"guest_clock_us\":[";
@@ -1527,6 +1560,7 @@ std::string FrameRecorder::header() const {
         first = false;
     }
     if (hostOnlySampleBytes != 0) text += (first ? "" : ",") + jsonString(std::to_string(hostOnlySampleBytes) + " bytes under multisampled targets whose samples are only on the host are zero in the capture, so replay starts those targets without their earlier contents");
+    if (depthPlanesLeft != 0) text += (first && hostOnlySampleBytes == 0 ? "" : ",") + jsonString(std::to_string(depthPlanesLeft) + " depth or stencil planes that are only in the host's images are not in the capture, so replay starts them without their earlier contents");
     return text + "]}\n";
 }
 
