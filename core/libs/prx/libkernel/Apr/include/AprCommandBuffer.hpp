@@ -101,6 +101,11 @@ struct CompactReadFileScatterCommand {
 static_assert(sizeof(CompactReadFileScatterCommand) == 20);
 
 inline constexpr std::uint32_t CompactWideOffset = 0x80000000u;
+inline constexpr std::uint32_t CompactInlineOffset = 0x80000000u;
+
+constexpr std::uint32_t ReadFileGatherBytes(std::uint64_t offset) {
+    return offset < 0x40000u ? 8u : 12u;
+}
 
 constexpr std::uint32_t ReadFileScatterBytes = 12;
 

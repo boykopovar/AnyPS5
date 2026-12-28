@@ -4,6 +4,10 @@
 
 The web converter also relinks ELF and fSELF modules directly inside `Media/Modules/` and `Media/Plugins/`, and `.prx`, `.sprx`, `.suprx` and `.debug_prx` modules beside the executable, with the same initialization behavior as the native relinker's `--module-dir` option.
 
+### Browser folder input
+
+Drop one app folder on the page or use **Choose folder**. Both read every file below the folder. A folder cannot be combined with other folders or ZIP archives.
+
 ### Browser folder output
 
 The online converter can save Linux output as an uncompressed folder in supported browsers. It does not overwrite an existing destination folder. If conversion fails or is cancelled, it aborts the active file and attempts to remove the newly created output folder. If the browser prevents cleanup, the error names the folder that may contain incomplete files.
@@ -242,6 +246,8 @@ Use `--json` to get the per-entry results on stdout with `entries`, `total` and 
 one-based index, patch path when available, validation status and error. If the index cannot be read or validated,
 the JSON instead contains a top-level `error`.
 
+Add `--summary` to count valid entries with and without declared test evidence and to summarize valid entries by stage and result. An entry counts once in each stage/result bucket, even if it has repeated records in that bucket. Invalid entries are excluded and reported as excluded. These are contributor-provided catalog claims; the summary does not independently verify launch or gameplay. With `--json --summary`, the same counts appear in `evidenceSummary` alongside the existing per-entry results. Without `--summary`, the existing output is unchanged.
+
 The validator reports each invalid entry and exits `2` if any entry is invalid; a valid catalog exits `0`. This is a structural check: the relinker accepts a stricter subset of TOML, and only `relinker --verify-patches` with the title files can establish whether the patch parses and matches those files. The validator does not read target files, download anything, or apply patches.
 
 The advisor reads `titleId` and `contentVersion` from the specified `param.json`, checks the SHA-256 of every file targeted by a candidate patch, then calls the relinker specified by `--relinker` to run `--verify-patches`. A relative path such as `--relinker ./relinker` resolves to that local file. The explicit metadata path also works when `param.json` and the unwrapped ELF files are stored separately. The catalog directory must contain an `index.json` with `format: 1` and an `entries` array. Each entry has `titleId`, `contentVersion`, a relative `patch` path, and `targets` mapping every patch target to its SHA-256. Hexadecimal digests are case-insensitive. For example:
@@ -428,7 +434,7 @@ Set `ANYPS5_ASPECT=stretch` to fill the window, or the screen in fullscreen, wit
 
 Set `ANYPS5_ASPECT=native` to center the display buffer at its own size when it fits. For example, a 1920×1080 display buffer occupies the central 1920×1080 pixels of a 3840×2160 window, with black borders. A smaller window scales the buffer down proportionally to fit. This mode also leaves FSR inactive. Unset, empty or `keep` fits the display buffer to the window while keeping its aspect ratio. An unknown value stops the app with an error that names the variable. F12 screenshots keep the display buffer's own size in all three modes.
 
-`APS5_OUTPUT_RESOLUTION=<width>x<height>`, for example `APS5_OUTPUT_RESOLUTION=1920x1080`, makes the app's video output status report the 2160p class when the width is at least 2560 and the height at least 1440, and the 1080p class otherwise, instead of the class of the display's current mode. The two numbers must be positive integers separated by `x` or `X`. An empty value is the same as an unset one; any other value stops the app with an error that names the variable.
+`APS5_OUTPUT_RESOLUTION=<width>x<height>`, for example `APS5_OUTPUT_RESOLUTION=1920x1080`, makes the app's video output status report class 2 (3840×2160) when the width is at least 2560 and the height at least 1440, and class 1 (1920×1080) otherwise, instead of using the class of the display's current mode. For example, 2560×1440 (a standard 1440p mode) and 3440×1440 (an ultrawide mode) select class 2; 2560×1080 and 3840×1080 select class 1. The input numbers must be positive integers separated by `x` or `X`. An empty value is the same as an unset one; any other value stops the app with an error that names the variable.
 
 `ANYPS5_DISPLAY_INDEX=<n>` opens the window centred on display `n`, counted from 0 in the order SDL lists the displays. Unset, the first display is used. A value that is not the index of a connected display, including an empty value, stops the app at start with an error that names the variable.
 

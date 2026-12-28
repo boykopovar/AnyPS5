@@ -314,6 +314,31 @@ void testMeasuredMultiDraws() {
     check(refused.words == before && refused.buffer.cursor_up == refused.words.data(), "refused indirect multi draw modified the buffer");
 }
 
+void testMultiDrawStartIndex() {
+    struct Case {
+        std::uint64_t modifier;
+        std::uint32_t vertexAndStart;
+        std::uint32_t instance;
+        std::uint32_t control;
+    };
+    const auto* count = reinterpret_cast<const volatile void*>(std::uintptr_t{0x200014800u});
+    const auto packet = [&](std::uint32_t opcode, std::uint32_t tag, const Case& item, std::uint32_t initiator) {
+        return std::array<std::uint32_t, 16>{0xc0017904u, 0x342u, tag, 0xc0080000u | (opcode << 8u), 0x100u, item.vertexAndStart, item.instance, item.control, 7u, 0x14800u, 2u, 0x10u, initiator, 0xc0017904u, 0x342u, 0xc6000000u};
+    };
+    for (const auto& item : std::array<Case, 6>{{{0, 0x280u, 0x280u, 0x280u}, {1, 0x8cu, 0x280u, 0x280u}, {2, 0x008c0280u, 0x280u, 0x10000280u}, {3, 0x008c008cu, 0x280u, 0x10000280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x38u, 0xc6000005u, item, 0);
+        const auto* built = sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indexed indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
+    for (const auto& item : std::array<Case, 4>{{{2, 0x280u, 0x280u, 0x280u}, {3, 0x8cu, 0x280u, 0x280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x2cu, 0xc6000008u, item, 2);
+        const auto* built = sceAgcDcbDrawIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
+}
+
 void testOddCountSelectors() {
     alignas(4) std::uint32_t count = 0;
     for (const std::uint32_t selector : {0x22222222u, 2u, 0x80000000u, 1u, 3u, 5u, 7u, 0x11111111u, 0x22222223u, 0x80000001u}) {
@@ -1910,6 +1935,7 @@ int main(int argc, char** argv) {
         testClearState();
         testIndexedIndirectDraws();
     testMeasuredMultiDraws();
+    testMultiDrawStartIndex();
     testOddCountSelectors();
         testTagHeaders();
         testWaitConsoleArguments();

@@ -86,6 +86,16 @@
           }
         },
         "longestFrameMs": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000000 },
+        "redZone": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["leaves", "unframed", "imagesWithoutBounds"],
+          "properties": {
+            "leaves": { "$ref": "#/$defs/count" },
+            "unframed": { "$ref": "#/$defs/count" },
+            "imagesWithoutBounds": { "$ref": "#/$defs/count" }
+          }
+        },
         "recovered": { "type": "boolean" },
         "incomplete": { "type": "boolean" }
       },
