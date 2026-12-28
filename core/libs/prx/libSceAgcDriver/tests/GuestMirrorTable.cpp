@@ -8,7 +8,9 @@
 
 namespace {
 
+using AgcDriver::Graphics::GuestMirrorOldWork;
 using AgcDriver::Graphics::GuestMirrorTable;
+using AgcDriver::Graphics::GuestMirrorWaits;
 using State = GuestMirrorTable::State;
 
 constexpr std::uint64_t Block = GuestMirrorTable::BlockBytes;
@@ -199,6 +201,85 @@ void coverageTests() {
     std::cout << "coverage: every resident block that lost a byte of its readable memory is found\n";
 }
 
+void waitingTableTests() {
+    GuestMirrorTable table(Base, 16 * Block, 4);
+    makeResident(table, 3, 1);
+    Require(table.Retire(3, 5) && table.PutOff(3) && !table.PutOff(3), "a block was put off twice");
+    Require(table.StateOf(3) == State::Retiring && table.Waiting(3) && table.Entry(3) == GuestMirrorTable::NotResident, "a block put off while it retires lost its slot early");
+    Require(table.DeviceEntry(3) != GuestMirrorTable::NotResident && table.DeviceEntry(4) == GuestMirrorTable::NotResident, "a waiting block tells shaders to report a miss");
+    for (const auto& released : table.TakeRetired(5)) table.Unbound(released.block);
+    Require(table.StateOf(3) == State::Waiting && !table.Request(3) && table.FreeSlots() == 4, "a waiting block was requested or kept its slot");
+    Require(table.PutOff(9) && table.WaitingWithin(3, 8) == std::vector<std::uint64_t>{3} && table.WaitingBlocks() == 2, "the waiting blocks of a range are not those inside it");
+    Require(table.TakeBack(3) && !table.TakeBack(3) && table.DeviceEntry(3) == GuestMirrorTable::NotResident && table.Request(3), "a block that stopped waiting could not be requested");
+    std::cout << "waiting: a block put off holds no slot, reports no miss and is not requested until it is taken back\n";
+}
+
+void waitTests() {
+    using Blocks = std::vector<std::uint64_t>;
+    GuestMirrorWaits waits;
+    waits.PutOff(7, 100);
+    Require(waits.Due(100, 8) == Blocks{7}, "a block put off once was not looked at again at once");
+    waits.AwaitEnd(7);
+    Require(waits.Due(100000, 8).empty(), "a block whose cause lasts was looked at again without an event");
+    waits.Ended(0, 6);
+    waits.Ended(8, 90);
+    Require(waits.Due(100000, 8).empty(), "the end of a cause elsewhere woke a waiting block");
+    waits.Ended(5, 7);
+    Require(waits.Due(100000, 8) == Blocks{7}, "the end of its cause did not wake a waiting block");
+    waits.Rejoined(7, 100000);
+    std::uint64_t now = 100000;
+    std::uint64_t tries = 0;
+    for (; now < 100000 + 4096; ++now) {
+        if (tries != 0 && waits.Due(now, 8).empty()) continue;
+        waits.Rejoined(7, now);
+        waits.PutOff(7, now);
+        ++tries;
+    }
+    Require(tries > 8 && tries < 32, "a block that rejoins and is put off at once was tried " + std::to_string(tries) + " times in 4096 presents");
+    const auto last = now + GuestMirrorWaits::LongestWait;
+    Require(waits.Due(last, 8) == Blocks{7}, "the longest wait is longer than " + std::to_string(GuestMirrorWaits::LongestWait) + " presents");
+    waits.Rejoined(7, last);
+    waits.PutOff(7, last + GuestMirrorWaits::LongestWait);
+    Require(waits.Due(last + GuestMirrorWaits::LongestWait, 8).empty(), "a block put off again soon after it joined forgot its wait");
+    const auto settled = last + 4 * GuestMirrorWaits::LongestWait;
+    Require(waits.Due(settled, 8) == Blocks{7}, "a waiting block was lost");
+    waits.Rejoined(7, settled);
+    waits.PutOff(7, settled + 2 * GuestMirrorWaits::LongestWait);
+    Require(waits.Due(settled + 2 * GuestMirrorWaits::LongestWait, 8) == Blocks{7}, "a block that stayed resident for long kept its old wait");
+    waits.Forget(0, 100);
+    Require(waits.Size() == 0 && waits.Due(settled * 2, 8).empty(), "a forgotten block still waits");
+    for (std::uint64_t block = 0; block < 6000; ++block) {
+        waits.PutOff(block, 10);
+        static_cast<void>(waits.Due(10, 1));
+        waits.Rejoined(block, 10);
+        waits.PutOff(block, 10);
+    }
+    Require(waits.Due(10, 6000).empty() && waits.Size() == 6000, "6000 waiting blocks did not all keep their wait");
+    Require(waits.Due(11, 256).size() == 256, "more or fewer blocks than asked for were due at once");
+    std::uint64_t woken = 256;
+    for (auto due = waits.Due(11, 256); !due.empty(); due = waits.Due(11, 256)) woken += due.size();
+    Require(woken == 6000, "only " + std::to_string(woken) + " of 6000 waiting blocks were due");
+    for (std::uint64_t block = 0; block < 6000; ++block) waits.Rejoined(block, 11);
+    Require(waits.Due(11 + 2 * GuestMirrorWaits::SettledAfter, 1).empty() && waits.Size() == 0, "blocks that settled are still remembered");
+    std::cout << "waits: a block waits for the end of its cause, keeps its delay until it settles, and is then forgotten\n";
+}
+
+void oldWorkTests() {
+    GuestMirrorOldWork work;
+    work.Add(10, 20, 3);
+    work.Add(21, 25, 3);
+    Require(work.Size() == 1, "two neighbouring runs of one serial were kept apart");
+    work.Add(14, 16, 5);
+    Require(work.Size() == 3 && work.Awaits(10, 2) && work.Awaits(15, 4) && !work.Awaits(13, 3) && !work.Awaits(17, 3) && !work.Awaits(26, 0) && !work.Awaits(9, 0), "a later run did not replace exactly its part of an earlier one");
+    work.Complete(3);
+    Require(work.Size() == 1 && work.Awaits(16, 4) && !work.Awaits(17, 0), "completed runs were kept");
+    for (std::uint64_t round = 0; round < 1000; ++round) work.Add(0, 63, 6 + round);
+    Require(work.Size() == 1 && work.Awaits(0, 1004) && !work.Awaits(0, 1005), "a range changed 1000 times kept more than its last run");
+    work.Complete(1005);
+    Require(work.Size() == 0, "the last completed run was kept");
+    std::cout << "old work: overlapping runs keep the latest serial and leave when it completes\n";
+}
+
 }
 
 int main() {
@@ -211,6 +292,9 @@ int main() {
         pinTests();
         failedBindTests();
         coverageTests();
+        waitingTableTests();
+        waitTests();
+        oldWorkTests();
         std::cout << "guest mirror table tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -2,6 +2,8 @@
 #define CORE_LIBS_PRX_LIBC_INCLUDE_WINDOWSMAPPINGS_HPP
 
 #ifdef _WIN32
+#include "prx/libc/include/ArmingEnds.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -334,6 +336,7 @@ public:
             if (pins != 0) --pins;
             invalidate(it->first, it->second);
         }
+        noteArmingEnd(address, address + bytes);
     }
 
     void SetArmResident(bool on) {
@@ -406,6 +409,7 @@ public:
         eraseOwnedRange(armingHeld, address, address + bytes);
         armingHolds.fetch_sub(1, std::memory_order_release);
         armingReleases.fetch_add(1, std::memory_order_release);
+        noteArmingEnd(address, address + bytes);
     }
 
     bool ArmingHeld(std::uintptr_t address, std::size_t bytes) {
@@ -414,11 +418,20 @@ public:
         return overlapsOwnedRange(armingHeld, address & ~(ownedBlockBytes - 1), ((address + bytes - 1) | (ownedBlockBytes - 1)) + 1);
     }
 
-    bool ArmingPostponed(std::uintptr_t address, std::size_t bytes) {
-        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
-        if (!sharedViewMade.load(std::memory_order_acquire) && !armPrivateBlocks()) return false;
+    GuestArena::ArmingOutlook Outlook(std::uintptr_t address, std::size_t bytes) {
+        using GuestArena::ArmingOutlook;
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return ArmingOutlook::Never;
+        if (!sharedViewMade.load(std::memory_order_acquire) && !armPrivateBlocks()) return ArmingOutlook::Never;
         std::lock_guard lock(mutex);
-        return visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block) || inUse(block); }, [&](SharedPage& page, std::uint8_t) { return noticeable(page) || inUse(page); });
+        bool used = false;
+        const auto possible = [&](const auto& part) {
+            if (noticeable(part)) return true;
+            if (!inUse(part)) return false;
+            used = true;
+            return true;
+        };
+        if (!visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return possible(block); }, [&](SharedPage& page, std::uint8_t) { return possible(page); })) return ArmingOutlook::Never;
+        return used ? ArmingOutlook::AfterUse : ArmingOutlook::Now;
     }
 
     std::uint64_t HeldChecks() {
@@ -623,6 +636,7 @@ public:
             if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
             else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
         }
+        noteArmingEnd(address, end);
     }
 
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
@@ -1381,6 +1395,17 @@ private:
 
     bool inUse(std::uintptr_t block) const {
         return armPrivateBlocks() && (armingHeldOver(block) || overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes));
+    }
+
+    void noteArmingEnd(std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (!ArmingEnds::Awaited()) return;
+        ArmingEnds::Note(begin, end);
+        for (auto it = views.lower_bound(begin & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident || it->second.page == nullptr) continue;
+            for (const auto alias : it->second.page->aliases) {
+                if (alias < begin || alias >= end) ArmingEnds::Note(alias, alias + pageBytes);
+            }
+        }
     }
 
     bool armNotice(std::uintptr_t block) {

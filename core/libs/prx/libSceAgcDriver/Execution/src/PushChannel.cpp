@@ -115,10 +115,6 @@ bool GuestPushPages::ArmingHeld(std::uint64_t address, std::size_t bytes) {
     return GuestArena::GuestArenaArmingHeld_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
 }
 
-bool GuestPushPages::ArmingPostponed(std::uint64_t address, std::size_t bytes) {
-    return GuestArena::GuestArenaArmingPostponed_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
-}
-
 std::uint64_t GuestPushPages::ArmingReleases() {
     return GuestArena::GuestArenaArmingReleases_nid_no_patch();
 }

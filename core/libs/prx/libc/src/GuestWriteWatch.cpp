@@ -1,4 +1,5 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/ArmingEnds.hpp"
 #if defined(__linux__)
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #endif
@@ -13,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <span>
 #include <type_traits>
@@ -1197,6 +1199,7 @@ public:
 
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const ArmingEnd ended(*this, begin, end);
         const std::lock_guard lock(_lock);
         openWrites(pageStart(begin), pageEnd(end), false);
         if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) _dropped.fetch_add(1, std::memory_order_release);
@@ -1207,6 +1210,7 @@ public:
 
     void Forget(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const ArmingEnd ended(*this, begin, end);
         const std::lock_guard lock(_lock);
         openWrites(pageStart(begin), pageEnd(end), true);
         std::vector<Trap> dropped;
@@ -1251,7 +1255,7 @@ public:
         return false;
     }
 
-    bool WritesPostponed(std::uintptr_t begin, std::uintptr_t end) {
+    bool WritesPostponed(std::uintptr_t begin, std::uintptr_t end, bool& used) {
         if (end <= begin || !Watch::Get().Available() || !_running.load(std::memory_order_acquire)) return false;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
         std::vector<std::vector<std::uintptr_t>> groups;
@@ -1259,7 +1263,9 @@ public:
         const std::lock_guard lock(_lock);
         return std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
             const auto overlaps = [&](const auto& held) { return held.first < range.second && range.first < held.second; };
-            return std::any_of(_hostWrites.begin(), _hostWrites.end(), overlaps) || std::any_of(_writableHolds.begin(), _writableHolds.end(), overlaps) || std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < range.second && range.first < trap.last; }) || protectionIs(range.first, range.second, PROT_READ | PROT_WRITE);
+            const bool held = std::any_of(_hostWrites.begin(), _hostWrites.end(), overlaps) || std::any_of(_writableHolds.begin(), _writableHolds.end(), overlaps) || std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < range.second && range.first < trap.last; });
+            used = used || held;
+            return held || protectionIs(range.first, range.second, PROT_READ | PROT_WRITE);
         });
     }
 
@@ -1295,6 +1301,7 @@ public:
 
     void ReleaseWritable(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const ArmingEnd ended(*this, begin, end);
         const std::lock_guard lock(_lock);
         const auto found = std::find(_writableHolds.begin(), _writableHolds.end(), std::pair{pageStart(begin), pageEnd(end)});
         if (found != _writableHolds.end()) _writableHolds.erase(found);
@@ -1360,6 +1367,7 @@ public:
 
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const ArmingEnd ended(*this, begin, end);
         const std::lock_guard protocol(_protocol);
         const std::lock_guard lock(_lock);
         if (publicationOverlapsLocked(pageStart(begin), pageEnd(end))) return;
@@ -1416,6 +1424,7 @@ public:
 
     void Rearm() {
         if (!_opened.load(std::memory_order_acquire)) return;
+        ArmingEnd ended(*this, 0, 0);
         const std::lock_guard lock(_lock);
         _opened.store(false, std::memory_order_release);
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -1426,6 +1435,7 @@ public:
             const auto released = std::move(*it);
             it = _traps.erase(it);
             _dropped.fetch_add(1, std::memory_order_release);
+            if (GuestArena::ArmingEnds::Awaited()) ended.more.emplace_back(released.first, released.last);
             restore(released);
         }
     }
@@ -1457,6 +1467,7 @@ public:
 
     void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
+        const ArmingEnd ended(*this, begin, end);
         const std::lock_guard lock(_lock);
         const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
         if (found != _hostWrites.end()) _hostWrites.erase(found);
@@ -1615,6 +1626,21 @@ private:
         __asm__ __volatile__("movq %[context], %%rsp\n\tsyscall" : : [context] "r"(&frame->context), "a"(SYS_rt_sigreturn) : "memory");
         __builtin_unreachable();
     }
+
+    struct ArmingEnd {
+        ArmingEnd(ReadTraps& traps, std::uintptr_t begin, std::uintptr_t end) : traps(traps), begin(begin), end(end) {}
+        ~ArmingEnd() {
+            traps.noteArmingEnd(begin, end);
+            for (const auto& [first, last] : more) traps.noteArmingEnd(first, last);
+        }
+        ArmingEnd(const ArmingEnd&) = delete;
+        ArmingEnd& operator=(const ArmingEnd&) = delete;
+
+        ReadTraps& traps;
+        std::uintptr_t begin;
+        std::uintptr_t end;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> more;
+    };
 
     struct Trap {
         std::uintptr_t begin;
@@ -1822,6 +1848,8 @@ private:
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
+        ArmingEnd ended(*this, 0, 0);
+        if (GuestArena::ArmingEnds::Awaited()) ended.more = taken;
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -2080,6 +2108,21 @@ private:
             run = std::find(stop, trap.open.end(), 1);
         }
         return all;
+    }
+
+    void noteArmingEnd(std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (end <= begin || !GuestArena::ArmingEnds::Awaited()) return;
+        const auto first = pageStart(begin);
+        const auto last = pageEnd(end);
+        GuestArena::ArmingEnds::Note(first, last);
+        try {
+            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+            std::vector<std::vector<std::uintptr_t>> groups;
+            if (!armedRanges(first, last, ranges, groups)) return;
+            for (const auto& [from, to] : ranges) GuestArena::ArmingEnds::Note(from, to);
+        } catch (const std::bad_alloc&) {
+            GuestArena::ArmingEnds::Note(1, std::numeric_limits<std::uintptr_t>::max());
+        }
     }
 
     void restore(const Trap& removed) {
@@ -3996,10 +4039,11 @@ bool GuestWriteWatchWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t
 #endif
 }
 
-bool GuestWriteWatchWritesPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+bool GuestWriteWatchWritesPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool& used) {
 #if defined(APS5_LINUX_READ_TRAPS)
-    return bytes != 0 && address + bytes > address && ReadTraps::Get().WritesPostponed(address, address + bytes);
+    return bytes != 0 && address + bytes > address && ReadTraps::Get().WritesPostponed(address, address + bytes, used);
 #else
+    static_cast<void>(used);
     static_cast<void>(address);
     static_cast<void>(bytes);
     return false;

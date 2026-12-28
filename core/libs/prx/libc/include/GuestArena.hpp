@@ -157,7 +157,10 @@ bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_
 void GuestArenaHoldArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes);
-bool GuestArenaArmingPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+enum class ArmingOutlook : std::uint8_t { Never, Now, AfterUse };
+ArmingOutlook GuestArenaArmingOutlook_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaSetArmingEndSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
+void GuestArenaAwaitArmingEnds_nid_no_patch(std::ptrdiff_t change);
 std::uint64_t GuestArenaArmingReleases_nid_no_patch();
 std::uint64_t GuestArenaWriteNoticePages_nid_no_patch();
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);

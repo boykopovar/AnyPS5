@@ -1,4 +1,5 @@
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/ArmingEnds.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -1510,12 +1511,22 @@ bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes
 #endif
 }
 
-bool GuestArenaArmingPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+ArmingOutlook GuestArenaArmingOutlook_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
 #ifdef _WIN32
-    return WindowsMappings::Get().ArmingPostponed(address, bytes);
+    return WindowsMappings::Get().Outlook(address, bytes);
 #else
-    return GuestWriteWatch::GuestWriteWatchWritesPostponed_nid_no_patch(address, bytes);
+    bool used = false;
+    if (!GuestWriteWatch::GuestWriteWatchWritesPostponed_nid_no_patch(address, bytes, used)) return ArmingOutlook::Never;
+    return used ? ArmingOutlook::AfterUse : ArmingOutlook::Now;
 #endif
+}
+
+void GuestArenaSetArmingEndSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept) {
+    ArmingEnds::SetSink(sink);
+}
+
+void GuestArenaAwaitArmingEnds_nid_no_patch(std::ptrdiff_t change) {
+    ArmingEnds::Await(change);
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {

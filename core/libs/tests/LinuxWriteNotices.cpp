@@ -1,8 +1,10 @@
+#include "prx/libc/include/ArmingEnds.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -336,6 +338,54 @@ void CheckThreads() {
     for (unsigned writer = 0; writer < Writers; ++writer) Require(reinterpret_cast<std::atomic<unsigned>*>(region.Pointer(writer * 4))->load() == Rounds, "a concurrent store was lost");
 }
 
+void CheckArmingEnds() {
+    static std::array<std::pair<std::uintptr_t, std::uintptr_t>, NoticeLimit> ends;
+    static std::atomic<std::size_t> ended;
+    GuestArena::ArmingEnds::SetSink(+[](std::uintptr_t begin, std::uintptr_t end) noexcept {
+        if (const auto at = ended.fetch_add(1); at < NoticeLimit) ends[at] = {begin, end};
+    });
+    const auto endedAt = [&](std::uintptr_t address) {
+        const auto count = std::min(ended.load(), NoticeLimit);
+        return std::any_of(ends.begin(), ends.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& range) { return range.first <= address && address < range.second; });
+    };
+    const auto used = [](std::uintptr_t address) {
+        bool inUse = false;
+        Require(GuestWriteWatchWritesPostponed_nid_no_patch(address, Page, inUse), "memory that can be armed later is reported as never armable");
+        return inUse;
+    };
+    Views views(2, 2);
+    Require(Arm(views.Address(0, Block), Page), "a page was not armed before its uses");
+    { const WritableHold unawaited(views.base[0], Page); }
+    Require(ended.load() == 0, "the end of a use was reported although nothing waits for one");
+    GuestArena::ArmingEnds::Await(1);
+    {
+        const WritableHold hold(views.base[0], Page);
+        Require(used(views.Address(0)) && used(views.Address(1)) && !used(views.Address(0, Page)), "a writable hold is not a use of exactly its page in both views");
+        Require(!endedAt(views.Address(0)), "a writable hold was reported as ended while it lasts");
+    }
+    Require(endedAt(views.Address(0)) && endedAt(views.Address(1)) && !endedAt(views.Address(0, Page)) && !used(views.Address(1)), "the end of a writable hold was not reported for exactly its page in both views");
+    ended.store(0);
+    Require(GuestWriteWatchBeginHostWrite_nid_postfix(views.base[1], Page), "a host write did not begin");
+    Require(used(views.Address(0)) && !endedAt(views.Address(0)), "a host write through one view is not a use of the other");
+    GuestWriteWatchEndHostWrite_nid_postfix(views.base[1], Page);
+    Require(endedAt(views.Address(0)) && endedAt(views.Address(1)), "the end of a host write was not reported in both views");
+    ended.store(0);
+    Region region(1);
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t begin, std::uintptr_t end) { std::memset(reinterpret_cast<void*>(begin), 0x55, end - begin); }), "cannot set the read trap resolver");
+    for (const bool read : {true, false}) {
+        ended.store(0);
+        Require(GuestWriteWatchTrapReads_nid_postfix(region.base, Page) && used(region.base) && !endedAt(region.base), "a read trap is not a use of its page");
+        std::uint8_t seen = 0x55;
+        if (read) std::thread([&] { seen = region.At(3); }).join();
+        else GuestWriteWatchReleaseReads_nid_postfix(region.base, Page);
+        Require(seen == 0x55, "a read of a trapped page did not resolve it");
+        for (int wait = 0; wait < 1000 && !endedAt(region.base); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(endedAt(region.base) && !endedAt(region.base + 2 * Page) && !used(region.base), read ? "the end of a resolved read trap was not reported" : "the end of a released read trap was not reported");
+    }
+    GuestArena::ArmingEnds::Await(-1);
+    GuestArena::ArmingEnds::SetSink(nullptr);
+}
+
 void CheckRearm() {
     constexpr unsigned Stores = 20000;
     Region region(1);
@@ -360,7 +410,7 @@ void CheckRearm() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected store, kernel, mapping, hold, read-trap, protection, aliases, map-limit, retry, threads or rearm");
+        Require(argc == 2, "expected store, kernel, mapping, hold, read-trap, protection, aliases, map-limit, retry, threads, rearm or arming-ends");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -378,6 +428,7 @@ int main(int argc, char** argv) {
         else if (mode == "retry") CheckRetry();
         else if (mode == "threads") CheckThreads();
         else if (mode == "rearm") CheckRearm();
+        else if (mode == "arming-ends") CheckArmingEnds();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

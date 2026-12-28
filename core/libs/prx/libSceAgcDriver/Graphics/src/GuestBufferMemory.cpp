@@ -9493,31 +9493,16 @@ bool GuestBufferMemory::guestMirrorDefers(const Region& region, bool addressable
     if (!GuestMirror::Enabled() || Recorder::Active() == nullptr || !guestMirrorCandidate(region, addressable)) return false;
     const auto mirror = GuestMirror::Existing(context.device);
     if (mirror == nullptr) return GuestMirror::Armable(region.begin) && GuestMirror::Possible(context);
-    return !mirror->AnyRefused(region.begin, region.end);
+    return mirror->Defers(region.begin, region.end);
 }
 
 bool GuestBufferMemory::guestMirrorReachable(bool addressable) const {
     if (!GuestMirror::Possible(context)) return false;
     if (std::ranges::any_of(regions, [&](const Region& region) { return guestMirrorCandidate(region, addressable) && GuestMirror::Armable(region.begin); })) return true;
     if (!addressable || space == nullptr || !context.bufferDeviceAddress) return false;
-    constexpr std::uint32_t PostponedBuilds = 64;
     static std::atomic<std::uint64_t> probed{0};
-    static std::atomic<std::uint32_t> buildsLeft{0};
-    if (space->serial != 0 && probed.exchange(space->serial, std::memory_order_relaxed) == space->serial) {
-        if (buildsLeft.load(std::memory_order_relaxed) == 0u || buildsLeft.fetch_sub(1u, std::memory_order_relaxed) != 1u) return false;
-    }
-    bool held = false;
-    bool postponed = false;
-    for (const auto& range : space->ranges) {
-        if ((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u) continue;
-        const bool heldBefore = GuestMirror::ArmingHeld(range.begin);
-        if (GuestMirror::Armable(range.begin)) return true;
-        held = held || heldBefore || GuestMirror::ArmingHeld(range.begin);
-        postponed = postponed || GuestMirror::ArmingPostponed(range.begin);
-    }
-    if (held) probed.store(0, std::memory_order_relaxed);
-    buildsLeft.store(postponed ? PostponedBuilds : 0u, std::memory_order_relaxed);
-    return false;
+    if (space->serial != 0 && probed.exchange(space->serial, std::memory_order_relaxed) == space->serial) return false;
+    return std::ranges::any_of(space->ranges, [](const auto& range) { return (range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u && GuestMirror::Armable(range.begin); });
 }
 
 void GuestBufferMemory::refuseMirrorWrites(GuestMirror& mirror, Recorder& recorder, bool addressable) const {
@@ -9583,10 +9568,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     auto* mirrorRecorder = Recorder::Active();
     if (mirrorRecorder != nullptr && mirrorRecorder->Device() == context.device && GuestMirror::Enabled()) {
         guestMirror = GuestMirror::Existing(context.device);
-        if (guestMirror == nullptr && GuestMirror::Possible(context)) {
-            RecordHeldImportUses(context, *mirrorRecorder);
-            if (guestMirrorReachable(addressable)) guestMirror = GuestMirror::For(context);
-        }
+        if (guestMirror == nullptr && guestMirrorReachable(addressable)) guestMirror = GuestMirror::For(context);
     }
     if (guestMirror != nullptr) {
         for (const auto& region : regions) {
