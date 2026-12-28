@@ -784,6 +784,7 @@ static void CheckReceiveBeforeFirstSend(int family) {
     const auto failsWithAgain = [](std::int64_t result) { return result == -1 && *__error_nid_postfix() == 35; };
     char buffer[16]{};
     const int polled = socket_nid_postfix(family, 2 | 0x20000000, 0);
+    if (polled < 0 && family == 28 && *__error_nid_postfix() == 47) return;
     Require(polled >= 0);
     Require(failsWithAgain(recv_nid_postfix(polled, buffer, sizeof(buffer), 0)));
     Require(failsWithAgain(recvfrom_nid_postfix(polled, buffer, sizeof(buffer), 0, nullptr, nullptr)));
@@ -799,7 +800,12 @@ static void CheckReceiveBeforeFirstSend(int family) {
     address[1] = static_cast<unsigned char>(family);
     if (family == 2) address[4] = 127, address[7] = 1;
     else address[23] = 1;
-    Require(bind_nid_postfix(peer, address.data(), length) == 0);
+    const int bound = bind_nid_postfix(peer, address.data(), length);
+    if (bound < 0 && family == 28 && *__error_nid_postfix() == 49) {
+        Require(close_nid_postfix(waiting) == 0 && close_nid_postfix(peer) == 0);
+        return;
+    }
+    Require(bound == 0);
     std::uint32_t size = length;
     Require(getsockname_nid_postfix(peer, address.data(), &size) == 0);
     std::atomic<bool> finished = false;
