@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -39,7 +40,7 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::array<std::uint32_t, 12> Code{0x7e000204u, 0x7e020205u, 0x7e040206u, 0x7e060207u, 0x7e080208u, 0x7e0a0280u, 0xe0781000u, 0x80000005u, 0xe0701010u, 0x80000405u, 0xbf8c3f70u, 0xbf810000u};
 constexpr std::size_t CommandsOffset = 4096;
-constexpr std::size_t CommandWords = 64;
+constexpr std::uint32_t CommandWords = 64;
 constexpr std::size_t MarkerOffset = 8192;
 constexpr std::size_t LabelOffset = 8196;
 constexpr std::size_t GateOffset = 8200;
@@ -556,6 +557,129 @@ void NestedRewriteBeforeFlip(const GuestBlock& block, std::uint32_t marker) {
     Require(ready == 1, "the flip after an indirect buffer that grew when a dispatch wrote a nested call into it completed " + std::to_string(ready) + " times, expected 1");
 }
 
+enum class Reached { CallsAnother, Chained, ChainedInCalled, JumpsBack };
+
+void RunReached(const GuestBlock& block, std::uint32_t marker, Reached reached) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    std::array<std::uint32_t, CommandWords> fillers{};
+    fillers.fill(Filler);
+    for (const auto offset : {CommandsOffset, ChildOffset, BranchOffset}) std::memcpy(block.Bytes(offset), fillers.data(), sizeof(fillers));
+    Store(block, MarkerOffset, 0);
+    const auto call = [&](std::size_t offset, std::uint32_t flags = 0) { return Pm4(0x3f, {Low(block.At(offset)), High(block.At(offset)) & 0xffffu, CommandWords | flags}); };
+    const auto place = [&](std::size_t offset, const std::vector<std::uint32_t>& packet) { std::memcpy(block.Bytes(offset), packet.data(), packet.size() * sizeof(std::uint32_t)); };
+    const auto target = block.At(MarkerOffset);
+    const auto writeData = Pm4(0x37, {0x500u, Low(target), High(target), marker});
+    auto written = writeData;
+    auto run = call(CommandsOffset, Chain);
+    std::string kind = "a chained INDIRECT_BUFFER";
+    if (reached == Reached::CallsAnother) {
+        place(CommandsOffset + 32 * sizeof(std::uint32_t), call(ChildOffset));
+        run = call(CommandsOffset);
+        kind = "an INDIRECT_BUFFER that calls another one";
+    } else if (reached == Reached::ChainedInCalled) {
+        place(BranchOffset, run);
+        run = call(BranchOffset);
+        kind = "a chained INDIRECT_BUFFER in a called buffer";
+    } else if (reached == Reached::JumpsBack) {
+        place(ChildOffset, writeData);
+        written = call(ChildOffset, Chain);
+        written.push_back(Filler);
+        kind = "a chained INDIRECT_BUFFER whose written commands chain to the rest of the frame";
+    }
+    auto words = Dispatching(block, written);
+    words.insert(words.end(), run.begin(), run.end());
+    Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0, "GPU-written indirect buffer: the submission of " + kind + " failed");
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(target, sizeof(std::uint32_t));
+    const auto seen = Load(block, MarkerOffset);
+    Require(seen == marker, kind + " ran as it was at submission, not as the dispatch before it wrote it: the marker is " + std::to_string(seen) + ", expected " + std::to_string(marker));
+}
+
+void AwaitBlockedOn(std::uint64_t address, const std::string& name) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        if (std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const AgcDriver::AwaitedWait& awaited) { return awaited.address == address; })) return;
+        Require(std::chrono::steady_clock::now() < deadline, name + ": no queue ran the wait that the dispatch wrote within 10 s");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void WaitWrittenIntoComputeQueue(const GuestBlock& block, bool chained) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    const std::string name = std::string(chained ? "a chained" : "a called") + " INDIRECT_BUFFER of a compute queue that a dispatch rewrote into a wait for queue 0";
+    std::array<std::uint32_t, CommandWords> fillers{};
+    fillers.fill(Filler);
+    for (const auto offset : {CommandsOffset, ChildOffset}) std::memcpy(block.Bytes(offset), fillers.data(), sizeof(fillers));
+    const auto label = block.At(LabelOffset);
+    const auto child = block.At(ChildOffset);
+    const auto commands = block.At(CommandsOffset);
+    const auto wait = Pm4(0x3c, {0x13, Low(label), High(label), 1, 0xffffffffu, 0x19});
+    std::memcpy(block.Bytes(ChildOffset), wait.data(), wait.size() * sizeof(std::uint32_t));
+    Store(block, LabelOffset, 0);
+    auto written = Pm4(0x3f, {Low(child), High(child) & 0xffffu, CommandWords});
+    written.push_back(Filler);
+    auto words = Dispatching(block, written);
+    const auto run = Pm4(0x3f, {Low(commands), High(commands) & 0xffffu, CommandWords | (chained ? Chain : 0u)});
+    words.insert(words.end(), run.begin(), run.end());
+    Packet acb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(ComputeQueue, &acb) == 0, name + ": the compute submission failed");
+    auto store = Pm4(0x37, {0x500u, Low(label), High(label), 1});
+    Packet dcb{store.data(), static_cast<std::uint32_t>(store.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0, name + ": the submission of queue 0 failed");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool stored = false;
+    while (!stored && std::chrono::steady_clock::now() < deadline) {
+        AgcDriver::GuestMemory::FlushGpuWrites(label, sizeof(std::uint32_t));
+        stored = Load(block, LabelOffset) == 1;
+        if (!stored) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!stored) Store(block, LabelOffset, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(stored, name + ": queue 0 held its store until the compute queue's wait for it ended");
+}
+
+void WaitWrittenBeforeReopen(const GuestBlock& block) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    constexpr std::uint32_t Handle = 9;
+    const std::string name = "a chained INDIRECT_BUFFER that a dispatch pointed from another wait to one for a label of a closed output";
+    const auto call = [&](std::size_t offset, std::uint32_t words) { return Pm4(0x3f, {Low(block.At(offset)), High(block.At(offset)) & 0xffffu, words | Chain}); };
+    const auto waitFor = [&](std::uint64_t address) { return Pm4(0x3c, {0x13, Low(address), High(address), 1, 0xffffffffu, 0x19}); };
+    const auto place = [&](std::size_t offset, const std::vector<std::uint32_t>& packet) { std::memcpy(block.Bytes(offset), packet.data(), packet.size() * sizeof(std::uint32_t)); };
+    const auto label = block.At(LabelOffset);
+    const auto gate = block.At(GateOffset);
+    const auto held = waitFor(label);
+    for (const auto offset : {MarkerOffset, LabelOffset, GateOffset}) Store(block, offset, 0);
+    place(ChildOffset, waitFor(block.At(MarkerOffset)));
+    place(BranchOffset, held);
+    place(CommandsOffset, call(ChildOffset, static_cast<std::uint32_t>(held.size())));
+    auto first = waitFor(gate);
+    auto written = call(BranchOffset, static_cast<std::uint32_t>(held.size()));
+    written.push_back(Filler);
+    const auto dispatch = Dispatching(block, written);
+    first.insert(first.end(), dispatch.begin(), dispatch.end());
+    auto second = call(CommandsOffset, 4);
+    Packet firstDcb{first.data(), static_cast<std::uint32_t>(first.size()), 0, {}};
+    Packet secondDcb{second.data(), static_cast<std::uint32_t>(second.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && sceAgcDriverSubmitDcb(&secondDcb) == 0, name + ": the submissions failed");
+    Store(block, GateOffset, 1);
+    AwaitBlockedOn(label, name);
+    std::atomic<bool> reopened{false};
+    std::thread reopen([&] {
+        AgcDriverWaitForVideoOutReopen_nid_no_patch(Handle, label, sizeof(std::uint32_t));
+        reopened.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool early = reopened.load();
+    Store(block, LabelOffset, 1);
+    reopen.join();
+    AgcDriverWaitIdle_nid_postfix();
+    Require(!early, name + ": the output opened again while the queue still waited for the label");
+}
+
 int main() {
     try {
         {
@@ -578,6 +702,12 @@ int main() {
         for (const auto flippedBy : {FlippedBy::NextSubmission, FlippedBy::SameSubmission, FlippedBy::Nobody, FlippedBy::SameSubmissionTwice}) RewrittenFirstWait(block, flippedBy);
         RewrittenWaitBeforeOwnFlip(block);
         NestedRewriteBeforeFlip(block, 0x5eed0007u);
+        RunReached(block, 0x5eed0008u, Reached::CallsAnother);
+        RunReached(block, 0x5eed0009u, Reached::Chained);
+        RunReached(block, 0x5eed000au, Reached::ChainedInCalled);
+        RunReached(block, 0x5eed000bu, Reached::JumpsBack);
+        for (const bool chained : {false, true}) WaitWrittenIntoComputeQueue(block, chained);
+        WaitWrittenBeforeReopen(block);
         AgcDriverShutdown_nid_postfix();
         std::puts("GPU-written indirect buffer: indirect buffers run what the dispatch before them wrote");
         return 0;
