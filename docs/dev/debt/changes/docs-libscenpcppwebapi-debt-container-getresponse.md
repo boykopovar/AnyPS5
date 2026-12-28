@@ -1,0 +1,5 @@
+# libSceNpCppWebApi
+
+## change [sce::Np::CppWebApi third audited accessor batch]
+
+- [sce::Np::CppWebApi third audited accessor batch](../../../core/libs/prx/libSceNpCppWebApi/Export.cpp) (libSceNpCppWebApi) - measured on the modules bundled with PPSA21564 (build J03093737) and PPSA03524 (J01397853), which agree on every offset: `Entry` `getRank`/`getScore`/`getAccountId`/`getOnlineId` (0x88/0x90/0x10, id at 0x69); `SessionManager2V1` model getters (members at 0x10-0x120, `IsSet` bytes at 0xc8-0x128) and the `getGameSessions`/`getEntries` vector handles at 0x30; `DataStatus` getters (0x10-0xb4), `getDataStatusList` (0x30) and `getTotalDataStatusCount` (0x5c); `get`/`hasXPsnAtomicOperationId` (pointer 0x10, byte 0x20); `getTicketId` (0x30); `PersonalDetail` name getters (0x10/0x38/0x60, `IsSet` at 0x30/0x58/0x80); the `Entry`/`DataStatus`/`BasicProfile`/`String` `Vector`/`Iterator` members follow the host-body layouts. The Container-response `getResponse` mirrors the module's not-started guard (0x80553508) and returns `SCE_NP_WEBAPI_ERROR_NOT_SIGNED_IN` past it

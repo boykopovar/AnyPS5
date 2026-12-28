@@ -271,6 +271,49 @@ static void Finalize(bool signaled) {
     CHECK(sceUltMutexDestroy(&mutex) == 0);
 }
 
+static void WaitingPoolWaiter() {
+    Object pool, otherPool, mutex, condition;
+    CHECK(sceUltWaitingQueueResourcePoolCreate(&pool, "pool", 2, 2, nullptr, nullptr, 0) == 0);
+    CHECK(sceUltWaitingQueueResourcePoolCreate(&otherPool, "other", 2, 2, nullptr, nullptr, 0) == 0);
+    CHECK(sceUltMutexCreate(&mutex, "mutex", &pool, nullptr, 0) == 0);
+    CHECK(_sceUltConditionVariableCreate(&condition, "condition", &mutex, nullptr, 0) == 0);
+    std::atomic<int> entered = 0;
+    auto waiter = std::async(std::launch::async, [&] {
+        CHECK(sceUltMutexLock(&mutex) == 0);
+        entered = 1;
+        CHECK(sceUltConditionVariableWait(&condition) == 0);
+        CHECK(sceUltMutexUnlock(&mutex) == 0);
+    });
+    Await(entered, 1);
+    const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    UltConditionVariableInfo condInfo{};
+    while (condInfo.waitingThreads != 1) {
+        CHECK(std::chrono::steady_clock::now() < waitDeadline);
+        CHECK(sceUltGetConditionVariableInfo(&condition, &condInfo, nullptr, 0) == 0);
+        if (condInfo.waitingThreads != 1) std::this_thread::yield();
+    }
+    UltMutexInfo mutexInfo{};
+    CHECK(sceUltGetMutexInfo(&mutex, &mutexInfo, nullptr, 0) == 0);
+    CHECK(mutexInfo.waitingThreads == 0);
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == State);
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&otherPool) == 0);
+    CHECK(sceUltMutexLock(&mutex) == 0);
+    CHECK(sceUltConditionVariableSignal(&condition) == 0);
+    const auto reacquireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (mutexInfo.waitingThreads != 1) {
+        CHECK(std::chrono::steady_clock::now() < reacquireDeadline);
+        CHECK(sceUltGetMutexInfo(&mutex, &mutexInfo, nullptr, 0) == 0);
+        if (mutexInfo.waitingThreads != 1) std::this_thread::yield();
+    }
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == State);
+    CHECK(sceUltMutexUnlock(&mutex) == 0);
+    CHECK(waiter.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    waiter.get();
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == 0);
+    CHECK(sceUltConditionVariableDestroy(&condition) == 0);
+    CHECK(sceUltMutexDestroy(&mutex) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
     const std::string test = argv[1];
@@ -281,6 +324,7 @@ int main(int argc, char** argv) {
     else if (test == "stress") Stress();
     else if (test == "finalize-queued") Finalize(false);
     else if (test == "finalize-reacquire") Finalize(true);
+    else if (test == "waiting-pool-waiter") WaitingPoolWaiter();
     else return 1;
     CHECK(sceUltFinalize() == 0);
     std::puts("ULT condition tests passed");

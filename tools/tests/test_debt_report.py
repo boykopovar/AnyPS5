@@ -212,6 +212,43 @@ class ReportTests(unittest.TestCase):
                 code = debt_report.main(argv)
             return code, output.getvalue()
 
+    def test_report_includes_folded_table_entries(self):
+        files = dict(self.FILES)
+        files[DEBT] = (
+            "### Functional\n\n- `sceQuiet` is partial\n  on Windows\n\n"
+            "| Name | NID |\n| --- | --- |\n"
+            "| `sceOld` | `abcdefghijk` |\n| `sceRemoved` | `+234567890A` |\n"
+            "| `sceLoud` | `abc123def45` |\n"
+            "| `PartyNetworkGetNetworkDescriptor` | `5xYxiOtOccA` |\n"
+            "| `libExampleQuery` | `abc123def46` |\n"
+            "| `Unknown` | `abc123def47` |\n\n"
+            "### Missing data exports\n\n| Name | NID | Bytes |\n| :--- | :---: | ---: |\n"
+            "| `example_class` | `1234567890A` | 72 |\n\n"
+            "| Call | Titles importing it |\n| --- | --- |\n| `sceOther` | 3 |\n"
+        )
+        files["docs/dev/debt/changes/update.md"] = (
+            "# libSceExample\n\n## change sceOld\n\n| `sceNew` | `abcdefghijk` |\n\n## remove sceRemoved\n"
+        )
+        with mock.patch.object(self, "FILES", files):
+            code, output = self.run_main(["libSceExample", "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual([(r["line"], r["section"], r["names"]) for r in json.loads(output)], [
+                (3, "Functional", ["sceQuiet"]),
+                (8, "Functional", ["sceNew"]),
+                (9, "Functional", ["sceLoud"]),
+                (10, "Functional", ["PartyNetworkGetNetworkDescriptor"]),
+                (11, "Functional", ["libExampleQuery"]),
+                (12, "Functional", []),
+                (18, "Missing data exports", ["example_class"]),
+            ])
+            code, output = self.run_main(["--label", "no-test"])
+            self.assertEqual(code, 0)
+            self.assertIn(f"{DEBT}:8: sceNew: code, no-test", output)
+            self.assertNotIn("sceLoud", output)
+            self.assertIn(f"{DEBT}:10: PartyNetworkGetNetworkDescriptor: code, no-test", output)
+            self.assertNotIn(f"{DEBT}:12:", output)
+            self.assertIn("5 entries: 5 code, 5 no-test, 1 windows", output)
+
     def test_json_labels_and_override(self):
         code, output = self.run_main(["--json"])
         rows = json.loads(output)

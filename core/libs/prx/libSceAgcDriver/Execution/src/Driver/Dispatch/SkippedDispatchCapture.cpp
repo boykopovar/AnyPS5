@@ -315,7 +315,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
     std::vector<std::uint32_t> userData;
     userData.reserve(userCount);
     for (std::uint32_t i = 0; i < userCount; ++i) userData.push_back(readUserData(queue.shader, 0x240 + i));
-    auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false, false);
+    auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false, false, {});
     gate = mixDispatchKey(gate, localDevice->Serial());
     std::shared_ptr<const ShaderSnapshot> shader;
     GuestMemory::RefuseWaits refuse;
@@ -375,6 +375,8 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
                 return;
             }
         }
+        const auto liftPlan = dispatchLiftPlan(shader, codeOffset, address);
+        request.context.liftedOffsets = liftPlan;
         std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
         auto invocation = InvocationFor(snapshot, codeOffset, request, true, &linking);
         auto ticket = Admit(code.size() * sizeof(std::uint32_t) + snapshot.header.size() + userData.size() * sizeof(std::uint32_t), gate);

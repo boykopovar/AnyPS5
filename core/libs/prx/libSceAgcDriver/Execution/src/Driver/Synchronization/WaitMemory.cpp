@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -542,10 +543,16 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 submitted = true;
             }
         }
-        if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
-            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
-            localDevice->SubmitRecorded(false);
-            submitted = true;
+        const auto pendingLabel = Graphics::Recorder::PendingLabelSince();
+        if (labelDue && !submitted && pendingLabel.has_value()) {
+            const bool overlaps = localDevice->OpenWriteOverlaps(awaited, awaitedBytes) || localDevice->PendingLabelIn(awaited, awaitedBytes);
+            const bool conservative = localDevice->OpenCompletionPending();
+            const bool idleDue = std::chrono::steady_clock::now() - *pendingLabel >= labelIdleFallbackDeadline();
+            if (overlaps || conservative || idleDue) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
+                localDevice->SubmitRecorded(false);
+                submitted = true;
+            }
         }
         if (submitted) {
             ++outcomes.pollSubmits;
@@ -566,6 +573,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
 
     if (entryTryFailed && pollService(false)) return;
 
+    const ActiveLabelWaiter activeWaiter;
     noteWaitFields(queue, packet);
     noteWaitBlocked(queue, awaited, true);
     attribution.Blocked();
