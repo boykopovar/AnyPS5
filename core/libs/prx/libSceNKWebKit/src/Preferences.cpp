@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -8,6 +9,8 @@
 
 namespace NKWebKit {
 namespace {
+
+std::atomic<bool> wasKeygenElementEnabled{false};
 
 enum class FeatureKind { None, Boolean, Experimental, Internal, Unverified };
 
@@ -612,7 +615,12 @@ void Preferences::SetExperimentalFeature(std::u16string_view key, bool value) {
     if (IsFeatureOf(FeatureKind::Experimental, key)) Set(key, value);
 }
 
+bool Preferences::WasKeygenElementEnabled() {
+    return wasKeygenElementEnabled;
+}
+
 void Preferences::SetInternalDebugFeature(std::u16string_view key, bool value) {
+    if (value && key == u"KeygenElementEnabled") wasKeygenElementEnabled = true;
     if (IsFeatureOf(FeatureKind::Internal, key)) Set(key, value);
 }
 
@@ -2261,7 +2269,7 @@ bool APS5_VABI WKPreferencesGetIgnoreViewportScalingConstraints(const void*) {
 }
 
 void APS5_VABI WKPreferencesSetKeygenElementEnabled(const void* preferencesRef, bool enabled) {
-    SetBefore(NKWebKit::WebKitVersion::V616, preferencesRef, __func__, u"KeygenElementEnabled", enabled);
+    if (preferencesRef && NKWebKit::ProgramWebKitVersion() < NKWebKit::WebKitVersion::V616) PreferencesFromRef(preferencesRef, __func__)->SetInternalDebugFeature(u"KeygenElementEnabled", enabled);
 }
 
 bool APS5_VABI WKPreferencesGetKeygenElementEnabled(const void* preferencesRef) {

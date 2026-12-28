@@ -52,7 +52,9 @@
 
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormControls.hpp"
+#include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -150,6 +152,10 @@ void ResetForm(Element& control) {
 }
 
 bool IsListed(const Element& control) {
+    if (HasElementName(control, ElementName::HTML_keygen)) {
+        if (Preferences::WasKeygenElementEnabled()) NotImplemented_nid_no_patch("WebCore::RuntimeEnabledFeatures::keygenElementEnabled");
+        return false;
+    }
     return !HasElementName(control, ElementName::HTML_input) || InputTypeOf(control) != InputType::Image;
 }
 
@@ -174,6 +180,7 @@ bool IsFormAssociated(const Element& element) {
     case ElementName::HTML_button:
     case ElementName::HTML_fieldset:
     case ElementName::HTML_input:
+    case ElementName::HTML_keygen:
     case ElementName::HTML_object:
     case ElementName::HTML_output:
     case ElementName::HTML_select:

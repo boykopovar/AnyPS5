@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
+#include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/tests/ElementTestSupport.hpp"
 
 #include <initializer_list>
@@ -37,8 +38,8 @@ void TestOwners() {
         {u"<input id=a form=f><form id=f name=one></form><table><form id=f></form></table>", {{"a", "f"}}},
         {u"<form id=f></form><input id=a form=f><input id=b form=F><body id=f>", {{"a", ""}, {"b", ""}}},
         {u"<!DOCTYPE html><form id=f><button id=a></button><fieldset id=b></fieldset><input id=c type=image><object id=d></object><output id=e></output><select id=s></select><textarea id=t></textarea><meter id=m></meter><keygen id=k></form>",
-            {{"a", "f"}, {"b", "f"}, {"c", "f"}, {"d", "f"}, {"e", "f"}, {"s", "f"}, {"t", "f"}, {"m", ""}, {"k", ""}}},
-        {u"<table><form id=f><tr><td><svg><foreignObject><input id=a></foreignObject></svg><keygen id=k></table>", {{"a", "f"}, {"k", ""}}},
+            {{"a", "f"}, {"b", "f"}, {"c", "f"}, {"d", "f"}, {"e", "f"}, {"s", "f"}, {"t", "f"}, {"m", ""}, {"k", "f"}}},
+        {u"<table><form id=f><tr><td><svg><foreignObject><input id=a></foreignObject></svg><keygen id=k></table>", {{"a", "f"}, {"k", "f"}}},
         {u"<form id=f></form><input id=a>", {{"a", ""}}},
         {u"<form id=f><div></form><table><form id=g><tr><td><input id=a></table>", {{"a", "g"}}},
         {u"<form id=f><b><button id=a form=x></button></b></form><input id=b form=x><p><form id=x></form>", {{"a", "x"}, {"b", "x"}}},
@@ -380,6 +381,22 @@ void TestTypeOfAButton() {
     Require(Is(_ZNK7WebCore22HTMLFormControlElement12autofillDataEv(ById(*document, "a")).fieldName.string, "on"));
 }
 
+void TestKeygen() {
+    const auto document = Parse(u"<form id=f autocomplete=off><keygen id=k><input></form><form id=g><input></form><table><form id=h><tr><td><keygen></table>");
+    const auto length = [&](std::string_view id) { return _ZNK7WebCore15HTMLFormElement6lengthEv(ById(*document, id)); };
+    const void* preferences = WKPreferencesCreate();
+    const void* otherFeature = WKStringCreateWithUTF8CString("UndoManagerAPIEnabled");
+    WKPreferencesSetInternalDebugFeatureForKey(preferences, true, otherFeature);
+    WKRelease(otherFeature);
+    WKPreferencesSetKeygenElementEnabled(preferences, false);
+    Require(length("f") == 1 && length("g") == 1 && !length("h"));
+    WKPreferencesSetKeygenElementEnabled(preferences, true);
+    WKPreferencesSetKeygenElementEnabled(preferences, false);
+    WKRelease(preferences);
+    for (const std::string_view id : {"f", "h"}) RequireThrows<std::runtime_error>([&] { length(id); });
+    Require(length("g") == 1 && Is(_ZNK7WebCore22HTMLFormControlElement12autofillDataEv(ById(*document, "k")).fieldName.string, "off"));
+}
+
 void TestStops() {
     const auto document = Parse(u"<form id=form><fieldset><legend id=legend></legend></fieldset><label id=label><input id=input></label></form>");
     RequireStops(ById(*document, "form"), _ZNK7WebCore15HTMLFormElement6lengthEv);
@@ -407,6 +424,7 @@ void Tests() {
     TestAutocomplete();
     TestTypeOfAButton();
     TestStops();
+    TestKeygen();
 }
 
 }
