@@ -1004,13 +1004,19 @@ private:
                 demuxBusy = true;
             }
             if (requested) {
-                seek(requested->target);
+                const auto result = seek(requested->target);
                 awaitingPacket = false;
-                endQueued = false;
                 {
                     std::lock_guard lock(mutex);
                     if (reposition != requested) continue;
                     reposition.reset();
+                    if (result < 0 && deferredLoopError) {
+                        deferredLoopError = false;
+                        events.OnError();
+                        finish(DemuxState::Error);
+                        continue;
+                    }
+                    endQueued = false;
                     presentationClock.Rebase(static_cast<double>(requested->target));
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
