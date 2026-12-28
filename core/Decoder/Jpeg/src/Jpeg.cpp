@@ -169,16 +169,23 @@ bool readTurboHeader(Handle& handle, std::span<const std::uint8_t> jpeg, const c
     return true;
 }
 
-std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
+bool hasAvi1Header(std::span<const std::uint8_t> jpeg) {
+    if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return false;
+    std::size_t offset = 2;
+    while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+    if (offset == 2 || jpeg.size() - offset < 7 || jpeg[offset] != 0xE0) return false;
+    const std::size_t length = (static_cast<std::size_t>(jpeg[offset + 1]) << 8) | jpeg[offset + 2];
+    return length >= 6 && length <= jpeg.size() - offset - 1 && std::memcmp(jpeg.data() + offset + 3, "AVI1", 4) == 0;
+}
+
+std::optional<Image> decodeFullSizeTurbo(std::span<const std::uint8_t> jpeg, bool avi1) {
     try {
         Handle handle(TJINIT_DECOMPRESS);
         int colorspace = 0;
         int width = 0;
         int height = 0;
-        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) || colorspace != TJCS_YCbCr ||
-            tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422) {
-            return std::nullopt;
-        }
+        if (!readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height)) return std::nullopt;
+        if (!avi1 && (colorspace != TJCS_YCbCr || tj3Get(handle, TJPARAM_SUBSAMP) != TJSAMP_422)) return std::nullopt;
         if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
         return DecodeScaled(jpeg, 1);
     } catch (const std::bad_alloc&) {
@@ -254,10 +261,12 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
     }
     if (jpeg.empty() || jpeg.size() > INT_MAX) return false;
     if (denominator == 1) {
-        if (const auto image = decodeHalfWidthChroma(jpeg)) {
+        const bool avi1 = hasAvi1Header(jpeg);
+        if (const auto image = decodeFullSizeTurbo(jpeg, avi1)) {
             return convertInto(image->pixels.data(), static_cast<int>(image->width), static_cast<int>(image->height),
                                static_cast<int>(image->channels), format, output, pitch, outWidth, outHeight, outSourceChannels);
         }
+        if (avi1) return false;
         return decodeStbiInto(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
     }
 
@@ -361,7 +370,8 @@ std::optional<Header> ParseHeader(std::span<const std::uint8_t> jpeg) {
 
 std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     if (jpeg.empty() || jpeg.size() > INT_MAX) return std::nullopt;
-    if (auto image = decodeHalfWidthChroma(jpeg)) return image;
+    const bool avi1 = hasAvi1Header(jpeg);
+    if (auto image = decodeFullSizeTurbo(jpeg, avi1); image || avi1) return image;
 
     int width = 0;
     int height = 0;
