@@ -6688,11 +6688,14 @@ static void CheckSceKernelMmap() {
     void* probe = nullptr;
     Require(sceKernelMmap(nullptr, page, 3, 0x1002, -1, 0, &probe) == 0 && probe != nullptr);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page) == 0);
-    Require(sceKernelMmap(probe, page, 3, 0x1012, -1, 0, nullptr) == SCE_KERNEL_ERROR_EFAULT);
-    VirtualQueryInfo gone{};
-    Require(sceKernelVirtualQuery(probe, 0, &gone, sizeof(gone)) == SCE_KERNEL_ERROR_EACCES);
-    Require(sceKernelMmap(probe, page, 3, 0x1012, -1, 0, reinterpret_cast<void**>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelVirtualQuery(probe, 0, &gone, sizeof(gone)) == SCE_KERNEL_ERROR_EACCES);
+    VirtualQueryInfo kept{};
+    for (void** res : {static_cast<void**>(nullptr), reinterpret_cast<void**>(0x10)}) {
+        errno = 71;
+        Require(Faults([&] { sceKernelMmap(probe, page, 3, 0x1012, -1, 0, res); }));
+        Require(errno == 71);
+        Require(sceKernelVirtualQuery(probe, 0, &kept, sizeof(kept)) == 0 && kept.start == reinterpret_cast<std::uintptr_t>(probe));
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page) == 0);
+    }
 }
 
 static void CheckPosixMappingFlags() {
