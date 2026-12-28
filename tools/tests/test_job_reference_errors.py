@@ -140,7 +140,8 @@ class CaseLogTests(unittest.TestCase):
                     mock.patch.object(runner, "stage_libraries"), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.run(args, root), 1)
             summary = json.loads((root / "results.json").read_text(encoding="utf-8"))
-            return root, summary["cases"]
+            logs = {item["log"]: (root / item["log"]).read_bytes() for item in summary["cases"]}
+            return logs, summary["cases"]
 
     def test_retry_preserves_the_first_case_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -172,8 +173,17 @@ class CaseLogTests(unittest.TestCase):
 
     def test_retry_preserves_timeout_stderr_only_output(self):
         timeout = subprocess.TimeoutExpired("reference", 1, output=None, stderr=b"partial stderr")
-        root, cases = self.run_cases([timeout, subprocess.CompletedProcess("reference", 0, b"retry", b"")])
-        self.assertEqual((root / "memory.log").read_bytes(), b"partial stderr")
+        logs, cases = self.run_cases([timeout, subprocess.CompletedProcess("reference", 0, b"retry", b"")])
+        self.assertEqual(logs["memory.log"], b"partial stderr")
+        self.assertEqual((cases[0]["status"], cases[0]["returncode"], cases[0]["log"]),
+                         ("timeout", None, "memory.log"))
+        self.assertEqual((cases[1]["status"], cases[1]["returncode"], cases[1]["log"]),
+                         ("passed", 0, "memory-2.log"))
+
+    def test_retry_preserves_mixed_timeout_output(self):
+        timeout = subprocess.TimeoutExpired("reference", 1, output=b"partial stdout", stderr=b"partial stderr")
+        logs, cases = self.run_cases([timeout, subprocess.CompletedProcess("reference", 0, b"retry", b"")])
+        self.assertEqual(logs["memory.log"], b"partial stdoutpartial stderr")
         self.assertEqual((cases[0]["status"], cases[0]["returncode"], cases[0]["log"]),
                          ("timeout", None, "memory.log"))
         self.assertEqual((cases[1]["status"], cases[1]["returncode"], cases[1]["log"]),
