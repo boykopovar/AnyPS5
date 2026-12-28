@@ -100,6 +100,36 @@ std::uintptr_t corruptDescriptor = 0;
 bool corruptArmed = false;
 bool corruptDone = false;
 
+void ProtectPage(void* page) {
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect);
+#else
+    mprotect(page, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
+#endif
+}
+
+std::uintptr_t flagDescriptor = 0;
+void* flagFirstPage = nullptr;
+void* flagSecondPage = nullptr;
+bool flagSecondProtected = false;
+bool flagFirstProtected = false;
+
+void PartialFlagWriteHook(std::uintptr_t address, std::size_t) {
+    if (address != flagDescriptor) return;
+    if (!flagSecondProtected) {
+        flagSecondProtected = true;
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(flagDescriptor + 16), sizeof(snapshotDataAddress));
+        ProtectPage(flagSecondPage);
+        return;
+    }
+    if (!flagFirstProtected) {
+        flagFirstProtected = true;
+        ProtectPage(flagFirstPage);
+    }
+}
+
 void CorruptingDescriptorWriteHook(std::uintptr_t address, std::size_t) {
     if (address < corruptDescriptor || address >= corruptDescriptor + sizeof(Representation)) return;
     if (address == corruptDescriptor) {
@@ -434,6 +464,62 @@ void TestPartialPointerRetain() {
     _ZdlPv_nid_postfix(characters);
 }
 
+void TestPartialFlagShortString() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* const probe = static_cast<Character*>(_Znwm_nid_postfix(56 * sizeof(Character)));
+    const auto probeAddress = reinterpret_cast<std::uintptr_t>(probe);
+    _ZdlPv_nid_postfix(probe);
+    Representation storage{};
+    storage[0] = 20;
+    std::memcpy(storage.data() + 8, &probeAddress, sizeof(probeAddress));
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 4;
+    std::memcpy(descriptor, storage.data(), sizeof(storage));
+    flagDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    flagFirstPage = bytes;
+    flagSecondPage = bytes + pageSize;
+    flagSecondProtected = false;
+    flagFirstProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PartialFlagWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 45, 10, 0, 0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != 0 && flagFirstProtected);
+    std::uint64_t flag = 0;
+    std::memcpy(&flag, descriptor, sizeof(flag));
+    Require(flag == (56 | 1));
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    Require(IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
 }
 
 int main() {
@@ -445,5 +531,6 @@ int main() {
     TestUnwritableDescriptorPage();
     TestPartialPointerWrite();
     TestPartialPointerRetain();
+    TestPartialFlagShortString();
     return 0;
 }
