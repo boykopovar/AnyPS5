@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/General.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
@@ -49,9 +50,7 @@ void ApplyViewportIndex(const Context& context, State& state) {
         Require(ViewportCount(state) == MaxViewports && state.viewportScissors.size() == MaxViewports, "a viewport index draw must declare all 16 viewports, since the 4-bit index can name any of them");
         return;
     }
-    static bool reported = false;
-    if (!reported) {
-        reported = true;
+    if (NoteResultWarning(ResultWarning::ViewportIndexIgnored) == 0) {
         std::fprintf(stderr, "[gpu] viewport index vertex exports are ignored: %s\n", !context.multiViewport ? "the device has no multiViewport with 16 viewports" : vertex ? "the device has no VK_EXT_shader_viewport_index_layer for vertex draws" : "only vertex and mesh draws select a viewport");
     }
     if (!state.viewportScissors.empty()) state.scissor = state.viewportScissors.front();
@@ -2201,9 +2200,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     result.pixelKill = !PixelProgramSkipped(queue) && (read(cx, 0x203) & 0x40u) != 0;
     result.viewportExports = read(cx, 0x207) & ViewportIndexExport;
     if ((read(cx, 0x207) & LayerExports & ~result.layerExports & ~result.viewportExports & ~(1u << 21u)) != 0) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        if (NoteResultWarning(ResultWarning::LayerExportIgnored) == 0) {
             std::fprintf(stderr, "[gpu] layer/viewport index vertex exports are ignored (PA_CL_VS_OUT_CNTL=0x%08x)\n", read(cx, 0x207));
         }
     }
@@ -3153,9 +3150,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
                 if (const auto offset = DccMipKeyOffset(color.surfaceExtent.width, color.surfaceExtent.height, color.elementBytes, color.mipCount, std::min(firstTailLevel, color.mipCount), color.mip)) color.dccAddress = dccBase + *offset;
             }
         } else {
-            static bool reported = false;
-            if (!reported) {
-                reported = true;
+            if (NoteResultWarning(ResultWarning::MipDccKeysIgnored) == 0) {
                 std::fprintf(stderr, "[gpu] DCC keys of mipmapped array and 3D color targets are ignored\n");
             }
         }

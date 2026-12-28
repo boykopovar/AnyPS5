@@ -526,6 +526,12 @@ def ranked_counts(counts, top):
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:top]
 
 
+def self_omitted_coverage(self_counts, top):
+    shown = {name for name, _ in ranked_counts(self_counts, top)}
+    omitted = [(name, count) for name, count in self_counts.items() if name not in shown]
+    return {"symbols": len(omitted), "samples": sum(count for _, count in omitted)}
+
+
 def summarize(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     lines = [f"{total} samples"]
@@ -535,6 +541,9 @@ def summarize(symbolizer, samples, top):
         lines.append(f"hottest by {title}:")
         for name, count in ranked_counts(counter, top):
             lines.append(f"  {count:8d} {100.0 * count / total if total else 0.0:5.1f}%  {name}")
+    omitted = self_omitted_coverage(self_counts, top)
+    if omitted["symbols"]:
+        lines.append(f"self ranking omitted: {omitted['symbols']} symbols ({omitted['samples']} samples)")
     return lines
 
 
@@ -543,6 +552,7 @@ def json_report(symbolizer, samples, top):
     return {"samples": total,
             "self": [{"symbol": name, "count": count} for name, count in ranked_counts(self_counts, top)],
             "inclusive": [{"symbol": name, "count": count} for name, count in ranked_counts(inclusive, top)],
+            "self_omitted": self_omitted_coverage(self_counts, top),
             "modules": [{"name": name, "candidate_accepted": module is not None, "identity_recorded": name.lower() in samples.headers,
                          "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp)}
                         for name, module in sorted(symbolizer.modules.items())]}

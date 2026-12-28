@@ -45,18 +45,19 @@ int APS5_VABI pthread_cond_signal_nid_postfix(PthreadCond* cond) {
 
 int APS5_VABI pthread_cond_timedwait_nid_postfix(PthreadCond* cond, PthreadMutex* mutex, const KernelTimespec* abstime) {
     KernelTimespec deadline{};
-    if (!cond || !mutex || !abstime || !GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return PosixThread::GUEST_EINVAL;
+    if (!abstime || !GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return PosixThread::GUEST_EINVAL;
     if (deadline.tv_sec < 0 || deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000) return PosixThread::GUEST_EINVAL;
+    if (!cond || !mutex) GuestFault_nid_no_patch(__func__);
     return toPosix(CondOperations::AbsoluteTimedwait(cond, mutex, &deadline));
 }
 
 int APS5_VABI pthread_cond_reltimedwait_np_nid_postfix(PthreadCond* cond, PthreadMutex* mutex, KernelUseconds usec) {
-    if (!cond || !mutex) return PosixThread::GUEST_EINVAL;
+    if (!cond || !mutex) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondTimedwait(cond, mutex, usec));
 }
 
 int APS5_VABI pthread_cond_wait_nid_postfix(PthreadCond* cond, PthreadMutex* mutex) {
-    if (!cond || !mutex) return PosixThread::GUEST_EINVAL;
+    if (!cond || !mutex) GuestFault_nid_no_patch(__func__);
     return toPosix(scePthreadCondWait(cond, mutex));
 }
 
