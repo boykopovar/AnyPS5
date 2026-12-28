@@ -1687,6 +1687,7 @@ private:
         }
         if (!AttachmentSetLayoutRefusal(context, shaders, static_cast<std::uint32_t>(entry.graphics.state.colors.size())).empty()) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            outcome("rejected", "(attachment set layouts)");
             return;
         }
         const auto layouts = DescribeSetLayouts(context, shaders);

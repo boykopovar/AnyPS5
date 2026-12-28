@@ -186,9 +186,9 @@ void DescriptorHeap::writeHeader(const View& target) {
 }
 
 VkDescriptorSetLayout DescriptorHeap::createLayout(VkShaderStageFlags stages) {
-    const HeapLayout definition({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
+    const HeapLayout described(Held(), stages);
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &definition.info, nullptr, &layout), "vkCreateDescriptorSetLayout descriptor heap");
+    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &described.info, nullptr, &layout), "vkCreateDescriptorSetLayout descriptor heap");
     return layout;
 }
 
@@ -198,7 +198,16 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     }
     if (views.size() >= maxViews) Require(false, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
     views.reserve(maxViews);
-    if (pool == VK_NULL_HANDLE) return views.emplace_back(View{stages, createLayout(stages), VK_NULL_HANDLE});
+    if (pool == VK_NULL_HANDLE) {
+        auto& added = views.emplace_back(View{stages, VK_NULL_HANDLE, VK_NULL_HANDLE});
+        try {
+            added.layout = createLayout(stages);
+        } catch (...) {
+            views.pop_back();
+            throw;
+        }
+        return added;
+    }
     std::vector<VkDescriptorImageInfo> current;
     for (const auto& slots : arrays) current.resize(std::max(current.size(), slots.entries.size()));
     const auto updateDescriptors = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");

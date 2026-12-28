@@ -6,15 +6,20 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <exception>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <chrono>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -34,6 +39,7 @@ constexpr std::size_t Budget = Recorder::KeptBytesBudget;
 struct MockDevice {
     std::uintptr_t next = 1;
     std::map<VkFence, bool> signaled;
+    VkFence submittedFence = VK_NULL_HANDLE;
     std::uint64_t submits = 0;
     std::uint64_t fenceWaits = 0;
     std::uint64_t allocatedCommands = 0;
@@ -95,8 +101,9 @@ VKAPI_ATTR VkResult VKAPI_CALL mockEndCommandBuffer(VkCommandBuffer) {
     return mock.endResult;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) {
+VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence fence) {
     ++mock.submits;
+    mock.submittedFence = fence;
     if (mock.submitResult == VK_ERROR_DEVICE_LOST) mock.lostSubmissionPending = true;
     return mock.submitResult;
 }
@@ -335,6 +342,227 @@ void ChargeFollowsRetainingBatches() {
     Expect(recorder.OpenKeptBytes() == 0 && recorder.InFlightKeptBytes() == 0, "completed uploads retained their byte charges");
 }
 
+class KeptBytesModel {
+public:
+    explicit KeptBytesModel(const char* name) : name(name), gpu(AgcDriver::GuestMemory::GpuMutex()) {
+        mock = MockDevice{};
+        recorder = std::make_unique<Recorder>(mockContext());
+        for (int index = 0; index < 4; ++index) owners.push_back(std::make_shared<int>(index));
+    }
+    ~KeptBytesModel() {
+        while (!inFlight.empty()) Complete();
+        recorder->Sync();
+        Expect(recorder->OpenKeptBytes() == 0 && recorder->InFlightKeptBytes() == 0, std::string(name) + ": the drained recorder still counts kept bytes");
+    }
+    void Retain(int owner) {
+        recorder->Retain(owners[owner]);
+        Open().retained.insert(owner);
+        check("Retain", owner);
+    }
+    void RetainWithOutstanding(int owner) {
+        Expect(recorder->KeepWithOutstanding(owners[owner]), std::string(name) + ": an owner was not retained");
+        if (open) open->retained.insert(owner);
+        if (!inFlight.empty()) inFlight.back().retained.insert(owner);
+        check("KeepWithOutstanding", owner);
+    }
+    void Keep(int owner, std::size_t bytes) {
+        recorder->KeepBytes(owners[owner].get(), bytes);
+        Open().charges.try_emplace(owner, bytes);
+        check("KeepBytes", owner);
+    }
+    void KeepWithOutstanding(int owner, std::size_t bytes) {
+        recorder->KeepBytesWithOutstanding(owners[owner].get(), bytes);
+        auto& batch = Open();
+        if (!inFlight.empty()) {
+            inFlight.back().charges[owner] = 0;
+            batch.moved.emplace_back(owner, inFlight.back().serial);
+        }
+        batch.charges.try_emplace(owner, bytes);
+        check("KeepBytesWithOutstanding", owner);
+    }
+    void Count(int owner, std::size_t bytes) {
+        recorder->CountRetainedBytes(owners[owner].get(), bytes);
+        each([&](Batch& batch) {
+            if (batch.retained.contains(owner)) batch.charges.try_emplace(owner, bytes);
+        });
+        check("CountRetainedBytes", owner);
+    }
+    void Forget(int owner) {
+        recorder->ForgetKeptBytes(owners[owner].get());
+        each([&](Batch& batch) { batch.charges.erase(owner); });
+        check("ForgetKeptBytes", owner);
+    }
+    void Submit() {
+        recorder->Submit();
+        if (open) {
+            open->fence = mock.submittedFence;
+            inFlight.push_back(std::move(*open));
+        }
+        open.reset();
+        check("Submit", -1);
+    }
+    void Discard() {
+        if (!open) return;
+        mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        bool failed = false;
+        try {
+            recorder->Submit();
+        } catch (const std::exception&) {
+            failed = true;
+        }
+        mock.submitResult = VK_SUCCESS;
+        Expect(failed, std::string(name) + ": the injected submit failure was not reported");
+        for (const auto& [owner, serial] : open->moved) {
+            const auto charge = open->charges.find(owner);
+            if (charge == open->charges.end() || inFlight.empty() || inFlight.back().serial != serial) continue;
+            const auto standby = inFlight.back().charges.find(owner);
+            if (standby == inFlight.back().charges.end() || standby->second != 0) continue;
+            standby->second = std::exchange(charge->second, 0);
+        }
+        open.reset();
+        check("discarded Submit", -1);
+    }
+    void Complete() {
+        if (inFlight.empty()) return;
+        mock.signaled.at(inFlight.front().fence) = true;
+        recorder->Reap();
+        inFlight.pop_front();
+        Expect(recorder->InFlightBatches() == inFlight.size(), std::string(name) + ": the completion did not retire exactly one batch");
+        check("completion", -1);
+    }
+    void ExpectCounts(std::size_t opened, std::size_t submitted) {
+        Expect(recorder->OpenKeptBytes() == opened && recorder->InFlightKeptBytes() == submitted, std::string(name) + ": counted " + std::to_string(recorder->OpenKeptBytes()) + " open and " + std::to_string(recorder->InFlightKeptBytes()) + " submitted bytes instead of " + std::to_string(opened) + " and " + std::to_string(submitted));
+    }
+
+private:
+    struct Batch {
+        std::uint64_t serial = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        std::set<int> retained;
+        std::map<int, std::size_t> charges;
+        std::vector<std::pair<int, std::uint64_t>> moved;
+        std::size_t Bytes() const {
+            std::size_t bytes = 0;
+            for (const auto& [owner, charge] : charges) bytes += charge;
+            return bytes;
+        }
+    };
+    Batch& Open() {
+        if (!open) {
+            open.emplace();
+            open->serial = ++serials;
+        }
+        return *open;
+    }
+    template<typename Visit>
+    void each(Visit&& visit) {
+        if (open) visit(*open);
+        for (auto& batch : inFlight) visit(batch);
+    }
+    void check(const char* step, int owner) {
+        std::size_t submitted = 0;
+        for (const auto& batch : inFlight) submitted += batch.Bytes();
+        const auto opened = open ? open->Bytes() : 0u;
+        ++steps;
+        Expect(recorder->OpenKeptBytes() == opened && recorder->InFlightKeptBytes() == submitted, std::string(name) + ", step " + std::to_string(steps) + " (" + step + " " + std::to_string(owner) + "): counted " + std::to_string(recorder->OpenKeptBytes()) + " open and " + std::to_string(recorder->InFlightKeptBytes()) + " submitted bytes instead of " + std::to_string(opened) + " and " + std::to_string(submitted));
+    }
+
+    const char* name;
+    std::lock_guard<AgcDriver::GuestMemory::GpuMutexType> gpu;
+    std::unique_ptr<Recorder> recorder;
+    std::vector<std::shared_ptr<int>> owners;
+    std::optional<Batch> open;
+    std::deque<Batch> inFlight;
+    std::uint64_t serials = 0;
+    std::uint64_t steps = 0;
+};
+
+void MovedChargesStayBalanced() {
+    {
+        KeptBytesModel model("a charge moved back by a discarded batch");
+        model.Retain(0);
+        model.Keep(0, 100);
+        model.Submit();
+        model.RetainWithOutstanding(0);
+        model.KeepWithOutstanding(0, 100);
+        model.ExpectCounts(100, 0);
+        model.Count(0, 100);
+        model.ExpectCounts(100, 0);
+        model.Discard();
+        model.ExpectCounts(0, 100);
+    }
+    {
+        KeptBytesModel model("a moved charge that is forgotten");
+        model.Retain(0);
+        model.Submit();
+        model.RetainWithOutstanding(0);
+        model.KeepWithOutstanding(0, 100);
+        model.Forget(0);
+        model.ExpectCounts(0, 0);
+        model.Retain(1);
+        model.Discard();
+        model.ExpectCounts(0, 0);
+    }
+    {
+        KeptBytesModel model("a forgotten charge that is counted again");
+        model.Retain(0);
+        model.Submit();
+        model.Retain(0);
+        model.KeepWithOutstanding(0, 100);
+        model.Forget(0);
+        model.Count(0, 100);
+        model.ExpectCounts(100, 100);
+        model.Discard();
+        model.ExpectCounts(0, 100);
+        model.Forget(0);
+        model.ExpectCounts(0, 0);
+    }
+    {
+        KeptBytesModel model("a charge moved twice across completions");
+        model.Retain(0);
+        model.Submit();
+        model.Retain(0);
+        model.KeepWithOutstanding(0, 100);
+        model.Submit();
+        model.ExpectCounts(0, 100);
+        model.Complete();
+        model.ExpectCounts(0, 100);
+        model.Retain(0);
+        model.KeepWithOutstanding(0, 100);
+        model.ExpectCounts(100, 0);
+        model.Complete();
+        model.Discard();
+        model.ExpectCounts(0, 0);
+    }
+}
+
+void MixedChargesStayBalanced() {
+    for (std::uint32_t seed = 1; seed <= 200u; ++seed) {
+        const auto name = "mixed sequence " + std::to_string(seed);
+        KeptBytesModel model(name.c_str());
+        std::mt19937 random(seed);
+        const auto pick = [&](std::uint32_t count) { return static_cast<int>(random() % count); };
+        for (int step = 0; step < 200 && failures < 20; ++step) {
+            const auto owner = pick(4u);
+            const auto bytes = static_cast<std::size_t>(16 << owner);
+            switch (pick(12u)) {
+                case 0: model.Retain(owner); break;
+                case 1: model.RetainWithOutstanding(owner); break;
+                case 2: model.Keep(owner, bytes); break;
+                case 3:
+                case 4: model.KeepWithOutstanding(owner, bytes); break;
+                case 5:
+                case 6: model.Count(owner, bytes); break;
+                case 7: model.Forget(owner); break;
+                case 8:
+                case 9: model.Submit(); break;
+                case 10: model.Discard(); break;
+                default: model.Complete(); break;
+            }
+        }
+    }
+}
+
 template<typename Condition>
 bool EventuallyTrue(Condition&& condition) {
     for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
@@ -530,6 +758,8 @@ int main() {
         SubmittedWorkRunningFollowsTheLastBatch();
         ForgottenOwnerLeavesTheBudget();
         ChargeFollowsRetainingBatches();
+        MovedChargesStayBalanced();
+        MixedChargesStayBalanced();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);
         FailedSubmission(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS);
