@@ -420,6 +420,29 @@ alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordCode{
     0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 33> IndirectRecordUnalignedCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0x81128312u, 0xf4240b02u, 0x24000009u, 0xf40c0916u,
+    0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 33> IndirectRecordUnalignedKeyCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0x81108310u, 0xf4200444u, 0x20000001u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u,
+    0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr auto IndirectRecordNegativeKeyCode = [] {
+    auto code = IndirectRecordUnalignedKeyCode;
+    code[9] = 0x8110c410u;
+    code[11] = 0x20000000u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordBackCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u, 0xfa1fffe0u,
@@ -2402,6 +2425,17 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(indirect), "image table: a T# behind a pointer in its record faulted:\n" + indirect.log);
     Require(indirect.bindlessHeap || indirect.imageTableCount == 3u, "image table: T#s behind pointers in their records do not hold one element per distinct T# (" + std::to_string(indirect.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind a pointer in its record");
+
+    for (const auto& [code, what] : {std::pair{&IndirectRecordUnalignedCode, "a record pointer loaded"}, std::pair{&IndirectRecordUnalignedKeyCode, "a key loaded"}}) {
+        const auto unaligned = RunIndirectRecords(device, *code, 3);
+        Require(!Faulted(unaligned), std::string("image table: ") + what + " with an unaligned offset register and immediate faulted:\n" + unaligned.log);
+        for (std::uint32_t group = 0; group < 3; ++group) RequireRed(unaligned, group, Lanes, texels[2u - group], std::string("texels behind ") + what + " with an unaligned offset register and immediate");
+    }
+
+    const auto negative = RunIndirectRecords(device, IndirectRecordNegativeKeyCode, 3);
+    Require(!Faulted(negative), "image table: a key loaded through an offset register 4 bytes below its index faulted:\n" + negative.log);
+    constexpr std::array<std::uint32_t, 3> negativeKeys{0u, 2u, 1u};
+    for (std::uint32_t group = 0; group < 3; ++group) RequireRed(negative, group, Lanes, texels[negativeKeys[group]], "texels behind a key loaded through an offset register 4 bytes below its index");
 
     const auto entry = Indirect.data() + 16u;
     std::copy(floatImage.begin(), floatImage.end(), entry + 8u);

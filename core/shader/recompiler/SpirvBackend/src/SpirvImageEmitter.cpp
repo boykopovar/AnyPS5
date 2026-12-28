@@ -3986,13 +3986,13 @@ ScalarBufferDword EmitScalarBufferDword(SpirvEmitterState& state, std::uint32_t 
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto sum = state.module.AllocateId();
-    state.module.AddFunction(spv::OpIAddCarry, TypeU32Pair(state), sum, offset, immediate);
+    state.module.AddFunction(spv::OpIAddCarry, TypeU32Pair(state), sum, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u)), Binary(state, spv::OpBitwiseAnd, u32, immediate, ConstantU32(state, ~3u)));
     const auto address = state.module.AllocateId();
     const auto carry = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, u32, address, sum, 0u);
     state.module.AddFunction(spv::OpCompositeExtract, u32, carry, sum, 1u);
     ScalarBufferDword dword;
-    dword.byte = Binary(state, spv::OpBitwiseAnd, u32, address, ConstantU32(state, ~3u));
+    dword.byte = address;
     const auto below = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpINotEqual, boolean, sizeHigh, ConstantU32(state, 0u)), Binary(state, spv::OpULessThan, boolean, dword.byte, Binary(state, spv::OpBitwiseAnd, u32, sizeLow, ConstantU32(state, ~3u))));
     dword.inRange = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpIEqual, boolean, carry, ConstantU32(state, 0u)), below);
     return dword;
@@ -4374,13 +4374,12 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     const auto invalidDescriptor = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
     const auto invalid = Binary(state, spv::OpLogicalOr, boolean, invalidDescriptor, carried);
     const auto inRange = [&](std::uint32_t immediate) {
-        const auto start = Binary(state, spv::OpIAdd, u64, BindlessWide(state, offset), BdaConstant(state, immediate));
-        const auto aligned = Binary(state, spv::OpBitwiseAnd, u64, start, BdaConstant(state, ~std::uint64_t{3u}));
+        const auto start = Binary(state, spv::OpIAdd, u64, BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))), BdaConstant(state, immediate & ~3u));
         const auto limit = BdaConstant(state, 0xffffffffull);
         const auto carried = Select(state, u64, Binary(state, spv::OpULessThanEqual, boolean, start, limit), Binary(state, spv::OpIAdd, u64, Binary(state, spv::OpShiftRightLogical, u64, Binary(state, spv::OpISub, u64, limit, start), BdaConstant(state, 2u)), BdaConstant(state, 1u)), BdaConstant(state, 0u));
-        const auto end = Binary(state, spv::OpIAdd, u64, aligned, BdaConstant(state, 4u));
+        const auto end = Binary(state, spv::OpIAdd, u64, start, BdaConstant(state, 4u));
         const auto sized = Select(state, u64, Binary(state, spv::OpUGreaterThanEqual, boolean, size, end), Binary(state, spv::OpIAdd, u64, Binary(state, spv::OpShiftRightLogical, u64, Binary(state, spv::OpISub, u64, size, end), BdaConstant(state, 2u)), BdaConstant(state, 1u)), BdaConstant(state, 0u));
-        return std::pair{aligned, BindlessMin(state, carried, sized)};
+        return std::pair{start, BindlessMin(state, carried, sized)};
     };
     if (!info.indirect) {
         const auto [aligned, count] = inRange(info.offset);

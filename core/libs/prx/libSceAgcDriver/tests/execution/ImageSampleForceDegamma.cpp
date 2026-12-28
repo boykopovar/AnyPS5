@@ -1,5 +1,12 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -9,11 +16,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -50,12 +66,12 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format, const void* texels = Texels.data(), std::uint32_t rows = Size) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Size - 1u) & 3u) << 30u),
-        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
+        ((Size - 1u) >> 2u) | ((rows - 1u) << 14u),
         0xfacu | (Type2D << 28u),
         0u,
         0u,
@@ -99,11 +115,11 @@ float SrgbToLinear(std::uint8_t code) {
     return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
-std::array<float, Threads * 4> Sample(AgcDriver::VulkanDevice& device, std::uint32_t format, std::uint32_t filter, std::uint32_t forced, std::uint32_t filters = 0u) {
+std::array<float, Threads * 4> Sample(AgcDriver::VulkanDevice& device, std::uint32_t format, std::uint32_t filter, std::uint32_t forced, std::uint32_t filters = 0u, const void* texels = Texels.data()) {
     std::vector<std::uint32_t> userData(20, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(sizeof(Input)));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
-    const auto texture = TextureDescriptor(format);
+    const auto texture = TextureDescriptor(format, texels);
     const auto sampler = SamplerDescriptor(filter, forced, filters);
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
@@ -154,12 +170,61 @@ void Reject(AgcDriver::VulkanDevice& device, std::uint32_t format, std::string_v
     Require(false, std::string("expected rejection: ") + std::string(reason));
 }
 
+bool ComposedTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    constexpr std::size_t Bytes = 65536;
+    constexpr std::uint32_t GuestReadWrite = 0x04u;
+    constexpr std::uint32_t SkipDegamma = 1u << 31u;
+    constexpr std::uint32_t Unstored = 0xb05a2d70u;
+    auto* texels = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, Bytes);
+    Require(texels != nullptr, "composed SKIP_DEGAMMA: cannot reserve guest memory");
+    GuestArena::GuestArenaCommit_nid_postfix(texels, Bytes, GuestReadWrite, Bytes);
+    std::fill_n(static_cast<std::uint32_t*>(texels), Bytes / 4u, Unstored);
+    GuestAllocations::Mutation().Add(texels, Bytes, true, true, true);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    bool watched = false;
+    {
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+        const auto image = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(Format32UInt, texels, Size / 2u)), 0);
+        Require(image != nullptr, "composed SKIP_DEGAMMA: no storage image");
+        FillInput(true);
+        watched = context.hostImportAlignment != 0u && AgcDriver::Graphics::HostImportFor(context, address, Bytes) != nullptr && AgcDriver::Graphics::WatchedAfterSettle(context, address, Bytes);
+        for (const std::uint32_t stored : {0x99663311u, 0x40c08020u}) {
+            if (!watched) break;
+            for (const auto sampler : {0u, SkipDegamma}) {
+                const char* refusal = nullptr;
+                Require(image->FillClear(std::array<std::uint32_t, 4>{stored, stored, stored, stored}, StorageTexture::WholeImage, refusal), "composed SKIP_DEGAMMA: the image could not be filled");
+                const auto composed = StorageTexture::GpuComposedImages();
+                const auto sampled = Sample(device, Format8888Srgb, FilterPoint, sampler, 0u, texels);
+                Require(StorageTexture::GpuComposedImages() != composed, "composed SKIP_DEGAMMA: the sampled texture was not composed from the pending image");
+                for (std::uint32_t index = 0; index < sampled.size(); ++index) {
+                    const auto channel = index % 4u;
+                    const auto code = static_cast<std::uint8_t>((index / 4u / Size % Size < Size / 2u ? stored : Unstored) >> (channel * 8u));
+                    const float expected = sampler == SkipDegamma || channel == 3u ? static_cast<float>(code) / 255.0f : SrgbToLinear(code);
+                    Require(std::fabs(sampled[index] - expected) <= 0.005f, std::string("composed texture ") + (sampler == SkipDegamma ? "with" : "without") + " SKIP_DEGAMMA: thread " + std::to_string(index / 4u) + " component " + std::to_string(channel) + " sampled " + std::to_string(sampled[index]) + ", expected " + std::to_string(expected));
+                }
+            }
+        }
+        static_cast<void>(StorageTexture::FlushPending(address, Bytes, nullptr, "composed SKIP_DEGAMMA test"));
+        device.WaitIdle();
+    }
+    GuestAllocations::Mutation().Remove(texels);
+    std::puts(watched ? "image sample composed skip degamma tests passed" : "image sample composed skip degamma: skipped, the surface is not imported and watched");
+    return watched;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        const bool composed = argc == 2 && std::string_view(argv[1]) == "--skip-composed";
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+        if (composed) gpu.lock();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (composed) {
+            return ComposedTests(*device) ? 0 : VulkanTestSkipped;
+        }
         FillTexels();
         if (argc == 2 && (std::string_view(argv[1]) == "--skip-point" || std::string_view(argv[1]) == "--skip-linear")) {
             constexpr std::uint32_t SkipDegamma = 1u << 31u;
