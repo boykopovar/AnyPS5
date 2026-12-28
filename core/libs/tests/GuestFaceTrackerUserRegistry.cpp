@@ -103,6 +103,13 @@ int main() {
     }
     Require(wiped);
 
+    std::vector<std::uint8_t> duplicateFeature(16, 0xD6);
+    const auto entriesBeforeDuplicate = entries;
+    const auto featuresBeforeDuplicate = features;
+    Require(sceFaceTrackerRegisterUser(9, duplicateFeature.data(), static_cast<int>(duplicateFeature.size()), context.data()) == kErrInvalid);
+    Require(entries == entriesBeforeDuplicate);
+    Require(features == featuresBeforeDuplicate);
+
     Require(sceFaceTrackerUnregisterUser(7, context.data()) == kErrNotFound);
     Require(sceFaceTrackerRegisterUser(7, feature.data(), 16, context.data()) == 0);
 
