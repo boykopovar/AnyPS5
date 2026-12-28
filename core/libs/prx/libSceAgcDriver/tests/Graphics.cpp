@@ -35,6 +35,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "SceShaders.hpp"
@@ -44,6 +45,8 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
@@ -78,6 +81,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <random>
 #include <initializer_list>
@@ -7375,6 +7379,8 @@ struct MockVulkan {
     struct ImageBufferCopy { VkImage image; VkBuffer buffer; VkBufferImageCopy region; bool fromImage; };
     std::vector<ImageBufferCopy> imageBufferCopies;
     std::set<VkImage> destroyedImages;
+    struct ImageCreation { VkFormat format; VkImageCreateFlags flags; };
+    std::vector<ImageCreation> imageCreations;
     std::map<VkBuffer, VkDeviceSize> bufferSizes;
     std::map<VkBuffer, VkBufferUsageFlags> bufferUsage;
     std::map<VkDeviceMemory, VkMemoryAllocateFlags> allocationFlags;
@@ -7531,7 +7537,7 @@ VKAPI_ATTR void VKAPI_CALL mockFreeMemory(VkDevice, VkDeviceMemory memory, const
     --mock.live;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockCreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* image) { *image = makeHandle<VkImage>(); ++mock.live; return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mockCreateImage(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* image) { *image = makeHandle<VkImage>(); mock.imageCreations.push_back({info->format, info->flags}); ++mock.live; return VK_SUCCESS; }
 VKAPI_ATTR void VKAPI_CALL mockGetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* requirements) { *requirements = {4096, 1, 1}; }
 
 VKAPI_ATTR void VKAPI_CALL mockGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* requirements) {
@@ -9806,6 +9812,75 @@ void unsetFormatStorageImageTests() {
     }
 }
 
+void sampledGammaAllocationTests() {
+    mock = MockVulkan{};
+    mock.allowCopies = true;
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.physical = makeHandle<VkPhysicalDevice>();
+    context.formatProperties = mockFormatProperties;
+    context.deviceProc = mockDepthCopyProc;
+    context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryHeapCount = 1;
+    context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    context.limits.maxMemoryAllocationCount = 4096;
+    context.limits.maxImageDimension2D = 4096;
+    context.limits.maxPerStageDescriptorSampledImages = 8;
+    context.limits.maxDescriptorSetSampledImages = 8;
+    context.limits.maxPerStageDescriptorSamplers = 8;
+    context.limits.maxDescriptorSetSamplers = 8;
+    context.limits.maxPerStageResources = 64;
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    alignas(256) std::array<std::byte, 4096> guest{};
+    guest.fill(std::byte{0x5b});
+    const auto address = reinterpret_cast<std::uint64_t>(guest.data());
+    {
+        AgcDriver::Graphics::TextureDetiler detiler(context);
+        context.detiler = &detiler;
+        AgcDriver::Graphics::TextureCache textures(context);
+        AgcDriver::Graphics::SamplerCache samplers;
+        context.textureCache = &textures;
+        context.samplerCache = &samplers;
+        try {
+            for (const auto skip : {false, true, false}) {
+                ShaderRecompiler::RecompileResult vertex, fragment;
+                auto sampled = makeBinding(Role::GuestImages, ShaderRecompiler::RuntimeAbi::FirstImageBinding, 1,
+                        {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (130u << 20u) | (3u << 30u), 3u | (15u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u});
+                sampled.kind = ShaderRecompiler::DescriptorKind::SampledImage;
+                sampled.imageWritten.clear();
+                sampled.imageShape = ShaderRecompiler::DescriptorImageShape::Image2D;
+                sampled.imageSamplers = {1u};
+                auto sampler = makeBinding(Role::GuestSamplers, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Samplers), 1, {0x92u | (skip ? 1u << 31u : 0u), 0u, 0u, 0u});
+                sampler.kind = ShaderRecompiler::DescriptorKind::Sampler;
+                sampler.samplerDepthCompare = {false};
+                vertex.bindings = {sampled, sampler};
+                const auto before = mock.imageCreations.size();
+                const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+                AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+                bool made = false;
+                for (auto i = before; i < mock.imageCreations.size(); ++i) {
+                    const auto& image = mock.imageCreations[i];
+                    if (image.format != VK_FORMAT_R8G8B8A8_SRGB) continue;
+                    made = true;
+                    Require(((image.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0) == skip, "ordinary sRGB images must stay immutable; only SKIP_DEGAMMA requests mutable images");
+                }
+                if (skip) {
+                    AgcDriver::Graphics::Recorder recorder(context);
+                    recorder.Activate();
+                    const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+                    Require(resources.Revalidate(stages), "a SKIP_DEGAMMA sampled set was not proved current");
+                }
+                if (skip || before == 0u) Require(made, "a first-use sRGB allocation or its SKIP-capable replacement was not created");
+            }
+        } catch (...) {
+            AgcDriver::Graphics::ClearCachedTextures(context.device);
+            throw;
+        }
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    }
+    Require(mock.live == 0, "sampled gamma allocation test leaked Vulkan objects");
+}
+
 void descriptorCacheTests() {
     mock = MockVulkan{};
     auto context = mockContext();
@@ -10986,6 +11061,192 @@ void imageTableTemplateRefreshTests() {
         Require(!resources.DataWordsDiffer(liveShader), "the refreshed template's words are not the dispatch's");
     }
     Require(mock.live == 0, "image table template refresh resources leaked Vulkan objects");
+}
+
+class TableMemory {
+public:
+    static constexpr std::size_t Granule = 65536;
+
+    explicit TableMemory(std::size_t requested) : bytes((requested + Granule - 1u) / Granule * Granule) {
+#ifdef _WIN32
+        base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Granule));
+        if (base != nullptr) GuestArena::GuestArenaCommit_nid_postfix(base, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + Granule, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Granule - 1u) / Granule * Granule;
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            munmap(reinterpret_cast<void*>(aligned + bytes), begin + Granule - aligned);
+            base = reinterpret_cast<std::byte*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+        }
+#endif
+        Require(base != nullptr, "cannot allocate watched texture memory");
+        GuestAllocations::Mutation().Add(base, bytes, true, true, false);
+    }
+
+    ~TableMemory() {
+        GuestAllocations::Mutation().Remove(base);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+#else
+        munmap(base, bytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
+#endif
+    }
+
+    TableMemory(const TableMemory&) = delete;
+    TableMemory& operator=(const TableMemory&) = delete;
+
+    std::uint64_t Address(std::size_t offset = 0) const { return reinterpret_cast<std::uint64_t>(base) + offset; }
+
+    void LeaveWatch() const { AgcDriver::GuestMemory::UnwatchImportBookkeeping(Address(), bytes); }
+
+    void ReturnToWatch() const {
+#ifdef _WIN32
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{Address(), Address(bytes)}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+#else
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+#endif
+    }
+
+private:
+    std::size_t bytes;
+    std::byte* base = nullptr;
+};
+
+class ComparedTable {
+public:
+    static constexpr std::size_t TexelBytes = 4096;
+
+    explicit ComparedTable(std::vector<std::uint64_t> textures) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        context.detiler = &detiler;
+        cache.emplace(context);
+        context.textureCache = &*cache;
+        const auto count = static_cast<std::uint32_t>(addresses.size());
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderElementCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + count;
+        program.bindings.push_back(std::move(map));
+        std::vector<std::uint32_t> words;
+        for (const auto address : addresses) {
+            constexpr std::uint32_t Format32Float = 22;
+            constexpr std::uint32_t Type2D = 9;
+            constexpr std::uint32_t Width = 64;
+            constexpr std::uint32_t Height = 16;
+            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+            words.insert(words.end(), image.begin(), image.end());
+        }
+        auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
+        images.kind = Kind::SampledImage;
+        images.imageShapes.assign(count, ShaderRecompiler::DescriptorImageShape::Image2D);
+        images.imageDepthCompare.resize(count);
+        images.imageSamplers.resize(count);
+        program.bindings.push_back(std::move(images));
+    }
+
+    ~ComparedTable() {
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        cache.reset();
+        AgcDriver::Graphics::DestroyRecordingPools(context);
+    }
+
+    ComparedTable(const ComparedTable&) = delete;
+    ComparedTable& operator=(const ComparedTable&) = delete;
+
+    struct Build {
+        std::vector<std::shared_ptr<AgcDriver::Graphics::Texture>> textures;
+        std::uint64_t precompared = 0;
+    };
+
+    Build Use() {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        AgcDriver::Graphics::ShaderResources resources(context, shader);
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.precompared - before.precompared};
+        Require(build.textures.size() == addresses.size(), "an image table did not bind one texture per entry");
+        return build;
+    }
+
+    Build UseInNextEpoch() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return Use();
+    }
+
+private:
+    static AgcDriver::Graphics::Context makeContext(std::uint32_t count) {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = mockDepthCopyProc;
+        context.formatProperties = mockFormatProperties;
+        context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeapCount = 1;
+        context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.limits.maxMemoryAllocationCount = 4096;
+        context.imageTableCapacity = count;
+        context.limits.maxDescriptorSetSampledImages = count;
+        context.limits.maxPerStageDescriptorSampledImages = count;
+        context.limits.maxPerStageResources = count + 128u;
+        return context;
+    }
+
+    std::vector<std::uint64_t> addresses;
+    AgcDriver::Graphics::Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    std::optional<AgcDriver::Graphics::TextureCache> cache;
+    ShaderRecompiler::RecompileResult program;
+};
+
+std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count) {
+    std::vector<std::uint64_t> addresses(count);
+    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * ComparedTable::TexelBytes);
+    return addresses;
+}
+
+void storeTexel(std::uint64_t address, std::uint32_t value) {
+    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
+}
+
+std::uint64_t storeDuringLookup = 0;
+
+void storeAtFirstCollect(int point) {
+    if (point != 1 || storeDuringLookup == 0) return;
+    storeTexel(std::exchange(storeDuringLookup, 0u), 0x3f000000u);
+}
+
+bool comparedTableTrackingTests() {
+    constexpr std::size_t Count = 320;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
+    TableMemory memory(Count * ComparedTable::TexelBytes);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count));
+        const auto first = table.UseInNextEpoch();
+        const auto second = table.UseInNextEpoch();
+        Require(second.textures == first.textures, "an unchanged table outside the write watch got other textures");
+        memory.ReturnToWatch();
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        storeDuringLookup = memory.Address((Count - 1u) * ComparedTable::TexelBytes);
+        AgcDriver::GuestMemory::SetObservationHookForTest(&storeAtFirstCollect);
+        const auto racing = table.Use();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(storeDuringLookup == 0u && racing.precompared == Count, "the store did not land between the early compares and the lookups that start tracking the textures");
+        const auto after = table.UseInNextEpoch();
+        Require(after.textures.back() != first.textures.back(), "a store between a texture's early compare and the lookup that started tracking it stayed hidden");
+        Require(std::equal(after.textures.begin(), after.textures.end() - 1, first.textures.begin()), "a store into one texture replaced the others of its table");
+    }
+    Require(mock.live == 0, "the compared table leaked Vulkan objects");
+    std::puts("compared table tracking tests passed");
+    return true;
 }
 
 struct ModuleShape {
@@ -17683,6 +17944,425 @@ void pipelineDeferredBuildTests(bool refuseBackground) {
     Require(mock.live == 0, "deferred pipeline builds leaked Vulkan objects past ClearCachedPipelines");
 }
 
+void pipelineHandoverRequestTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 501;
+    fragment.variantId = 502;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{61}, fragmentKey{62};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto input = [](std::uint32_t configuration) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto request = [&](const Context& on, std::uint32_t configuration) { return RequestCachedPipeline(on, State{}, input(configuration), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    const auto build = [&](const Context& on, std::uint32_t configuration) { return CachedPipeline(on, State{}, input(configuration), resources, shaders); };
+    const auto runPool = [&] {
+        auto tasks = std::move(pool);
+        pool.clear();
+        for (auto& task : tasks) task();
+    };
+    const auto since = [](const HandoverPipelineCounters& before) {
+        auto now = HandoverPipelineTotals();
+        now.requested -= before.requested;
+        now.saturated -= before.saturated;
+        now.prebuilt -= before.prebuilt;
+        now.dropped -= before.dropped;
+        now.takenOver -= before.takenOver;
+        now.refused[static_cast<std::size_t>(HandoverRefusal::Retired)] -= before.refused[static_cast<std::size_t>(HandoverRefusal::Retired)];
+        return now;
+    };
+    const auto start = HandoverPipelineTotals();
+    for (std::uint32_t configuration = 0; configuration < 32; ++configuration) Require(request(context, configuration), "request " + std::to_string(configuration) + " of 32 was refused by an empty queue");
+    Require(!request(context, 32) && since(start).saturated == 1, "a 33rd request was admitted while 32 waited in the pool");
+    static_cast<void>(build(context, 0));
+    Require(since(start).takenOver == 1, "the committer did not take over the request still queued in the pool");
+    Require(!request(context, 32) && since(start).saturated == 2, "a request taken over by the committer gave up its queue slot while its task still waited in the pool");
+    runPool();
+    const auto ran = since(start);
+    Require(ran.requested == 32 && ran.prebuilt == 31 && ran.dropped == 1, "the pool did not build the 31 queued requests and drop the taken-over one: requested " + std::to_string(ran.requested) + ", prebuilt " + std::to_string(ran.prebuilt) + ", dropped " + std::to_string(ran.dropped));
+    Require(request(context, 32), "the queue slots were not released once the pool ran the requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+
+    auto replacement = context;
+    replacement.device = makeHandle<VkDevice>();
+    auto kept = build(replacement, 40);
+    const auto created = mock.pipelineCreateCount;
+    const auto retiring = HandoverPipelineTotals();
+    Require(!request(context, 41), "a request for a device whose pipelines were cleared was admitted");
+    Require(pool.empty() && since(retiring).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a refused request of a cleared device was queued or not counted as retired");
+    runPool();
+    Require(build(replacement, 40) == kept && mock.pipelineCreateCount == created, "a request of the cleared device swept the replacement device's pipeline");
+    kept.reset();
+    ClearCachedPipelines(replacement.device);
+
+    static_cast<void>(build(context, 42));
+    Require(request(context, 43) && pool.size() == 1, "a device whose handle was used for a draw again after its pipelines were cleared still refused requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "hand-over pipeline requests leaked Vulkan objects");
+
+    auto throwing = context;
+    throwing.device = makeHandle<VkDevice>();
+    const auto beforeThrow = HandoverPipelineTotals();
+    bool offerThrew = false;
+    try {
+        static_cast<void>(RequestCachedPipeline(throwing, State{}, input(44), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [](std::function<void()>) -> bool { throw std::bad_alloc(); }));
+    } catch (const std::bad_alloc&) {
+        offerThrew = true;
+    }
+    Require(offerThrew && pool.empty() && since(beforeThrow).dropped == 1, "a request whose submission threw was not dropped");
+    Require(request(throwing, 44) && pool.size() == 1 && since(beforeThrow).requested == 2, "a request whose submission threw kept its claim, so the key was reported as covered");
+    runPool();
+    ClearCachedPipelines(throwing.device);
+
+    auto released = context;
+    released.device = makeHandle<VkDevice>();
+    Require(request(released, 45) && pool.size() == 1, "a request of a new device was not queued");
+    const auto beforeRelease = HandoverPipelineTotals();
+    const auto createdBeforeRelease = mock.pipelineCreateCount;
+    RetireHandoverRequests(released.device);
+    Require(!request(released, 46) && pool.size() == 1 && since(beforeRelease).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a request of a device whose hand-over requests were closed was admitted");
+    runPool();
+    Require(since(beforeRelease).dropped == 1 && since(beforeRelease).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeRelease, "a request queued before its device's hand-over requests were closed was built");
+    ClearCachedPipelines(released.device);
+    Require(mock.live == 0, "closing a device's hand-over requests leaked Vulkan objects");
+
+    auto submitted = context;
+    submitted.device = makeHandle<VkDevice>();
+    std::atomic<bool> offering{false};
+    std::atomic<bool> offerReleased{false};
+    std::atomic<bool> offerQueued{false};
+    const std::function<bool(std::function<void()>)> slowOffer = [&](std::function<void()> task) {
+        offering.store(true, std::memory_order_release);
+        const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!offerReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < releaseDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        pool.push_back(std::move(task));
+        offerQueued.store(true, std::memory_order_release);
+        return true;
+    };
+    const std::function<bool(std::function<void()>)> refuseOffer = [](std::function<void()>) { return false; };
+    const auto beforeSubmitted = HandoverPipelineTotals();
+    const auto createdBeforeSubmitted = mock.pipelineCreateCount;
+    std::atomic<bool> slowAdmitted{false};
+    std::thread requesting([&] { slowAdmitted.store(RequestCachedPipeline(submitted, State{}, input(47), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, slowOffer), std::memory_order_release); });
+    const auto offerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!offering.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < offerDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::atomic<bool> queuedAtClose{false};
+    std::thread closingRequests([&] {
+        RetireHandoverRequests(submitted.device);
+        queuedAtClose.store(offerQueued.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    const auto retireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (since(beforeSubmitted).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 0 && std::chrono::steady_clock::now() < retireDeadline) {
+        static_cast<void>(RequestCachedPipeline(submitted, State{}, input(48), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, refuseOffer));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    offerReleased.store(true, std::memory_order_release);
+    requesting.join();
+    closingRequests.join();
+    Require(slowAdmitted.load(std::memory_order_acquire) && pool.size() == 1, "a request whose submission was still running when its device's hand-over requests were closed was not queued");
+    Require(queuedAtClose.load(std::memory_order_acquire), "closing a device's hand-over requests returned while one of its requests was still being submitted, so a pool drain after the close could miss that task");
+    const auto beforeSubmittedRun = HandoverPipelineTotals();
+    runPool();
+    Require(since(beforeSubmittedRun).dropped == 1 && since(beforeSubmittedRun).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeSubmitted, "a request submitted while its device's hand-over requests were closed was built");
+    ClearCachedPipelines(submitted.device);
+    Require(mock.live == 0, "a request submitted while its device's hand-over requests were closed leaked Vulkan objects");
+
+    auto takenOver = context;
+    takenOver.device = makeHandle<VkDevice>();
+    Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");
+    static_cast<void>(build(takenOver, 50));
+    ClearCachedPipelines(takenOver.device);
+    Require(mock.live == 0, "a queued request the committer took over kept its pipeline past ClearCachedPipelines");
+    runPool();
+    Require(mock.live == 0, "running a queued request after its device was cleared created Vulkan objects");
+
+    auto running = context;
+    running.device = makeHandle<VkDevice>();
+    Require(request(running, 51) && pool.size() == 1, "a request of a new device was not queued");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread worker(runPool);
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::atomic<bool> cleared{false};
+    std::atomic<std::int64_t> liveAtClear{-1};
+    std::thread clear([&] {
+        ClearCachedPipelines(running.device);
+        liveAtClear.store(mock.live, std::memory_order_release);
+        cleared.store(true, std::memory_order_release);
+    });
+    const auto clearDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (request(running, 51) && std::chrono::steady_clock::now() < clearDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool retiredRunning = !request(running, 51);
+    const bool waited = !cleared.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    clear.join();
+    worker.join();
+    Require(retiredRunning && pool.empty(), "ClearCachedPipelines did not retire the device of a running hand-over build");
+    Require(waited, "ClearCachedPipelines did not wait for a running hand-over build");
+    Require(liveAtClear.load(std::memory_order_acquire) == 0, "ClearCachedPipelines returned while a running hand-over build still held Vulkan objects");
+    Require(mock.live == 0, "a hand-over build that ran during ClearCachedPipelines leaked Vulkan objects");
+
+    auto alongside = context;
+    alongside.device = makeHandle<VkDevice>();
+    auto resident = build(alongside, 52);
+    auto clearing = context;
+    clearing.device = makeHandle<VkDevice>();
+    Require(request(clearing, 53) && pool.size() == 1, "a request of a new device was not queued");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread clearingWorker(runPool);
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::thread retire([&] { ClearCachedPipelines(clearing.device); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (request(clearing, 53) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool retired = !request(clearing, 53);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    retire.join();
+    clearingWorker.join();
+    Require(retired && pool.empty(), "ClearCachedPipelines did not retire a device whose hand-over build was running");
+    bool rebuilt = true;
+    Require(CachedPipeline(alongside, State{}, input(52), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &rebuilt) == resident && !rebuilt, "a hand-over build of a device cleared during the build swept another device's pipeline");
+    resident.reset();
+    ClearCachedPipelines(alongside.device);
+    Require(mock.live == 0, "a hand-over build of a device cleared during the build leaked Vulkan objects");
+}
+
+std::atomic<bool> handoverRunningEntered{false};
+std::atomic<std::uint64_t> handoverJoinedTarget{0};
+std::atomic<bool> handoverReleased{false};
+std::atomic<int> failingHandoverLinks{0};
+
+void holdHandoverUntilJoined() {
+    handoverRunningEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (AgcDriver::Graphics::HandoverPipelineTotals().joined < handoverJoinedTarget.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void holdHandoverUntilReleased() {
+    handoverRunningEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!handoverReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void pipelineHandoverJoinTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") != 0) return mockProc(device, name);
+        return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+            if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0 && failingHandoverLinks.fetch_sub(1, std::memory_order_acq_rel) > 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        });
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 601;
+    fragment.variantId = 602;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{71}, fragmentKey{72};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    VertexInputLayout input;
+    input.bindings.push_back({0, 16, VK_VERTEX_INPUT_RATE_VERTEX});
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto fail = [](const char* message) {
+        std::cerr << message << '\n';
+        std::cerr.flush();
+        std::_Exit(1);
+    };
+    const auto waitUntil = [](const std::function<bool()>& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    const auto before = HandoverPipelineTotals();
+    const auto since = [&] {
+        auto now = HandoverPipelineTotals();
+        now.prebuilt -= before.prebuilt;
+        now.joined -= before.joined;
+        now.takenOver -= before.takenOver;
+        now.createdAtUse -= before.createdAtUse;
+        now.dropped -= before.dropped;
+        now.constructed -= before.constructed;
+        return now;
+    };
+    Require(RequestCachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer) && pool.size() == 1, "a request of a new configuration was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverJoinedTarget.store(before.joined + 1, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilJoined);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    auto task = std::move(pool.front());
+    pool.clear();
+    std::atomic<bool> pooled{false};
+    std::thread worker([&] {
+        task();
+        pooled.store(true, std::memory_order_release);
+    });
+    std::shared_ptr<Pipeline> drawn;
+    std::atomic<bool> drew{false};
+    std::thread draw([&] {
+        while (!handoverRunningEntered.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        drawn = CachedPipeline(context, State{}, input, resources, shaders);
+        drew.store(true, std::memory_order_release);
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task never marked its hand-over claim running");
+    const bool building = waitUntil([] {
+        std::lock_guard lock(pipelineCreateMutex);
+        return libraryCreateEntered;
+    });
+    if (!building) fail("a draw that took the pipeline's key lock first and joined the running hand-over build kept the pool task from building it");
+    const auto inBuild = since();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    if (!waitUntil([&] { return drew.load(std::memory_order_acquire) && pooled.load(std::memory_order_acquire); })) fail("the joined draw or the pool task did not finish once the hand-over build was released");
+    draw.join();
+    worker.join();
+    SetHandoverRunningHookForTest(nullptr);
+    Require(inBuild.joined == 1 && inBuild.takenOver == 0, "the draw did not join the running hand-over build");
+    Require(inBuild.prebuilt == 0, "a hand-over build was counted as prebuilt before its pipeline was constructed");
+    const auto after = since();
+    Require(after.prebuilt == 1 && after.joined == 1 && after.takenOver == 0 && after.createdAtUse == 0 && after.dropped == 0 && after.constructed == 1, "a draw that joined a running hand-over build did not get the pool's pipeline: prebuilt " + std::to_string(after.prebuilt) + ", joined " + std::to_string(after.joined) + ", taken over " + std::to_string(after.takenOver) + ", created at use " + std::to_string(after.createdAtUse) + ", constructed " + std::to_string(after.constructed));
+    bool created = true;
+    Require(drawn != nullptr && CachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created) == drawn && !created, "the joined draw's pipeline is not the stored one");
+    drawn.reset();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "a joined hand-over build leaked Vulkan objects");
+
+    context.device = makeHandle<VkDevice>();
+    auto failing = input;
+    failing.bindings.front().stride = 32;
+    const auto failBefore = HandoverPipelineTotals();
+    Require(RequestCachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer) && pool.size() == 1, "a request of a configuration whose build fails was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverJoinedTarget.store(failBefore.joined + 1, std::memory_order_release);
+    failingHandoverLinks.store(1, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilJoined);
+    auto failingTask = std::move(pool.front());
+    pool.clear();
+    std::thread failingWorker([&] { failingTask(); });
+    std::shared_ptr<Pipeline> recovered;
+    std::atomic<bool> recoveryThrew{false};
+    std::thread recovering([&] {
+        while (!handoverRunningEntered.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        try {
+            recovered = CachedPipeline(context, State{}, failing, resources, shaders);
+        } catch (const std::exception&) {
+            recoveryThrew.store(true, std::memory_order_release);
+        }
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task of a failing hand-over build never marked its claim running");
+    recovering.join();
+    failingWorker.join();
+    SetHandoverRunningHookForTest(nullptr);
+    const auto failAfter = HandoverPipelineTotals();
+    Require(!recoveryThrew.load(std::memory_order_acquire) && recovered != nullptr, "a draw that joined a hand-over build that failed got the build's error instead of building its pipeline itself");
+    Require(failAfter.failed == failBefore.failed + 1 && failAfter.joined == failBefore.joined + 1 && failAfter.joinFailed == failBefore.joinFailed + 1 && failAfter.createdAtUse == failBefore.createdAtUse + 1 && failAfter.prebuilt == failBefore.prebuilt, "a draw that joined a failed hand-over build was not counted as building its own pipeline: failed " + std::to_string(failAfter.failed - failBefore.failed) + ", joined " + std::to_string(failAfter.joined - failBefore.joined) + ", rebuilt after a failed join " + std::to_string(failAfter.joinFailed - failBefore.joinFailed) + ", created at use " + std::to_string(failAfter.createdAtUse - failBefore.createdAtUse));
+    Require(CachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created) == recovered && !created, "the pipeline a draw built after a failed hand-over build is not the stored one");
+    failingHandoverLinks.store(0, std::memory_order_release);
+    recovered.reset();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "a draw that built its pipeline after a failed hand-over build leaked Vulkan objects");
+
+    auto retiring = context;
+    retiring.device = makeHandle<VkDevice>();
+    auto raced = input;
+    raced.bindings.front().stride = 48;
+    const auto raceBefore = HandoverPipelineTotals();
+    const auto createdBefore = mock.pipelineCreateCount;
+    const auto requestRaced = [&] { return RequestCachedPipeline(retiring, State{}, raced, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    Require(requestRaced() && pool.size() == 1, "a request of a new device was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverReleased.store(false, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilReleased);
+    auto racingTask = std::move(pool.front());
+    pool.clear();
+    std::atomic<bool> raceRan{false};
+    std::thread racingWorker([&] {
+        racingTask();
+        raceRan.store(true, std::memory_order_release);
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task never passed its claim check");
+    std::atomic<bool> cleared{false};
+    std::thread clearing([&] {
+        ClearCachedPipelines(retiring.device);
+        cleared.store(true, std::memory_order_release);
+    });
+    const bool retired = waitUntil([&] { return !requestRaced(); });
+    const bool clearWaited = !cleared.load(std::memory_order_acquire);
+    handoverReleased.store(true, std::memory_order_release);
+    racingWorker.join();
+    clearing.join();
+    SetHandoverRunningHookForTest(nullptr);
+    Require(retired && pool.empty(), "ClearCachedPipelines did not retire the device of a hand-over task that had passed its claim check");
+    Require(clearWaited, "ClearCachedPipelines returned while a hand-over task that had passed its claim check had not finished");
+    const auto raceAfter = HandoverPipelineTotals();
+    Require(raceRan.load(std::memory_order_acquire) && raceAfter.dropped == raceBefore.dropped + 1 && raceAfter.prebuilt == raceBefore.prebuilt && raceAfter.constructedForRequests == raceBefore.constructedForRequests && mock.pipelineCreateCount == createdBefore, "a hand-over task that passed its claim check before its device was cleared built a pipeline for the cleared device");
+    Require(mock.live == 0, "a hand-over task cleared between its claim check and its build leaked Vulkan objects");
+}
+
 bool waitUntil(const std::function<bool()>& ready) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!ready()) {
@@ -17690,6 +18370,113 @@ bool waitUntil(const std::function<bool()>& ready) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+void pipelineHandoverAdmissionTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    constexpr auto roomForOne = 3 * CompileMemory::BuildBytes;
+    std::atomic<std::uint64_t> headroom{roomForOne};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load(std::memory_order_acquire)}; }, std::chrono::seconds(30));
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 701;
+    fragment.variantId = 702;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const std::array<std::uint32_t, 1> mainKey{81};
+    const std::array<std::uint32_t, 1> fragmentKey{82};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto input = [](std::uint32_t configuration) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto request = [&](std::uint32_t configuration) { return RequestCachedPipeline(context, State{}, input(configuration), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    const auto takeTask = [&] {
+        auto task = std::move(pool.front());
+        pool.clear();
+        return task;
+    };
+    auto before = HandoverPipelineTotals();
+    Require(request(0) && pool.size() == 1, "a request of a new configuration was not queued");
+    std::shared_ptr<Pipeline> drawn;
+    bool parked = false;
+    bool left = false;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile");
+        std::atomic<bool> finished{false};
+        std::thread worker([&, task = takeTask()] {
+            task();
+            finished.store(true, std::memory_order_release);
+        });
+        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+        drawn = CachedPipeline(context, State{}, input(0), resources, shaders);
+        left = waitUntil([&] { return finished.load(std::memory_order_acquire); });
+        if (!left) {
+            std::cerr << "a taken-over hand-over build kept waiting for compile memory admission\n";
+            std::cerr.flush();
+            std::_Exit(1);
+        }
+        worker.join();
+    }
+    auto after = HandoverPipelineTotals();
+    Require(parked, "a hand-over build did not wait for compile memory admission");
+    Require(drawn != nullptr && after.takenOver == before.takenOver + 1 && after.prebuilt == before.prebuilt && after.dropped == before.dropped + 1, "a draw did not take over a hand-over build that was waiting for compile memory admission");
+    drawn.reset();
+
+    before = HandoverPipelineTotals();
+    headroom.store(0, std::memory_order_release);
+    Require(request(1) && pool.size() == 1, "a second configuration was not queued");
+    takeTask()();
+    after = HandoverPipelineTotals();
+    Require(after.memoryRefused == before.memoryRefused + 1 && after.dropped == before.dropped + 1 && after.prebuilt == before.prebuilt && after.failed == before.failed, "a hand-over build without room in host memory was not refused");
+    static_cast<void>(CachedPipeline(context, State{}, input(1), resources, shaders));
+    after = HandoverPipelineTotals();
+    Require(after.createdAtUse == before.createdAtUse + 1 && after.joined == before.joined, "a draw did not build the pipeline whose hand-over build was refused");
+    headroom.store(roomForOne, std::memory_order_release);
+
+    before = HandoverPipelineTotals();
+    const auto created = mock.pipelineCreateCount;
+    Require(request(2) && pool.size() == 1, "a third configuration was not queued");
+    std::atomic<bool> cleared{false};
+    std::thread clearing;
+    bool clearedWhileHeld = false;
+    {
+        const CompileMemory::Background hold(memory, 0);
+        Require(hold.Admitted(), "the fixture could not hold a background compile again");
+        std::thread worker(takeTask());
+        parked = waitUntil([&] { return memory.BackgroundWaiting() == 1; });
+        clearing = std::thread([&] {
+            ClearCachedPipelines(context.device);
+            cleared.store(true, std::memory_order_release);
+        });
+        clearedWhileHeld = waitUntil([&] { return cleared.load(std::memory_order_acquire); });
+        if (!clearedWhileHeld) {
+            std::cerr << "clearing a device's pipelines waited for a hand-over build that was still waiting for compile memory admission\n";
+            std::cerr.flush();
+            std::_Exit(1);
+        }
+        worker.join();
+    }
+    clearing.join();
+    after = HandoverPipelineTotals();
+    Require(parked, "a hand-over build of a device to be cleared did not wait for compile memory admission");
+    Require(after.dropped == before.dropped + 1 && after.prebuilt == before.prebuilt && after.memoryRefused == before.memoryRefused && mock.pipelineCreateCount == created, "a hand-over build stopped by its device's teardown was built or counted as refused");
+    Require(mock.live == 0, "hand-over builds waiting for compile memory admission leaked Vulkan objects");
 }
 
 void pipelineDeferredBuildMemoryTests() {
@@ -18077,6 +18864,148 @@ void pipelineIdentityReplayWaitTests() {
     context.descriptorCache = nullptr;
     cache.reset();
     Require(mock.live == 0, "pipeline identity replay wait tests leaked Vulkan objects");
+}
+
+void pipelineIdentityHandoverTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-identity-handover-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    Require(PipelineIdsTraced(), "pipeline IDs are not traced");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 441;
+    fragment.variantId = 442;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    {
+        auto absent = StartPipelineJournalReplay(context, 0x5eed'0000'0000'0004ull, {});
+        Require(absent != nullptr, "the replay of an absent journal did not start");
+        absent->Wait();
+    }
+    State requested{};
+    requested.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    requested.depthTest = true;
+    requested.depthCompare = VK_COMPARE_OP_LESS;
+    requested.depthBias = true;
+    requested.depthBiasConstant = 4.0f;
+    requested.depthBiasClamp = 0.5f;
+    auto drawn = requested;
+    drawn.depthBiasClamp = 1.0f;
+    const auto input = [](std::uint32_t stride) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, stride, VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    const auto idOf = [&](const State& state, std::uint32_t stride) { return GraphicsPipelineId(MakeGraphicsPipelineRecipe(state, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)); };
+    std::function<void()> task;
+    const auto request = [&](std::uint32_t stride) {
+        Require(RequestCachedPipeline(context, requested, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [&](std::function<void()> work) {
+            task = std::move(work);
+            return true;
+        }) && task, "a request of a new configuration was not queued");
+    };
+    const auto draw = [&](const State& state, std::uint32_t stride) { return CachedPipeline(context, state, input(stride), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); };
+    const auto recorded = [] {
+        FlushPipelineJournal();
+        return PipelineJournalTotals().recordedGraphics;
+    };
+    const auto section = [&](const char* name, std::uint32_t stride) { AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] %s requested %s drawn %s\n", name, idOf(requested, stride).data(), idOf(drawn, stride).data()); };
+    const auto used = [] { AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] used\n"); };
+
+    section("hit", 16);
+    auto before = recorded();
+    const auto start = HandoverPipelineTotals();
+    request(16);
+    std::exchange(task, {})();
+    Require(HandoverPipelineTotals().prebuilt == start.prebuilt + 1, "the pool did not build the request");
+    Require(recorded() == before, "a hand-over build was recorded in the journal before a draw used it");
+    used();
+    auto hit = draw(drawn, 16);
+    Require(recorded() == before + 1, "the first draw that found a hand-over build did not record it in the journal once");
+    Require(draw(requested, 16) == hit && recorded() == before + 1, "a later draw recorded a hand-over build again");
+
+    section("create", 32);
+    before = recorded();
+    request(32);
+    used();
+    auto takenOver = draw(drawn, 32);
+    Require(HandoverPipelineTotals().takenOver == start.takenOver + 1, "the draw did not take over the queued request");
+    Require(recorded() == before + 1, "a draw that took over a request did not record its pipeline in the journal once");
+    std::exchange(task, {})();
+    Require(draw(requested, 32) == takenOver && recorded() == before + 1, "a request that was taken over was recorded again");
+
+    section("wait", 48);
+    before = recorded();
+    request(48);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread worker([work = std::exchange(task, {})] { work(); });
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    used();
+    std::shared_ptr<Pipeline> joined;
+    std::thread joining([&] { joined = draw(drawn, 48); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (HandoverPipelineTotals().joined == start.joined && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto joins = HandoverPipelineTotals().joined - start.joined;
+    const auto recordedInBuild = recorded();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    joining.join();
+    worker.join();
+    Require(joins == 1, "a draw did not join the hand-over build that was being compiled");
+    Require(recordedInBuild == before && recorded() == before + 1, "a draw that joined a hand-over build did not record it in the journal once");
+    Require(joined != nullptr && draw(requested, 48) == joined && recorded() == before + 1, "a joined hand-over build was recorded again");
+    Require(HandoverPipelineTotals().prebuilt == start.prebuilt + 2 && HandoverPipelineTotals().constructed == start.constructed + 3, "a requested pipeline was built more than once");
+
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-handover] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    hit.reset();
+    takenOver.reset();
+    joined.reset();
+    ClearCachedPipelines(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    Require(mock.live == 0, "pipeline identity hand-over tests leaked Vulkan objects");
 }
 
 // A journal longer than the store's starting bound: 1032 recorded pipelines replayed into an empty
@@ -19316,6 +20245,118 @@ void recordedDrawRetentionTests() {
     Require(released(), "recorded owners survived the completion of the last batch that used them");
 }
 
+std::map<VkImageView, VkImage> recycledViewImages;
+std::map<VkFramebuffer, std::vector<VkImage>> recycledFramebufferImages;
+std::vector<VkImageView> recycledViews;
+std::set<VkImage> recycledDestroyedImages;
+std::vector<VkFramebuffer> recycledPasses;
+
+VKAPI_ATTR void VKAPI_CALL recycledDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    recycledDestroyedImages.insert(image);
+    depthOrderDestroyImage(device, image, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+    const auto result = depthOrderCreateView(device, info, allocator, view);
+    if (!recycledViews.empty()) {
+        *view = recycledViews.back();
+        recycledViews.pop_back();
+    }
+    recycledViewImages[*view] = info->image;
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledDestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+    recycledViews.push_back(view);
+    depthOrderDestroyView(device, view, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer) {
+    const auto result = sampleLocationCreateFramebuffer(device, info, allocator, framebuffer);
+    auto& images = recycledFramebufferImages[*framebuffer];
+    for (std::uint32_t index = 0; index < info->attachmentCount; ++index) images.push_back(recycledViewImages.at(info->pAttachments[index]));
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledBeginPass(VkCommandBuffer, const VkRenderPassBeginInfo* begin, VkSubpassContents) { recycledPasses.push_back(begin->framebuffer); }
+VKAPI_ATTR void VKAPI_CALL recycledClearDepth(VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, std::uint32_t, const VkImageSubresourceRange*) {}
+
+PFN_vkVoidFunction VKAPI_CALL recycledViewProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkDestroyImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyImage);
+    if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateView);
+    if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyView);
+    if (std::strcmp(name, "vkCreateFramebuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateFramebuffer);
+    if (std::strcmp(name, "vkCmdBeginRenderPass") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledBeginPass);
+    if (std::strcmp(name, "vkCmdClearDepthStencilImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledClearDepth);
+    return depthOrderProc(device, name);
+}
+
+void recycledDepthViewTests() {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{16, 16};
+    constexpr std::size_t planeBytes = 0x10000;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.deviceProc = recycledViewProc;
+    context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.formatProperties = sampleOrderFormatProperties;
+    context.imageFormatProperties = sampleOrderImageProperties;
+    context.limits.framebufferNoAttachmentsSampleCounts = context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferLayers = context.limits.maxViewports = 1;
+    context.limits.maxViewportDimensions[0] = context.limits.maxViewportDimensions[1] = 64;
+    context.limits.viewportBoundsRange[0] = -64;
+    context.limits.viewportBoundsRange[1] = 64;
+    context.limits.maxPushConstantsSize = PipelinePushConstantBytes;
+    context.limits.maxFramebufferWidth = context.limits.maxFramebufferHeight = 64;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    DescriptorCache descriptors(context);
+    context.descriptorCache = &descriptors;
+    std::vector<std::byte> memory(3 * planeBytes);
+    const auto planes = (reinterpret_cast<std::uint64_t>(memory.data()) + planeBytes - 1) & ~std::uint64_t{planeBytes - 1};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.renderExtent = extent;
+    state.scissor = {{0, 0}, extent};
+    state.viewport = {0, 0, 16, 16, 0, 1};
+    state.depth = DepthTarget{planes, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    state.depthTest = state.depthWrite = true;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 5003;
+    fragment.variantId = 5004;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}};
+    const AgcDriver::Pm4::DrawParameters draw{0, 3, 0, 1, 0, false};
+    const auto passImage = [] {
+        const auto& images = recycledFramebufferImages.at(recycledPasses.back());
+        Require(images.size() == 1, "the depth-only pass does not have one attachment");
+        return images.front();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, draw, shaders, {}, &recipe);
+    Require(recipe != nullptr && recycledPasses.size() == 1, "the depth draw was not recorded with a recipe");
+    recorder.Sync();
+    const auto firstImage = passImage();
+    Require(DrawWithRecipe(context, state, draw, shaders, {}, *recipe).recorded && recycledPasses.size() == 2 && passImage() == firstImage, "the depth draw did not repeat from its recipe");
+    recorder.Sync();
+
+    RetireDepthSurfaces(context.device, state.depth->address, DepthSliceBytes(extent, 4u));
+    auto other = *state.depth;
+    other.address += planeBytes;
+    DepthSurfaceView(context, other);
+    recorder.Sync();
+    Require(recycledDestroyedImages.contains(firstImage) && std::ranges::count(recycledViews, recipe->targetViews.back()) == 1, "the released depth surface did not give its view handle back");
+
+    const auto passes = recycledPasses.size();
+    const auto repeated = DrawWithRecipe(context, state, draw, shaders, {}, *recipe);
+    Require(DepthSurfaceView(context, *state.depth) == recipe->targetViews.back(), "the new depth surface did not get the recycled view handle");
+    Require(repeated.recorded && recycledPasses.size() == passes + 1, "the depth draw on the new surface did not record from its recipe");
+    Require(!recycledDestroyedImages.contains(passImage()), "a depth draw repeated from its recipe rendered into the released surface's destroyed image");
+    recorder.Sync();
+    ClearDepthSurfaces(context.device);
+    ClearCachedPipelines(context.device);
+    SharedResourceCache().Clear();
+}
+
 void faultOnlyTemplateRecordTests() {
     const bool keep = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
     const bool guarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
@@ -20150,6 +21191,11 @@ int main(int argc, char** argv) {
             std::cout << "Texture tiling checks passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-tracking") {
+            if (comparedTableTrackingTests()) return 0;
+            std::puts("skipped, guest writes are not watched: compared table tracking not tested");
+            return 77;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
@@ -20229,6 +21275,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--deferred-past-pass-barriers") {
             deferredPastPassBarrierTests();
             std::cout << "work deferred past a render pass runs behind the pass's barrier and covers the next dispatch\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recycled-depth-view") {
+            recycledDepthViewTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
@@ -20360,6 +21410,21 @@ int main(int argc, char** argv) {
             std::cout << "with the pipeline cache off no pipeline build is reported as deferred\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-requests") {
+            pipelineHandoverRequestTests();
+            std::cout << "hand-over pipeline requests keep their queue slots and refuse a cleared device\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-join") {
+            pipelineHandoverJoinTests();
+            std::cout << "a draw that joins a running hand-over build does not hold the pipeline's key lock while it waits\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-admission") {
+            pipelineHandoverAdmissionTests();
+            std::cout << "a hand-over build waits for compile memory and leaves when a draw or a teardown takes its claim\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-path-failure") {
             pipelineLibraryPathFailureTests();
             std::cout << "a graphics pipeline is counted under its library path only once it is created\n";
@@ -20379,6 +21444,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-deferred-clamp") {
             pipelineIdentityDeferredClampTests();
             std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-handover") {
+            pipelineIdentityHandoverTests();
+            std::cout << "pipeline identity hand-over test passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-replay-wait") {
@@ -20871,6 +21941,7 @@ int main(int argc, char** argv) {
         pushConstantTests();
         resourceTests();
         unsetFormatStorageImageTests();
+        sampledGammaAllocationTests();
         oversizedDescriptorTests();
         viewAtRangeLimitTests();
         limitDescriptorRunTests();

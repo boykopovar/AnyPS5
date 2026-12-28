@@ -126,7 +126,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(QueueState& queue, const Submiss
     if (metadata || expand) {
         if (runAheadPending()) runAheadDrain(queue, submission);
         require(!metadata || !drawParameters.indirect, "indirect CB metadata passes are unsupported");
-        if (!drawParameters.indirect && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
+        if (!drawParameters.indirect && (drawParameters.GuestIndexCount() == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
         if (metadata && DrawPipeline::Active() && DrawPipeline::MetadataPassesPipelined() && deferredLabels().labels.empty()) {
             auto writes = Graphics::PipelinedColorMetadataPassWrites(*metadata);
             const auto localDevice = device.Load();

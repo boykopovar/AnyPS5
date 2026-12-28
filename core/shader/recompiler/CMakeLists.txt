@@ -215,7 +215,10 @@ function(add_shader_recompiler target runtimeTarget)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/*.cmake"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CMakeLists.txt"
     )
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/RequestFields.cmake")
+    add_request_fields(${target} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/src/RequestFields")
     get_target_property(shaderCacheCompiledSources ${target} SOURCES)
+    list(REMOVE_ITEM shaderCacheCompiledSources "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated/RequestFieldTable.cpp")
     list(APPEND shaderCacheRecompilerSources ${shaderCacheCompiledSources})
     list(REMOVE_DUPLICATES shaderCacheRecompilerSources)
     set(shaderCacheKeySources
@@ -365,10 +368,12 @@ function(add_shader_recompiler target runtimeTarget)
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
+            GcnImageWords
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
             IsConvertedSignedTextureFormat
+            IsConvertedScaledTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory

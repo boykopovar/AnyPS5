@@ -374,7 +374,7 @@ function renderBinding(entry, position) {
     return row;
 }
 
-function remapRow(name, destinations, current, assign) {
+function remapRow(name, destinations, current, globalDestination, assign) {
     const row = element('label');
     const source = element('span', name);
     source.dir = 'ltr';
@@ -390,25 +390,40 @@ function remapRow(name, destinations, current, assign) {
         updateOutput();
     });
     row.append(source, select);
+    if (globalDestination) {
+        const hint = element('span', `${t('allControllers')}: \u2066${globalDestination}\u2069`, 'hint');
+        hint.dir = 'auto';
+        source.id = `remap-${name}-label`;
+        hint.id = `remap-${name}-hint`;
+        select.setAttribute('aria-labelledby', source.id);
+        select.setAttribute('aria-describedby', hint.id);
+        row.append(hint);
+    }
     return row;
 }
 
 function renderControllerRemaps() {
     const scope = byId('controller-remap-scope').value;
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => scopedSource(scope, button)).map(button =>
-        remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), destination => {
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(source => {
+        const button = scopedSource(scope, source);
+        const globalDestination = scope && controllerRemapValue(source);
+        return remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), globalDestination, destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
-        })));
-    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(axis => scopedSource(scope, axis)).map(axis =>
-        remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), destination => {
+        });
+    }));
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(source => {
+        const axis = scopedSource(scope, source);
+        const globalDestination = scope && axisRemapValue(source);
+        return remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), globalDestination, destination => {
             const remap = axisRemaps.find(item => item.axis === axis);
             if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
             else if (remap) remap.destination = destination;
             else axisRemaps.push({axis, destination});
-        })));
+        });
+    }));
 }
 
 function renderInputSettings() {
@@ -708,18 +723,21 @@ byId('download').addEventListener('click', () => {
 });
 byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
+    const preview = byId('preview');
+    let content;
+    const matchesPreview = () => !byId('copy').disabled && preview.value === content;
     try {
-        const content = configurationText();
+        content = configurationText();
         const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
         savedConfiguration.mapping = copiedMapping;
         storeDraft();
-        setStatus('copied');
+        if (matchesPreview()) setStatus('copied');
     } catch {
-        if (request !== saveRequest) return;
-        byId('preview').focus();
-        byId('preview').select();
+        if (request !== saveRequest || activeView !== 'configuration' || !matchesPreview()) return;
+        preview.focus();
+        preview.select();
         setStatus('clipboardFailed');
     }
 });

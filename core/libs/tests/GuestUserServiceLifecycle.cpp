@@ -187,6 +187,61 @@ void APS5_VABI CrossUnregisterCallback(const SceUserServiceEvent*, void* data) {
     --state.active;
 }
 
+void APS5_VABI CheckConnectionEvent(const SceUserServiceEvent* event, void* data) {
+    auto& count = *static_cast<int*>(data);
+    Require(event->user_id == USER_SERVICE_INITIAL_USER_ID);
+    Require(event->event_type == (count % 2 == 0 ? 1u : 0u));
+    ++count;
+}
+
+struct ReplacementSession {
+    std::atomic<bool> ready{};
+    int logins{};
+};
+
+void APS5_VABI CheckReplacementLogin(const SceUserServiceEvent* event, void* data) {
+    Require(event->user_id == USER_SERVICE_INITIAL_USER_ID && event->event_type == 0);
+    ++static_cast<ReplacementSession*>(data)->logins;
+}
+
+void APS5_VABI RestartWithPendingLogout(const SceUserServiceEvent* event, void* data) {
+    Require(event->event_type == 0);
+    UserServiceSetUserConnected_nid_postfix(0, false);
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+    Require(sceUserServiceRegisterEventCallback(CheckReplacementLogin, data) == USER_SERVICE_OK);
+    static_cast<ReplacementSession*>(data)->ready = true;
+}
+
+void TestConnectionPublication() {
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    int count{};
+    Require(sceUserServiceRegisterEventCallback(CheckConnectionEvent, &count) == USER_SERVICE_OK);
+    constexpr int rounds = 512;
+    std::barrier ready(2);
+    auto toggle = [&] {
+        ready.arrive_and_wait();
+        for (int i = 0; i < rounds; ++i) {
+            UserServiceSetUserConnected_nid_postfix(0, false);
+            UserServiceSetUserConnected_nid_postfix(0, true);
+        }
+    };
+    std::thread other(toggle);
+    toggle();
+    other.join();
+    NotifyAndWait(0, false);
+    Require(sceUserServiceUnregisterEventCallback(CheckConnectionEvent, &count) == USER_SERVICE_OK);
+    Require(count >= 2 * rounds + 1 && count % 2 == 1);
+
+    ReplacementSession replacement;
+    Require(sceUserServiceRegisterEventCallback(RestartWithPendingLogout, &replacement) == USER_SERVICE_OK);
+    UserServiceSetUserConnected_nid_postfix(0, true);
+    WaitUntil([&] { return replacement.ready.load(); });
+    NotifyAndWait(0, true);
+    Require(sceUserServiceUnregisterEventCallback(CheckReplacementLogin, &replacement) == USER_SERVICE_OK);
+    Require(replacement.logins == 1);
+}
+
 void TestSerializedCrossUnregister() {
     CrossUnregisterState a, b;
     a.other = b.other = CrossUnregisterCallback;
@@ -474,6 +529,7 @@ int main() {
     UserServiceSetUserConnected_nid_postfix(0, true);
     TestCallbackRemoval();
     TestTerminateWaitsForCallback();
+    TestConnectionPublication();
     TestSerializedCrossUnregister();
     Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 
