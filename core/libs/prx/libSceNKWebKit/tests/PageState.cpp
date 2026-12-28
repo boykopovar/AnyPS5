@@ -54,7 +54,7 @@ int main() {
 
     Require(!WKPageIsClosed(pageRef));
     Require(WKPageGetEstimatedProgress(pageRef) == 0.0);
-    Require(!WKPageBackgroundExtendsBeyondPage(pageRef));
+    Require(WKPageBackgroundExtendsBeyondPage(pageRef));
     Require(!WKPageGetAllowsRemoteInspection(pageRef));
     Require(WKPageCopyPendingAPIRequestURL(pageRef) == nullptr);
     Require(WKPageCopyPageConfiguration(pageRef) == nullptr);
@@ -125,10 +125,10 @@ int main() {
     Require(CopiedStringEquals(WKPageCopyApplicationNameForUserAgent, pageRef, ""));
     Require(CopiedStringEquals(WKPageCopyCustomTextEncodingName, pageRef, ""));
 
-    WKPageSetBackgroundExtendsBeyondPage(pageRef, true);
-    Require(WKPageBackgroundExtendsBeyondPage(pageRef));
     WKPageSetBackgroundExtendsBeyondPage(pageRef, false);
     Require(!WKPageBackgroundExtendsBeyondPage(pageRef));
+    WKPageSetBackgroundExtendsBeyondPage(pageRef, true);
+    Require(WKPageBackgroundExtendsBeyondPage(pageRef));
 
     WKPageSetAllowsRemoteInspection(pageRef, true);
     Require(WKPageGetAllowsRemoteInspection(pageRef));

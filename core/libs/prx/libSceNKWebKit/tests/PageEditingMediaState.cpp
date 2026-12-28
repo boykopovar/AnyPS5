@@ -84,9 +84,9 @@ int main() {
     RequireThrows<std::logic_error>([&] { WKPageSetApplicationNameForUserAgent(pageRef, suspendedText); });
     RequireThrows<std::logic_error>([&] { WKPageSetCustomUserAgent(pageRef, suspendedText); });
     RequireThrows<std::logic_error>([&] { WKPageSetCustomTextEncodingName(pageRef, suspendedText); });
-    RequireThrows<std::logic_error>([&] { WKPageSetBackgroundExtendsBeyondPage(pageRef, true); });
+    RequireThrows<std::logic_error>([&] { WKPageSetBackgroundExtendsBeyondPage(pageRef, false); });
     WKRelease(suspendedText);
-    Require(!WKPageBackgroundExtendsBeyondPage(pageRef));
+    Require(WKPageBackgroundExtendsBeyondPage(pageRef));
     Require(WKPageIsClosed(pageRef) == false);
     page->isSuspended = false;
 

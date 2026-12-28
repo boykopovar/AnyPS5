@@ -94,7 +94,7 @@ public:
     std::optional<std::u16string> applicationNameForUserAgent;
     std::optional<std::u16string> customUserAgent;
     std::optional<std::u16string> customTextEncodingName;
-    bool backgroundExtendsBeyondPage = false;
+    bool backgroundExtendsBeyondPage = true;
     std::vector<std::string> loadedSubresourceDomains;
     bool userMediaStateCleared = false;
     bool wheelEventTestMonitorCleared = false;
