@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -1085,12 +1086,14 @@ int RunGuestWriteDuringStore(AgcDriver::VulkanDevice& device, std::uint8_t* bloc
             ++roundTrips;
             ApplyGuestWrite(address, writeDuringRoundTrip);
         });
+        const auto dropped = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
         StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test guest writes during a store");
         StorageTexture::SetStorePreparedHookForTest(nullptr);
         StorageTexture::SetStoreSnapshotHookForTest(nullptr);
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
         device.WaitIdle();
         Require(roundTrips == 1, what + ": the store made no GPU round trip of its own");
+        Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped) - dropped == (test.blockLeft ? 1u : 0u), what + ": the store did not count dropped results exactly when it left a block to the guest");
         RequireKeys(keys, 0xff, what + ": the keys after the store");
         std::vector<std::uint8_t> expected(SurfaceBytes, test.blockLeft ? OldValue : 0x00);
         for (std::uint32_t x = 0; x < Threads && !test.blockLeft; ++x) std::memset(expected.data() + layout.Offset(x, 0), 0xff, 4);

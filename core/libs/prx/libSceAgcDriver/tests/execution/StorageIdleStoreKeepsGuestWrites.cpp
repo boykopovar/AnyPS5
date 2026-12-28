@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -427,6 +428,88 @@ int TwoPendingWriteBack(GuestSurface& surface) {
     return 0;
 }
 
+unsigned long long DroppedResults() {
+    return AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ImageResultsDropped);
+}
+
+struct GuestWrite {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+struct WrittenStore {
+    const char* name;
+    GuestWrite beforeDecision;
+    GuestWrite beforeSnapshot;
+    GuestWrite behindSnapshot;
+    GuestWrite duringRoundTrip;
+    GuestWrite duringStore;
+    GuestWrite behindStore;
+    bool unmapped;
+    unsigned long long expected;
+};
+
+const WrittenStore* writtenStore = nullptr;
+
+void ApplyGuestWrite(std::uint64_t address, const GuestWrite& write) {
+    if (write.begin == write.end) return;
+    if (writtenStore->unmapped) StorageTexture::NoteUnmapped(address, SurfaceBytes);
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + write.begin)), GuestPattern, write.end - write.begin);
+}
+
+void CountDroppedResults(GuestSurface& surface, const WrittenStore& store) {
+    Produce(surface);
+    writtenStore = &store;
+    const auto before = DroppedResults();
+    ApplyGuestWrite(surface.Address(), store.beforeDecision);
+    StorageTexture::SetStorePreparedHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->beforeSnapshot); });
+    StorageTexture::SetStoreSnapshotHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->behindSnapshot); });
+    StorageTexture::SetStoreRoundTripHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->duringRoundTrip); });
+    StorageTexture::SetStoreSettleHookForTest([](std::uint64_t address, std::size_t) { ApplyGuestWrite(address, writtenStore->behindStore); });
+    AgcDriver::GuestMemory::SetConditionalStoreHookForTest([](std::uint64_t address, std::size_t, bool stored) {
+        if (!stored && address % SurfaceBytes == 0) ApplyGuestWrite(address, writtenStore->duringStore);
+    });
+    IdleStore();
+    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+    StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+    StorageTexture::SetStoreSettleHookForTest(nullptr);
+    AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+    Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "dropped results: the image stayed pending after its store");
+    const auto noted = DroppedResults() - before;
+    for (const auto& write : {store.beforeDecision, store.beforeSnapshot, store.behindSnapshot, store.duringRoundTrip, store.duringStore, store.behindStore}) {
+        Require(CountNot(std::as_bytes(std::span(surface.Data() + write.begin, write.end - write.begin)), GuestPattern) == 0, std::string("dropped results, ") + store.name + ": the store overwrote the guest write");
+    }
+    static_cast<void>(RefreshAfterGuestWrite(surface));
+    const auto notedLater = DroppedResults() - before;
+    std::printf("dropped results, %s: counted %llu times, %llu times after the next use\n", store.name, noted, notedLater);
+    Require(noted == store.expected, std::string("dropped results, ") + store.name + ": counted " + std::to_string(noted) + " times instead of " + std::to_string(store.expected));
+    Require(notedLater == noted, std::string("dropped results, ") + store.name + ": the next use of the image counted them again");
+}
+
+int DroppedResultsCounted(GuestSurface& surface) {
+    constexpr GuestWrite Page{0x2000, 0x3000};
+    constexpr GuestWrite Block{0, UnitBytes};
+    constexpr GuestWrite SecondPage{UnitBytes + 0x2000, UnitBytes + 0x3000};
+    constexpr WrittenStore stores[]{
+        {"no guest write", {}, {}, {}, {}, {}, {}, false, 0},
+        {"a page written before the decision", Page, {}, {}, {}, {}, {}, false, 1},
+        {"a page written before the snapshot", {}, Page, {}, {}, {}, {}, false, 1},
+        {"a page written behind the snapshot", {}, {}, Page, {}, {}, {}, false, 1},
+        {"a page written during the round trip", {}, {}, {}, Page, {}, {}, false, 1},
+        {"a whole block written during the round trip", {}, {}, {}, Block, {}, {}, false, 0},
+        {"a page written during the store", {}, {}, {}, {}, Page, {}, false, 0},
+        {"a page written behind the store", {}, {}, {}, {}, {}, Page, false, 0},
+        {"pages written before the decision and during the round trip", Page, {}, {}, SecondPage, {}, {}, false, 1},
+        {"pages written before the snapshot and during the round trip", {}, Page, {}, SecondPage, {}, {}, false, 1},
+        {"an unmapped page written before the snapshot", {}, Page, {}, {}, {}, {}, true, 0},
+        {"an unmapped page written during the round trip", {}, {}, {}, Page, {}, {}, true, 0},
+    };
+    for (const auto& store : stores) CountDroppedResults(surface, store);
+    std::puts("dropped results test passed");
+    return 0;
+}
+
 std::vector<std::byte> Texels(std::size_t bytes, std::uint32_t seed) {
     std::vector<std::byte> texels(bytes);
     for (std::size_t at = 0; at + 4 <= bytes; at += 4) {
@@ -492,6 +575,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
         storeHookPoint.store(1, std::memory_order_relaxed);
         AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
     }
+    const auto dropped = DroppedResults();
     if (together) StorageTexture::FlushPending(surface.Address(), SurfaceBytes);
     else if (pair.evicted) outer->Evict("cache eviction");
     else outer->WriteBack();
@@ -510,6 +594,7 @@ void StoreOverlappingPair(GuestSurface& surface, AgcDriver::VulkanDevice& device
     Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) == nullptr, "overlapping pending images: a read left an image pending");
     Require(wrong[1] == 0, "overlapping pending images: the store of one image left the older results of the other in guest memory");
     Require(wrong[0] == 0, "overlapping pending images: the store of one image lost its results beside the other");
+    Require(DroppedResults() - dropped == (pair.guestWrites && !together ? 1u : 0u), "overlapping pending images: " + std::to_string(DroppedResults() - dropped) + " stores counted dropped results");
 }
 
 void StoreMixedUnits(GuestSurface& surface, AgcDriver::VulkanDevice& device, bool together) {
@@ -779,6 +864,11 @@ int main(int argc, char** argv) {
             AgcDriverShutdown_nid_postfix();
             std::puts("direct write-back test passed");
             return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--dropped-results") {
+            const auto result = DroppedResultsCounted(surface);
+            AgcDriverShutdown_nid_postfix();
+            return result;
         }
         std::vector<std::byte> produced(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), produced);

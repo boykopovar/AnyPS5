@@ -10077,7 +10077,20 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     if (drawn.rect) spans = drawnSpans(drawn, keep);
     const bool droppedPages = keepGuestNewer(layers, drawn.rect ? spans : keep, skippedLayer);
     auto& stores = drawn.rect ? spans : keep;
-    if (skippedAny || droppedPages) NoteResultWarning(ResultWarning::ImageResultsDropped);
+    bool dropNoted = false;
+    const auto noteDropped = [&] {
+        if (!std::exchange(dropNoted, true)) NoteResultWarning(ResultWarning::ImageResultsDropped);
+    };
+    if (skippedAny || droppedPages) noteDropped();
+    const auto leaveOut = [&](std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, bool dropsResults) {
+        std::vector<bool> cut(trackedLayers, false);
+        cutStores(ranges, stores, cut);
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            if (!cut[layer]) continue;
+            skippedLayer[layer] = true;
+            if (dropsResults && !unitUnmapped(layer)) noteDropped();
+        }
+    };
     const auto stampBegin = drawn.rect && !stores.empty() ? stores.front().first : firstStored;
     const auto stampEnd = drawn.rect && !stores.empty() ? stores.back().second : lastStored;
     // Taken before this write-back stamps anything (see advanceAdjacent), with the 64 KiB block span
@@ -10434,7 +10447,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
     Require(!unsavedOutsideWatch, unsavedCause);
-    auto left = newerPendingRanges(layers);
+    auto newer = newerPendingRanges(layers);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> left;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guestWritten;
     constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
     const auto readGuest = [&](std::uint32_t layer, bool again) {
@@ -10476,7 +10490,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         if (written && drawn.rect) skippedLayer[layer] = true;
         if (written || (!layerOriginal[layer] && !GuestMemory::Watched(layerBegin(layer), bytes))) readGuest(layer, true);
     }
-    cutStores(left, stores, skippedLayer);
+    leaveOut(newer, false);
+    leaveOut(left, true);
     if (stores.empty()) {
         storeNothing();
         return;
@@ -10573,15 +10588,16 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         }
         if (writeBackObserver) writeBackObserver->Store(from, current.subspan(static_cast<std::size_t>(from - descriptor.baseAddress), static_cast<std::size_t>(to - from)));
     }
-    if (writeBackObserver) {
-        std::vector<std::byte> seen;
-        for (const auto& [from, to] : refused) {
-            seen.resize(static_cast<std::size_t>(to - from));
-            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
-            writeBackObserver->Store(from, seen);
-        }
+    std::vector<std::byte> seen;
+    bool unstored = false;
+    for (const auto& [from, to] : refused) {
+        const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
+        seen.resize(static_cast<std::size_t>(to - from));
+        GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
+        if (writeBackObserver) writeBackObserver->Store(from, seen);
+        for (std::size_t at = 0; at < seen.size() && !unstored; ++at) unstored = current[offset + at] != original[offset + at] && seen[at] == original[offset + at];
     }
-    cutStores(refused, stores, skippedLayer);
+    leaveOut(refused, unstored);
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);
