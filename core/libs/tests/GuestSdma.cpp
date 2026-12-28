@@ -272,9 +272,68 @@ void RequireRing() {
         Engine wrapped(19, 0x80000, &writeBack);
         Require(sceSdmaBeginQueueMode(wrapped.handle) == 0);
         for (int index = 0; index < 18137; ++index) Require(sceSdmaCopyLinearNonBlocking(wrapped.handle, Address(source), Address(destination), 1) == 0);
-        Require(sceSdmaCopyLinearNonBlocking(wrapped.handle, Address(source), Address(destination), 1) == 0);
+        Require(sceSdmaCopyLinearNonBlocking(wrapped.handle, Address(source), Address(destination), 1) == RingFull);
         Require(sceSdmaEndQueueMode(wrapped.handle) == 0);
-        Require(writeBack == (18138 * 7 + 4) * 4);
+        Require(writeBack == (18137 * 7 + 4) * 4);
+    }
+}
+
+int SubmitWide(void* handle, std::uint32_t packet, std::uint8_t* source, std::uint8_t* destination) {
+    if (packet == 7) return sceSdmaCopyLinearNonBlocking(handle, Address(source), Address(destination), 1);
+    if (packet == 5) return sceSdmaConstantFillNonBlocking(handle, 0x5a5a5a5au, Address(destination), 4, 0);
+    return sceSdmaCopyWindowL2LNonBlocking(handle, Address(source), Address(destination), 8, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0);
+}
+
+void RequireWidePending() {
+    struct Case {
+        std::uint32_t engine;
+        std::uint32_t packet;
+        int copies;
+        bool cancel;
+    };
+    const Case cases[] = {
+        {12, 7, 9363, true},
+        {13, 5, 13108, true},
+        {14, 13, 5042, true},
+        {15, 7, 18137, false},
+        {16, 5, 25392, false},
+        {17, 13, 9766, false},
+    };
+    constexpr std::uint32_t BufferSize = 0x80000;
+    for (const auto& item : cases) {
+        std::uint64_t writeBack = 0xdeadbeef;
+        Engine engine(item.engine, BufferSize, &writeBack);
+        std::uint8_t source[16]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        std::uint8_t destination[16]{};
+        Require(sceSdmaBeginQueueMode(engine.handle) == 0);
+        const std::uint64_t queuedWriteBack = writeBack;
+        for (int index = 0; index < item.copies; ++index) Require(SubmitWide(engine.handle, item.packet, source, destination) == 0);
+        Require(static_cast<std::uint32_t>(item.copies) * item.packet > 65535u);
+        Require(destination[0] == 0);
+        Require(sceSdmaFenceNonBlocking(engine.handle) == 0);
+        Require(sceSdmaTryFlush(engine.handle) == FencePending);
+        if (item.cancel) {
+            Require(sceSdmaCancelQueue(engine.handle) == 0);
+            Require(writeBack == queuedWriteBack);
+            Require(sceSdmaKickQueue(engine.handle) == 0);
+            Require(destination[0] == 0);
+            Require(sceSdmaTryFlush(engine.handle) == 0);
+            Require(SubmitWide(engine.handle, item.packet, source, destination) == 0);
+            Require(sceSdmaKickQueue(engine.handle) == 0);
+            Require(destination[0] == (item.packet == 5 ? 0x5a : source[0]));
+            Require(sceSdmaConstantFill(engine.handle, 0x11223344u, Address(destination + 4), 4, 1) == 0);
+            Require(destination[4] == 0x44 && destination[5] == 0x33 && destination[6] == 0x22 && destination[7] == 0x11);
+            Require(sceSdmaCopyWindowL2L(engine.handle, Address(source + 8), Address(destination + 8), 8, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0) == 0);
+            Require(destination[8] == source[8]);
+            Require(sceSdmaCancelQueue(engine.handle) == 0);
+        } else {
+            Require(SubmitWide(engine.handle, item.packet, source, destination) == RingFull);
+            Require(destination[0] == 0);
+            Require(sceSdmaKickQueue(engine.handle) == 0);
+            Require(destination[0] == (item.packet == 5 ? 0x5a : source[0]));
+            Require(sceSdmaTryFlush(engine.handle) == 0);
+        }
+        Require(sceSdmaEndQueueMode(engine.handle) == 0);
     }
 }
 
@@ -290,4 +349,5 @@ int main() {
     RequireWindow();
     RequireQueue();
     RequireRing();
+    RequireWidePending();
 }

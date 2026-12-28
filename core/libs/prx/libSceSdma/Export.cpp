@@ -87,10 +87,8 @@ void FlushAll(SdmaSlot& slot) {
     slot.fenceIndex = 0;
 }
 
-std::uint32_t RingPending(const SdmaSlot& slot) { return static_cast<std::uint16_t>(slot.pendingDwords); }
-
 bool Fits(const SdmaSlot& slot, std::uint32_t dwords) {
-    return static_cast<std::uint64_t>(RingPending(slot)) + dwords + RingMargin <= slot.ringDwords;
+    return static_cast<std::uint64_t>(slot.pendingDwords) + dwords + RingMargin <= slot.ringDwords;
 }
 
 int Submit(void* handle, std::uint32_t dwords, bool blocking, const std::function<void(SdmaSlot&)>& emit) {
@@ -210,7 +208,6 @@ int APS5_VABI sceSdmaCancelQueue(void* handle) {
     if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
     if (!slot.queueMode) return SdmaErrorNotQueueMode;
-    if (slot.pendingDwords != RingPending(slot)) NotImplemented_nid_no_patch("sceSdmaCancelQueue: a queue of more than 65535 dwords, which the module rewinds only in part");
     slot.writeIndex = static_cast<std::uint32_t>((static_cast<std::uint64_t>(slot.writeIndex) + slot.ringDwords - slot.pendingDwords % slot.ringDwords) % slot.ringDwords);
     slot.pendingDwords = 0;
     slot.deferred.clear();
@@ -305,7 +302,7 @@ int APS5_VABI sceSdmaFenceNonBlocking(void* handle) {
     SdmaSlot* found = SlotOf(handle);
     if (!found || !found->open) return SdmaErrorInvalidArgument;
     auto& slot = *found;
-    if (static_cast<std::uint64_t>(RingPending(slot)) + FencePacket + 8 > slot.ringDwords) return SdmaErrorRingFull;
+    if (static_cast<std::uint64_t>(slot.pendingDwords) + FencePacket + 8 > slot.ringDwords) return SdmaErrorRingFull;
     if (slot.fenceIndex >= FenceSlots - 1) return SdmaErrorRingFull;
     slot.watchedFence = EmitFence(slot);
     ++slot.fenceIndex;
