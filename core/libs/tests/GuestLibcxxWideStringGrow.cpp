@@ -703,7 +703,7 @@ void TestUnreadableFlagFreed() {
 #endif
 }
 
-void TestRepublishedShortString() {
+void TestShortPointerRestoreRefused() {
     const std::size_t pageSize =
 #ifdef _WIN32
         4096;
@@ -725,6 +725,8 @@ void TestRepublishedShortString() {
     auto* const bytes = static_cast<unsigned char*>(pages);
     auto* const descriptor = bytes + pageSize - 16;
     std::memcpy(descriptor, storage.data(), sizeof(storage));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
     gapDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
     gapFlagPage = bytes;
     gapPointerPage = bytes + pageSize;
@@ -745,17 +747,12 @@ void TestRepublishedShortString() {
     UnblockPage(bytes);
     UnblockPage(bytes + pageSize);
     Require(rejected);
-    Require(snapshotTaken && snapshotDataAddress != 0 && gapPointerProtected && gapFlagWrites == 3);
-    std::uint64_t flag = 0;
-    std::memcpy(&flag, descriptor, sizeof(flag));
-    Require(flag == (56 | 1));
-    std::uint64_t sizeWord = 0;
-    std::memcpy(&sizeWord, descriptor + 8, sizeof(sizeWord));
-    Require(sizeWord == 10);
+    Require(snapshotTaken && snapshotDataAddress != 0 && gapPointerProtected && gapFlagWrites == 2);
+    Require(std::memcmp(descriptor, expected.data(), 16) == 0);
     std::uintptr_t pointerField = 0;
     std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
     Require(pointerField == snapshotDataAddress);
-    Require(IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+    Require(!IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
@@ -835,7 +832,7 @@ int main() {
     TestUnreadableFlagString();
     TestPinRefusedPointerRestore();
     TestUnreadableFlagFreed();
-    TestRepublishedShortString();
+    TestShortPointerRestoreRefused();
     TestRefusedFlagRestore();
     return 0;
 }

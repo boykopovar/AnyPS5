@@ -136,21 +136,11 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             } catch (const std::exception&) {
                 readable = false;
             }
-            if (readable && current == newDataAddress) {
-                bool sizeWritten = true;
-                if ((previous.allocationAndFlag & LongFlag) == 0) {
-                    try {
-                        sizeWritten = storeField(offsetof(StringStorage, size), oldSize);
-                    } catch (const std::exception&) {
-                        sizeWritten = false;
-                    }
-                }
-                if (sizeWritten) {
-                    try {
-                        flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
-                    } catch (const std::exception&) {
-                        flagPublished = false;
-                    }
+            if (readable && current == newDataAddress && (previous.allocationAndFlag & LongFlag) != 0) {
+                try {
+                    flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+                } catch (const std::exception&) {
+                    flagPublished = false;
                 }
             }
         }
