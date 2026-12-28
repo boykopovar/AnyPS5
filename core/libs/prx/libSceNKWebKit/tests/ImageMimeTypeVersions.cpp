@@ -82,6 +82,10 @@ void TestTextTypes(const Program& program) {
         Expect(_ZN7WebCore16MIMETypeRegistry13isXMLMIMETypeERKN3WTF6StringE(MakeString(type)) != program.isWebKit616, program, "isXMLMIMEType", type);
     Expect(_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("text/json")), program, "isTextMIMEType", "text/json");
     Expect(!_ZN7WebCore16MIMETypeRegistry14isTextMIMETypeERKN3WTF6StringE(MakeString("text/xsl")), program, "isTextMIMEType", "text/xsl");
+    for (const char* type : {"application/postscript", "APPLICATION/PDF"})
+        Expect(_ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(MakeString(type)), program, "isPDFOrPostScriptMIMEType", type);
+    const bool isBefore6 = program.sdkVersion && program.sdkVersion < 0x06000000;
+    Expect(_ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(MakeString("application/PostScript")) != isBefore6, program, "isPDFOrPostScriptMIMEType", "application/PostScript");
 }
 
 }  // namespace

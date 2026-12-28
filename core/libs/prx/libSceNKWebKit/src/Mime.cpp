@@ -404,6 +404,12 @@ bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     return false;
 }
 
+bool IsPostScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+    constexpr std::string_view type = "application/postscript";
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return EqualLettersIgnoringASCIICase(impl, type);
+    return _ZN3WTF5equalEPKNS_10StringImplEPKhj(impl, reinterpret_cast<const unsigned char*>(type.data()), static_cast<unsigned>(type.length()));
+}
+
 bool IsSupportedJSONMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl || impl->length == 0) return false;
     if (EqualLettersIgnoringASCIICase(impl, "application/json")) return true;
@@ -822,7 +828,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6
     if (!mimeType.impl) return false;
     return EqualLettersIgnoringASCIICase(mimeType.impl, "application/pdf")
         || EqualLettersIgnoringASCIICase(mimeType.impl, "text/pdf")
-        || EqualLettersIgnoringASCIICase(mimeType.impl, "application/postscript");
+        || IsPostScriptMIMEType(mimeType.impl);
 }
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
