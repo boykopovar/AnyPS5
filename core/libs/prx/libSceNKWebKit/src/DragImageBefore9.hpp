@@ -26,15 +26,15 @@ struct TextIndicatorData613 {
 };
 
 template<typename T>
-struct FlagFirstOptional {
+struct EngagedFirstOptional {
     bool engaged{false};
     T value;
 };
 
 struct DragImage610 {
     WtfAbi::RefPtr<CairoSurface> m_dragImageRef;
-    FlagFirstOptional<TextIndicatorData> m_indicatorData;
-    FlagFirstOptional<Path610> m_visiblePath;
+    EngagedFirstOptional<TextIndicatorData> m_indicatorData;
+    EngagedFirstOptional<Path610> m_visiblePath;
 };
 
 struct DragImage613 {
@@ -46,9 +46,9 @@ struct DragImage613 {
 static_assert(sizeof(DragImage610) == 168);
 static_assert(offsetof(DragImage610, m_dragImageRef) == 0);
 static_assert(offsetof(DragImage610, m_indicatorData) == 8);
-static_assert(offsetof(FlagFirstOptional<TextIndicatorData>, value) == 8);
+static_assert(offsetof(EngagedFirstOptional<TextIndicatorData>, value) == 8);
 static_assert(offsetof(DragImage610, m_visiblePath) == 128);
-static_assert(offsetof(FlagFirstOptional<Path610>, value) == 8);
+static_assert(offsetof(EngagedFirstOptional<Path610>, value) == 8);
 static_assert(std::is_standard_layout_v<DragImage610>);
 static_assert(sizeof(TextIndicatorData613) == 128);
 static_assert(offsetof(TextIndicatorData613, textRectsInBoundingRectCoordinates) == 64);
