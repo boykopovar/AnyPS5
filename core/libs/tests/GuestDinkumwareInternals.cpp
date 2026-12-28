@@ -176,6 +176,24 @@ void TestDecimalScaleLimits() {
     _mm_setcsr(saved);
 }
 
+void TestScaledHexFloat() {
+    const auto saved = _mm_getcsr();
+    const char* text = "0xffp0!";
+    char* end = nullptr;
+    int error = 19;
+    *__error_nid_postfix() = 37;
+    _mm_setcsr(0x3f80);
+    const auto bits = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(text, &end, -1, &error));
+    Require(bits == 0x41cbffff && (_mm_getcsr() & 0x3f) == 0x20, "_Stofx applies a decimal scale to the hexadecimal coefficient");
+    Require(end == text + 6 && error == 0 && *__error_nid_postfix() == 37, "_Stofx scaled hexadecimal outputs");
+    const auto negative = _Stofx_nid_postfix("-0x1.0p34", nullptr, 99, &error);
+    Require(std::bit_cast<std::uint32_t>(negative) == 0xff800000 && error == 0 && *__error_nid_postfix() == 37, "_Stofx applies the sign after both scales");
+    _mm_setcsr(0x5f80);
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("0x1p0", nullptr, -90)) == 3, "_Stof retains the rounded subnormal");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"0x1p0", nullptr, -44)) == 16, "_WStof scales a hexadecimal coefficient");
+    _mm_setcsr(saved);
+}
+
 void TestHexRange() {
     std::fenv_t saved;
     Require(std::fegetenv(&saved) == 0 && std::fesetround(FE_TONEAREST) == 0, "save hexadecimal range test environment");
@@ -541,7 +559,7 @@ void TestScaledHexadecimal() {
     }
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0xC000.p-455g", 36, 0.0f, 12, false);
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p455", -45, HUGE_VALF, 7, false);
-    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c2p-145f, 5, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c3p-145f, 5, false);
     CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p10", -320, 0x7e8p-1064, 6, false);
     CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p70", -4940, 0x663278e62p-16375L, 6, false);
     CheckStod("0x3", -1, 0x1.3333333333333p-2, 3, 0, "scaled hexadecimal through _Stod");
@@ -1105,6 +1123,7 @@ int main() {
     CheckNoConversion(_Stofx_nid_postfix);
     CheckNoConversion(_Stoldx_nid_postfix);
     TestDecimalScaleLimits();
+    TestScaledHexFloat();
     TestHexRange();
     TestUnscaledHexadecimal();
     TestLongDoubleHexadecimalPrecision();
