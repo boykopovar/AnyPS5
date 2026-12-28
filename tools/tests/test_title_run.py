@@ -2407,6 +2407,11 @@ class PadTests(unittest.TestCase):
                 with self.subTest(reset=reset), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
                     title_run.check_pad_replay(True, {}, child.copy(), work, reset)
                 title_run.check_pad_replay(True, {}, dict(child, APS5_PAD_RECORD="separate.txt"), work, reset)
+            with patch("stubgen.case_insensitive_directory", return_value=True):
+                for resetting in (None, work):
+                    with self.subTest(resetting=resetting):
+                        self.assertFalse(title_run.pad_paths_match(sibling / saved.name, work / "SAVED.txt", resetting))
+                        self.assertFalse(title_run.pad_paths_match(work / "SAVED.txt", sibling / saved.name, resetting))
             directories[work.parts] = external
             title_run.check_pad_replay(True, {}, child.copy(), work, before_reset=True)
             with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):

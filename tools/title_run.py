@@ -136,6 +136,15 @@ def pad_paths_match(source, target, resetting=None):
             pass
     if str(first).casefold() != str(second).casefold():
         return False
+    for left, right in zip(reversed(first.parents), reversed(second.parents)):
+        if left.parts != right.parts:
+            try:
+                if not left.samefile(right):
+                    return False
+            except FileNotFoundError:
+                break
+        if same_reset_directory(left, resetting):
+            break
     from stubgen import case_insensitive_directory
     destination = resetting if target_reset else second
     return case_insensitive_directory(destination.parent)
