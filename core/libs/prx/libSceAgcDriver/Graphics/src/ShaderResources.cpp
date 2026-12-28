@@ -7708,9 +7708,9 @@ std::uint64_t ShaderResources::guestBufferBytes(const ShaderRecompiler::Descript
         const auto mappedEnd = RegisteredReadableEnd(address);
         if (mappedEnd <= address) byteSize = 0;
         else if (mappedEnd - address < context.limits.maxStorageBufferRange) byteSize = mappedEnd - address;
-    } else if (byteSize > descriptor.GetSize()) {
-        const auto mappedEnd = RegisteredReadableEnd(address);
-        if (mappedEnd > address && mappedEnd - address < byteSize) byteSize = std::max(descriptor.GetSize(), mappedEnd - address);
+    } else if (descriptor.BoundBytes() > descriptor.GetSize() && byteSize > descriptor.GetSize()) {
+        runEnd = RegisteredReadableRunEnd(address, byteSize);
+        if (runEnd > address && runEnd - address < byteSize) byteSize = std::max(descriptor.GetSize(), runEnd - address);
     }
     if (byteSize == 0 || address == 0) return 0;
     if (const std::uint64_t stride = descriptor.Type() == 3u ? 0u : descriptor.Stride(); stride != 0 && byteSize <= context.limits.maxStorageBufferRange) {
