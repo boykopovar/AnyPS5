@@ -401,6 +401,7 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
+    static constexpr DWORD64 Reserved = ~DWORD64{0};
     std::array<std::atomic<DWORD64>, Capacity> bases{};
     std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
@@ -438,25 +439,40 @@ DWORD64 ExecutableBase() {
     return executable;
 }
 
+bool ImageKindsFull() {
+    const auto& images = Images();
+    return images.count.load(std::memory_order_acquire) >= ImageKinds::Capacity &&
+        std::none_of(images.bases.begin(), images.bases.end(), [](const auto& base) { return base.load(std::memory_order_acquire) == 0; });
+}
+
+CodeKind LoadedImageKind(DWORD64 base) {
+    if (base == ExecutableBase()) return CodeKind::Guest;
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    const std::wstring_view name(path, length);
+    constexpr std::wstring_view guestSuffix = L".guest.prx";
+    return name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix ? CodeKind::Guest : CodeKind::Host;
+}
+
+DWORD64 LoadedImageSize(DWORD64 base) {
+    MODULEINFO module{};
+    return K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module)) ? module.SizeOfImage : 0;
+}
+
 CodeKind ClassifyImage(DWORD64 base) {
     if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
-    auto kind = CodeKind::Host;
-    if (base == ExecutableBase()) {
-        kind = CodeKind::Guest;
-    } else {
-        wchar_t path[MAX_PATH]{};
-        const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
-        const std::wstring_view name(path, length);
-        constexpr std::wstring_view guestSuffix = L".guest.prx";
-        if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
-    }
-    MODULEINFO module{};
-    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
+    const auto kind = LoadedImageKind(base);
+    const auto size = LoadedImageSize(base);
     auto& images = Images();
-    if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
+    for (std::size_t slot = 0; slot < ImageKinds::Capacity; ++slot) {
+        DWORD64 expected = 0;
+        if (!images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
         images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
-        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
+        images.sizes[slot].store(size, std::memory_order_release);
         images.bases[slot].store(base, std::memory_order_release);
+        auto count = images.count.load(std::memory_order_acquire);
+        while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1, std::memory_order_acq_rel)) {}
+        break;
     }
     return kind;
 }
@@ -464,7 +480,7 @@ CodeKind ClassifyImage(DWORD64 base) {
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
     base = ImageBase(rip);
     auto kind = CachedKind(base);
-    if (kind == CodeKind::Unknown && Images().count.load(std::memory_order_acquire) >= ImageKinds::Capacity) kind = CodeKind::Host;
+    if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
 
@@ -1985,3 +2001,23 @@ int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
 }
 
 }
+
+#ifdef _WIN32
+extern "C" void RefreshRaiseImages_nid_no_patch() {
+    auto& images = Images();
+    for (std::size_t slot = 0; slot < ImageKinds::Capacity; ++slot) {
+        DWORD64 base = images.bases[slot].load(std::memory_order_acquire);
+        if (base == 0 || base == ImageKinds::Reserved || base == ExecutableBase()) continue;
+        HMODULE module = nullptr;
+        const bool loaded = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(base), &module) != 0 &&
+            reinterpret_cast<DWORD64>(module) == base;
+        const auto kind = loaded ? LoadedImageKind(base) : CodeKind::Unknown;
+        const auto size = loaded ? LoadedImageSize(base) : 0;
+        if (loaded && static_cast<CodeKind>(images.kinds[slot].load(std::memory_order_acquire)) == kind && images.sizes[slot].load(std::memory_order_acquire) == size) continue;
+        if (!images.bases[slot].compare_exchange_strong(base, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
+        images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
+        images.sizes[slot].store(size, std::memory_order_release);
+        images.bases[slot].store(loaded ? base : 0, std::memory_order_release);
+    }
+}
+#endif
