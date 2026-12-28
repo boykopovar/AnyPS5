@@ -1,4 +1,5 @@
 #include "prx/libSceAudioPropagation/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include "prx/libSceAudioPropagation/AudioPropagation.hpp"
 #include "prx/libSceAudioPropagation/RenderDsp.hpp"
@@ -99,10 +100,12 @@ void RequireThrows(TCall call, const char* message) {
 
 template<typename TCall>
 void RequireNotImplemented(TCall call, const char* function, const char* message) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
     try {
         call();
     } catch (const std::runtime_error& error) {
-        if (std::string(error.what()) == std::string(function) + " not implemented") return;
+        if (std::string(error.what()) == std::string(function) + " not implemented" &&
+            NotImplementedCalls_nid_no_patch() > before) return;
         Require(false, message);
     }
     Require(false, message);
