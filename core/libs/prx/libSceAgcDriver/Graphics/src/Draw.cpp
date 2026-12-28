@@ -4993,9 +4993,11 @@ bool allocationProofOnlyMoved(const TargetProof& before, const TargetProof& afte
     return adjusted == before;
 }
 
+struct TargetAllocationChangesStorage {};
+
 bool allocationChangesDisjoint(std::uint64_t since, std::uint64_t current, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (since >= current) return false;
-    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+    auto& changes = HostThreadLocal<std::vector<std::pair<std::uint64_t, std::uint64_t>>, TargetAllocationChangesStorage>();
     changes.clear();
     std::uint64_t actual = 0;
     if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(since, changes, actual) || actual != current) return false;
@@ -5183,7 +5185,12 @@ void rememberTargets(const State& state, std::span<const TargetBinding> targets,
         colors.descriptors.assign(state.colors.begin(), state.colors.end());
         colors.attachments.resize(targets.size());
         colors.allocationRanges.clear();
-        for (const auto& target : targets) appendColorTargetRanges(colors.allocationRanges, target.color);
+        for (const auto& target : targets) {
+            appendColorTargetRanges(colors.allocationRanges, target.color);
+            const auto& image = target.resident->Descriptor();
+            appendTargetRange(colors.allocationRanges, image.baseAddress, target.resident->GuestBytes());
+            appendTargetRange(colors.allocationRanges, image.dccAddress, std::max<std::uint64_t>(target.resident->GuestBytes() / 256u, 1u));
+        }
         if (state.depth) appendDepthTargetRanges(colors.allocationRanges, *state.depth);
         for (std::size_t index = 0; index < targets.size(); ++index) colors.attachments[index] = {targets[index].resident, targets[index].proxied, views[index]};
     }
