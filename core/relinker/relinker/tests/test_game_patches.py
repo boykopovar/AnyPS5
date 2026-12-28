@@ -15,6 +15,8 @@ from test_guest_syscall_trap import GENERIC_STUB
 import test_jmprel_table_bounds
 from test_guest_none_relocations import JUMP_SLOT, RELATIVE, TARGET, module
 
+SCALAR_RESULT = bytes.fromhex("c5f251c1 c5fa1107 c5f8284710 c5ea59c0 c3")
+
 
 def patch_site(image):
     for _, flags, offset, mapped, _, file_size, _, _ in elf_loads(image):
@@ -242,11 +244,11 @@ def writer_overlap(relinker, work):
     def run(*arguments):
         return subprocess.run([str(relinker), *arguments], capture_output=True, text=True, encoding="utf-8", timeout=60)
 
-    def attempt(name, module, options, address, expected, value="ff", target="sce_module/sample.prx"):
+    def attempt(name, module, options, address, expected, value="ff", target="sce_module/sample.prx", main_image=None):
         case = work / name
         (case / "in" / "sce_module").mkdir(parents=True)
         (case / "in" / "sce_module" / "sample.prx").write_bytes(module)
-        (case / "in" / "eboot.bin").write_bytes(main_fixture())
+        (case / "in" / "eboot.bin").write_bytes(main_image or main_fixture())
         (case / "out").mkdir()
         (case / "p.toml").write_text(f'format = 1\n\n[[patch]]\ntarget = "{target}"\nva = {address:#x}\nexpected = "{expected}"\nvalue = "{value}"\n')
         result = run(*options, "--patches", str(case / "p.toml"), str(case / "in" / "eboot.bin"), str(case / "out" / "app.elf"))
@@ -258,6 +260,23 @@ def writer_overlap(relinker, work):
     assert not list(out.iterdir())
     result, out = attempt("intel-clear", intel, ["--to-intel"], 0x1020, "90")
     assert result.returncode == 0, (result.stdout, result.stderr)
+
+    module_image, main_image = guest_fixture(PLAIN_SITE), main_fixture()
+    module_image[0x420:0x420 + len(SCALAR_RESULT)] = SCALAR_RESULT
+    main_image[0x4000:0x4000 + len(SCALAR_RESULT)] = SCALAR_RESULT
+    for name, target, address in (("module", "sce_module/sample.prx", 0x1020), ("main", "eboot.bin", 0x4000)):
+        for place, offset, summary in (("hit", 7, "0 stubs, 1 kept"), ("clear", 12, "1 stubs, 0 kept")):
+            result, out = attempt(f"rosetta-{name}-{place}", bytes(module_image), ["--to-rosetta"], address + offset, f"{SCALAR_RESULT[offset]:02x}", "20", target, main_image)
+            assert result.returncode == 0, (name, place, result.stdout, result.stderr)
+            kept = "scalar result at " in result.stdout and "kept: a patch covers its site\n" in result.stdout
+            assert kept == (place == "hit"), (name, place, result.stdout)
+            if name == "main":
+                assert summary in result.stdout, (place, result.stdout)
+                continue
+            assert ("Intel substitution: sce_module/sample.prx: scalar result at 0x420 " in result.stdout) == kept, (place, result.stdout)
+            output = (out / "app0" / "sce_module" / "sample.prx.guest.prx").read_bytes()
+            site = output[file_offset(output, address):][:4]
+            assert site == SCALAR_RESULT[:4] if kept else site[0] == 0xE9, (place, site.hex())
 
     trap = bytearray(guest_fixture(PLAIN_SITE))
     trap[0x400:0x400 + len(GENERIC_STUB)] = GENERIC_STUB

@@ -16,6 +16,7 @@ namespace {
 constexpr std::size_t GuardSize = 16;
 constexpr std::size_t LargestExpectedAllocation = std::size_t(1) << 24;
 constexpr unsigned char GuardByte = 0xA5;
+constexpr unsigned OverflowedLength = 0xFFFFFFFF;
 
 std::unordered_map<void*, std::size_t> liveAllocations;
 int allocationsBeforeFailure = -1;
@@ -81,8 +82,16 @@ template<typename T> void Throws(T action, std::source_location location = std::
 StringBuilder NewBuilder(bool crashOnOverflow) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = crashOnOverflow;
-    builder.is8Bit = true;
     return builder;
+}
+
+struct RecordingBuilder {
+    StringBuilder builder{NewBuilder(false)};
+    std::uint64_t end[2]{};
+};
+
+bool HoldsWideBuffer(const StringBuilder& builder) {
+    return builder.buffer && !(builder.buffer->hashAndFlags & 4);
 }
 
 void Free(StringBuilder& builder) {
@@ -113,12 +122,13 @@ void Restore() {
 
 template<typename TSetup, typename TFailing, typename TRecorded> void Case(TSetup setup, TFailing failing, TRecorded recorded, String* kept = nullptr) {
     const auto baseline = liveAllocations.size();
-    auto recording = NewBuilder(false);
+    RecordingBuilder padded;
+    auto& recording = padded.builder;
     setup(recording);
     FailFrom(0);
     failing(recording);
     Restore();
-    Check(recording.overflowed);
+    Check(recording.length == OverflowedLength);
     recorded(recording);
     Free(recording);
     if (kept) *kept = String();
@@ -129,7 +139,6 @@ template<typename TSetup, typename TFailing, typename TRecorded> void Case(TSetu
     FailFrom(0);
     Throws([&] { failing(crashing); });
     Restore();
-    Check(crashing.overflowed);
     Free(crashing);
     if (kept) *kept = String();
     Check(liveAllocations.size() == baseline);
@@ -137,12 +146,12 @@ template<typename TSetup, typename TFailing, typename TRecorded> void Case(TSetu
 
 void TestInitialAllocation() {
     Case([](StringBuilder&) {}, [](StringBuilder& builder) { Append8(builder, "abc"); },
-        [](StringBuilder& builder) { Check(!builder.buffer && !builder.length && builder.is8Bit && !builder.characters8); });
+        [](StringBuilder& builder) { Check(!builder.buffer && !builder.string.impl); });
 }
 
 void TestGrowth() {
     Case([](StringBuilder& builder) { Append8(builder, "abcdefghijklmnop"); }, [](StringBuilder& builder) { Append8(builder, "q"); },
-        [](StringBuilder& builder) { Check(!builder.buffer && builder.length == 16); });
+        [](StringBuilder& builder) { Check(!builder.buffer && !builder.string.impl); });
 }
 
 void TestSharedGrowth() {
@@ -154,7 +163,7 @@ void TestSharedGrowth() {
         },
         [](StringBuilder& builder) { Append8(builder, "q"); },
         [&](StringBuilder& builder) {
-            Check(builder.buffer == shared.impl && builder.length == 16 && !builder.string.impl && !builder.characters8);
+            Check(builder.buffer == shared.impl && !builder.string.impl);
             Check(shared.impl->length == 16 && std::memcmp(shared.impl->data, "abcdefghijklmnop", 16) == 0);
         }, &shared);
 }
@@ -164,40 +173,40 @@ void TestWideSharedGrowth() {
     Case([&](StringBuilder& builder) {
             Append16(builder, u"\x263a\x263b\x263c\x263d\x263e\x263f\x2640\x2641\x2642\x2643\x2644\x2645\x2646\x2647\x2648\x2649");
             shared = NKWebKit::WtfAbi::ToString(builder);
-            Check(!builder.is8Bit && shared.impl == builder.buffer && builder.length == 16);
+            Check(HoldsWideBuffer(builder) && shared.impl == builder.buffer && builder.length == 16);
         },
         [](StringBuilder& builder) { Append16(builder, u"\x264a"); },
         [&](StringBuilder& builder) {
-            Check(builder.buffer == shared.impl && builder.length == 16 && !builder.string.impl && !builder.characters16);
+            Check(builder.buffer == shared.impl && !builder.string.impl);
             Check(static_cast<const char16_t*>(shared.impl->data)[15] == u'\x2649');
         }, &shared);
 }
 
 void TestLengthLimit() {
     const auto baseline = liveAllocations.size();
-    auto recording = NewBuilder(false);
+    RecordingBuilder padded;
+    auto& recording = padded.builder;
     Append16(recording, u"\x263a");
     Reserve(recording, 0x7FFFFFFF);
-    Check(recording.overflowed);
+    Check(recording.length == OverflowedLength);
     Free(recording);
     auto crashing = NewBuilder(true);
     Append16(crashing, u"\x263a");
     Throws([&] { Reserve(crashing, 0x7FFFFFFF); });
-    Check(crashing.overflowed);
     Free(crashing);
     Check(liveAllocations.size() == baseline);
 }
 
 void TestReserveCapacity() {
     Case([](StringBuilder&) {}, [](StringBuilder& builder) { Reserve(builder, 100); },
-        [](StringBuilder& builder) { Check(!builder.buffer && !builder.length && !builder.characters8); });
+        [](StringBuilder& builder) { Check(!builder.buffer && !builder.string.impl); });
     Case([](StringBuilder& builder) { Append8(builder, "abc"); }, [](StringBuilder& builder) { Reserve(builder, 100); },
-        [](StringBuilder& builder) { Check(!builder.buffer && builder.length == 3); });
+        [](StringBuilder& builder) { Check(!builder.buffer && !builder.string.impl); });
 }
 
 void TestUpConversion() {
     Case([](StringBuilder& builder) { Append8(builder, "abc"); }, [](StringBuilder& builder) { Append16(builder, u"\x263a"); },
-        [](StringBuilder& builder) { Check(builder.is8Bit && builder.buffer && builder.buffer->length == 16 && builder.length == 3 && !builder.characters16); });
+        [](StringBuilder& builder) { Check(builder.buffer && !HoldsWideBuffer(builder) && builder.buffer->length == 16); });
 }
 
 }  // namespace

@@ -86,6 +86,16 @@
           }
         },
         "longestFrameMs": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000000 },
+        "redZone": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["leaves", "unframed", "imagesWithoutBounds"],
+          "properties": {
+            "leaves": { "$ref": "#/$defs/count" },
+            "unframed": { "$ref": "#/$defs/count" },
+            "imagesWithoutBounds": { "$ref": "#/$defs/count" }
+          }
+        },
         "recovered": { "type": "boolean" },
         "incomplete": { "type": "boolean" }
       },
@@ -215,6 +225,27 @@
               "status": { "enum": ["accepted", "rejected", "unknown"] },
               "usage": { "$ref": "#/$defs/descriptorUsage" },
               "count": { "$ref": "#/$defs/positiveCount" }
+            }
+          }
+        }
+      }
+    },
+    "graphics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["warnings"],
+      "properties": {
+        "warnings": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "count", "firstSeconds"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+              "count": { "$ref": "#/$defs/positiveCount" },
+              "firstSeconds": { "$ref": "#/$defs/seconds" }
             }
           }
         }

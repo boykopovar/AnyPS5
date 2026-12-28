@@ -14,6 +14,8 @@
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
@@ -132,6 +134,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     ShaderRecompiler::DescriptorValue descriptor;
     descriptor.dwordCount = Abi::DescriptorWords;
     std::copy_n(key.begin(), Abi::DescriptorWords, descriptor.dwords.begin());
+    if (ShaderRecompiler::GcnGuestShaders()) descriptor.dwords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(descriptor.dwords.data(), 8u));
     if (!found->image.r128) {
         ShaderRecompiler::SrtImageViewIdentity identity;
         ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
@@ -247,7 +250,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
         if (forcedSrgb) {
             if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
-            resolution.view = texture->SrgbView(state->firstLayer, false, false);
+            resolution.view = texture->SrgbView(state->firstLayer, false);
         }
         const auto format = forcedSrgb ? SrgbTwinFormat(context, texture->ViewFormat()) : texture->ViewFormat();
         RequireFilterMinmax(context, format, 1u, paired);

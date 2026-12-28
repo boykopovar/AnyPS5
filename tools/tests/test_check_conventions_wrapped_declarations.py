@@ -1,4 +1,7 @@
+import contextlib
+import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,19 +15,45 @@ import check_conventions
 DEFINITION = "int APS5_VABI sceFooBar(int a, int b) { return a + b; }\n"
 
 
+def git_test_env(root):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "GIT_CONFIG_PARAMETERS")}
+    env.update(
+        GIT_AUTHOR_NAME="Conventions Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Conventions Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_KEY_0="commit.gpgsign",
+        GIT_CONFIG_VALUE_0="false",
+        GIT_CONFIG_KEY_1="safe.directory",
+        GIT_CONFIG_VALUE_1=str(root),
+    )
+    return env
+
+
 class WrappedDeclarationFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._template_dir.cleanup)
+        cls._template_root = Path(cls._template_dir.name) / "repo"
+        cls._template_root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=cls._template_root, capture_output=True, check=True,
+                       env=git_test_env(cls._template_root))
+
     def check(self, first_file, first_text, second_text=DEFINITION):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
+            env = git_test_env(root)
 
             def git(*args):
                 return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
+                    ["git", *args],
+                    cwd=root, capture_output=True, text=True, check=True, env=env,
                 )
 
-            git("init", "-q")
             first = root / "core/libs/prx/libSceA" / first_file
             first.parent.mkdir(parents=True)
             first.write_text(first_text, encoding="utf-8")
@@ -37,13 +66,32 @@ class WrappedDeclarationFixture(unittest.TestCase):
             second.write_text(second_text, encoding="utf-8")
             git("add", ".")
             git("commit", "-qm", "feat: add library b")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, "-I", str(CHECKER), "--base", "HEAD~1", "--head", "HEAD"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=20,
-            )
+            previous_cwd = Path.cwd()
+            previous_env = os.environ.copy()
+            captured = io.StringIO()
+            try:
+                os.environ.clear()
+                os.environ.update(env)
+                os.chdir(root)
+                with contextlib.redirect_stdout(captured):
+                    check = check_conventions.Check("HEAD~1", "HEAD")
+                    check.code()
+                    check.build()
+                    check.shaders()
+                    check.assembly()
+                    check.repository()
+                    check.docs()
+                    check.debt_entries()
+                    check.debt_fragments()
+                    check.workflows()
+                    check.commits()
+                    check.env_reference()
+                    code = check_conventions.output(check, "boykopovar/AnyPS5")
+            finally:
+                os.chdir(previous_cwd)
+                os.environ.clear()
+                os.environ.update(previous_env)
+            return subprocess.CompletedProcess([], code, captured.getvalue(), "")
 
 
 class WrappedDeclarationTests(WrappedDeclarationFixture):

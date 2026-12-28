@@ -25,6 +25,8 @@ enum class WaitKind {
     Sema,
     EventFlag,
     SyncOnAddress,
+    RwReader,
+    RwWriter,
 };
 
 struct Worker {
@@ -34,14 +36,32 @@ struct Worker {
     int need = 1;
     KernelEventFlag flag = nullptr;
     std::uint32_t waitMode = 2;
-    std::uint32_t* address = nullptr;
+    std::uint64_t* address = nullptr;
     std::atomic<bool> started{false};
     std::atomic<bool> woke{false};
 };
 
 static std::atomic<bool> handlerEntered{false};
 static std::atomic<bool> handlerMayExit{false};
-static std::uint32_t syncWord = 0;
+static std::uint64_t syncWord = 0;
+
+static constexpr int UmtxRwRdlock = 12;
+static constexpr int UmtxRwWrlock = 13;
+static constexpr int UmtxRwUnlock = 14;
+
+struct Urwlock {
+    std::uint32_t state;
+    std::uint32_t flags;
+    std::uint32_t blockedReaders;
+    std::uint32_t blockedWriters;
+    std::uint32_t spare[4];
+};
+
+static Urwlock rwlock{};
+
+static void RwlockOp(int operation) {
+    Check(_umtx_op_nid_postfix(&rwlock, operation, 0, nullptr, nullptr) == 0, "rwlock operation");
+}
 
 static void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
@@ -64,6 +84,9 @@ static void* APS5_VABI Waiter(void* opaque) {
         Check(sceKernelWaitSema(worker.sema, worker.need, nullptr) == 0, "semaphore wait");
     } else if (worker.kind == WaitKind::EventFlag) {
         Check(sceKernelWaitEventFlag(worker.flag, 1, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
+    } else if (worker.kind == WaitKind::RwReader || worker.kind == WaitKind::RwWriter) {
+        RwlockOp(worker.kind == WaitKind::RwReader ? UmtxRwRdlock : UmtxRwWrlock);
+        RwlockOp(UmtxRwUnlock);
     } else {
         const int result = sceKernelSyncOnAddressWait(worker.address, 0, nullptr, nullptr);
         Check(result == 0 || result == SCE_KERNEL_ERROR_EAGAIN, "sync-on-address wait");
@@ -95,6 +118,56 @@ static void ExitFromHandler(Worker& worker) {
 }
 
 static void Join(Worker& worker) { Check(scePthreadJoin(worker.thread, nullptr) == 0, "join"); }
+
+static void StartRwlockWaiter(Worker& worker, WaitKind kind, std::uint32_t count = 1) {
+    worker.kind = kind;
+    Start(worker);
+    std::atomic_ref<std::uint32_t> blocked(kind == WaitKind::RwWriter ? rwlock.blockedWriters : rwlock.blockedReaders);
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (blocked.load() != count) {
+        Check(std::chrono::steady_clock::now() < deadline, "the thread did not wait for the rwlock");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+static void RwlockWriterExit() {
+    Worker exiting, reader;
+    RwlockOp(UmtxRwRdlock);
+    StartRwlockWaiter(exiting, WaitKind::RwWriter);
+    StartRwlockWaiter(reader, WaitKind::RwReader);
+    EnterHandler(exiting);
+    ExitFromHandler(exiting);
+    Await(reader.woke, "a reader kept waiting behind the exited writer");
+    Join(reader);
+    Join(exiting);
+    RwlockOp(UmtxRwUnlock);
+    Check(rwlock.state == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0, "rwlock not idle");
+}
+
+static void RwlockWokenWriterExit() {
+    Worker exiting, writer;
+    RwlockOp(UmtxRwRdlock);
+    StartRwlockWaiter(exiting, WaitKind::RwWriter);
+    StartRwlockWaiter(writer, WaitKind::RwWriter, 2);
+    EnterHandler(exiting);
+    RwlockOp(UmtxRwUnlock);
+    ExitFromHandler(exiting);
+    Await(writer.woke, "the wake did not pass to the remaining writer");
+    Join(writer);
+    Join(exiting);
+    Check(rwlock.state == 0 && rwlock.blockedWriters == 0, "the exited writer still counts as waiting");
+}
+
+static void RwlockReaderExit() {
+    Worker exiting;
+    RwlockOp(UmtxRwWrlock);
+    StartRwlockWaiter(exiting, WaitKind::RwReader);
+    EnterHandler(exiting);
+    ExitFromHandler(exiting);
+    Join(exiting);
+    Check(rwlock.blockedReaders == 0, "the exited reader still counts as waiting");
+    RwlockOp(UmtxRwUnlock);
+}
 
 static void SemaQueued() {
     KernelSema sem = nullptr;
@@ -142,7 +215,7 @@ static void SyncOnAddressQueued() {
     std::this_thread::sleep_for(Settle);
     EnterHandler(exiting);
     ExitFromHandler(exiting);
-    std::atomic_ref<std::uint32_t>(syncWord).store(1);
+    std::atomic_ref<std::uint64_t>(syncWord).store(1);
     Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "wake sync-on-address");
     Await(waiting.woke, "the sync-on-address wake did not reach the live waiter");
     Join(waiting);
@@ -307,6 +380,9 @@ int main(int argc, char** argv) {
     const std::string_view name = argv[1];
     if (name == "sema_queued") SemaQueued();
     else if (name == "evf_queued") EventFlagQueued();
+    else if (name == "rw_writer") RwlockWriterExit();
+    else if (name == "rw_woken_writer") RwlockWokenWriterExit();
+    else if (name == "rw_reader") RwlockReaderExit();
     else if (name == "sync_queued") SyncOnAddressQueued();
     else if (name == "sema_signaled") SemaSignaled();
     else if (name == "sema_head_exit") SemaHeadExitWakesNext();
