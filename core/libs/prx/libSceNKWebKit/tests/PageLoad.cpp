@@ -650,6 +650,9 @@ void TestDocumentsThatStop() {
         {"<svg><path><animate attributeName=fill from='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill to='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill values='red;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text \\"},
+        {"<svg><path mask='image-set(\"x\" 1x)'/></svg>", "the style text image-set("},
+        {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text \\"},
         {"<link rel=stylesheet href=x>", "the element link"},
         {"<link rel='alternate\nStyleSheet' type='text/css; a=b' href=x>", "the element link"},
         {"<link rel=preload href=x as=image>", "the element link"},
@@ -666,6 +669,8 @@ void TestDocumentsThatStop() {
         {"<video src=x></video>", "the element video"},
         {"<video poster=x></video>", "the element video"},
         {"<audio><source src=x></audio>", "the element audio"},
+        {"<video><track kind=metadata default src=x></video>", "the element track"},
+        {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
         {"<input type=IMAGE src=x>", "the element input"},
         {"<form><input></form>", "the element form"},
         {"<form><button></button></form>", "the element form"},
@@ -691,6 +696,7 @@ void TestDocumentsThatStop() {
         {"<p style='background: image-set(x)'>", "the style text image-set("},
         {"<style>@import 'x';</style>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
+        {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
@@ -719,6 +725,9 @@ void TestDocumentsThatNeedNothing() {
         "<link rel=icon href=x><link rel='shortcut icon' href=x><link rel=canonical href=x><link rel=alternate href=x><link rel=dns-prefetch href=x>",
         "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",
         "<template><img src=x><script>x()</script><p onclick=x><title>no</title></template>",
+        "<svg><path d='\\' data-a='u\\72l(x)' font-family='\\61 image-set('/><text to=a>\\</text></svg><style>@font-face { src: local(a) }</style>",
+        "<video><track default src=x><track kind=Captions default src=x><track kind=forced default src=x><track kind=subtitles default src=x></video>",
+        "<video><track kind=metadata src=x><track kind=metadata default src=' '><p><track kind=metadata default src=x></p></video><track kind=metadata default src=x>",
         "<object></object><embed><video></video><audio><p></audio><body background=''>",
         "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
@@ -731,6 +740,41 @@ void TestDocumentsThatNeedNothing() {
         scene.Turn();
         RequireEvents(scene, std::string(kLoadCall) + kLoad);
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+    }
+}
+
+void TestNeedsThatDifferByVersion() {
+    constexpr std::uint32_t none = 0, webKit610 = 0x05500000, webKit613 = 0x08600000, webKit616 = 0x09000000;
+    struct Document {
+        const char* html;
+        std::uint32_t version;
+        const char* reason;
+    };
+    constexpr Document documents[] = {
+        {"<div><template shadowrootmode=Open><img src=x></template></div>", webKit616, "the attribute shadowrootmode"},
+        {"<p><template id=a shadowrootmode=closed></template></p>", webKit616, "the attribute shadowrootmode"},
+        {"<div shadowrootmode=open><template shadowrootmode=x></template><template title=open></template></div>", none, nullptr},
+        {"<link rel=ModulePreload href=x>", webKit616, "the element link"},
+        {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
+        {"<p style='background: url(#a)'>", webKit610, "the style text url("},
+        {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
+        {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
+        {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
+        {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
+    };
+    for (const auto version : {webKit610, webKit613, webKit616}) {
+        const ProgramOf program(version);
+        for (const auto& document : documents) {
+            Scene scene(document.html);
+            const auto load = [&] { scene.Load((std::string(document.html) + "<title>yes</title>").c_str()); };
+            if (version == document.version) {
+                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with " + std::string(document.reason) + " not implemented", __LINE__);
+                continue;
+            }
+            load();
+            scene.Turn();
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+        }
     }
 }
 
@@ -3382,6 +3426,7 @@ int main() {
     TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
+    TestNeedsThatDifferByVersion();
     TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
