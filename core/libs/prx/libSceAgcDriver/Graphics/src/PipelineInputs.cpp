@@ -1587,6 +1587,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
             ++contents.records;
             const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             if (kind == PipelineInputKind::PortableGraphics && record.header.version < PipelineInputsRecordVersion) {
+                if (record.header.version < PipelineInputsMinimumRecordVersion) return badRecord(recordProblem(record.header));
                 return skipped("incompatible: portable graphics record version " + std::to_string(record.header.version));
             }
             if (!hold(RecordBookkeepingBytes)) return badRecord(holdLimitReason);
