@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -437,6 +438,46 @@ void TestArguments() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
+void TestGuestPathStorage() {
+    const std::string heapPath = Write(kDir + "/heap_backed_path.png", Png(2, 3, 2, {}));
+    Require(heapPath.size() > 15);
+    ReadOk(heapPath);
+    Require(TextOf("content_path") == heapPath);
+    Require(NumberOf("width") == 2 && NumberOf("height") == 3);
+
+    FakeMetadata request;
+    FakeMetadata output;
+    GuestString unreadable{};
+    unreadable.data = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10));
+    unreadable.size = 32;
+    unreadable.capacity = 32;
+    bool threwInvalid = false;
+    bool threwAlloc = false;
+    errno = 71;
+    try {
+        static_cast<void>(libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(&unreadable, request.bytes.data(), output.bytes.data()));
+    } catch (const std::invalid_argument&) {
+        threwInvalid = true;
+    } catch (const std::bad_alloc&) {
+        threwAlloc = true;
+    }
+    Require(threwInvalid && !threwAlloc && errno == 71);
+
+    unreadable.size = 1ULL << 48;
+    unreadable.capacity = 1ULL << 48;
+    threwInvalid = false;
+    threwAlloc = false;
+    errno = 71;
+    try {
+        static_cast<void>(libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(&unreadable, request.bytes.data(), output.bytes.data()));
+    } catch (const std::invalid_argument&) {
+        threwInvalid = true;
+    } catch (const std::bad_alloc&) {
+        threwAlloc = true;
+    }
+    Require(threwInvalid && !threwAlloc && errno == 71);
+}
+
 void TestMetadataWrapper() {
     const std::string path = Write(kDir + "/wrapper.png", Png(3, 2, 2, {International("Title", "wrapped")}));
     const GuestString guestPath = MakePath(path);
@@ -499,6 +540,7 @@ int main() {
     TestBadFiles();
     TestFileNames();
     TestArguments();
+    TestGuestPathStorage();
     TestMetadataWrapper();
     Require(_ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() == 0);
     Require(Throws<std::logic_error>(plain));
