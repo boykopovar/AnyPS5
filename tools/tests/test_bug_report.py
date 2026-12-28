@@ -14,6 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bug_report
+import run_report_summary
 
 
 class RedactTests(unittest.TestCase):
@@ -224,6 +225,29 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"run": {"note": "opened by <user>"}})
             self.assertEqual(bundle.read("anyps5.log").decode("utf-8"), "account <user>; sibling EXAMPLE-backup\n")
+
+    def test_bundle_preserves_report_keys_matching_hostname(self):
+        fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
+        report = json.loads(fixture.read_text(encoding="utf-8"))
+        expected = run_report_summary.triage_record(report)
+        for host in ("game.local", "run", "system", "recovered", "count"):
+            with self.subTest(host=host), patch.object(bug_report, "host_text", return_value="synthetic"):
+                report["stop"]["message"] = f"Stopped on {host}"
+                self.report.write_text(json.dumps(report), encoding="utf-8")
+                out = self.root / f"{host}.zip"
+                bug_report.make_bundle(self.report, out, home="/home/player", user="player", host=host)
+                with zipfile.ZipFile(out) as bundle:
+                    redacted = json.loads(bundle.read("anyps5-report.json"))
+                self.assertEqual(run_report_summary.triage_record(redacted), expected)
+                self.assertEqual(redacted["stop"]["message"], "Stopped on <host>")
+                self.assertEqual(redacted["shaders"], report["shaders"])
+
+        identity = dict(self.identity, host="game.local")
+        report["extra"] = [{"game": "game.local"}]
+        self.assertEqual(bug_report.redact_report(report, identity)["extra"], [{"<host>": "<host>"}])
+        report["extra"][0]["game.local"] = "duplicate"
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys after redaction"):
+            bug_report.redact_report(report, identity)
 
     def test_json_object_keys_are_redacted(self):
         report = {

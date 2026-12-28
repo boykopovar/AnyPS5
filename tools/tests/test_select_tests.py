@@ -51,6 +51,18 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
+        graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
+            name: {"target": "shared", "arguments": [f"data/{name}"],
+                   "registered": [], "sets": [], "requires": [], "depends": []}
+            for name in ("map", "maps")}}
+        for path in ("data/maps/known.txt", "data/maps/nested/new.txt"):
+            with self.subTest(path=path):
+                reasons = {}
+                self.assertEqual(select_tests.select(graph, [path], reasons), ({"maps"}, []))
+                self.assertEqual(reasons, {"maps": ["directory argument: data/maps/"]})
+        self.assertEqual(select_tests.select(graph, ["data/maps-old/nested/file.txt"]), (set(), []))
+
     def test_shared_target_keeps_argument_and_registration_matches_per_test(self):
         graph = {"closures": {"shared": ["src/engine.cpp"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}.txt"],
@@ -1262,6 +1274,26 @@ class CTestIndexFileTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reordered_selected_tests_cannot_retry_the_wrong_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            failed = f'add_test(failed "{runner}" -c "raise SystemExit(1)")\n'
+            passed = f'add_test(passed "{runner}" --version)\n'
+            registrations = root / "CTestTestfile.cmake"
+            registrations.write_text(failed + passed, encoding="utf-8")
+            (root / "select.tests").write_text('{"2": "passed", "1": "failed"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory]
+            history = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+
+            registrations.write_text(passed + failed, encoding="utf-8")
+            result = subprocess.run([*command, "--rerun-failed"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Run select again", result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
     def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
         with tempfile.TemporaryDirectory() as directory:

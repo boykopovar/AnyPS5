@@ -89,7 +89,6 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
         for (std::uint32_t index = 0; index < 5u; ++index) {
             const std::uint32_t start = index == 4u ? offset + 4u : offset;
             if (start % sizes[index] != 0u) continue;
-            if (start + sizes[index] <= records && (start & ~3u) + 4u > records) continue;
             const std::uint32_t actual = Output[lane * Results + index];
             if (actual != expected[index]) {
                 Mismatches.push_back(run + " NUM_RECORDS " + std::to_string(records) + " lane " + std::to_string(lane) + " " + names[index] + " at offset " + std::to_string(offset) + " is " + Hex(actual) + ", expected " + Hex(expected[index]));

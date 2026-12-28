@@ -352,6 +352,7 @@ bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
 bool TrySubmitComputePrebuild(std::function<void()> task);
+bool SubmitPipelinePrebuild(std::function<void()> task);
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
@@ -369,7 +370,6 @@ struct SplitTableCallPart {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
 };
 constexpr std::uint64_t SplitTableCallMaxCalleeBytes = 64u << 20u;
-constexpr std::size_t SplitTableCallMaxTargets = 2048u;
 std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead);
 std::size_t SplitTableCallPartCount(const SplitTableCallParts& parts);
 std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
