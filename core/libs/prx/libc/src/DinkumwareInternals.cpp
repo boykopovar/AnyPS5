@@ -593,6 +593,7 @@ long double APS5_VABI _Stold_nid_postfix(const char* text, char** end, std::int6
 }
 
 long long APS5_VABI _Stollx_nid_postfix(const char* text, char** end, int base, int* error) {
+    if (StopAtRejectedSign_nid_no_patch(text, end)) return 0;
     return ParsedInteger<long long>(text, end, base, error, strtoll_nid_postfix);
 }
 
@@ -605,6 +606,7 @@ std::uint64_t APS5_VABI _Stoulx_nid_postfix(const char* text, char** end, int ba
 }
 
 std::int64_t APS5_VABI _Stolx_nid_postfix(const char* text, char** end, int base, int* error) {
+    if (StopAtRejectedSign_nid_no_patch(text, end)) return 0;
     StoreError(error, 0);
     if (InvalidBase(text, end, base, error)) return 0;
     int& guestErrno = *__error_nid_postfix();

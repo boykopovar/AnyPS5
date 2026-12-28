@@ -88,7 +88,11 @@ bool TraceEnabled() {
 
 #define AJM_TRACE(...) \
     do { \
-        if (TraceEnabled()) std::fprintf(stderr, __VA_ARGS__); \
+        if (TraceEnabled()) { \
+            const int traceErrno = errno; \
+            std::fprintf(stderr, __VA_ARGS__); \
+            errno = traceErrno; \
+        } \
     } while (0)
 
 constexpr std::uint64_t RUN_GET_CODEC_INFO = 1ull << 11;
@@ -2132,6 +2136,7 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
     SidebandResampleParameters resample{1.0f, 0};
     if (resampleSize) {
         std::memcpy(&resample, input + gaplessSize, sizeof(resample));
+        AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample flags 0x%x ratio %.9g\n", job.instance, static_cast<unsigned long long>(job.flags), resample.flags, static_cast<double>(resample.ratio));
         if (!ValidResampleRatio(resample.ratio)) {
             AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample ratio %f refused\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<double>(resample.ratio));
             WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
@@ -2845,7 +2850,7 @@ int APS5_VABI sceAjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t 
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t instance, float ratio, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g\n", instance, __func__, flags, static_cast<double>(ratio));
     if (!ValidResampleRatio(ratio)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     std::memcpy(header.parameters, &ratio, sizeof(ratio));
@@ -2854,7 +2859,7 @@ int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t i
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_t instance, float ratio_start, float ratio_change_per_sample, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g change %.9g\n", instance, __func__, flags, static_cast<double>(ratio_start), static_cast<double>(ratio_change_per_sample));
     if (!ValidResampleRatio(ratio_start) || !std::isfinite(ratio_change_per_sample)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     const float parameters[2] = {ratio_start, ratio_change_per_sample};

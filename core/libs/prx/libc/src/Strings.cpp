@@ -898,6 +898,21 @@ size_t APS5_VABI strlcpy_nid_postfix(char* dest, const char* src, size_t size) {
     return strlcpy_nid_no_patch(dest, src, size);
 }
 
+bool StopAtRejectedSign_nid_no_patch(const char* str, char** endptr) {
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    auto cursor = reinterpret_cast<std::uintptr_t>(str);
+    char c;
+    do {
+        if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+        ++cursor;
+    } while (space(c));
+    if (c != '+' && c != '-') return false;
+    if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+    if (c != '+' && c != '-' && !space(c)) return false;
+    SonyStoreEnd(endptr, const_cast<char*>(str));
+    return true;
+}
+
 bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base) {
     if (base != 0 && base != 2 && base != 16) return false;
     const char* const start = str;
@@ -921,6 +936,7 @@ bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bo
 }
 
 std::int64_t APS5_VABI strtol_nid_no_patch(const char* str, char** endptr, int base) {
+    if ((base < 0 || base == 1 || base > 36) && StopAtRejectedSign_nid_no_patch(str, endptr)) return 0;
     return ParseInteger<long long>(str, endptr, base, std::strtoll);
 }
 
@@ -934,7 +950,7 @@ std::uint64_t APS5_VABI strtoul_nid_postfix(const char* str, char** endptr, int 
 }
 
 long long APS5_VABI strtoll_nid_no_patch(const char* str, char** endptr, int base) {
-    return ParseInteger<long long>(str, endptr, base, std::strtoll);
+    return strtol_nid_no_patch(str, endptr, base);
 }
 
 
