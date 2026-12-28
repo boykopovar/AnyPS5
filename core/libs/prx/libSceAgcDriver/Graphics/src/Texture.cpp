@@ -10304,6 +10304,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         return;
     }
     releaseReadTraps(true);
+    original.resize(static_cast<std::size_t>(guestBytes));
+    const auto guestBytesOf = [&](std::uint32_t layer) { return std::span(original).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))); };
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (layers[layer] && !layerOriginal[layer]) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), guestBytesOf(layer));
+    }
     // A surface whose memory is no longer registered (freed, or re-registered under another
     // allocation: no readable registered range contains it) has nothing to receive its results;
     // the round trip through the CPU below would store stale texels over whatever the memory
@@ -10338,8 +10343,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         return;
     }
     if (const auto hook = storePreparedHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    original.resize(static_cast<std::size_t>(guestBytes));
-    // The store below compares against the guest bytes, read now when `original` does not hold
+    // The store below compares against the guest bytes, read above when `original` did not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
@@ -10349,9 +10353,9 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
     const auto readGuest = [&](std::uint32_t layer, bool again) {
         const auto begin = layerBegin(layer);
-        const auto held = std::span(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
+        const auto held = guestBytesOf(layer);
         const std::vector<std::byte> before(again ? held.begin() : held.end(), held.end());
-        if (again || !layerOriginal[layer]) GuestMemory::ReadCommittedUnsynced(begin, held);
+        if (again) GuestMemory::ReadCommittedUnsynced(begin, held);
         if (holdsKeyClear && !again) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
@@ -10363,7 +10367,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
                 const auto next = std::min(to, (at & ~(page - 1)) + page);
                 const auto offset = static_cast<std::size_t>(at - begin);
                 const bool edge = (at & ~(block - 1)) < begin || (at & ~(block - 1)) + block > begin + held.size();
-                const bool unchanged = again ? std::memcmp(held.data() + offset, before.data() + offset, static_cast<std::size_t>(next - at)) == 0 : cpuLeftUnchanged(layer, at, next, edge);
+                const bool shared = (at | next) % page != 0;
+                const bool unchanged = again ? std::memcmp(held.data() + offset, before.data() + offset, static_cast<std::size_t>(next - at)) == 0 : (shared && !layerOriginal[layer]) || cpuLeftUnchanged(layer, at, next, edge);
                 if (!unchanged) left.emplace_back(at, next);
                 at = next;
             }
