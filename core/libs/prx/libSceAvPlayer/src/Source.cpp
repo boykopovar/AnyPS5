@@ -73,13 +73,32 @@ std::int64_t SourceStart(const AVFormatContext& format) {
     return format.start_time == AV_NOPTS_VALUE ? 0 : format.start_time;
 }
 
-std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, AVRational timeBase) {
+std::int64_t FramePts(const AVFrame& frame) {
     auto timestamp = frame.best_effort_timestamp;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
+    return timestamp;
+}
+
+std::int64_t FrameMicros(const AVFormatContext& format, std::int64_t timestamp, AVRational timeBase) {
     if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
     const auto micros = av_rescale_q(timestamp, timeBase, AVRational{1, AV_TIME_BASE});
-    return ToMillis(av_sat_sub64(micros, SourceStart(format)), AVRational{1, AV_TIME_BASE});
+    return av_sat_sub64(micros, SourceStart(format));
+}
+
+int FirstAudioSample(const AVFrame& frame, AVRational timeBase, std::int64_t pts, std::int64_t origin, std::uint64_t targetMs) {
+    if (targetMs == 0) return 0;
+    using Wide = __int128;
+    Wide elapsed = static_cast<Wide>(targetMs) * 1000;
+    if (pts != AV_NOPTS_VALUE && timeBase.num > 0 && timeBase.den > 0) {
+        elapsed = (elapsed + origin) * timeBase.den - static_cast<Wide>(pts) * timeBase.num * AV_TIME_BASE;
+    } else {
+        timeBase.den = 1;
+    }
+    if (elapsed <= 0) return 0;
+    const Wide unitsPerSecond = static_cast<Wide>(AV_TIME_BASE) * timeBase.den;
+    if (elapsed > frame.nb_samples * unitsPerSecond / frame.sample_rate) return frame.nb_samples;
+    return static_cast<int>((elapsed * frame.sample_rate + unitsPerSecond - 1) / unitsPerSecond);
 }
 
 bool IsStreamSupported(const AVStream& stream) {
@@ -341,7 +360,7 @@ public:
             std::lock_guard lock(mutex);
             stopping = false;
             reposition.reset();
-            demuxEnded = false;
+            demuxState = DemuxState::Reading;
             demuxEpoch = 1;
             minEpoch = 1;
             clockEpoch = 0;
@@ -418,7 +437,15 @@ public:
         condition.NotifyAll();
     }
 
-    void SetLooping(bool enabled) override { looping = enabled; }
+    void SetLooping(bool enabled) override {
+        {
+            std::lock_guard lock(mutex);
+            looping = enabled;
+            if (!enabled || demuxState != DemuxState::End || finishedLocked()) return;
+            demuxState = DemuxState::Loop;
+        }
+        condition.NotifyAll();
+    }
 
     void SetSpeed(std::int32_t percent) override {
         {
@@ -518,7 +545,18 @@ public:
 
     bool Finished() override {
         std::lock_guard lock(mutex);
-        if (!started || !demuxEnded || reposition) return false;
+        return finishedLocked();
+    }
+
+private:
+    enum class DemuxState { Reading, Loop, End, Error };
+
+    bool demuxEnded() const {
+        return demuxState == DemuxState::End || demuxState == DemuxState::Error;
+    }
+
+    bool finishedLocked() const {
+        if (!started || !demuxEnded() || reposition) return false;
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
             if (!decoder->ended || !decoder->packets.empty()) return false;
@@ -529,7 +567,6 @@ public:
         return true;
     }
 
-private:
     struct StreamEntry {
         int stream;
         AvPlayerStreamInfo info;
@@ -568,7 +605,7 @@ private:
     }
 
     bool audioExhausted() const {
-        return audioHasTimestamp && demuxEnded && !reposition && audio.ended && audio.packets.empty() && audio.frames.empty();
+        return audioHasTimestamp && demuxEnded() && !reposition && audio.ended && audio.packets.empty() && audio.frames.empty();
     }
 
     bool audioClockReconciled() const {
@@ -604,12 +641,14 @@ private:
         while (!frames.empty() && frames.front().epoch < stale) recycleFront(video);
         if (frames.empty()) return false;
         const auto& front = frames.front();
-        if (paused && presented && front.epoch <= clockEpoch) return false;
+        if (paused && video.current && video.current->epoch >= minEpoch && front.epoch <= clockEpoch) return false;
         if (front.epoch > clockEpoch) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            presentationClock.Rebase(static_cast<double>(front.info.timestamp));
+            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const bool pausedPreview = paused && front.epoch == minEpoch;
+            presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             clockEpoch = front.epoch;
         }
         if (synced || audioDriving) {
@@ -839,13 +878,13 @@ private:
         resamplerRate = 0;
     }
 
-    void seek(std::uint64_t milliseconds) {
+    int seek(std::uint64_t milliseconds) {
         const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
         const auto origin = SourceStart(*format);
         const auto target = av_sat_add64(origin, position);
-        if (avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0) < 0) {
-            avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
-        }
+        const auto result = avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0);
+        if (result >= 0) return result;
+        return avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
     }
 
     std::uint64_t frameDuration(int streamIndex) const {
@@ -912,17 +951,39 @@ private:
 
     void demuxLoop() {
         AVPacket* packet = av_packet_alloc();
-        bool ended = false;
+        bool endQueued = false;
+        bool awaitingPacket = false;
+        const auto finish = [&](DemuxState state) {
+            if (!endQueued) pushAll(PacketKind::End, demuxEpoch, 0);
+            endQueued = true;
+            demuxState = state;
+            reconcileExhaustedAudioClock();
+            condition.NotifyAll();
+        };
         for (;;) {
             std::optional<Reposition> requested;
+            bool repeat = false;
             {
                 std::unique_lock lock(mutex);
-                condition.Wait(lock, [&] { return stopping || reposition.has_value() || (!ended && !demuxerSaturated()); });
+                condition.Wait(lock, [&] {
+                    return stopping || reposition.has_value() || (demuxState == DemuxState::Loop && !audioEofHeld) ||
+                           (demuxState == DemuxState::Reading && !demuxerSaturated());
+                });
                 if (stopping) break;
                 requested = reposition;
+                if (!requested && demuxState == DemuxState::Loop) {
+                    if (!looping) {
+                        finish(DemuxState::End);
+                        continue;
+                    }
+                    demuxState = DemuxState::Reading;
+                    repeat = true;
+                }
             }
             if (requested) {
                 seek(requested->target);
+                awaitingPacket = false;
+                endQueued = false;
                 {
                     std::lock_guard lock(mutex);
                     if (reposition != requested) continue;
@@ -946,39 +1007,30 @@ private:
                         decoder->switchTo = -1;
                     }
                     pushAll(PacketKind::Flush, demuxEpoch, requested->target);
-                    demuxEnded = false;
+                    demuxState = DemuxState::Reading;
                     audioDriving = false;
                     reconciledAudioClock = false;
                 }
                 condition.NotifyAll();
                 if (requested->announce) events.OnWarning(SCE_AVPLAYER_ERROR_WAR_JUMP_COMPLETE);
-                ended = false;
                 continue;
             }
-            const int result = av_read_frame(format, packet);
+            int result = 0;
+            if (repeat) {
+                awaitingPacket = true;
+                result = seek(0);
+            }
+            if (result >= 0) result = av_read_frame(format, packet);
             if (result < 0) {
                 const int ioError = format->pb ? format->pb->error : 0;
-                if (result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF)) {
+                const bool failed = result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF);
+                if (failed) {
                     APS5_LOG_ERR("Could not read a packet: %d", result);
-                    events.OnError();
-                } else if (looping) {
-                    seek(0);
-                    {
-                        std::lock_guard lock(mutex);
-                        ++demuxEpoch;
-                        loopEpochs.push_back(demuxEpoch);
-                        pushAll(PacketKind::Drain, demuxEpoch, 0);
-                    }
-                    condition.NotifyAll();
-                    continue;
+                    if (!awaitingPacket || !endQueued) events.OnError();
                 }
-                {
-                    std::lock_guard lock(mutex);
-                    pushAll(PacketKind::End, demuxEpoch, 0);
-                    demuxEnded = true;
-                }
-                condition.NotifyAll();
-                ended = true;
+                std::lock_guard lock(mutex);
+                if (!failed && looping && !awaitingPacket) demuxState = DemuxState::Loop;
+                else finish(failed || awaitingPacket ? DemuxState::Error : DemuxState::End);
                 continue;
             }
             Decoder* target = packet->stream_index == video.stream ? &video : packet->stream_index == audio.stream ? &audio : nullptr;
@@ -990,6 +1042,19 @@ private:
             av_packet_move_ref(owned, packet);
             {
                 std::lock_guard lock(mutex);
+                if (awaitingPacket) {
+                    if (!looping) {
+                        av_packet_free(&owned);
+                        awaitingPacket = false;
+                        finish(DemuxState::End);
+                        continue;
+                    }
+                    ++demuxEpoch;
+                    loopEpochs.push_back(demuxEpoch);
+                    pushAll(PacketKind::Drain, demuxEpoch, 0);
+                    awaitingPacket = false;
+                    endQueued = false;
+                }
                 target->packets.push_back({PacketKind::Data, owned, demuxEpoch, 0});
                 target->queuedBytes += static_cast<std::uint64_t>(owned->size);
             }
@@ -1039,7 +1104,7 @@ private:
             }
             case PacketKind::Drain:
             case PacketKind::End: {
-                if (decoder.context) {
+                if (decoder.context && !decoder.ended) {
                     avcodec_send_packet(decoder.context, nullptr);
                     receiveFrames(decoder, frame);
                     avcodec_flush_buffers(decoder.context);
@@ -1053,6 +1118,7 @@ private:
                     decoder.epoch = item.epoch;
                     decoder.skipBefore = 0;
                     decoder.seamless = true;
+                    decoder.ended = false;
                 }
                 break;
             }
@@ -1119,7 +1185,7 @@ private:
 
     bool deliverVideo(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.activeStream;
-        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
+        const auto timestamp = ToMillis(FrameMicros(*format, FramePts(frame), format->streams[index]->time_base), AVRational{1, AV_TIME_BASE});
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
         bool seamless = false;
@@ -1169,6 +1235,15 @@ private:
             return false;
         }
         const auto chromaHeight = (height + 1) / 2;
+        const auto chromaBytes = AlignUp(width, 2);
+        for (std::uint32_t row = 0; row < height; ++row) {
+            auto* padding = buffer + static_cast<std::size_t>(row) * pitch + width;
+            std::memset(padding, padding[-1], pitch - width);
+        }
+        for (std::uint32_t row = 0; row < chromaHeight; ++row) {
+            auto* line = chroma + static_cast<std::size_t>(row) * pitch;
+            for (std::uint32_t column = chromaBytes; column < pitch; column += 2) std::memcpy(line + column, line + chromaBytes - 2, 2);
+        }
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};
@@ -1196,7 +1271,6 @@ private:
 
     bool deliverAudio(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.activeStream;
-        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
             events.OnError();
@@ -1211,14 +1285,11 @@ private:
             skipBefore = decoder.skipBefore;
             seamless = decoder.seamless;
         }
-        int firstSample = 0;
-        if (skipBefore > timestamp) {
-            const auto elapsed = skipBefore - timestamp;
-            const auto rate = static_cast<std::uint64_t>(frame.sample_rate);
-            if (elapsed > static_cast<std::uint64_t>(frame.nb_samples) * 1000 / rate) return true;
-            firstSample = static_cast<int>((elapsed * rate + 999) / 1000);
-            if (firstSample >= frame.nb_samples) return true;
-        }
+        const auto timeBase = format->streams[index]->time_base;
+        const auto pts = FramePts(frame);
+        const auto firstSample = FirstAudioSample(frame, timeBase, pts, SourceStart(*format), skipBefore);
+        if (firstSample >= frame.nb_samples) return true;
+        const auto frameStart = FrameMicros(*format, pts, timeBase);
         if (!resampler || resamplerFormat != frame.format || resamplerRate != frame.sample_rate || av_channel_layout_compare(&resamplerLayout, &frame.ch_layout) != 0) {
             swr_free(&resampler);
             av_channel_layout_uninit(&resamplerLayout);
@@ -1246,7 +1317,8 @@ private:
             std::memcpy(buffer, sampleBuffer.data() + static_cast<std::size_t>(offset) * static_cast<std::size_t>(channels), size);
             Frame chunk{buffer, {}, epoch, seamless};
             chunk.info.p_data = buffer;
-            chunk.info.timestamp = timestamp + static_cast<std::uint64_t>(offset) * 1000 / static_cast<std::uint64_t>(frame.sample_rate);
+            const auto offsetMicros = av_rescale(offset, AV_TIME_BASE, frame.sample_rate);
+            chunk.info.timestamp = ToMillis(av_sat_add64(frameStart, offsetMicros), AVRational{1, AV_TIME_BASE});
             chunk.info.details.audio.channel_count = static_cast<std::uint16_t>(channels);
             chunk.info.details.audio.sample_rate = static_cast<std::uint32_t>(frame.sample_rate);
             chunk.info.details.audio.size = size;
@@ -1281,8 +1353,8 @@ private:
     bool started = false;
     bool stopping = false;
     bool paused = false;
-    bool demuxEnded = false;
-    std::atomic_bool looping = false;
+    DemuxState demuxState = DemuxState::Reading;
+    bool looping = false;
     std::atomic<std::uint32_t> syncMode = SyncModeDefault;
     std::int32_t speed = NormalSpeed;
     std::optional<Reposition> reposition;

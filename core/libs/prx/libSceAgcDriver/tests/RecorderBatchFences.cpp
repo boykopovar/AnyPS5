@@ -827,6 +827,8 @@ void SubmitDrainFailure(Mode mode) {
         for (std::uintptr_t index = 0; index < 512; ++index) destroyBuffer(context.device, reinterpret_cast<VkBuffer>(mock.next++), nullptr);
         recorder->NotePendingWrite(Address(0), Length);
         Recorder::CountRecordedWork();
+        static_cast<void>(recorder->NoteGuestWork(recorder->Commands()));
+        Recorder::NoteIdleProbe();
         recorder->OnComplete([&completed] { ++completed; });
         recorder->OnDiscard([&discarded] { ++discarded; });
         mock.queueIdleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -840,9 +842,11 @@ void SubmitDrainFailure(Mode mode) {
         Expect(mode, threw, what + ": the submission did not report the failed drain");
         Expect(mode, recorder->Recording() && discarded == 0 && recorder->InFlightBatches() == 0, what + ": the batch did not stay open");
         Expect(mode, Recorder::RecordedWorkSinceSubmit() == 1, what + ": the failed submission cleared the count of the work it left open");
+        Expect(mode, Recorder::OpenGuestWork() == 1 && !Recorder::IdleProbeDue(1), what + ": the failed submission cleared the guest work or the idle probe of the batch it left open");
         recorder->Submit();
         Expect(mode, DeferredObjects(context.device) == 0, what + ": the submission after it left " + Count(DeferredObjects(context.device)) + " deferred destructions behind");
         Expect(mode, Recorder::RecordedWorkSinceSubmit() == 0, what + ": the submission after it kept the work count");
+        Expect(mode, !Recorder::HasOpenWork(), what + ": the submission after it left open work marked");
         CompleteAll();
         Expect(mode, recorder->Reap() && recorder->Idle() && completed == 1 && discarded == 0, what + ": the batch submitted after it did not complete once");
         Expect(mode, mock.queryRewrites == 0, what + ": the batch's end timestamp was written " + Count(mock.queryRewrites + 1) + " times without a reset");

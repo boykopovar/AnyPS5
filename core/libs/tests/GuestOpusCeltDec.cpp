@@ -6,8 +6,18 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <opus.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -52,6 +62,103 @@ const std::uint8_t CELT_TONE[4][60] = {
      0x9B, 0xCD, 0x9E, 0x87, 0xE5, 0xE0, 0x0A, 0x86, 0x0A, 0xEE, 0x8E, 0x63, 0xE4, 0x77, 0x45, 0xE9, 0xF0, 0x82, 0xF8, 0x2A,
      0x13, 0xD2, 0xDB, 0x17, 0x11, 0x2E, 0x36, 0x10, 0x03, 0x30, 0x20, 0x00, 0xF7, 0x42, 0xD8, 0x71, 0x7E, 0xB0, 0xF3, 0x3C},
 };
+
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+std::uint8_t* MapPages(std::size_t bytes, bool writable) {
+#ifdef _WIN32
+    const DWORD protection = writable ? PAGE_READWRITE : PAGE_READONLY;
+    return static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, protection));
+#else
+    const int protection = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void* memory = mmap(nullptr, bytes, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(memory);
+#endif
+}
+
+void UnmapPages(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, bytes);
+#endif
+}
+
+bool ProtectReadOnly(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(memory, bytes, PAGE_READONLY, &previous) != 0;
+#else
+    return mprotect(memory, bytes, PROT_READ) == 0;
+#endif
+}
+
+bool UnmapSecondPage(std::uint8_t* memory, std::size_t page) {
+#ifdef _WIN32
+    return VirtualFree(memory + page, page, MEM_DECOMMIT) != 0;
+#else
+    return munmap(memory + page, page) == 0;
+#endif
+}
+
+void CheckCreateExContextPointers() {
+    std::uint32_t context = 0;
+    Require(sceOpusCeltDecInitialize(&context) == 0);
+    std::array<std::uint8_t, 640> state{};
+    Require(sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    Require(sceOpusCeltDecCreateEx(nullptr, state.data(), 48000, 2) == static_cast<int>(0x81400000u));
+    RequireThrows([&] { sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(0x10), state.data(), 48000, 2); });
+
+    const std::size_t page = PageBytes();
+    Require(page >= sizeof(context));
+    std::uint8_t* mapped = MapPages(page, true);
+    Require(mapped != nullptr);
+    std::memcpy(mapped, &context, sizeof(context));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(mapped), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(mapped, page);
+
+    std::uint8_t* readOnly = MapPages(page, true);
+    Require(readOnly != nullptr);
+    std::memcpy(readOnly, &context, sizeof(context));
+    Require(ProtectReadOnly(readOnly, page));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(readOnly), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(readOnly, page);
+
+    std::uint8_t* mappedStraddlePages = MapPages(page * 2, true);
+    Require(mappedStraddlePages != nullptr);
+    auto* mappedStraddle = mappedStraddlePages + page - 2;
+    std::memcpy(mappedStraddle, &context, sizeof(context));
+    Require(sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(mappedStraddle), state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    UnmapPages(mappedStraddlePages, page * 2);
+
+    std::uint8_t* partial = MapPages(page * 2, true);
+    Require(partial != nullptr);
+    Require(UnmapSecondPage(partial, page));
+    auto* straddling = partial + page - 2;
+    std::memcpy(straddling, &context, 2);
+    RequireThrows([&] { sceOpusCeltDecCreateEx(reinterpret_cast<const std::uint32_t*>(straddling), state.data(), 48000, 2); });
+#ifdef _WIN32
+    VirtualFree(partial, 0, MEM_RELEASE);
+#else
+    munmap(partial, page);
+#endif
+    Require(sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2) == 0);
+    Require(sceOpusCeltDecDestroy(state.data()) == 0);
+    Require(sceOpusCeltDecTerminate(&context) == 0);
+}
 
 void RequireTone(const std::int16_t* pcm, int samples, int channels, int rate) {
     for (int channel = 0; channel < channels; ++channel) {
@@ -171,4 +278,5 @@ int main() {
     Require(sceOpusCeltDecTerminate(&context) == 0);
     RequireThrows([&] { sceOpusCeltDecTerminate(&context); });
     RequireThrows([&] { sceOpusCeltDecCreateEx(&context, state.data(), 48000, 2); });
+    CheckCreateExContextPointers();
 }
