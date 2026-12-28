@@ -4,9 +4,24 @@ import html
 import json
 import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+def stdout_is_regular_file_at(path):
+    try:
+        descriptor = os.fstat(sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+    if not stat.S_ISREG(descriptor.st_mode):
+        return False
+    try:
+        target = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(descriptor, target)
+
 
 FAILED_STATUSES = ("fail", "notrun")
 SKIPPED_STATUSES = ("disabled",)
@@ -219,6 +234,8 @@ def main(argv=None):
                                             "unexpected": unexpected_failure(name, found[name], known)}
                                            for name in sorted(found)],
                                  "known_not_run": sorted(set(known) - set(found))}, ensure_ascii=False, indent=2) + "\n"
+        if args.json and args.summary and stdout_is_regular_file_at(args.summary):
+            raise ValueError(f"summary output must not be the same file as stdout: {args.summary}")
         if args.summary:
             with args.summary.open("a", encoding="utf-8") as summary:
                 summary.write(text)
