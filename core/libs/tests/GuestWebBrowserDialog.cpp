@@ -529,7 +529,6 @@ int main() {
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &badSizeAllowList) == static_cast<int>(0x80B8000Au));
     allowList.addresses[0] = nullptr;
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
-    allowList.addresses[19] = "test.invalid";
     allowList.reserved[255] = 1;
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
     allowList.reserved[255] = 0;
@@ -538,6 +537,7 @@ int main() {
     char longAddress[257];
     std::fill(std::begin(longAddress), std::end(longAddress), 'a');
     longAddress[256] = '\0';
+    allowList.addresses[0] = "test.invalid";
     allowList.addresses[19] = longAddress;
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
     longAddress[255] = '\0';
