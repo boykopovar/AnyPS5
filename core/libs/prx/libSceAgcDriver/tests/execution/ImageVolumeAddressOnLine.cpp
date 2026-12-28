@@ -12,6 +12,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -67,6 +68,12 @@ alignas(256) constexpr std::array<std::uint32_t, 22> ExplicitLodCode{
     0x80000501, 0xbf8c3f70, 0xf0900f10, 0x00610c02, 0xbf8c3f70, 0xe0701020, 0x80000c01, 0xe0701024,
     0x80000d01, 0xe0701028, 0x80000e01, 0xe070102c, 0x80000f01, 0xbf810000,
 };
+
+alignas(256) constexpr auto BiasCode = [] {
+    auto code = ExplicitLodCode;
+    code[10] = 0xf0940f10u;
+    return code;
+}();
 
 alignas(256) constexpr std::array<std::uint32_t, 22> MipLoadCode{
     0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
@@ -178,7 +185,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {0u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto sampler = SamplerDescriptor();
@@ -190,7 +197,7 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, c
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -245,7 +252,7 @@ std::array<std::uint32_t, 8> MipChainDescriptor() {
     return texture;
 }
 
-void CheckExplicitLod(AgcDriver::VulkanDevice& device) {
+void CheckExplicitLod(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     const auto texture = MipChainDescriptor();
     const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
     Require(geometry.guestBytes <= Line.size(), "explicit LOD mip chain exceeds line storage");
@@ -265,7 +272,7 @@ void CheckExplicitLod(AgcDriver::VulkanDevice& device) {
             const std::array words{Bits(0.375f), Bits(coords[tid % coords.size()]), Bits(coords[(tid / coords.size()) % coords.size()]), Bits(static_cast<float>(level))};
             std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
         }
-        Run(device, ExplicitLodCode, texture);
+        Run(device, target, ExplicitLodCode, texture);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             Expect(tid, SampleResult, colors[level], "image_sample_l 3d on a 1D texture at mip " + std::to_string(level));
         }
@@ -289,7 +296,7 @@ void FillMipChain(const std::array<std::uint32_t, 8>& texture) {
     }
 }
 
-void CheckGradientAndOffset(AgcDriver::VulkanDevice& device) {
+void CheckGradientAndOffset(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     const auto texture = MipChainDescriptor();
     FillMipChain(texture);
     constexpr std::array<float, 4> unused{0.0f, 8.0f, -3.0f, 0.5f};
@@ -302,7 +309,7 @@ void CheckGradientAndOffset(AgcDriver::VulkanDevice& device) {
             const std::array<float, 10> inputs{vertical ? 0.0f : step, unused[tid % 4u], unused[(tid / 4u) % 4u], vertical ? -step : 0.0f, unused[(tid / 2u) % 4u], unused[(tid / 8u) % 4u], u, LineV[tid % LineV.size()], LineR[(tid + 3u) % LineR.size()], static_cast<float>(level)};
             std::transform(inputs.begin(), inputs.end(), &Buffer[tid * Words], Bits);
         }
-        Run(device, GradientOffsetCode, texture);
+        Run(device, target, GradientOffsetCode, texture);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             const auto texel = [&](std::uint32_t mip, std::uint32_t offset) {
                 const auto x = ((LaneOf(tid).x >> mip) + offset) % (Size >> mip);
@@ -317,7 +324,29 @@ void CheckGradientAndOffset(AgcDriver::VulkanDevice& device) {
     }
 }
 
-void CheckMipLoad(AgcDriver::VulkanDevice& device) {
+void CheckBias(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    const auto texture = MipChainDescriptor();
+    FillMipChain(texture);
+    const bool derivatives = std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR)) != target.supportedCapabilities.end();
+    constexpr std::array<std::int32_t, 4> biases{0, 1, -1, 1};
+    const auto texelStep = [](std::uint32_t tid) { return 1u << (tid / 16u); };
+    const auto advance = [&](std::uint32_t tid) { return ((tid / 8u) & 1u) != 0u ? (tid >> 1u) & 1u : tid & 1u; };
+    Buffer.fill(0xdeadbeefu);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto u = (static_cast<float>(advance(tid) * texelStep(tid)) + 0.5f) / static_cast<float>(Size);
+        const std::array<float, 4> inputs{static_cast<float>(biases[(tid / 4u) % biases.size()]), u, static_cast<float>(tid & 1u) * 8.0f, static_cast<float>((tid >> 1u) & 1u) * -4.0f};
+        std::transform(inputs.begin(), inputs.end(), &Buffer[tid * Words], Bits);
+    }
+    Run(device, target, BiasCode, texture);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto bias = biases[(tid / 4u) % biases.size()];
+        const auto level = derivatives ? static_cast<std::uint32_t>(std::clamp(std::countr_zero(texelStep(tid)) + bias, 0, static_cast<std::int32_t>(MipLevels) - 1)) : 0u;
+        const std::array<std::uint32_t, 4> texel{LevelMarker(level), ((advance(tid) * texelStep(tid)) >> level) * 16u, 0u, 255u};
+        Expect(tid, SampleResult, texel, "image_sample_b 3d on a 1D texture with bias " + std::to_string(bias) + " and u advancing " + std::to_string(texelStep(tid)) + " texels in the quad");
+    }
+}
+
+void CheckMipLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     const auto texture = MipChainDescriptor();
     FillMipChain(texture);
     constexpr std::array<std::uint32_t, 8> xs{0u, 3u, 4u, 7u, 8u, 15u, 16u, 0xffffffffu};
@@ -329,7 +358,7 @@ void CheckMipLoad(AgcDriver::VulkanDevice& device) {
             const std::array<std::uint32_t, 4> words{xs[tid % xs.size()], ys[tid / xs.size()], zs[tid / xs.size()], level};
             std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
         }
-        Run(device, MipLoadCode, texture);
+        Run(device, target, MipLoadCode, texture);
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             const auto x = xs[tid % xs.size()];
             const auto y = ys[tid / xs.size()];
@@ -343,28 +372,41 @@ void CheckMipLoad(AgcDriver::VulkanDevice& device) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool forced = argc == 2 && std::string_view(argv[1]) == "--without-compute-derivatives";
+        Require(argc == 1 || forced, "image volume address on line: unexpected arguments");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        auto target = device->Target();
+        std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
+        std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
+        if (forced) {
+            std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
+            std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
+            std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
+        }
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
         FillTexture(Line, LineDescriptor(), 1u, 1u);
         FillInput(false);
-        Run(*device, Code, LineDescriptor());
+        Run(*device, target, Code, LineDescriptor());
         CheckLine("image_sample_lz");
         CheckLineLoad();
-        Run(*device, LayerLoadCode, LineDescriptor());
+        Run(*device, target, LayerLoadCode, LineDescriptor());
         CheckLine("image_sample_lz");
         CheckLineLayerLoad();
         FillInput(false);
-        Run(*device, ImplicitLodCode, LineDescriptor());
+        Run(*device, target, ImplicitLodCode, LineDescriptor());
         CheckLine("image_sample");
         FillTexture(Volume, VolumeDescriptor(), Depth, Size);
         FillInput(true);
-        Run(*device, Code, VolumeDescriptor());
+        Run(*device, target, Code, VolumeDescriptor());
         CheckVolume();
-        CheckExplicitLod(*device);
-        CheckMipLoad(*device);
-        CheckGradientAndOffset(*device);
+        CheckExplicitLod(*device, target);
+        CheckMipLoad(*device, target);
+        CheckGradientAndOffset(*device, target);
+        CheckBias(*device, target);
         std::puts("image volume address on line tests passed");
         return 0;
     } catch (const std::exception& error) {
