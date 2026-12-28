@@ -8,9 +8,6 @@
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
-#include <limits>
-#include <new>
-#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -109,29 +106,18 @@ constexpr int ComputeQueueUnavailable = static_cast<int>(0x80D170FFu);
 constexpr std::uint32_t FlipCommandWords = 0x100;
 constexpr std::uint32_t MaxCommandBufferBytes = 0x3ffffd;
 
-bool CopySubmitSizes(const char* func, const std::uint32_t* sizes, std::uint32_t count, std::vector<std::uint32_t>& local) {
-    if (count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) return false;
-    try {
-        local.resize(count);
-    } catch (const std::bad_alloc&) {
-        return false;
-    }
-    if (!GuestCopyIn_nid_no_patch(local.data(), sizes, static_cast<std::size_t>(count) * sizeof(std::uint32_t))) {
-        GuestFault_nid_no_patch(func);
-    }
-    return true;
-}
-
 bool ValidSubmit(const char* func, std::uint32_t count, void** dcbAddresses, const std::uint32_t* dcbSizes, void** ccbAddresses, const std::uint32_t* ccbSizes) {
     if (count == 0) return true;
     if (!dcbAddresses || !dcbSizes || (ccbSizes && !ccbAddresses)) return false;
-    std::vector<std::uint32_t> localDcbSizes;
-    if (!CopySubmitSizes(func, dcbSizes, count, localDcbSizes)) return false;
-    std::vector<std::uint32_t> localCcbSizes;
-    if (ccbSizes && !CopySubmitSizes(func, ccbSizes, count, localCcbSizes)) return false;
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (localDcbSizes[i] == 0 || localDcbSizes[i] >= MaxCommandBufferBytes) return false;
-        if (ccbSizes && localCcbSizes[i] >= MaxCommandBufferBytes) return false;
+        std::uint32_t dcbSize = 0;
+        if (!GuestCopyIn_nid_no_patch(&dcbSize, dcbSizes + i, sizeof(dcbSize))) GuestFault_nid_no_patch(func);
+        if (dcbSize == 0 || dcbSize >= MaxCommandBufferBytes) return false;
+        if (ccbSizes) {
+            std::uint32_t ccbSize = 0;
+            if (!GuestCopyIn_nid_no_patch(&ccbSize, ccbSizes + i, sizeof(ccbSize))) GuestFault_nid_no_patch(func);
+            if (ccbSize >= MaxCommandBufferBytes) return false;
+        }
     }
     return true;
 }

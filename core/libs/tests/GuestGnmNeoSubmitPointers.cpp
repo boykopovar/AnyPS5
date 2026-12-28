@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -157,27 +158,29 @@ void CheckUnmappedAndReadOnly() {
     Require(SubmitFlip(2, dcb, readOnlySizes, dcb, readOnlySizes) == GpuUnavailable);
 }
 
+void WriteSizes(void* destination, std::uint32_t first, std::uint32_t second) {
+    const std::uint32_t values[2] = {first, second};
+    std::memcpy(destination, values, sizeof(values));
+}
+
 void CheckStraddle() {
     void* dcb[2] = {};
     GuardSpan mapped;
     auto* mappedSizes = mapped.Straddle<std::uint32_t>();
-    mappedSizes[0] = 0x100;
-    mappedSizes[1] = 0x200;
+    WriteSizes(mappedSizes, 0x100, 0x200);
     Require(Submit(2, dcb, mappedSizes, nullptr, nullptr) == GpuUnavailable);
     Require(SubmitFlip(2, dcb, mappedSizes, dcb, mappedSizes) == GpuUnavailable);
 
     GuardSpan straddled;
     auto* straddledSizes = straddled.Straddle<std::uint32_t>();
-    straddledSizes[0] = 0x100;
-    straddledSizes[1] = 0x200;
+    WriteSizes(straddledSizes, 0x100, 0x200);
     straddled.ProtectTail(false, false);
     Require(ThrowsGuestFault([&] { Submit(2, dcb, straddledSizes, nullptr, nullptr); }));
     Require(ThrowsGuestFault([&] { SubmitFlip(2, dcb, straddledSizes, nullptr, nullptr); }));
 
     GuardSpan straddledCcb;
     auto* straddledCcbSizes = straddledCcb.Straddle<std::uint32_t>();
-    straddledCcbSizes[0] = 0x100;
-    straddledCcbSizes[1] = 0x200;
+    WriteSizes(straddledCcbSizes, 0x100, 0x200);
     straddledCcb.ProtectTail(false, false);
     std::uint32_t sizes[2] = {0x100, 0x200};
     Require(ThrowsGuestFault([&] { Submit(2, dcb, sizes, dcb, straddledCcbSizes); }));
@@ -185,9 +188,18 @@ void CheckStraddle() {
 
     GuardSpan exact;
     auto* exactSizes = exact.ExactEnd<std::uint32_t>();
-    exactSizes[0] = 0x100;
+    const std::uint32_t exactValue = 0x100;
+    std::memcpy(exactSizes, &exactValue, sizeof(exactValue));
     exact.ProtectTail(false, false);
     Require(Submit(1, dcb, exactSizes, nullptr, nullptr) == GpuUnavailable);
+
+    GuardSpan earlyInvalid;
+    auto* earlyInvalidSizes = earlyInvalid.ExactEnd<std::uint32_t>();
+    const std::uint32_t zeroSize = 0;
+    std::memcpy(earlyInvalidSizes, &zeroSize, sizeof(zeroSize));
+    earlyInvalid.ProtectTail(false, false);
+    Require(Submit(2, dcb, earlyInvalidSizes, nullptr, nullptr) == SubmitInvalid);
+    Require(SubmitFlip(2, dcb, earlyInvalidSizes, nullptr, nullptr) == SubmitInvalid);
 }
 
 }
