@@ -239,6 +239,31 @@ class PresentMonCompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare(self.series(runs))
 
+    def test_rejects_capture_reuse_after_csv_transport_changes(self):
+        first, second = self.captured_pair()
+        second["pid"] = first["pid"]
+        original = (self.root / first["capture"]).read_bytes()
+        copy = self.root / second["capture"]
+        variants = {
+            "LF": original.replace(b"\r\n", b"\n"),
+            "no BOM": original[3:],
+            "blank record": original + b"\r\n",
+            "quoting": original.replace(b"Game.exe", b'"Game.exe"'),
+        }
+        for name, raw in variants.items():
+            with self.subTest(name=name):
+                copy.write_bytes(raw)
+                second["sha256"] = sha256(copy)
+                self.assertNotEqual(first["sha256"], second["sha256"])
+                with self.assertRaisesRegex(ValueError, "capture is reused"):
+                    self.compare(self.series([first, second]))
+
+        copy.write_bytes(original.replace(b"Game.exe,110,", b"Game.exe,111,"))
+        second["sha256"] = sha256(copy)
+        report = self.compare(self.series([first, second]))
+        self.assertEqual(report["aggregate"]["complete_pairs"], 1)
+        self.assertEqual(report["runs"][1]["source"]["sha256"], second["sha256"])
+
     def test_rejects_malformed_or_incompatible_csv_evidence(self):
         runs = self.captured_pair()
         base = runs[0]

@@ -50,6 +50,52 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual([item["calls"] for item in graph["edges"]], [4, 3])
         self.assertEqual(graph["edges"][1]["import"]["name"], "sceAudioOutOutput")
 
+    def test_comparison_ignores_relocation_and_reports_provider_changes(self):
+        before_edge = edge(consumer="game.guest.prx", consumer_offset="0x120", address="0x1120",
+                           provider="provider-a.prx", provider_offset="0x80", provider_address="0x3080")
+        relocated = edge(consumer="game.guest.prx", consumer_offset="0x120", address="0x9120",
+                         provider="provider-a.prx", provider_offset="0x80", provider_address="0xa080")
+        changed = {**relocated, "provider": {"module": "provider-b.prx", "offset": "0x80", "address": "0xb080"}}
+        baseline = runtime_call_graph.validate_graph({**document(), "edges": [before_edge]}, "baseline")
+        current = runtime_call_graph.validate_graph({**document(), "edges": [relocated, changed]}, "current")
+        comparison = runtime_call_graph.compare_graphs(baseline, current)
+        self.assertEqual(comparison["changes"], [{
+            "consumer": {"module": "game.guest.prx", "offset": "0x120"},
+            "import": {"library": "libSceAudioOut", "name": "sceAudioOutOutput"},
+            "added": [{"module": "provider-b.prx", "offset": "0x80"}],
+            "removed": []}])
+
+    def test_comparison_separates_unresolved_evidence_and_dropped_events(self):
+        unknown = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None,
+                       provider_offset=None, provider_address="0xabc0")
+        baseline = runtime_call_graph.validate_graph({**document(), "dropped_callsite_events": 2,
+                                                      "edges": [unknown]}, "baseline")
+        current = runtime_call_graph.validate_graph({**document(), "dropped_callsite_events": 3,
+                                                     "edges": []}, "current")
+        result = runtime_call_graph.compare_graphs(baseline, current)
+        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["baseline"]["dropped_callsite_events"], 2)
+        self.assertEqual(result["current"]["dropped_callsite_events"], 3)
+        self.assertEqual(result["unresolved"]["baseline"], [unknown])
+        self.assertEqual(result["unresolved"]["current"], [])
+        self.assertIn("1 unresolved edges", runtime_call_graph.comparison_report(result))
+
+    def test_loader_accepts_utf8_bom(self):
+        self.path.write_bytes(json.dumps(document()).encode("utf-8-sig"))
+        graph = runtime_call_graph.load_graph(self.path)
+        self.assertEqual(graph["total_calls"], 12)
+        self.assertEqual(len(graph["edges"]), 2)
+
+    def test_loader_rejects_duplicate_json_fields(self):
+        top_level = '{"version": 1, "total_calls": 1, "total_calls": 2, "dropped_callsite_events": 0, "edges": []}'
+        nested_edge = json.dumps(edge())[:-1] + ', "calls": 2}'
+        nested = '{"version": 1, "total_calls": 1, "dropped_callsite_events": 0, "edges": [' + nested_edge + ']}'
+        for raw in (top_level, nested):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
+                    runtime_call_graph.load_graph(self.path)
+
     def test_redirected_output_keeps_unicode_module_names(self):
         name = "音声.guest.prx"
         self.write(document([edge(consumer=name)]))
@@ -167,6 +213,24 @@ class RuntimeCallGraphTests(unittest.TestCase):
         result = json.loads(run.stdout)
         self.assertEqual(result["total_calls"], 15)
         self.assertEqual([item["import"]["name"] for item in result["edges"]], ["sceAudioOutInit"])
+
+    def test_cli_compares_two_graphs_and_rejects_filters(self):
+        before = {**document(), "edges": [edge(provider="provider-a.prx")]}
+        after = {**document(), "edges": [edge(provider="provider-b.prx")]}
+        self.write(before)
+        other = Path(self.tmp.name) / "current.json"
+        other.write_text(json.dumps(after), encoding="utf-8")
+        tool = Path(runtime_call_graph.__file__)
+        run = subprocess.run([sys.executable, str(tool), str(self.path), "--compare", str(other), "--json"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["changes"][0]["added"], [{"module": "provider-b.prx", "offset": "0x80"}])
+        self.assertEqual(result["changes"][0]["removed"], [{"module": "provider-a.prx", "offset": "0x80"}])
+        invalid = subprocess.run([sys.executable, str(tool), str(self.path), "--compare", str(other), "--limit", "1"],
+                                 capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("cannot be combined", invalid.stderr)
 
     def test_cli_writes_markdown_and_json_and_rejects_missing_files(self):
         self.write(document())

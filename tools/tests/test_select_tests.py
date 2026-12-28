@@ -51,6 +51,18 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
+        graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
+            name: {"target": "shared", "arguments": [f"data/{name}"],
+                   "registered": [], "sets": [], "requires": [], "depends": []}
+            for name in ("map", "maps")}}
+        for path in ("data/maps/known.txt", "data/maps/nested/new.txt"):
+            with self.subTest(path=path):
+                reasons = {}
+                self.assertEqual(select_tests.select(graph, [path], reasons), ({"maps"}, []))
+                self.assertEqual(reasons, {"maps": ["directory argument: data/maps/"]})
+        self.assertEqual(select_tests.select(graph, ["data/maps-old/nested/file.txt"]), (set(), []))
+
     def test_shared_target_keeps_argument_and_registration_matches_per_test(self):
         graph = {"closures": {"shared": ["src/engine.cpp"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}.txt"],

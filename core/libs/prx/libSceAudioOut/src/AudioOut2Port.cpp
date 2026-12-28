@@ -27,10 +27,14 @@ static constexpr std::uint64_t ATTRIBUTE_TRACE_FULL = 8;
 static constexpr std::uint64_t ATTRIBUTE_TRACE_EVERY = 2000;
 
 // Port attributes as Demon's Souls sets them every tick (APS5_TRACE_AUDIOOUT2): id 0 carries the
-// grain's PCM as an 8-byte value holding the buffer pointer, id 1 one float gain per channel. Ids 5,
-// 8 and 9 (a u32, a u32 and a byte on object and voice ports) are not understood and ignored.
+// grain's PCM as an 8-byte value holding the buffer pointer, id 1 one float gain per channel.
 static constexpr std::uint32_t ATTRIBUTE_DATA = 0;
 static constexpr std::uint32_t ATTRIBUTE_VOLUME = 1;
+static constexpr std::uint32_t ATTRIBUTE_POSITION = 3;
+static constexpr std::uint32_t ATTRIBUTE_PASSTHROUGH = 5;
+static constexpr std::uint32_t ATTRIBUTE_AMBISONICS = 8;
+static constexpr std::uint16_t PORT_TYPE_CLASS_MASK = 0xFF00;
+static constexpr std::uint16_t PORT_TYPE_CLASS_OBJECT = 0x100;
 static constexpr std::size_t QUEUED_DATA_MAX = 16;
 
 static constexpr std::uint32_t FORMAT_CHANNELS_SHIFT = 8;
@@ -58,6 +62,10 @@ static AudioOut2Port* FromHandle(AudioOut2PortHandle handle) {
     const auto index = handle - 1;
     if (handle == 0 || index >= g_ports.size() || !g_ports[index].used) return nullptr;
     return &g_ports[index];
+}
+
+static bool IsMonoObjectPort(const AudioOut2Port& port) {
+    return (port.type & PORT_TYPE_CLASS_MASK) == PORT_TYPE_CLASS_OBJECT && port.channels == 1;
 }
 
 static constexpr float FOLD_GAIN = 0.7071f;
@@ -167,6 +175,23 @@ static void AccumulatePort(const AudioOut2Port& port, const void* data, float* o
     else AccumulatePortTyped<false>(port, data, out, frames, volume, gain);
 }
 
+template <bool IsInt16>
+static void AccumulateObjectTyped(const void* data, float* out, std::uint32_t frames, const AudioOut2StereoGain& gain) {
+    for (std::uint32_t frame = 0; frame < frames; frame++) {
+        const float sample = ReadSample<IsInt16>(data, frame);
+        const float left = sample * gain.left;
+        const float right = sample * gain.right;
+        if (std::isfinite(left)) out[frame * AUDIO_OUT2_OUTPUT_CHANNELS] += left;
+        if (std::isfinite(right)) out[frame * AUDIO_OUT2_OUTPUT_CHANNELS + 1] += right;
+    }
+}
+
+static void AccumulateObject(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, float volume, const AudioOut2StereoGain& placement) {
+    const AudioOut2StereoGain gain{volume * placement.left, volume * placement.right};
+    if (port.int16) AccumulateObjectTyped<true>(data, out, frames, gain);
+    else AccumulateObjectTyped<false>(data, out, frames, gain);
+}
+
 static bool ReadGuestPortBytes(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, size);
@@ -197,7 +222,7 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
             setPcm = queued.reused || snapshot ? &queued.pcm : nullptr;
         }
         if (data != nullptr) {
-            AudioOut2CapturedPort captured{index, port.generation, data};
+            AudioOut2CapturedPort captured{index, port.generation, data, {}, {}, port.objectGain};
             if (setPcm != nullptr) {
                 captured.pcm = *setPcm;
                 std::copy_n(port.volume, port.channels, captured.volume.begin());
@@ -228,7 +253,8 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
         }
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
         const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
-        if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
+        if (IsMonoObjectPort(port)) AccumulateObject(port, data, out, frames, volume[0], captured.objectGain);
+        else if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
         else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker) AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
         else if (padOut != nullptr) AccumulatePadPort(port, data, route, padOut, frames, volume);
         mixed++;
@@ -419,6 +445,19 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
             }
             std::memcpy(entry->volume, nextVolume, attribute.value_size);
             verdict = "volume";
+        } else if (IsMonoObjectPort(*entry) && attribute.attribute_id == ATTRIBUTE_POSITION && attribute.value_size == sizeof(AudioOut2Position)) {
+            AudioOut2Position nextPosition{};
+            if (!ReadGuestPortBytes(&nextPosition, attribute.value, sizeof(nextPosition))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            entry->placement.position = nextPosition;
+            entry->objectGain = AudioOut2ObjectGain(entry->placement);
+            verdict = "position";
+        } else if (IsMonoObjectPort(*entry) && (attribute.attribute_id == ATTRIBUTE_PASSTHROUGH || attribute.attribute_id == ATTRIBUTE_AMBISONICS) && attribute.value_size == sizeof(std::uint32_t)) {
+            const bool passthrough = attribute.attribute_id == ATTRIBUTE_PASSTHROUGH;
+            std::uint32_t nextValue = 0;
+            if (!ReadGuestPortBytes(&nextValue, attribute.value, sizeof(nextValue))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            (passthrough ? entry->placement.passthrough : entry->placement.ambisonics) = nextValue;
+            entry->objectGain = AudioOut2ObjectGain(entry->placement);
+            verdict = passthrough ? "passthrough" : "ambisonics";
         }
         const auto traces = entry->attributeTraces++;
         if (traces < ATTRIBUTE_TRACE_FULL || traces % ATTRIBUTE_TRACE_EVERY == 0) TraceAttribute(port, *entry, attribute, verdict);

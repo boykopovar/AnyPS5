@@ -2,6 +2,8 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <array>
 #include <cstddef>
@@ -126,6 +128,26 @@ void CheckGet(const char* nid, int slot) {
 }
 
 
+void CheckNumGetConstructors() {
+    using Constructor = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using LocinfoConstructor = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    GuestLocale::Facet* created = nullptr;
+    _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&created, nullptr);
+    Require(created != nullptr, "num_get<char> _Getcat constructs a facet");
+    const GuestLocale::LocinfoStorage info{};
+    for (Constructor construct : {&_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix, &_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix}) {
+        GuestLocale::Facet facet{nullptr, 9, 9};
+        construct(&facet, 0x200000001ULL);
+        Require(facet.vtable == created->vtable && facet.references == 1 && facet.reserved == 2, "num_get<char> default constructor");
+    }
+    for (LocinfoConstructor construct : {&_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix, &_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix}) {
+        GuestLocale::Facet facet{nullptr, 9, 9};
+        construct(&facet, &info, 5);
+        Require(facet.vtable == created->vtable && facet.references == 5 && facet.reserved == 0, "num_get<char> _Locinfo constructor");
+    }
+    created->vtable->deleteObject(created);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -169,6 +191,7 @@ int main(int argc, char** argv) {
     CheckGet<long double>("xLZr4GJRMLo", 9);
     CheckGet<void*>("zomvAQ5RFdA", 10);
 
+    CheckNumGetConstructors();
     std::puts("libc internal num_get checks passed");
     return 0;
 }

@@ -69,7 +69,7 @@ void APS5_VABI DestroyMoneyFacet(GuestLocale::Facet*) {}
 
 void APS5_VABI DeleteMoneyFacet(GuestLocale::Facet* self) {
     if (self == nullptr) throw std::invalid_argument("money facet delete: null object");
-    _ZdlPv_nid_postfix(self);
+    _ZdlPv_nid_no_patch(self);
 }
 
 void APS5_VABI RetainMoneyFacet(GuestLocale::Facet* self) {
@@ -147,12 +147,12 @@ void CreateWideMoneyFacet(GuestLocale::Facet** facet, const GuestLocale::FacetVt
                 ~FacetGuard() noexcept {
                     if (ptr != nullptr) {
                         try {
-                            _ZdlPv_nid_postfix(ptr);
+                            _ZdlPv_nid_no_patch(ptr);
                         } catch (...) {
                         }
                     }
                 }
-            } guard{_Znwm_nid_postfix(sizeof(GuestLocale::Facet))};
+            } guard{_Znwm_nid_no_patch(sizeof(GuestLocale::Facet))};
             const GuestLocale::Facet value{vtable, 0, 0};
             if (!CopyOut(guard.ptr, value)) throw std::invalid_argument(std::string(function) + ": unwritable facet object");
             auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
