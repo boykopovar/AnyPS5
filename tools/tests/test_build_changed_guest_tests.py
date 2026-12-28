@@ -718,16 +718,21 @@ class Main(unittest.TestCase):
     def test_changed_python_wrapper_matches_its_absolute_source_path(self):
         root = Path(self.temporary.name).resolve()
         script = "core/libs/prx/libc/tests/GuestLibcxxVerboseAbort.py"
+        absolute = (root / script).as_posix()
+        other = (root / "other" / Path(script).name).as_posix()
         tests = [
-            {"name": "guest_libcxx", "command": ["python", (root / script).as_posix(), "/b/guest_libcxx_tests"]},
-            {"name": "same_filename", "command": ["python", (root / "other" / Path(script).name).as_posix()]},
+            {"name": "guest_libcxx", "command": ["python", absolute, "/b/guest_libcxx_tests"]},
+            {"name": "same_filename", "command": ["python", other]},
+            {"name": "cmake_wrapper", "command": ["cmake", "-DSERVER=" + absolute, "-P", "run.cmake"]},
+            {"name": "other_wrapper", "command": ["cmake", "-DSERVER=" + other, "-P", "run.cmake"]},
+            {"name": "relative_wrapper", "command": ["cmake", "-DSERVER=" + script, "-P", "run.cmake"]},
             {"name": "guest_pad", "command": ["/b/guest_pad_tests"]},
         ]
         changes = [script, "core/libs/tests/Guest.cpp", "tools/Guest.py"]
         wrappers = build_changed_guest_tests.changed_python_wrappers(root, changes)
         self.assertEqual(wrappers, {root / script})
         with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
-            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1])
+            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1, 3])
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
                          and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")

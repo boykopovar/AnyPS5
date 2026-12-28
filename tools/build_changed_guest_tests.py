@@ -130,8 +130,8 @@ def script_test_indices(build_dir, patterns, changed_wrappers=()):
     indices = {
         index for index, test in enumerate(tests, 1)
         if changed_wrappers and any(
-            Path(part).suffix == ".py" and Path(part).is_absolute() and Path(part).resolve() in changed_wrappers
-            for part in test.get("command", [])[1:]
+            Path(part).suffix == ".py" and Path(part).resolve() in changed_wrappers
+            for part in paths(test.get("command", [])[1:])
         )
     }
     for pattern in patterns:
