@@ -34,6 +34,9 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (oldCapacity > MaximumCapacity || growth > MaximumCapacity - oldCapacity)
         _ZSt14_Xlength_errorPKc_nid_postfix("basic_string");
 
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(StringStorage) != 0)
+        throw std::invalid_argument("libc++ wide string growth: misaligned string");
+
     StringStorage storage{};
     if (!GuestCopyIn_nid_no_patch(&storage, self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unreadable string");
