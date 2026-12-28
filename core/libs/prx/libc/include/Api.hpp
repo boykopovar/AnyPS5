@@ -2358,6 +2358,7 @@ void APS5_VABI _ZNSt3__114error_categoryD2Ev_nid_postfix(LibcException::Category
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__116generic_categoryEv_nid_postfix() noexcept;
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__115system_categoryEv_nid_postfix() noexcept;
 void* APS5_VABI _ZNKSt3__110error_code7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self);
+void* APS5_VABI _ZNKSt3__115error_condition7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self);
 extern const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix;
 extern const LibcException::ExceptionVtable _ZTVNSt3__112system_errorE_nid_postfix;
 void APS5_VABI _ZNSt3__112system_errorC1ENS_10error_codeEPKc_nid_postfix(LibcException::LibcxxSystemErrorObject* self, LibcException::LibcxxErrorCode code, const char* what);
@@ -2483,6 +2484,7 @@ bool APS5_VABI _ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE_n
     const void* category, std::int32_t code, const LibcxxErrorCondition* condition);
 
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix();
+[[noreturn]] void APS5_VABI _ZSt17__throw_bad_allocv_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_no_patch();
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message);
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_no_patch(const char* message);

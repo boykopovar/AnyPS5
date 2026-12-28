@@ -1093,7 +1093,7 @@ static bool HasMasteringMap(std::uint32_t channels, std::uint32_t outputChannels
 }
 
 static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel, std::uint32_t outputChannels, std::uint32_t dest, bool customMastering) {
-    if (PS4_LIBRARY && customMastering) return channel == dest ? 1.0f : 0.0f;
+    if (customMastering && (PS4_LIBRARY || HasMasteringMap(channels, outputChannels))) return channel == dest ? 1.0f : 0.0f;
     if (channels == outputChannels) return PS4_LIBRARY || HasDefaultMap(channels) ? static_cast<float>(channel == dest) : OddCountLevel(channels, channel, channels, dest);
     if (channels == 1 && !PS4_LIBRARY) return dest == 0 ? 1.0f : 0.0f;
     return Ngs2DefaultLevel(channels, channel, outputChannels, dest);
