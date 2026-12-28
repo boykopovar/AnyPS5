@@ -24,6 +24,7 @@
 #include <sys/resource.h>
 #endif
 #include <stdexcept>
+#include <typeinfo>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -104,7 +105,8 @@ void RequireNotImplemented(TCall call, const char* function, const char* message
     try {
         call();
     } catch (const std::runtime_error& error) {
-        if (std::string(error.what()) == std::string(function) + " not implemented" &&
+        if (typeid(error) == typeid(std::runtime_error) &&
+            std::string(error.what()) == std::string(function) + " not implemented" &&
             NotImplementedCalls_nid_no_patch() > before) return;
         Require(false, message);
     }
