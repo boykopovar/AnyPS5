@@ -765,18 +765,18 @@ constinit const std::array<const void*, 2> _ZTTNSt3__113basic_ostreamIcNS_11char
 
 extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
 
+extern const LibcException::TypeRecord _ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    "NSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
 }
 
 namespace {
 
 constexpr std::ptrdiff_t OfstreamFilebufOffset = 0x08;
 constexpr std::ptrdiff_t OfstreamIosOffset = 0x1a0;
-
-const LibcException::TypeRecord OfstreamType {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
-    "NSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE",
-    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix),
-};
 
 void APS5_VABI OfstreamDestroy(void* self) {
     if (self == nullptr) Inaccessible("libc++ ofstream: null object");
@@ -819,9 +819,9 @@ extern "C" {
 
 constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
     OfstreamIosOffset,
-    {0, &OfstreamType, {OfstreamDestroy, OfstreamDelete}},
+    {0, &_ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix, {OfstreamDestroy, OfstreamDelete}},
     -OfstreamIosOffset,
-    {-OfstreamIosOffset, &OfstreamType, {OfstreamVirtualDestroy, OfstreamVirtualDelete}},
+    {-OfstreamIosOffset, &_ZTINSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix, {OfstreamVirtualDestroy, OfstreamVirtualDelete}},
 };
 
 constinit const std::array<const void*, 4> _ZTTNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
