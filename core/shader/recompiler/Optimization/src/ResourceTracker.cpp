@@ -2261,6 +2261,9 @@ private:
         if (inst.Opcode() == IrOpcode::ImageQueryLod) {
             return true;
         }
+        if (m_program.Resources().stage == IrShaderStage::Compute) {
+            return false;
+        }
         const auto& memoryInfo = m_program.Resources().memoryInfo;
         const auto index = inst.Flags<MemoryFlags>().index;
         return inst.Opcode() == IrOpcode::ImageSampleRaw && (index >= memoryInfo.size() || !ImageSampleExplicitLod(memoryInfo[index].imageSampleFlags, m_program.Resources().stage));
