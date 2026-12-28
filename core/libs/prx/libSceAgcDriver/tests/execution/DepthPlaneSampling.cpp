@@ -69,6 +69,7 @@ constexpr std::uint32_t Format8Sint = 6;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Format16Uint = 11;
 constexpr std::uint32_t Format32Uint = 20;
+constexpr std::uint32_t Format32Sint = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TypeCube = 11;
@@ -124,6 +125,7 @@ constexpr std::size_t EpochUnrelatedOffset = 0x900000;
 constexpr std::size_t EpochRetiredOffset = 0x910000;
 constexpr std::size_t EpochPerUseOffset = 0x940000;
 constexpr std::size_t AliasOffset = 0x980000;
+constexpr std::size_t RewrittenArrayOffset = 0x9c0000;
 constexpr std::size_t StreamedSecondaryOffset = 0xa00000;
 constexpr std::size_t StreamedSecondaryStride = 0x20000;
 constexpr std::uint32_t StreamedSecondaryDraws = 4;
@@ -133,11 +135,11 @@ constexpr std::uint32_t DrawnD16Bits = 13107;
 
 constexpr std::array<std::uint32_t, 3> LoadDims{1u, 3u, 5u};
 
-std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
+std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim, std::uint32_t channel = 0u) {
     return {
         0x7e02020d,
         0x7e04020c,                        // v_mov_b32 v2, s12 (slice or face)
-        0xf0001100u | (dim << 3u),         // image_load v3, v[0:2], s[4:11] dmask:0x1 unorm, dim 2D / CUBE / 2D_ARRAY
+        0xf0001000u | (0x100u << channel) | (dim << 3u),
         0x00010300,
         0xbf8c3f70,                        // s_waitcnt vmcnt(0)
         0x34080082,                        // v_lshlrev_b32 v4, 2, v0
@@ -152,6 +154,44 @@ std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
 alignas(256) std::array<std::uint32_t, 11> Load2D = LoadCode(LoadDims[0]);
 alignas(256) std::array<std::uint32_t, 11> LoadCube = LoadCode(LoadDims[1]);
 alignas(256) std::array<std::uint32_t, 11> LoadArray = LoadCode(LoadDims[2]);
+alignas(256) std::array<std::uint32_t, 11> Load2DGreen = LoadCode(LoadDims[0], 1u);
+alignas(256) std::array<std::uint32_t, 11> Load2DBlue = LoadCode(LoadDims[0], 2u);
+alignas(256) std::array<std::uint32_t, 11> Load2DAlpha = LoadCode(LoadDims[0], 3u);
+
+enum class Gather { None, LevelZero, BorderAtLevel };
+
+struct alignas(256) GatherProgram {
+    std::array<std::uint32_t, 11> words;
+};
+
+GatherProgram GatherCode(Gather gather, std::uint32_t channel) {
+    constexpr std::uint32_t movHalf = 0x7e0002f0u;
+    constexpr std::uint32_t movMinusHalf = 0x7e0002f1u;
+    constexpr std::uint32_t gatherLevelZero = 0xf11c0008u;
+    constexpr std::uint32_t gatherAtLevel = 0xf1100008u;
+    const bool border = gather == Gather::BorderAtLevel;
+    const auto move = border ? movMinusHalf : movHalf;
+    return {{
+        move | (1u << 17u),
+        move | (2u << 17u),
+        0x7e060280,
+        (border ? gatherAtLevel : gatherLevelZero) | (0x100u << channel),
+        0x00610301,
+        0xbf8c3f70,
+        0x34080082,
+        0xe0701000,
+        0x80000304,
+        0xbf810000,
+        0xbf810000,
+    }};
+}
+
+std::array<GatherProgram, 4> GatherPrograms(Gather gather) {
+    return {GatherCode(gather, 0u), GatherCode(gather, 1u), GatherCode(gather, 2u), GatherCode(gather, 3u)};
+}
+
+std::array<GatherProgram, 4> LevelZeroGathers = GatherPrograms(Gather::LevelZero);
+std::array<GatherProgram, 4> BorderGathers = GatherPrograms(Gather::BorderAtLevel);
 
 alignas(256) std::array<std::byte, 320 * 320 * 4> Pixels{};
 
@@ -208,7 +248,17 @@ struct Shape {
     std::uint32_t lastArray;
     std::uint32_t swizzle;
     std::uint32_t baseArray = 0;
+    std::uint32_t select = 0xfacu;
+    std::uint32_t channel = 0;
+    Gather gather = Gather::None;
+    std::uint32_t borderColor = 0;
 };
+
+const std::array<std::uint32_t, 11>& LoadProgram(const Shape& shape, bool shaderImage2D) {
+    if (shape.gather != Gather::None) return (shape.gather == Gather::BorderAtLevel ? BorderGathers : LevelZeroGathers).at(shape.channel).words;
+    if (shape.channel != 0u) return *std::array{&Load2D, &Load2DGreen, &Load2DBlue, &Load2DAlpha}.at(shape.channel);
+    return shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+}
 
 std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& shape) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
@@ -216,7 +266,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& sh
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (shape.format << 20u) | (((shape.width - 1u) & 3u) << 30u),
         ((shape.width - 1u) >> 2u) | ((shape.height - 1u) << 14u),
-        0xfacu | (shape.swizzle << 20u) | (shape.type << 28u),
+        shape.select | (shape.swizzle << 20u) | (shape.type << 28u),
         shape.lastArray | (shape.baseArray << 16u),
         0u, 0u, 0u,
     };
@@ -321,8 +371,8 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
     DrawTriangle(device, extent, 0.0f, color, std::nullopt);
 }
 
-ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false, bool useCache = false) {
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
     auto texture = TextureDescriptor(texels, shape);
@@ -335,6 +385,7 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     userData[12] = slice;
     userData[13] = row;
+    userData[15] = shape.borderColor << 30u;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -343,19 +394,19 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
         device.Target(),
         {0, 0, 0, 128}
     };
-    request.useCache = false;
+    request.useCache = useCache;
     return ShaderRecompiler::Recompile(request);
 }
 
 void DispatchLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, const Shape& shape, std::span<std::uint32_t> output, bool shaderImage2D = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::fill(output.begin(), output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
-void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0) {
-    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row);
+void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, bool useCache = false) {
+    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row, 0, false, useCache);
     DispatchLoad(device, result, shape, output, shaderImage2D);
 }
 
@@ -393,10 +444,11 @@ void ReusedArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     const Shape shape{Format32Float, 128, 128, Type2DArray, 2, Swizzle64KbZX};
     const auto first = CompileLoad(device, base, shape, 0, output);
     const auto second = CompileLoad(device, base, shape, 1, output);
-    const auto before = AgcDriver::Graphics::SharedResourceCache().Size();
+    auto& cache = AgcDriver::Graphics::SharedResourceCache();
+    cache.Clear();
     DispatchLoad(device, first, shape, output);
     Expect(output, Bits(DrawnDepth), "reused D32 array slice 0");
-    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(AgcDriver::Graphics::SharedResourceCache().Size() > before, "a dispatch over a depth plane copy did not enter the resource cache");
+    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(cache.Size() != 0, "a dispatch over a depth plane copy did not enter the resource cache");
     DispatchLoad(device, second, shape, output);
     Expect(output, Bits(0.5f), "reused D32 array slice 1");
     DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f);
@@ -544,6 +596,52 @@ void GuestDepthBitsCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std:
     }
 }
 
+void DepthBitsSelectCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    constexpr std::uint32_t selectX = 4;
+    constexpr std::uint32_t borderClamp = 6u | (6u << 3u);
+    constexpr std::uint32_t borderColors = 3;
+    constexpr std::uint32_t opaqueWhite = 2;
+    constexpr std::uint32_t stored = 0x12345678u;
+    constexpr std::uint32_t negative = 0x80800001u;
+    auto* guest = block.At(GuestDepthBitsOffset);
+    auto* negativeGuest = block.At(GuestDepthBitsOffset + SliceBytes);
+    auto* drawn = block.At(DepthBitsOffset);
+    FillSlice(guest, SliceBytes, stored, 4u);
+    FillSlice(negativeGuest, SliceBytes, negative, 4u);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(drawn), {256, 128}, VK_FORMAT_D16_UNORM, DrawnD16Depth);
+    struct Source {
+        std::uint8_t* texels;
+        Shape shape;
+        std::uint32_t value;
+    };
+    const std::array<Source, 4> sources{{
+        {guest, {Format32Uint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {guest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {negativeGuest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, negative},
+        {drawn, {Format16Uint, 256, 128, Type2D, 0, Swizzle64KbZX}, DrawnD16Bits},
+    }};
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> selects{{{selectX, selectX, selectX, selectX}, {1u, 1u, selectX, 0u}, {0u, selectX, 0u, 1u}}};
+    for (const auto& source : sources) {
+        for (const auto& select : selects) {
+            for (std::uint32_t access = 0; access < 3u * select.size(); ++access) {
+                const auto channel = access % static_cast<std::uint32_t>(select.size());
+                const auto gather = std::array{Gather::None, Gather::LevelZero, Gather::BorderAtLevel}.at(access / select.size());
+                const bool border = gather == Gather::BorderAtLevel;
+                auto shape = source.shape;
+                shape.select = select[0] | (select[1] << 3u) | (select[2] << 6u) | (select[3] << 9u);
+                shape.channel = channel;
+                shape.gather = gather;
+                shape.borderColor = border ? channel % borderColors : 0u;
+                const auto texel = border ? (shape.borderColor == opaqueWhite ? 1u : 0u) : source.value;
+                Load(device, source.texels, shape, border ? borderClamp : 0u, output);
+                char what[96];
+                std::snprintf(what, sizeof(what), "depth-bits %s of format %u, DST_SEL 0x%03x, channel %u", border ? "border gather" : gather == Gather::LevelZero ? "gather" : "load", shape.format, shape.select, channel);
+                Expect(output, select[channel] == selectX ? texel : select[channel], what);
+            }
+        }
+    }
+}
+
 void SampleClearedDepthMetadataWithoutFill(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
     constexpr VkExtent2D extent{128, 128};
     auto* texels = block.At(ReloadOffset + 0x10000u);
@@ -649,6 +747,33 @@ bool GuestWriteAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& block,
     FillSlice(base, SliceBytes, Bits(0.75f), 4u);
     Load(device, base, shape, 0, output);
     Expect(output, Bits(0.75f), "D32 plane the guest wrote after a draw, sampled before its surface is bound again");
+    return true;
+}
+
+bool GuestWriteUnderArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    auto* base = block.At(RewrittenArrayOffset);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, 2u * SliceBytes)) {
+        std::puts("guest memory has no write watch: the guest write under a sampled depth array is not checked");
+        return false;
+    }
+    const auto swizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    const Shape shape{Format32Float, 128, 128, Type2DArray, 1, Swizzle64KbZX};
+    const auto expect = [&](float first, float second, const std::string& when) {
+        Load(device, base, shape, 0, output);
+        Expect(output, Bits(first), "D32 array slice 0 " + when);
+        Load(device, base, shape, 1, output);
+        Expect(output, Bits(second), "D32 array slice 1 " + when);
+    };
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, swizzle);
+    DrawDepth(device, address + SliceBytes, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.5f, swizzle);
+    expect(DrawnDepth, 0.5f, "after both slices were drawn");
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    expect(0.75f, 0.5f, "after the guest wrote slice 0");
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.875f), 4u);
+    expect(0.75f, 0.875f, "after the guest wrote slice 1");
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f, swizzle);
+    expect(0.625f, 0.875f, "after slice 0 was drawn over the guest write");
     return true;
 }
 
@@ -1087,12 +1212,19 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     }
     const Shape shape{Format32Float, extent.width, extent.height, Type2DArray, 2, Swizzle64KbZX};
     const auto sample = [&](std::size_t copy) {
-        Load(device, bases[copy], shape, 2, output);
+        Load(device, bases[copy], shape, 2, output, false, 0, true);
         Expect(output, Bits(expected[copy]), "D32 2D array " + std::to_string(copy) + " slice 2");
     };
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
     sample(0);
+    std::weak_ptr<AgcDriver::Graphics::Texture> evictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[0], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the sampled depth plane copy is not held by both the copy cache and the resource cache");
+        evictedCopy = texture;
+    }
     sample(1);
     sample(0);
     sample(1);
@@ -1100,15 +1232,33 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     Require(kept == 2, std::to_string(kept) + " depth plane copies were kept after two copies over the 1 MiB budget were sampled in one present, expected both");
     const auto pair = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(pair > budget && pair <= 2u * budget, "the two copies sampled in one present hold " + std::to_string(pair) + " bytes, the case needs more than the 1 MiB budget and no more than twice it");
+    {
+        const auto locked = evictedCopy.lock();
+        Require(locked != nullptr && !locked->Released(), "a depth plane copy still within twice the budget was marked released");
+    }
     sample(2);
     const auto capped = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(capped <= 2u * budget, "the depth plane copies sampled in one present hold " + std::to_string(capped) + " bytes in " + std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " copies, more than twice the 1 MiB budget");
     Require(AgcDriver::Graphics::DepthPlaneCopyCount() == 2, std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " depth plane copies were kept after a third copy took the ones sampled in one present past twice the budget, expected the two most recently used");
+    Require(evictedCopy.expired(), "an evicted depth plane copy stayed alive in the resource cache instead of releasing its image");
+    std::weak_ptr<AgcDriver::Graphics::Texture> hitEvictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[2], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the third depth plane copy is not held by both the copy cache and the resource cache");
+        hitEvictedCopy = texture;
+    }
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
+    const auto cachedBeforeHit = AgcDriver::Graphics::SharedResourceCache().Size();
+    AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
     sample(1);
+    const auto hitCounts = AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
+    Require(hitCounts.held == 1 && hitCounts.changed == 0, "the cache-hit depth plane eviction check did not reuse the cached resource set (" + std::to_string(hitCounts.held) + " held, " + std::to_string(hitCounts.changed) + " changed)");
     const auto left = AgcDriver::Graphics::DepthPlaneCopyCount();
     Require(left == 1, std::to_string(left) + " depth plane copies were kept two presents after the other copy was last sampled, expected only the newest");
+    Require(hitEvictedCopy.expired(), "a depth plane copy evicted during a resource cache hit stayed alive in the resource cache");
+    Require(AgcDriver::Graphics::SharedResourceCache().Size() < cachedBeforeHit, "the resource cache did not drop the entry holding the depth plane copy evicted on a cache hit");
 }
 
 void ExpectRefusal(AgcDriver::VulkanDevice& device, GuestBlock& block, std::size_t offset, const Shape& shape, std::uint32_t baseArray, const std::string& expected, const std::string& what) {
@@ -1355,7 +1505,11 @@ int main(int argc, char** argv) {
         present();
         GuestDepthBitsCase(*device, block, output);
         present();
+        DepthBitsSelectCase(*device, block, output);
+        present();
         const bool guestWriteChecked = GuestWriteAfterDrawCase(*device, block, output);
+        present();
+        const bool arrayWriteChecked = GuestWriteUnderArrayCase(*device, block, output);
         present();
         const bool aliasedStoreChecked = AliasedStoreAfterDrawCase(*device, block, output);
         present();
@@ -1382,8 +1536,8 @@ int main(int argc, char** argv) {
             FrameCopiesCase(*device, block, output);
         }
         ParallelAtlasCase(*device, block, output);
-        if (requireWriteWatch && !(guestWriteChecked && aliasedStoreChecked)) {
-            std::puts("skipped, the host has no write watch over guest memory, which the guest write and aliased store cases after a draw need");
+        if (requireWriteWatch && !(guestWriteChecked && arrayWriteChecked && aliasedStoreChecked)) {
+            std::puts("skipped, the host has no write watch over guest memory, which the guest write, array write and aliased store cases after a draw need");
             return VulkanTestSkipped;
         }
         std::puts("depth plane sampling tests passed");

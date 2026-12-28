@@ -283,8 +283,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto* recorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
         const bool guestWorkBefore = recorder->OpenGuestWorkForTest();
+        const auto countBefore = AgcDriver::Graphics::Recorder::OpenGuestWork();
         device.Draw(state, draw, shaders, {}, nullptr, ActiveDrawTrace);
         DrawGuestWork = !guestWorkBefore && recorder->OpenGuestWorkForTest();
+        const auto counted = AgcDriver::Graphics::Recorder::OpenGuestWork() - countBefore;
+        Require(counted <= 1, "stencil replay counted one guest draw as " + std::to_string(counted) + " for the idle cap");
         device.WaitIdle();
     }
     LastDraws = GraphicsDraws.load() - drawsBefore;
