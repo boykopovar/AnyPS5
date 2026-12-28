@@ -34,7 +34,7 @@ std::uint32_t APS5_VABI sceAgcAcbDmaDataGetSize() {
     return 28;
 }
 
-std::uint32_t* APS5_VABI sceAgcAcbAtomicMem(CommandBuffer* buf, std::uint8_t atomicOp, std::uint8_t command, const volatile void* address, std::uint8_t cachePolicy, std::uint64_t srcData, std::uint64_t compareData, std::uint16_t loopInterval) {
+std::uint32_t* APS5_VABI sceAgcAcbAtomicMem(CommandBuffer* buf, std::uint8_t atomicOp, std::uint8_t command, const volatile void* address, std::uint8_t cachePolicy, std::uint64_t srcData, std::uint64_t compareData, std::uint32_t loopInterval) {
     return Agc::Command::WriteAtomicMem(buf, 0, atomicOp, command, cachePolicy, reinterpret_cast<std::uintptr_t>(address), srcData, compareData, loopInterval, __func__);
 }
 

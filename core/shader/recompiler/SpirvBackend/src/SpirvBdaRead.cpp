@@ -712,6 +712,10 @@ std::uint32_t EmitBdaReadBytes(SpirvValueEmitContext& ctx, const IrValue& inst, 
     return EmitBdaByteLoop(state, address, bytes, instruction, BdaAccessMask(state, inst));
 }
 
+void EmitBdaStoreBarrier(SpirvEmitterState& state) {
+    if (state.deviceAtomicWorkgroupMemoryBarriers && state.storageBufferVariable != 0u && state.program.Resources().stage == IrShaderStage::Compute) EmitDeviceAtomicMemoryBarrier(state);
+}
+
 void EmitBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t value, std::uint32_t bits) {
     auto& state = ctx.state;
     if (state.bdaWritePointerFunction == 0) ctx.Fail(inst, "BDA write functions are missing");

@@ -256,14 +256,18 @@ def command_split(root):
     above = [item for kind, section, item in parse(text) if section is None and kind == "entry"]
     if above:
         sys.exit(f"{INDEX}: an entry is above the first ### section, so there is no section to file it under: {above[0].splitlines()[0][:100]}")
+    plans = {}
     for name, sections in files.items():
         existing = read_debt(root, name)
         for section, entries in sections.items():
             existing.setdefault(section, []).extend(entries)
-        write_debt(root, name, existing, order, read_preamble(root, name))
+        plans[name] = (existing, read_preamble(root, name))
     if index_note() not in index:
         index.insert(1, index_note())
-    write_lf(root / INDEX, render_index(index))
+    new_index = render_index(index)
+    for name, (existing, preamble) in plans.items():
+        write_debt(root, name, existing, order, preamble)
+    write_lf(root / INDEX, new_index)
     write_stdout("\n".join(sorted(debt_file(name) for name in files)) + "\n")
 
 

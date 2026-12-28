@@ -111,21 +111,26 @@ def main():
                 ('ifunc', [('bad', 0x1a, 0, 1, 0x4000, 6)], 'Unsupported executable export attributes: bad')):
             result, _ = convert(label, changed)
             assert result.returncode != 0 and expected in result.stderr, (label, result.stdout, result.stderr)
-        result, output = convert('tls', [('tls_value', 0x16, 0, 1, 8, 8)], tls=True)
+        result, output = convert('tls', [('tls_value', 0x16, 0, 1, 8, 8),
+                                         ('tls_marker', 0x16, 0, 1, 64, 0)], tls=True)
         assert result.returncode == 0, (result.stdout, result.stderr)
         pe = output.read_bytes()
-        descriptor = exports(pe)['tls_value']
-        location = next(raw + descriptor - start for _, start, size, raw, _ in pe_sections(pe) if start <= descriptor < start + size)
-        index, offset = struct.unpack_from('<QQ', pe, location)
+        descriptors = exports(pe)
+        _, start, size, raw, _ = next(section for section in pe_sections(pe) if section[0] == b'.tlsrefs')
         nt = struct.unpack_from('<I', pe, 0x3c)[0]
         tls_rva = struct.unpack_from('<I', pe, nt + 24 + 112 + 9 * 8)[0]
         tls_location = next(raw + tls_rva - start for _, start, size, raw, _ in pe_sections(pe)
                             if start <= tls_rva < start + size)
         expected_index = struct.unpack_from('<Q', pe, tls_location + 16)[0]
-        assert offset == 8 and index == expected_index
+        for name, offset in (('tls_value', 8), ('tls_marker', 64)):
+            assert start <= descriptors[name] <= start + size - 16, descriptors
+            location = raw + descriptors[name] - start
+            entry = struct.unpack_from('<QQ', pe, location)
+            assert entry == (expected_index, offset), (name, entry)
         for label, value, size, tls, expected in (
                 ('tls-missing', 0, 8, False, 'has no PT_TLS segment'),
                 ('tls-end', 64, 1, True, 'exceeds PT_TLS'),
+                ('tls-past-end', 65, 0, True, 'exceeds PT_TLS'),
                 ('tls-range', 60, 8, True, 'exceeds PT_TLS')):
             result, _ = convert(label, [('tls_value', 0x16, 0, 1, value, size)], tls=tls)
             assert result.returncode != 0 and expected in result.stderr, (label, result.stdout, result.stderr)

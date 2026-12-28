@@ -1,5 +1,8 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -16,8 +19,6 @@
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
-using NKWebKit::WebCoreAbi::SecurityOrigin;
-using NKWebKit::WebCoreAbi::SecurityOriginTuple;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
@@ -118,25 +119,15 @@ struct Request {
     }
 };
 
-struct Origin {
-    SecurityOrigin origin{};
-
-    Origin() {
-        new (&origin.data.storage.tuple) SecurityOriginTuple{Text("https"), Text("example.com"), {0, false}};
-        origin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
-    }
-    Origin(const Origin&) = delete;
-    Origin& operator=(const Origin&) = delete;
-    ~Origin() {
-        origin.data.storage.tuple.~SecurityOriginTuple();
-    }
-};
+static ProgramOrigin Origin() {
+    return ProgramOrigin(Text("https"), Text("example.com"));
+}
 
 struct Preflight {
     LegacyResourceRequestBase base;
 
     Preflight(const Request& request, const String& referrer)
-        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, &origin.origin, &referrer)) {
+        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, Origin().Get(), &referrer)) {
     }
     explicit Preflight(const Request& request) : Preflight(request, String()) {
     }
@@ -172,8 +163,6 @@ struct Preflight {
         const StringImpl* value = Value(HTTPHeaderName::AccessControlRequestHeaders);
         return value ? Contents(value) : std::string("<absent>");
     }
-
-    static inline Origin origin;
 };
 
 static constexpr std::string_view kBasic = "Origin: https://example.com\nAccess-Control-Request-Method: PUT\n";
@@ -287,9 +276,13 @@ static void TestRequestHeaders() {
     }
     {
         Request request;
-        request.Set("Content-Type", "text/plain\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
+        request.Set("Content-Type", "text/html\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
         Preflight preflight(request);
         Require(preflight.RequestHeaders() == "accept,content-type");
+        request.Set("Content-Type", "text/plain\t;charset=utf-8");
+        Preflight form(request);
+        const bool allowsTabBeforeParameters = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610;
+        Require(form.RequestHeaders() == (allowsTabBeforeParameters ? "accept" : "accept,content-type"));
     }
     {
         Request request;
@@ -354,13 +347,13 @@ static void TestArguments() {
     Request request;
     const String referrer;
     Require(Throws<std::invalid_argument>([&] {
-        _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(nullptr, &Preflight::origin.origin, &referrer);
+        _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(nullptr, Origin().Get(), &referrer);
     }));
     Require(Throws<std::invalid_argument>([&] {
         _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, nullptr, &referrer);
     }));
     Require(Throws<std::invalid_argument>([&] {
-        _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, &Preflight::origin.origin, nullptr);
+        _ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, Origin().Get(), nullptr);
     }));
     request.Set("Authorization", "v").Set("X-Custom", "v");
     auto& map = Map(request.base);
@@ -380,11 +373,14 @@ static void TestArguments() {
 }
 
 int main() {
-    TestFields();
-    TestCredentials();
-    TestReferrer();
-    TestRequestHeaders();
-    TestArguments();
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestFields();
+        TestCredentials();
+        TestReferrer();
+        TestRequestHeaders();
+        TestArguments();
+    }
     std::puts("libSceNKWebKit CORS preflight request tests passed");
     return 0;
 }
