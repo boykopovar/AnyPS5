@@ -6830,7 +6830,7 @@ int CheckD32ClearPublication() {
     return 0;
 }
 
-enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget, ClearedNewDepthTarget, FailedNewDepthTarget, FailedRewrittenDepthTarget, RewrittenPlanes };
+enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget, ClearedNewDepthTarget, FailedNewDepthTarget, FailedRewrittenDepthTarget, FailedDroppedFillDepthTarget, RewrittenPlanes };
 void CheckReusePublication(Context context, ReuseCase use) {
     constexpr std::uint32_t samples = 4u;
     constexpr VkExtent2D extent{256u, 64u};
@@ -6872,7 +6872,7 @@ void CheckReusePublication(Context context, ReuseCase use) {
     const auto drawn = guestStencil();
     const auto serial = DepthSurfacesSerial();
     if (use == ReuseCase::Rebind) Require(DepthSurfaceView(context, target) == view && DepthSurfacesSerial() == serial && guestStencil() == drawn, "rebinding the same native depth identity imported or published it");
-    if (use == ReuseCase::ClearedNewDepthTarget || use == ReuseCase::FailedNewDepthTarget || use == ReuseCase::FailedRewrittenDepthTarget) {
+    if (use == ReuseCase::ClearedNewDepthTarget || use == ReuseCase::FailedNewDepthTarget || use == ReuseCase::FailedRewrittenDepthTarget || use == ReuseCase::FailedDroppedFillDepthTarget) {
         const bool fails = use != ReuseCase::ClearedNewDepthTarget;
         const bool rewritten = use == ReuseCase::FailedRewrittenDepthTarget;
         TargetMemory cleared(65536u, true);
@@ -6884,11 +6884,14 @@ void CheckReusePublication(Context context, ReuseCase use) {
         const auto records = RegisteredHtileFillCount();
         NoteHtileDepthClear(other.htileAddress, metadataBytes);
         Require(RegisteredHtileFillCount() == records + 1u, "the replacement fixture did not record its HTILE clear");
+        HtileFillNote dropped;
+        if (use == ReuseCase::FailedDroppedFillDepthTarget) NoteHtileDepthClear(other.htileAddress, metadataBytes, metadataBytes, dropped);
         bool captured = false;
         {
             const PublicationHookScope hook([&](DepthPublicationStage stage) {
                 if (stage != DepthPublicationStage::ReadCaptured || captured) return;
                 captured = true;
+                DropHtileFill(dropped);
                 if (!fails) {
                     NoteHtileDepthClear(other.htileAddress, metadataBytes);
                     return;
@@ -7504,7 +7507,7 @@ int main(int argc, char** argv) {
                 if (!supported(samples) || (context.limits.framebufferColorSampleCounts & samples) == 0u) continue;
                 for (const auto write : {PublicationWrite::AliasImported, PublicationWrite::AliasDrawnAfterImport, PublicationWrite::StencilAliasImported, PublicationWrite::StencilAliasRefilled, PublicationWrite::StencilAliasDrawnAfterImport}) CheckDepthPublication(publishing, samples, write, true);
             }
-            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget, ReuseCase::ClearedNewDepthTarget, ReuseCase::FailedNewDepthTarget, ReuseCase::FailedRewrittenDepthTarget, ReuseCase::RewrittenPlanes}) CheckReusePublication(publishing, use);
+            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget, ReuseCase::ClearedNewDepthTarget, ReuseCase::FailedNewDepthTarget, ReuseCase::FailedRewrittenDepthTarget, ReuseCase::FailedDroppedFillDepthTarget, ReuseCase::RewrittenPlanes}) CheckReusePublication(publishing, use);
             return 0;
         }
         CheckDrawFeedback();
