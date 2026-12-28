@@ -225,9 +225,11 @@ void ExportStroke(void* stroker, unsigned borders, GuestOutline* outline, const 
         FT_Outline native = NativeOutline(local, reinterpret_cast<FT_Vector*>(local.points));
         if (borders == 3) FT_Stroker_Export(NativeStroker(stroker), &native);
         else FT_Stroker_ExportBorder(NativeStroker(stroker), borders == 1 ? FT_STROKER_BORDER_LEFT : FT_STROKER_BORDER_RIGHT, &native);
-        local.n_contours = native.n_contours;
-        local.n_points = native.n_points;
-        if (!GuestCopyOut_nid_no_patch(outline, &local, sizeof(local))) GuestFault_nid_no_patch(function);
+        const std::uint16_t counts[2] = {
+            static_cast<std::uint16_t>(native.n_contours),
+            static_cast<std::uint16_t>(native.n_points)
+        };
+        if (!GuestCopyOut_nid_no_patch(outline, counts, sizeof(counts))) GuestFault_nid_no_patch(function);
     } else {
         ExportWide(*StrokerState(stroker), borders, outline, function);
     }
