@@ -62,6 +62,15 @@ void ProtectPages(unsigned char* pages, std::size_t bytes, bool writable) {
 #endif
 }
 
+void ProtectNone(unsigned char* pages, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD oldProtection = 0;
+    Require(VirtualProtect(pages, bytes, PAGE_NOACCESS, &oldProtection) != 0);
+#else
+    Require(mprotect(pages, bytes, PROT_NONE) == 0);
+#endif
+}
+
 void UnmapSecondPage(unsigned char* pages, std::size_t pageSize) {
 #ifdef _WIN32
     DWORD oldProtection = 0;
@@ -181,10 +190,36 @@ void CheckStraddlingObject() {
 
 }
 
+void CheckUnmappedContext() {
+    constexpr std::uint32_t flagContextSizeCheck = 0x10;
+    constexpr std::size_t contextBytes = 64u << 10;
+    const std::size_t pageSize = HostPageSize();
+    Require(contextBytes % pageSize == 0);
+    auto* context = MapPages(contextBytes);
+    Require((reinterpret_cast<std::uintptr_t>(context) & 15) == 0);
+    alignas(8) std::uint8_t storage[FiberObjectBytes]{};
+    auto* fiber = reinterpret_cast<FiberObject*>(storage);
+    Require(_sceFiberInitializeWithInternalOptionImpl(fiber, "context", Entry, 0, context, contextBytes, nullptr, flagContextSizeCheck, 0) == 0);
+    FiberInfo info{};
+    info.size = sizeof(info);
+    Require(sceFiberGetInfo(fiber, &info) == 0);
+    Require(info.size_context_margin == contextBytes);
+    ProtectNone(context, contextBytes);
+    errno = 71;
+    Require(sceFiberGetInfo(fiber, &info) == FiberErrorInvalid);
+    Require(errno == 71);
+    ProtectPages(context, contextBytes, true);
+    Require(sceFiberGetInfo(fiber, &info) == 0);
+    Require(info.size_context_margin == contextBytes);
+    Require(sceFiberFinalize(fiber) == 0);
+    UnmapPages(context, contextBytes);
+}
+
 int main() {
     CheckValidAndNull();
     CheckUnmapped();
     CheckReadOnlyObject();
     CheckStraddlingObject();
+    CheckUnmappedContext();
     return 0;
 }

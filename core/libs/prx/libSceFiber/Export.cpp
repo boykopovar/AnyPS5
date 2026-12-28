@@ -631,6 +631,26 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
+static bool ContextMargin(const Fiber* fiber, std::uint64_t& margin) {
+    const auto* words = SizedWindow(fiber);
+    const auto count = fiber->contextSize / sizeof(std::uint64_t);
+    std::uint64_t chunk[64];
+    std::uint64_t scanned = 0;
+    while (scanned < count) {
+        const auto batch = std::min<std::uint64_t>(64, count - scanned);
+        if (!CopyGuestIn(chunk, words + scanned, static_cast<std::size_t>(batch * sizeof(chunk[0])))) return false;
+        for (std::uint64_t i = 0; i < batch; ++i) {
+            if (chunk[i] != FIBER_CONTEXT_FILL) {
+                margin = (scanned + i) * sizeof(chunk[0]);
+                return true;
+            }
+        }
+        scanned += batch;
+    }
+    margin = fiber->contextSize;
+    return true;
+}
+
 static int32_t RunFiber(FiberObject* object, void* addr_context, uint64_t size_context, uint64_t arg_on_run, uint64_t* arg_on_return, std::uint64_t threadFramePointer) {
     auto* fiber = AsFiber(object);
     if (!fiber) return object ? SCE_FIBER_ERROR_INVALID : SCE_FIBER_ERROR_NULL;
@@ -753,9 +773,7 @@ int32_t APS5_VABI sceFiberGetInfo(FiberObject* object, FiberInfo* fiber_info) {
     std::memcpy(localInfo.name, fiber->name, sizeof(localInfo.name));
     localInfo.size_context_margin = static_cast<uint64_t>(-1);
     if (fiber->contextSizeCheck && fiber->context) {
-        const auto* words = SizedWindow(fiber);
-        const auto* end = words + fiber->contextSize / sizeof(std::uint64_t);
-        localInfo.size_context_margin = static_cast<uint64_t>(std::find_if(words, end, [](std::uint64_t word) { return word != FIBER_CONTEXT_FILL; }) - words) * sizeof(std::uint64_t);
+        if (!ContextMargin(fiber, localInfo.size_context_margin)) return SCE_FIBER_ERROR_INVALID;
     }
     return CopyGuestOut(fiber_info, &localInfo, sizeof(localInfo)) ? SCE_OK : SCE_FIBER_ERROR_INVALID;
 }
