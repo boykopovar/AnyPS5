@@ -156,7 +156,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 17, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 5, "SampledResourcePair changed: update the info encoder");
@@ -867,6 +867,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.instanceOffsetSgpr);
     writer.Value(result.vertexOffsetShared);
     writer.Value(result.instanceOffsetShared);
+    writer.Value(result.observesVertexIndex);
     writer.Value(result.vertexOffsetConflict);
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
@@ -941,6 +942,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetSgpr);
     reader.Value(result.vertexOffsetShared);
     reader.Value(result.instanceOffsetShared);
+    reader.Value(result.observesVertexIndex);
     reader.Value(result.vertexOffsetConflict);
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
@@ -1164,6 +1166,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
         out.Value(buffer.baseFormattedReads);
+        out.Value(buffer.returnsData);
         out.List(buffer.baseReadZeroMasks, [](Writer& nested, const BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
@@ -1280,7 +1283,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 41, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 42, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1296,6 +1299,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
         in.Value(buffer.baseFormattedReads);
+        in.Value(buffer.returnsData);
         in.List(buffer.baseReadZeroMasks, 8, [](Reader& nested, BufferReadZeroMask& proof) {
             nested.Value(proof.slot);
             nested.Value(proof.mask);
@@ -2049,6 +2053,10 @@ std::vector<std::byte> switchKeyFor(const std::function<const char*(const char*)
         if (name == PipelineSpecialization::RuntimeDescriptorFieldsSwitch) {
             if (!PipelineSpecialization::SwitchValueOn(value)) continue;
             value = "1";
+        }
+        if (name == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) {
+            value = PipelineSpecialization::RuntimeGraphicsFieldsValue(value);
+            if (value == nullptr) continue;
         }
         writer.Text(text);
         writer.Text(value);
@@ -2871,8 +2879,14 @@ std::vector<std::byte> SwitchKey(const std::function<const char*(const char*)>& 
 }
 
 std::string PipelineJournalName() {
-    if (!PipelineSpecialization::RuntimeDescriptorFields(true)) return "pipelines.journal";
-    static const auto runtimeFields = HashBytes(switchKeyFor([](const char* name) -> const char* { return std::string_view(name) == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr; }));
+    const bool compute = PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool graphics = PipelineSpecialization::RuntimeGraphicsFields(false);
+    if (!compute && !graphics) return "pipelines.journal";
+    static const auto runtimeFields = HashBytes(switchKeyFor([&](const char* name) -> const char* {
+        const std::string_view text(name);
+        if (graphics && text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch) return std::getenv(name);
+        return compute && text == PipelineSpecialization::RuntimeDescriptorFieldsSwitch ? "1" : nullptr;
+    }));
     return "pipelines-" + hex(runtimeFields) + ".journal";
 }
 
