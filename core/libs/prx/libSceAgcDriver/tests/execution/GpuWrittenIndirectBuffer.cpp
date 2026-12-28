@@ -696,16 +696,18 @@ void WaitWrittenIntoComputeQueue(const GuestBlock& block, bool chained) {
     Require(stored, name + ": queue 0 held its store until the compute queue's wait for it ended");
 }
 
-void WaitWrittenBeforeReopen(const GuestBlock& block) {
+void WaitWrittenBeforeReopen(const GuestBlock& block, bool sameLabel) {
     constexpr std::uint32_t Chain = 1u << 20u;
     constexpr std::uint32_t Handle = 9;
-    const std::string name = "a chained INDIRECT_BUFFER that a dispatch pointed from another wait to one for a label of a closed output";
+    const std::string name = std::string("a chained INDIRECT_BUFFER that a dispatch pointed from another wait to one for ") + (sameLabel ? "another value of the same label" : "a label of a closed output");
     const auto call = [&](std::size_t offset, std::uint32_t words) { return Pm4(0x3f, {Low(block.At(offset)), High(block.At(offset)) & 0xffffu, words | Chain}); };
-    const auto waitFor = [&](std::uint64_t address) { return Pm4(0x3c, {0x13, Low(address), High(address), 1, 0xffffffffu, 0x19}); };
+    const auto waitFor = [&](std::uint64_t address, std::uint32_t value = 1) { return Pm4(0x3c, {0x13, Low(address), High(address), value, 0xffffffffu, 0x19}); };
     const auto place = [&](std::size_t offset, const std::vector<std::uint32_t>& packet) { std::memcpy(block.Bytes(offset), packet.data(), packet.size() * sizeof(std::uint32_t)); };
     const auto label = block.At(LabelOffset);
     const auto gate = block.At(GateOffset);
-    const auto held = waitFor(label);
+    const auto heldOffset = sameLabel ? MarkerOffset : LabelOffset;
+    const std::uint32_t heldValue = sameLabel ? 2u : 1u;
+    const auto held = waitFor(block.At(heldOffset), heldValue);
     for (const auto offset : {MarkerOffset, LabelOffset, GateOffset}) Store(block, offset, 0);
     place(ChildOffset, waitFor(block.At(MarkerOffset)));
     place(BranchOffset, held);
@@ -720,7 +722,7 @@ void WaitWrittenBeforeReopen(const GuestBlock& block) {
     Packet secondDcb{second.data(), static_cast<std::uint32_t>(second.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && sceAgcDriverSubmitDcb(&secondDcb) == 0, name + ": the submissions failed");
     Store(block, GateOffset, 1);
-    AwaitBlockedOn(label, name);
+    AwaitBlockedOn(block.At(heldOffset), name);
     std::atomic<bool> entered{false};
     std::atomic<bool> reopened{false};
     std::thread reopen([&] {
@@ -730,12 +732,14 @@ void WaitWrittenBeforeReopen(const GuestBlock& block) {
         reopened.store(true);
     });
     entered.wait(false);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto deadline = std::chrono::steady_clock::now() + (sameLabel ? std::chrono::milliseconds(10000) : std::chrono::milliseconds(50));
+    while (!reopened.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool early = reopened.load();
-    Store(block, LabelOffset, 1);
+    Store(block, heldOffset, heldValue);
     reopen.join();
     AgcDriverWaitIdle_nid_postfix();
-    Require(!early, name + ": the output opened again while the queue still waited for the label");
+    if (sameLabel) Require(early, name + ": the output did not open again until the queue's wait for the unrelated label ended");
+    else Require(!early, name + ": the output opened again while the queue still waited for the label");
 }
 
 void WaitWrittenAfterReopen(const GuestBlock& block) {
@@ -815,7 +819,7 @@ int main() {
         RunReached(block, 0x5eed000au, Reached::ChainedInCalled);
         RunReached(block, 0x5eed000bu, Reached::JumpsBack);
         for (const bool chained : {false, true}) WaitWrittenIntoComputeQueue(block, chained);
-        WaitWrittenBeforeReopen(block);
+        for (const bool sameLabel : {false, true}) WaitWrittenBeforeReopen(block, sameLabel);
         WaitWrittenAfterReopen(block);
         AgcDriverShutdown_nid_postfix();
         std::puts("GPU-written indirect buffer: indirect buffers run what the dispatch before them wrote");

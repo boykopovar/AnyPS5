@@ -505,7 +505,9 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         const auto exemption = reopenExemptions.find(submission.serial);
         if (exemption != reopenExemptions.end()) {
             if (exemption->second.passed) return keepCopy("a video output has reopened without waiting for it");
-            reopenExemptions.erase(exemption);
+            if (const auto rewritten = reopenExemptionOf(expanded)) exemption->second = *rewritten;
+            else reopenExemptions.erase(exemption);
+            changed.notify_all();
         }
     }
     if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_changed");
@@ -1483,22 +1485,25 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
     }
 }
 
+std::optional<Driver::ReopenExemption> Driver::reopenExemptionOf(const Submission& submission) {
+    const std::span<const std::uint32_t> packet = submission.commands;
+    if (submission.suspend || submission.rewindTail != nullptr || packet.empty() || !std::ranges::all_of(submission.indirectSegments, &Submission::IndirectSegment::chained)) return std::nullopt;
+    const auto header = packet.front();
+    const auto opcode = (header >> 8u) & 0xffu;
+    if (header == FlipPacketHeader && packet.size() == FlipPacketWords && packet[1] != 0 && std::bit_cast<std::int32_t>(packet[2]) < 0) return ReopenExemption{packet[1]};
+    if ((header >> 30u) == 3u && header != RenderingWaitPacketHeader && !Pm4::Predicated(header) &&
+        ((opcode == 0x3cu && packet.size() == 7) || (opcode == 0x93u && packet.size() == 9)) &&
+        Pm4::PacketWords(header) == packet.size() && ((packet[1] >> 4u) & 3u) == 1u) {
+        const auto wait = Pm4::DecodeWait(packet);
+        return ReopenExemption{0u, wait.address, wait.bytes};
+    }
+    return std::nullopt;
+}
+
 void Driver::enqueue(Submission submission) {
     const auto queue = submission.queue;
     submission.waitFree = waitFree(submission);
-    const std::span<const std::uint32_t> packet = submission.commands;
-    if (!submission.suspend && submission.rewindTail == nullptr && std::ranges::all_of(submission.indirectSegments, &Submission::IndirectSegment::chained) && !packet.empty()) {
-        const auto header = packet.front();
-        const auto opcode = (header >> 8u) & 0xffu;
-        if (header == FlipPacketHeader && packet.size() == FlipPacketWords && packet[1] != 0 && std::bit_cast<std::int32_t>(packet[2]) < 0) {
-            reopenExemptions.emplace(submission.serial, ReopenExemption{packet[1]});
-        } else if ((header >> 30u) == 3u && header != RenderingWaitPacketHeader && !Pm4::Predicated(header) &&
-                   ((opcode == 0x3cu && packet.size() == 7) || (opcode == 0x93u && packet.size() == 9)) &&
-                   Pm4::PacketWords(header) == packet.size() && ((packet[1] >> 4u) & 3u) == 1u) {
-            const auto wait = Pm4::DecodeWait(packet);
-            reopenExemptions.emplace(submission.serial, ReopenExemption{0u, wait.address, wait.bytes});
-        }
-    }
+    if (const auto exemption = reopenExemptionOf(submission)) reopenExemptions.emplace(submission.serial, *exemption);
     auto& worker = workers[queue];
     for (const auto dword : submission.labelWrites) ++worker.unfinishedWrites[dword];
     worker.pending.push_back(std::move(submission));

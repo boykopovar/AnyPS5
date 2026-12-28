@@ -657,6 +657,7 @@ private:
         bool passed = false;
     };
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
+    static std::optional<ReopenExemption> reopenExemptionOf(const Submission& submission);
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
