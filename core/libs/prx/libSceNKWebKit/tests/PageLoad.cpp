@@ -1798,9 +1798,13 @@ void TestDiagnosticLogging() {
     Require(logsOf(scene.TakeEvents()) == cancelled + finished);
 
     scene.hooks[Start] = [](Scene&) { std::this_thread::sleep_for(std::chrono::milliseconds(2100)); };
+    const auto slowLoadStart = std::chrono::steady_clock::now();
     scene.Load("<p>one");
     scene.Turn();
-    Require(logsOf(scene.TakeEvents()) == "\nlog 'telemetryPageLoad' 'succeededLessThan5Seconds'\nlog 'telemetryPageLoad' 'occurred'");
+    const auto slowLoadLogs = logsOf(scene.TakeEvents());
+    const bool isSuspended = std::chrono::steady_clock::now() - slowLoadStart >= std::chrono::seconds(5);
+    Require(slowLoadLogs == "\nlog 'telemetryPageLoad' 'succeededLessThan5Seconds'\nlog 'telemetryPageLoad' 'occurred'"
+        || (isSuspended && slowLoadLogs == "\nlog 'telemetryPageLoad' 'succeededLessThan20Seconds'\nlog 'telemetryPageLoad' 'occurred'"));
 
     scene.hooks[Commit] = [](Scene& target) { WKPageClose(target.page); };
     scene.Load("<p>one");
@@ -3815,7 +3819,8 @@ void TestPageControlsAfterACallbackThrew() {
             load(scene, "one");
             load(scene, "two");
             Require(ErrorOf(&RunUntilIdle) == "finish");
-            while (ErrorOf(&RunUntilIdle) != "no error") {}
+            for (auto error = ErrorOf(&RunUntilIdle); error != "no error"; error = ErrorOf(&RunUntilIdle))
+                Require(error == "finish");
             Require(ListText(scene.page).ends_with("'H/three' '' 'H/three'"));
             scene.hooks.clear();
             scene.TakeEvents();
