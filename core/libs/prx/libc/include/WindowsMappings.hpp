@@ -576,6 +576,7 @@ public:
         for (auto it = views.lower_bound(address); page < end; ++it, page += pageBytes) {
             if (it == views.end() || it->first != page || it->second.viewBytes != pageBytes) return false;
             if (it->second.resident ? it->second.comparedWhenShared : it->second.page == nullptr || it->second.page->comparedWhenShared) return false;
+            if ((it->second.resident ? it->second.pins : it->second.page->pins) != 0) return false;
             if (!it->second.resident) continue;
             const auto run = std::prev(residentRuns.upper_bound(page));
             if (run->first < address || run->second.end > end) return false;
@@ -1384,7 +1385,7 @@ private:
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             if (it->second.page == nullptr) throw std::logic_error("a fenced host-pointer import covers resident guest memory");
         }
-        const auto pieces = fencePieces(address, end, [](const SharedPage& page) { return page.fences == 0; });
+        const auto pieces = fencePieces(address, end, [](const SharedPage& page) { return page.fences == 0 && page.pins == 0; });
         if (!protectFencePieces(pieces, true)) {
             const auto error = GetLastError();
             protectFencePieces(pieces, false);
@@ -1397,7 +1398,7 @@ private:
 
     void fenceNewView(std::uintptr_t base) {
         const auto& view = views.at(base);
-        if (view.page->fences == 0) return;
+        if (view.page->fences == 0 || view.page->pins != 0) return;
         std::vector<FencePiece> pieces;
         addFencePieces(pieces, base, view);
         if (!protectFencePieces(pieces, true)) fail("fence a new view of shared guest pages");
