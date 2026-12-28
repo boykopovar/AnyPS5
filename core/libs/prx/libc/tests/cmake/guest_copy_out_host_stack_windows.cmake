@@ -9,4 +9,5 @@ if(WIN32)
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     set_tests_properties(guest_copy_out_host_stack_windows_write_log PROPERTIES TIMEOUT 10 ENVIRONMENT "APS5_DIGEST_EPOCH_MEMO=1" ENVIRONMENT_MODIFICATION
         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    set_property(TEST guest_copy_out_host_stack_windows APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_DIGEST_EPOCH_MEMO=unset:" "APS5_VERIFY_DIGEST_EPOCH_MEMO=unset:")
 endif()
