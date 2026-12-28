@@ -15266,10 +15266,6 @@ int APS5_VABI _ZN7WebCore17HTMLSelectElement20optionSelectedByUserEibb() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN7WebCore17HTMLSelectElement4itemEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore17HTMLSelectElement6removeEi() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -15283,10 +15279,6 @@ int APS5_VABI _ZN7WebCore17HTMLSelectElement7setSizeEj() {
 }
 
 int APS5_VABI _ZN7WebCore17HTMLSelectElement8setValueERKN3WTF6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN7WebCore17HTMLSelectElement9namedItemERKN3WTF10AtomStringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -23903,30 +23895,6 @@ int APS5_VABI _ZNK7WebCore17HTMLLegendElement4formEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement18ownerSelectElementEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement21isDisabledFormControlEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement4textEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5indexEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5labelEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLOptionElement5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore17HTMLPlugInElement12pluginWidgetENS0_19PluginLoadingPolicyE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23940,10 +23908,6 @@ int APS5_VABI _ZNK7WebCore17HTMLSelectElement13selectedIndexEv() {
 }
 
 int APS5_VABI _ZNK7WebCore17HTMLSelectElement5valueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore17HTMLSelectElement6lengthEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24096,14 +24060,6 @@ int APS5_VABI _ZNK7WebCore19DragCaretController30caretRectInRootViewCoordinatesE
 }
 
 int APS5_VABI _ZNK7WebCore19DragCaretController40editableElementRectInRootViewCoordinatesEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement14groupLabelTextEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement18ownerSelectElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
