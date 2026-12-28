@@ -11340,9 +11340,9 @@ struct MixedTable {
     TableMemory untracked;
 };
 
-void comparedTableMemoTests() {
+bool comparedTableMemoTests() {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
     MixedTable memory;
     {
         ComparedTable table(memory.Addresses());
@@ -11371,6 +11371,7 @@ void comparedTableMemoTests() {
     }
     Require(mock.live == 0, "the memoized table leaked Vulkan objects");
     std::puts("compared table memo tests passed");
+    return true;
 }
 
 struct ModuleShape {
@@ -21463,8 +21464,9 @@ int main(int argc, char** argv) {
         }
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--compared-table-memo") {
-            comparedTableMemoTests();
-            return 0;
+            if (comparedTableMemoTests()) return 0;
+            std::puts("skipped, guest writes are not watched: compared table memo not tested");
+            return 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
