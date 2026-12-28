@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -63,9 +64,9 @@ Element* ById(const Document& document, std::string_view id) {
     return element;
 }
 
-Ref<Element> CreateWithoutValue(Document& document, ElementName element, NodeName attribute) {
+Ref<Element> CreateWith(Document& document, ElementName element, NodeName attribute, const String& value) {
     const auto created = Dom::CreateElement(document, Markup::NameForNode(element));
-    const Dom::NewAttribute attributes[] = {{Markup::NameForNode(attribute), String()}};
+    const Dom::NewAttribute attributes[] = {{Markup::NameForNode(attribute), value}};
     Dom::ParserSetAttributes(*created, attributes);
     return created;
 }
@@ -100,9 +101,10 @@ void TestAnchorAddresses() {
         }
     }
 
-    const auto document = Parse(u"<a id=none name=x></a><a id=blob href=blob:https://a.example/1></a>");
+    const auto document = Parse(u"<a id=none name=x></a><a id=blob href=blob:https://a.example/1></a>", PageWithEncoding(u"UTF-8"));
+    Require(Is(_ZNK7WebCore14SecurityOrigin8toStringEv(&Dom::SecurityOriginOf(*document)), "http://host"));
     const Element* none = ById(*document, "none");
-    const auto withoutValue = CreateWithoutValue(*document, ElementName::HTML_a, NodeName::hrefAttr);
+    const auto withoutValue = CreateWith(*document, ElementName::HTML_a, NodeName::hrefAttr, String());
     for (const Element* anchor : {none, static_cast<const Element*>(withoutValue.Get())}) {
         const OwnedUrl url = _ZNK7WebCore17HTMLAnchorElement4hrefEv(anchor);
         Require(!url.impl && !Dom::IsValid(url) && Is(_ZNK7WebCore17HTMLAnchorElement6originEv(anchor), "null"));
@@ -153,7 +155,7 @@ void TestBaseAddress() {
     Require(Is(BaseAddressOf(base), "sub/") && BaseAddressOf(base).impl == Dom::AttributeValue(*base, NodeName::hrefAttr));
     Require(Is(BaseAddressOf(ById(*document, "none")), ""));
     setUri(u"https://uri/x/y");
-    Require(Is(BaseAddressOf(CreateWithoutValue(*document, ElementName::HTML_base, NodeName::hrefAttr).Get()), "https://uri/x/y"));
+    Require(Is(BaseAddressOf(CreateWith(*document, ElementName::HTML_base, NodeName::hrefAttr, String()).Get()), "https://uri/x/y"));
 }
 
 void TestAddressesOfAPage() {
@@ -184,12 +186,76 @@ void TestAddressesOfAPage() {
     utf8->decoder = nullptr;
 }
 
+void TestCrossOrigin() {
+    struct Case {
+        std::u16string_view attribute;
+        const char* setting;
+    };
+    constexpr Case cases[] = {
+        {u"", nullptr},
+        {u"crossorigin", "anonymous"},
+        {u"crossorigin=anonymous", "anonymous"},
+        {u"crossorigin=Use-Credentials", "use-credentials"},
+        {u"crossorigin=' use-credentials'", "anonymous"},
+        {u"crossorigin=use-credentialsx", "anonymous"},
+        {u"crossorigin=use-credential", "anonymous"},
+        {u"crossorigin=u\u017fe-credentials", "anonymous"},
+        {u"crossorigin=use&#13;credentials", "anonymous"},
+        {u"cross-origin=use-credentials", nullptr},
+    };
+    const auto isSetting = [](const String& string, const char* setting) { return setting ? Is(string, setting) : !string.impl; };
+    for (const Case& test : cases) {
+        const auto document = Parse(std::u16string(u"<link id=link ").append(test.attribute).append(u"><script id=script type=x ").append(test.attribute).append(u"></script>"));
+        Require(isSetting(_ZNK7WebCore15HTMLLinkElement11crossOriginEv(ById(*document, "link")), test.setting));
+        Require(isSetting(_ZNK7WebCore17HTMLScriptElement11crossOriginEv(ById(*document, "script")), test.setting));
+    }
+    const auto document = Parse(u"");
+    Require(!_ZNK7WebCore15HTMLLinkElement11crossOriginEv(CreateWith(*document, ElementName::HTML_link, NodeName::crossoriginAttr, String()).Get()).impl);
+    const String credentials = WtfAbi::MakeString(u"use-credentials");
+    Require(Is(_ZNK7WebCore15HTMLLinkElement11crossOriginEv(CreateWith(*document, ElementName::HTML_link, NodeName::crossoriginAttr, credentials).Get()), "use-credentials"));
+    Require(Is(_ZNK7WebCore17HTMLScriptElement11crossOriginEv(CreateWith(*document, ElementName::HTML_script, NodeName::crossoriginAttr, credentials).Get()), "use-credentials"));
+}
+
+void TestRelation() {
+    const auto document = Parse(u"<link id=a rel=' Next  prev '><link id=empty rel><link id=none rev=next>");
+    const Element* link = ById(*document, "a");
+    const AtomString* relation = _ZNK7WebCore15HTMLLinkElement3relEv(link);
+    Require(Is(relation->string, " Next  prev ") && relation->string.impl == Dom::AttributeValue(*link, NodeName::relAttr));
+    Require(relation == _ZNK7WebCore15HTMLLinkElement3relEv(link));
+    Require(Is(_ZNK7WebCore15HTMLLinkElement3relEv(ById(*document, "empty"))->string, ""));
+    Require(!_ZNK7WebCore15HTMLLinkElement3relEv(ById(*document, "none"))->string.impl);
+}
+
+void TestTitleText() {
+    const auto document = Parse(u"<title id=a> a&amp;<b>\u4e2d </title><title id=empty></title>");
+    Require(Dom::UnitsOf(_ZNK7WebCore16HTMLTitleElement4textEv(ById(*document, "a")).impl) == u" a&<b>\u4e2d ");
+    Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(ById(*document, "empty")), ""));
+
+    const auto title = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_title));
+    const auto inner = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_b));
+    Dom::ParserAppendChild(*inner, *Dom::CreateTextNode(*document, WtfAbi::MakeString(u"inner")));
+    const auto nested = Dom::CreateElement(*document, Markup::NameForNode(ElementName::HTML_title));
+    Dom::ParserAppendChild(*nested, *inner);
+    Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(nested.Get()), ""));
+    Dom::ParserRemoveChild(*nested, *inner);
+
+    Dom::ParserAppendChild(*title, *Dom::CreateTextNode(*document, WtfAbi::MakeString(u"one ")));
+    Dom::ParserAppendChild(*title, *inner);
+    Dom::ParserAppendChild(*title, *Dom::CreateComment(*document, WtfAbi::MakeString(u"comment")));
+    Dom::ParserAppendChild(*title, *Dom::CreateTextNode(*document, WtfAbi::MakeString(u"two")));
+    Require(Is(_ZNK7WebCore16HTMLTitleElement4textEv(title.Get()), "one two"));
+}
+
 template <typename TException>
 void RequireAllStop(const Element* element) {
     RequireThrows<TException>([&] { _ZNK7WebCore17HTMLAnchorElement4hrefEv(element); });
     RequireThrows<TException>([&] { _ZNK7WebCore17HTMLAnchorElement6originEv(element); });
     RequireThrows<TException>([&] { _ZN7WebCore17HTMLAnchorElement4textEv(element); });
     RequireThrows<TException>([&] { _ZNK7WebCore15HTMLBaseElement4hrefEv(element); });
+    RequireThrows<TException>([&] { _ZNK7WebCore15HTMLLinkElement3relEv(element); });
+    RequireThrows<TException>([&] { _ZNK7WebCore15HTMLLinkElement11crossOriginEv(element); });
+    RequireThrows<TException>([&] { _ZNK7WebCore17HTMLScriptElement11crossOriginEv(element); });
+    RequireThrows<TException>([&] { _ZNK7WebCore16HTMLTitleElement4textEv(element); });
 }
 
 void TestStops() {
@@ -216,6 +282,9 @@ int main() {
         TestAnchorText();
         TestBaseAddress();
         TestAddressesOfAPage();
+        TestCrossOrigin();
+        TestRelation();
+        TestTitleText();
         TestStops();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "unexpected exception: %s\n", error.what());
