@@ -260,6 +260,49 @@ void CoalescingBoundsAndConcurrency() {
     std::fclose(file);
 }
 
+void InterleavedStreamsAcrossBufferLimit() {
+    std::FILE* first = TemporaryFile::Open();
+    std::FILE* second = TemporaryFile::Open();
+    Check(first != nullptr && second != nullptr, "temporary interleaved streams");
+    auto& log = AgcDriver::AsyncLog::Get();
+    std::string expectedFirst;
+    std::string expectedSecond;
+    {
+        HeldStream heldFirst(first);
+        HeldStream heldSecond(second);
+        constexpr std::array payloadSizes{65535u, 65536u, 65537u};
+        for (std::size_t index = 0; index < payloadSizes.size(); ++index) {
+            const auto number = static_cast<int>(index);
+            log.Defer(first, "first start %d\n", number);
+            expectedFirst += "first start " + std::to_string(number) + "\n";
+            const auto firstPayload = LargeLine(index, payloadSizes[index]);
+            log.Write(first, firstPayload.data(), firstPayload.size());
+            expectedFirst += firstPayload;
+
+            log.Defer(second, "second middle %d\n", number);
+            expectedSecond += "second middle " + std::to_string(number) + "\n";
+            const auto secondPayload = LargeLine(index + payloadSizes.size(), payloadSizes[index]);
+            log.Write(second, secondPayload.data(), secondPayload.size());
+            expectedSecond += secondPayload;
+
+            log.Defer(first, "first end %d\n", number);
+            expectedFirst += "first end " + std::to_string(number) + "\n";
+        }
+        Check(!log.FlushFor(100ms), "the interleaved flush completed while both output streams were held");
+        heldFirst.Release();
+        heldSecond.Release();
+        Check(log.FlushFor(10s), "the interleaved flush did not complete after releasing both streams");
+    }
+    const auto firstText = ReadAll(first);
+    const auto secondText = ReadAll(second);
+    Check(firstText == expectedFirst, "the first output stream mixed, reordered or lost its entries around the buffer limit");
+    Check(secondText == expectedSecond, "the second output stream mixed, reordered or lost its entries around the buffer limit");
+    log.Flush();
+    Check(ReadAll(first) == firstText && ReadAll(second) == secondText, "a second flush added duplicate interleaved output");
+    std::fclose(first);
+    std::fclose(second);
+}
+
 void FlushWaitsForHeldStream() {
     std::FILE* file = TemporaryFile::Open();
     Check(file != nullptr, "temporary file");
@@ -495,6 +538,7 @@ int main(int argc, char** argv) {
         Coalescing();
         CoalescingExpiryAndFlush();
         CoalescingBoundsAndConcurrency();
+        InterleavedStreamsAcrossBufferLimit();
         FlushWaitsForHeldStream();
         BoundedFlushGivesUp();
         FullQueueBlocksCaller();
