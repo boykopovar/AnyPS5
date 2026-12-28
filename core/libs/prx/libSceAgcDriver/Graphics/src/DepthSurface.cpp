@@ -247,7 +247,7 @@ struct DepthGuard {
     std::shared_ptr<std::atomic<bool>> hostEverWritten;
 };
 
-std::shared_mutex& depthGuardMutex() {
+PrimedSharedMutex& depthGuardMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
