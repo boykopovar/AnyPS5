@@ -249,6 +249,22 @@ std::uint32_t ShaderRuns = 0;
 Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const Program& program, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler, const std::vector<Coordinate>& coordinates) {
     ++ShaderRuns;
     Samples samples;
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
+    std::copy(buffer.begin(), buffer.end(), userData.begin());
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
+    const auto code = program.code;
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
     for (std::size_t first = 0; first < coordinates.size(); first += Threads) {
         Buffer.fill(0xdeadbeefu);
         for (std::uint32_t lane = 0; lane < Threads; ++lane) {
@@ -257,22 +273,6 @@ Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget
             Buffer[lane * Words + 1u] = std::bit_cast<std::uint32_t>(coordinate.v);
             Buffer[lane * Words + 2u] = 0xffffc0c0u | (static_cast<std::uint32_t>(coordinate.du) & 0x3fu) | ((static_cast<std::uint32_t>(coordinate.dv) & 0x3fu) << 8u);
         }
-        std::vector<std::uint32_t> userData(16, 0u);
-        const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
-        std::copy(buffer.begin(), buffer.end(), userData.begin());
-        std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-        std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-        const auto code = program.code;
-        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-        const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
-        ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-            {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-            target,
-            {0, 0, 0, 128}
-        };
-        request.useCache = false;
-        const auto result = ShaderRecompiler::Recompile(request);
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Threads && first + lane < coordinates.size(); ++lane) {

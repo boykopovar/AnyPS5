@@ -33,7 +33,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/SQLiteFileSystemDatabaseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
-#include "prx/libSceNKWebKit/src/BlobDataFileReferenceAbi.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -42,10 +42,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 namespace {
 
-using NKWebKit::WebCoreAbi::OptionalWallTime;
+using NKWebKit::WebCoreAbi::ReturnedPair;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
@@ -82,6 +83,16 @@ String AppendSuffix(const String& path, const char* suffix) {
     return String(impl);
 }
 
+std::optional<double> CreationTime(const String& fileName) {
+    if (!fileName.impl || !fileName.impl->length) return {};
+    const auto representation = FileSystemRepresentation(fileName);
+    const char* data = Data(representation);
+    if (!data) return {};
+    FileStat status{};
+    if (stat_nid_postfix(data, &status) != 0) return {};
+    return static_cast<double>(status.st_birthtim.tv_sec);
+}
+
 }  // namespace
 
 extern "C" {
@@ -97,14 +108,10 @@ bool APS5_VABI _ZN7WebCore16SQLiteFileSystem18deleteDatabaseFileERKN3WTF6StringE
     return !fileExists;
 }
 
-OptionalWallTime APS5_VABI _ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE(const String& fileName) {
-    if (!fileName.impl || !fileName.impl->length) return OptionalWallTime{};
-    const auto representation = FileSystemRepresentation(fileName);
-    const char* data = Data(representation);
-    if (!data) return OptionalWallTime{};
-    FileStat status{};
-    if (stat_nid_postfix(data, &status) != 0) return OptionalWallTime{};
-    return OptionalWallTime{static_cast<double>(status.st_birthtim.tv_sec)};
+ReturnedPair APS5_VABI _ZN7WebCore16SQLiteFileSystem20databaseCreationTimeERKN3WTF6StringE(void* first, const void* second) {
+    return NKWebKit::WebCoreAbi::ReturnSeconds(first, second, [](const void* fileName) {
+        return CreationTime(*static_cast<const String*>(fileName));
+    });
 }
 
 }

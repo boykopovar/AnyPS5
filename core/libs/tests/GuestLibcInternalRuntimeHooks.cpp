@@ -32,14 +32,14 @@ int main() {
     std::uintptr_t untouchedLockInfo[10];
     std::memcpy(untouchedLockInfo, lockInfo, sizeof(lockInfo));
 
-    libSceLibcInternalInventory_268_nid_no_patch();
-    Require(libSceLibcInternalInventory_269_nid_no_patch() == 0, "_malloc_finalize_lv2 must return 0");
-    libSceLibcInternalInventory_277_nid_no_patch(locks);
-    libSceLibcInternalInventory_278_nid_no_patch("rtld error %d", 1);
-    Require(libSceLibcInternalInventory_279_nid_no_patch() == 7, "_rtld_get_stack_prot must return 7");
-    libSceLibcInternalInventory_280_nid_no_patch(lockInfo);
-    libSceLibcInternalInventory_280_nid_no_patch(nullptr);
-    Require(libSceLibcInternalInventory_281_nid_no_patch() == 0, "_sceLibcGetMallocParam must return 0");
+    _init_tls_nid_no_patch();
+    Require(_malloc_finalize_lv2_nid_no_patch() == 0, "_malloc_finalize_lv2 must return 0");
+    _rtld_atfork_pre_nid_no_patch(locks);
+    _rtld_error_nid_no_patch("rtld error %d", 1);
+    Require(_rtld_get_stack_prot_nid_no_patch() == 7, "_rtld_get_stack_prot must return 7");
+    _rtld_thread_init_nid_no_patch(lockInfo);
+    _rtld_thread_init_nid_no_patch(nullptr);
+    Require(_sceLibcGetMallocParam_nid_no_patch() == 0, "_sceLibcGetMallocParam must return 0");
     _thread_init_nid_postfix();
     _thread_init_stub_nid_postfix();
     _malloc_thread_cleanup_nid_postfix();

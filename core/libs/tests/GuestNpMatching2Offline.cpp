@@ -49,6 +49,18 @@ void Require(bool value, const char* name, const char* what) {
     ++failures;
 }
 
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        return message.find("sceNpMatching2SetExtraInitParam") != std::string::npos &&
+            message.find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 using CreateContextAFn = decltype(&sceNpMatching2CreateContextA);
 using RegisterLobbyCallbackFn = int (APS5_VABI*)(std::uint16_t, void*, void*);
 using RequestFn = int (APS5_VABI*)(std::uint16_t, const void*, const void*, std::uint32_t*);
@@ -108,7 +120,8 @@ void CheckOfflineRequests(CreateContextAFn createContextA) {
     Require(sceNpMatching2SetExtraInitParam(nullptr) == InvalidArgument, "sceNpMatching2SetExtraInitParam", "a null parameter was taken");
     Require(sceNpMatching2SetExtraInitParam(&extra) == 0, "sceNpMatching2SetExtraInitParam", "a parameter before initialization was refused");
     errno = 71;
-    Require(sceNpMatching2SetExtraInitParam(reinterpret_cast<const void*>(0x10)) == InvalidArgument && errno == 71, "sceNpMatching2SetExtraInitParam", "an unreadable parameter was taken or errno changed");
+    Require(Faults([&] { sceNpMatching2SetExtraInitParam(reinterpret_cast<const void*>(0x10)); }), "sceNpMatching2SetExtraInitParam", "an unreadable parameter did not guest-fault");
+    Require(errno == 71, "sceNpMatching2SetExtraInitParam", "an unreadable parameter changed errno");
     Require(getWorldInfoList(1, serverRequest, nullptr, &requestId) == NotInitialized && requestId == 77, "sceNpMatching2GetWorldInfoList", "a request before initialization did not return NOT_INITIALIZED");
     Require(leaveRoom(1, nullptr, nullptr, &requestId) == NotInitialized && requestId == 77, "sceNpMatching2LeaveRoom", "a null request before initialization did not return NOT_INITIALIZED");
     Require(getServerId(1, nullptr) == NotInitialized, "sceNpMatching2GetServerId", "a null output before initialization did not return NOT_INITIALIZED");
