@@ -92,6 +92,35 @@ bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
     return false;
 }
 
+struct WaiterGuard {
+    std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter;
+    bool active = false;
+    TimedWait::ThreadExitCleanup exitCleanup;
+
+    explicit WaiterGuard(const TimedWait::Condition* condition)
+        : waiter(AddWaiter(condition)), active(true) {
+        exitCleanup.Register(&RemoveOnThreadExit, this);
+    }
+
+    ~WaiterGuard() { Release(); }
+    WaiterGuard(const WaiterGuard&) = delete;
+    WaiterGuard& operator=(const WaiterGuard&) = delete;
+
+    void Release() {
+        if (!active) return;
+        exitCleanup.Unregister();
+        active = false;
+        RemoveWaiter(waiter);
+    }
+
+    static void RemoveOnThreadExit(void* raw) {
+        auto* self = static_cast<WaiterGuard*>(raw);
+        if (!self->active) return;
+        self->active = false;
+        RemoveWaiter(self->waiter);
+    }
+};
+
 int mutexOwnership(PthreadMutex* mutex, PthreadMutex* owned) {
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
@@ -146,7 +175,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
-        const auto waiter = AddWaiter(condition.get());
+        WaiterGuard waiter(condition.get());
         WakingLock<RecursiveTimedMutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
@@ -155,7 +184,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.unlock();
         timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-        RemoveWaiter(waiter);
+        waiter.Release();
         for (int level = 1; level < previousCount; ++level)
             m->_rmtx.lock();
         m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
@@ -163,12 +192,12 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         lock.release();
         return finishWait(condition, timedOut);
     }
-    const auto waiter = AddWaiter(condition.get());
+    WaiterGuard waiter(condition.get());
     WakingLock<std::timed_mutex> waking{m, m->_mtx};
     std::unique_lock lock(waking, std::adopt_lock);
     m->_owner.store(std::thread::id{}, std::memory_order_release);
     timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-    RemoveWaiter(waiter);
+    waiter.Release();
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
     lock.release();
     return finishWait(condition, timedOut);
