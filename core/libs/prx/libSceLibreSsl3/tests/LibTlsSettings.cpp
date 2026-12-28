@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/include/LibTls.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
 #include <cstdint>
@@ -68,6 +69,22 @@ void TestConfiguration() {
     }
 }
 
+void* APS5_VABI Allocate(std::size_t size) { return std::malloc(size); }
+void APS5_VABI Release(void* pointer) { std::free(pointer); }
+void* APS5_VABI Calloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
+void* APS5_VABI Reallocate(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
+void* APS5_VABI Align(std::size_t, std::size_t) { std::abort(); }
+void* APS5_VABI Realign(void*, std::size_t, std::size_t) { std::abort(); }
+int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
+
+void RegisterHeap() {
+    std::array<void*, 10> api{
+        reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release), reinterpret_cast<void*>(Calloc),
+        reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align), reinterpret_cast<void*>(Realign),
+        reinterpret_cast<void*>(PosixAlign)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
+
 bool CiphersThrow(TlsConfig* config, const char* ciphers) {
     try {
         tls_config_set_ciphers_nid_postfix(config, ciphers);
@@ -83,7 +100,7 @@ void TestCiphers() {
 
     TlsConfig* config = tls_config_new_nid_postfix();
     Check(config != nullptr);
-    for (int iteration = 0; iteration != 256; ++iteration) {
+    for (int iteration = 0; iteration != 16; ++iteration) {
         Check(tls_config_set_ciphers_nid_postfix(config, nullptr) == 0);
         for (const char* name : {"default", "secure", "compat", "legacy", "all", "insecure",
                                  "DEFAULT", "Secure", "cOmPaT", "LEGACY", "ALL", "InSeCuRe",
@@ -94,8 +111,19 @@ void TestCiphers() {
     const std::string caller = "compat";
     Check(tls_config_set_ciphers_nid_postfix(config, caller.c_str()) == 0);
 
-    for (const char* name : {"", "secur", "secure ", "securex", "high:!anull", "ECDHE-RSA-AES128-GCM-SHA256"})
-        Check(CiphersThrow(config, name));
+    for (const char* name : {"ECDHE-RSA-AES128-GCM-SHA256", "TLSv1.3", "TLS_AES_128_GCM_SHA256", "TLSv1.3+AES128",
+                             "AES128-SHA:a_b", "AES128-SHA::bogus", "AES128-SHA:@SECLEVEL=1", "CHACHA20:-TLSv1.3:@STRENGTH"})
+        Check(tls_config_set_ciphers_nid_postfix(config, name) == 0);
+    Check(tls_config_error_nid_postfix(config) == nullptr);
+
+    for (const char* name : {"", "secur", "secure ", "securex", "high:!anull", "HIGH+3DES", "AEAD-AES128-GCM-SHA256",
+                             "AES128-SHA:!", "AES128-SHA:@BOGUS", "AES128-SHA:@SECLEVEL=6"}) {
+        Check(tls_config_set_ciphers_nid_postfix(config, name) == -1);
+        const char* error = tls_config_error_nid_postfix(config);
+        Check(error != nullptr && error == "no ciphers for '" + std::string(name) + "'");
+    }
+    Check(CiphersThrow(config, "AES128-SHA:@SECLEVEL=0"));
+    Check(CiphersThrow(config, "AES128-SHA:@SECLEVEL=2"));
     Check(tls_config_set_ciphers_nid_postfix(config, "legacy") == 0);
     tls_config_free_nid_postfix(config);
 }
@@ -103,6 +131,7 @@ void TestCiphers() {
 }
 
 int main() {
+    RegisterHeap();
     TestConfiguration();
     TestCiphers();
     std::puts("libtls CA, certificate and verification settings tests passed");

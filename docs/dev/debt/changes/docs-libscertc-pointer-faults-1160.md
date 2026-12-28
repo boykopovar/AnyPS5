@@ -1,0 +1,9 @@
+# libSceRtc
+
+## change for unwritable destination or unreadable source pointers
+
+- [sceRtcGetCurrentTick, sceRtcGetCurrentNetworkTick, sceRtcGetCurrentClock, sceRtcGetCurrentClockLocalTime, sceRtcGetCurrentRawNetworkTick, sceRtcGetCurrentAdNetworkTick, sceRtcGetCurrentDebugNetworkTick, sceRtcSetCurrentTick, sceRtcGetTick, sceRtcSetTick, sceRtcConvertDateTimeToTick, sceRtcConvertTickToDateTime, sceRtcGetTime_t, sceRtcSetTime_t, sceRtcConvertDateTimeToTime_t, sceRtcConvertTime_tToDateTime, sceRtcGetWin32FileTime, sceRtcSetWin32FileTime, sceRtcGetDosTime, sceRtcSetDosTime](../../../core/libs/prx/libSceRtc/Export.cpp) (libSceRtc) - except for `sceRtcGetCurrentClockLocalTime`, returning `0x80B50002` (`SCE_RTC_ERROR_INVALID_POINTER`) for unwritable destination or unreadable source pointers is an unmeasured host-safety fallback. A PS5 (firmware 11.60, payload process, two runs) raised signal 11 for `sceRtcGetCurrentClockLocalTime(8)`, so that function calls `GuestFault_nid_no_patch`.
+
+## change for an unreadable non-null tick or an unwritable destination
+
+- [sceRtcCompareTick, sceRtcConvertUtcToLocalTime, sceRtcConvertLocalTimeToUtc, sceRtcFormatRFC3339, sceRtcFormatRFC3339LocalTime, sceRtcFormatRFC2822, sceRtcFormatRFC2822LocalTime, sceRtcFormatRFC3339Precise, sceRtcFormatRFC3339PreciseLocalTime](../../../core/libs/prx/libSceRtc/Export.cpp) (libSceRtc) - the two conversions and the two `Precise` formats remain unmeasured host-safety fallbacks returning `0x80B50002` (pointer order against zone and precision unmeasured). For the other five, a PS5 (firmware 11.60, payload process, one run) raised signal 11 on `0x1234`, so they call `GuestFault_nid_no_patch`; an out-of-range zone returns `0x80B50003` before destination write in both formats, after the tick read in `sceRtcFormatRFC3339` and before it in `sceRtcFormatRFC2822`.

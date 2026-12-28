@@ -1,8 +1,12 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -49,9 +53,74 @@ void Header(HTTPHeaderName name, std::u16string_view value, bool expected, bool 
     entry.value.impl = nullptr;
 }
 
+void CheckNumbersOfProgram(std::uint32_t sdkVersion, int contentType, int names) {
+    ProgramSdkVersion::Set(sdkVersion);
+    for (int number = -1; number <= names; ++number) {
+        Text value(u"text/plain", false);
+        CommonHeader entry{std::bit_cast<ProgramHeaderName>(number), value.value};
+        HTTPHeaderMap map{{&entry, 1, 1}, {nullptr, 0, 0}};
+        if (number >= 0 && number < names) {
+            Check(u"GET", map, number == 0 || number == contentType, "header number", false);
+        } else {
+            Text method(u"GET", false);
+            ++checks;
+            try {
+                _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(method.value, map);
+                ++failures;
+                std::fprintf(stderr, "header number %d of version %08x did not throw\n", number, sdkVersion);
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        entry.value.impl = nullptr;
+    }
+}
+
+void CheckRanges() {
+    struct Case { std::u16string value; bool expected; };
+    const Case cases[] = {
+        {u"bytes=0-499", true},
+        {u"BYTES=500-", true},
+        {u"bytes=-500", false},
+        {u"bytes=0-1,3-4", false},
+        {u"bytes=2-1", false},
+        {u"bytes=0--1", true},
+        {u"bytes=0--2", false},
+        {u"bytes=+0-+1", true},
+        {u"bytes=0-9223372036854775807", true},
+        {u"bytes=0-9223372036854775808", false},
+        {u"bytes=9223372036854775808-", false},
+        {u"bytes=0--9223372036854775808", false},
+        {u"bytes=0--9223372036854775809", false},
+        {u"bytes=0-1 ", false},
+        {u"bytes =0-1", false},
+        {u"bytes=\t0-1", false},
+        {u"bytes\r\n=0-1\r\n", true},
+        {u"bytes=\v0-\f1\v", true},
+        {u"bytes=0-1junk", false},
+        {u"bytes=0", false},
+        {u"bytes=", false},
+        {u"items=0-1", false},
+        {u"", false},
+        {std::u16string(u"bytes=") + std::u16string(121, '0') + u"-", true},
+        {std::u16string(u"bytes=") + std::u16string(122, '0') + u"-", false},
+    };
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05500000u, 0x08600000u, 0u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const auto& test : cases) {
+            for (const bool wide : {false, true}) Header(HTTPHeaderName::Range, test.value, test.expected && sdkVersion == 0x09000000u, wide);
+        }
+        Header(HTTPHeaderName::Range, u"bytes=\uff10-1", false, true);
+    }
+}
+
 }  // namespace
 
 int main() {
+    CheckNumbersOfProgram(0x03200000, 25, 84);
+    CheckNumbersOfProgram(0x08000000, 25, 90);
+    CheckNumbersOfProgram(0x09000000, 26, 95);
+    CheckRanges();
+    ProgramSdkVersion::Set(0);
     for (bool wide : {false, true}) {
         HTTPHeaderMap empty{};
         for (auto method : {u"GET", u"HEAD", u"POST"}) Check(method, empty, true, "simple method", wide);
@@ -94,29 +163,6 @@ int main() {
             {HTTPHeaderName::ContentType, u"application/json", false},
             {HTTPHeaderName::ContentType, u"text/html", false},
             {HTTPHeaderName::ContentType, u"multipart/mixed", false},
-            {HTTPHeaderName::Range, u"bytes=0-499", true},
-            {HTTPHeaderName::Range, u"BYTES=500-", true},
-            {HTTPHeaderName::Range, u"bytes=-500", false},
-            {HTTPHeaderName::Range, u"bytes=0-1,3-4", false},
-            {HTTPHeaderName::Range, u"bytes=2-1", false},
-            {HTTPHeaderName::Range, u"bytes=0--1", true},
-            {HTTPHeaderName::Range, u"bytes=0--2", false},
-            {HTTPHeaderName::Range, u"bytes=+0-+1", true},
-            {HTTPHeaderName::Range, u"bytes=0-9223372036854775807", true},
-            {HTTPHeaderName::Range, u"bytes=0-9223372036854775808", false},
-            {HTTPHeaderName::Range, u"bytes=9223372036854775808-", false},
-            {HTTPHeaderName::Range, u"bytes=0--9223372036854775808", false},
-            {HTTPHeaderName::Range, u"bytes=0--9223372036854775809", false},
-            {HTTPHeaderName::Range, u"bytes=0-1 ", false},
-            {HTTPHeaderName::Range, u"bytes =0-1", false},
-            {HTTPHeaderName::Range, u"bytes=\t0-1", false},
-            {HTTPHeaderName::Range, u"bytes\r\n=0-1\r\n", true},
-            {HTTPHeaderName::Range, u"bytes=\v0-\f1\v", true},
-            {HTTPHeaderName::Range, u"bytes=0-1junk", false},
-            {HTTPHeaderName::Range, u"bytes=0", false},
-            {HTTPHeaderName::Range, u"bytes=", false},
-            {HTTPHeaderName::Range, u"items=0-1", false},
-            {HTTPHeaderName::Range, u"", false},
             {HTTPHeaderName::Authorization, u"", false},
             {HTTPHeaderName::ContentLength, u"0", false},
         };
@@ -134,8 +180,6 @@ int main() {
         }
         Header(HTTPHeaderName::ContentType, std::u16string(u"text/plain;x=") + std::u16string(115, 'a'), true, wide);
         Header(HTTPHeaderName::ContentType, std::u16string(u"text/plain;x=") + std::u16string(116, 'a'), false, wide);
-        Header(HTTPHeaderName::Range, std::u16string(u"bytes=") + std::u16string(121, '0') + u"-", true, wide);
-        Header(HTTPHeaderName::Range, std::u16string(u"bytes=") + std::u16string(122, '0') + u"-", false, wide);
         Text key(u"X-Custom", wide);
         Text value(u"ok", wide);
         UncommonHeader uncommon{key.value, value.value};
@@ -150,7 +194,7 @@ int main() {
             auto name = static_cast<HTTPHeaderName>(index);
             if (name == HTTPHeaderName::Accept || name == HTTPHeaderName::AcceptLanguage
                 || name == HTTPHeaderName::ContentLanguage || name == HTTPHeaderName::ContentType
-                || name == HTTPHeaderName::Range) continue;
+                || name == HTTPHeaderName::Range || !NKWebKit::HttpAbi::ProgramHeaderName(name).Name()) continue;
             Header(name, u"", false, wide);
         }
         Text good(u"text/plain", wide);
@@ -168,7 +212,6 @@ int main() {
     Header(HTTPHeaderName::ContentLanguage, u"\u0100", false, true);
     Header(HTTPHeaderName::ContentType, u"text/plain;x=\u0100", true, true);
     Header(HTTPHeaderName::ContentType, u"text/pl\u0100in", false, true);
-    Header(HTTPHeaderName::Range, u"bytes=\uff10-1", false, true);
     String nullString;
     CommonHeader nullHeader{HTTPHeaderName::Accept, nullString};
     HTTPHeaderMap nullValue{{&nullHeader, 1, 1}, {nullptr, 0, 0}};

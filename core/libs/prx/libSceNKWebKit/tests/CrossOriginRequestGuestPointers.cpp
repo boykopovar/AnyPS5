@@ -19,6 +19,8 @@
 #include <unistd.h>
 #endif
 
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
 namespace {
 
 using NKWebKit::HttpAbi::CommonHeader;
@@ -93,6 +95,7 @@ String MakeString(const char* text) {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     GuardedPages pages;
     constexpr const char* kIsSimple =
         "_ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE";
