@@ -857,11 +857,36 @@ EmbeddedProvenanceState mergeProvenanceState(const EmbeddedProvenanceState& a, c
     return merged;
 }
 
+bool sameProvenanceState(const EmbeddedProvenanceState& a, const EmbeddedProvenanceState& b) {
+    if (a.entryLaneMaskOpen != b.entryLaneMaskOpen || a.initialUserData != b.initialUserData) return false;
+    for (std::uint32_t i = 0u; i < kScalarSlotCount; i++) {
+        if (!sameSgprValue(a.scalars[i], b.scalars[i])) return false;
+    }
+    for (std::uint32_t i = 0u; i < kVectorSlotCount; i++) {
+        if (!sameEmbeddedIndexOrigin(a.origins[i], b.origins[i])) return false;
+    }
+    if (a.lanes.size() != b.lanes.size()) return false;
+    for (const auto& lane : a.lanes) {
+        const auto found = b.lanes.find(lane.first);
+        if (found == b.lanes.end() || !sameSgprValue(lane.second, found->second)) return false;
+    }
+    return true;
+}
+
 void poisonProvenanceState(EmbeddedProvenanceState& state) {
     state.initialUserData.fill(false);
     state.origins.fill(EmbeddedIndexOrigin{});
     state.scalars.fill(SgprValue{});
     state.lanes.clear();
+    state.entryLaneMaskOpen = false;
+}
+
+void invalidateExecDependentState(EmbeddedProvenanceState& state) {
+    for (auto& origin : state.origins) {
+        if ((origin.vertex && origin.instance) || origin.vertexOffset >= 0 || origin.instanceOffset >= 0) {
+            origin = EmbeddedIndexOrigin{};
+        }
+    }
     state.entryLaneMaskOpen = false;
 }
 
@@ -873,10 +898,8 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& pl
     for (std::size_t i = 0u; i < program.instructions.size(); i++) instructionByPc.emplace(program.instructions[i].programCounter, i);
     for (const auto& inst : program.instructions) {
         if (inst.op == RdnaOpcode::SSetpcB64 || inst.op == RdnaOpcode::SSwappcB64 || inst.op == RdnaOpcode::SCallB64 || inst.op == RdnaOpcode::SRfeB64 || inst.op == RdnaOpcode::Unknown || inst.op == RdnaOpcode::Invalid) return false;
-        if (IsDirectBranchOpcode(inst.op) && inst.branchTarget <= lastLoad && (inst.branchTarget <= inst.programCounter || instructionByPc.find(inst.branchTarget) == instructionByPc.end())) return false;
+        if (IsDirectBranchOpcode(inst.op) && inst.branchTarget <= lastLoad && instructionByPc.find(inst.branchTarget) == instructionByPc.end()) return false;
     }
-    std::map<std::uint32_t, std::size_t> loadByPc;
-    for (std::size_t i = 0u; i < plan.loads.size(); i++) loadByPc.emplace(plan.loads[i].programCounter, i);
     EmbeddedProvenanceState initial;
     for (std::uint32_t reg = userDataBaseRegister; reg < initial.initialUserData.size() && reg - userDataBaseRegister < userDataCount; reg++) initial.initialUserData[reg] = true;
     initial.origins[kVertexIndexVgpr].vertex = true;
@@ -886,18 +909,22 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& pl
     initial.scalars[bufferSlot].kind = SgprValueKind::BufferTable;
     initial.scalars[bufferSlot + 1u].kind = SgprValueKind::BufferTable;
     initial.entryLaneMaskOpen = true;
-    std::vector<bool> proven(plan.loads.size(), false);
-    std::map<std::uint32_t, EmbeddedProvenanceState> branchStates;
-    if (!program.instructions.empty()) branchStates.emplace(program.instructions.front().programCounter, initial);
-    std::optional<EmbeddedProvenanceState> fallthrough;
-    std::uint32_t fallthroughPc = 0u;
+    std::map<std::uint32_t, EmbeddedProvenanceState> entryStates;
+    if (!program.instructions.empty()) entryStates.emplace(program.instructions.front().programCounter, initial);
+    std::map<std::uint32_t, std::size_t> loadByPc;
+    for (std::size_t i = 0u; i < plan.loads.size(); i++) loadByPc.emplace(plan.loads[i].programCounter, i);
+    bool changed = true;
     const auto propagate = [&](std::uint32_t targetPc, const EmbeddedProvenanceState& state) {
-        if (targetPc > lastLoad) return;
-        const auto found = branchStates.find(targetPc);
-        if (found == branchStates.end()) {
-            branchStates.emplace(targetPc, state);
-        } else {
-            found->second = mergeProvenanceState(found->second, state);
+        const auto found = entryStates.find(targetPc);
+        if (found == entryStates.end()) {
+            entryStates.emplace(targetPc, state);
+            changed = true;
+            return;
+        }
+        auto merged = mergeProvenanceState(found->second, state);
+        if (!sameProvenanceState(merged, found->second)) {
+            found->second = std::move(merged);
+            changed = true;
         }
     };
     const auto unmodified = [](const RdnaOperand& operand) {
@@ -918,112 +945,105 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, EmbeddedFetchPlan& pl
         if (operandTouchesOrigin(state, inst.source0, 2u) || operandTouchesOrigin(state, inst.source1, 2u) || operandTouchesOrigin(state, inst.source3, 2u)) return true;
         return operandTouchesOrigin(state, inst.source2, inst.op == RdnaOpcode::VMqsadU32U8 ? 4u : 2u);
     };
-    for (const auto& inst : program.instructions) {
-        if (inst.programCounter > lastLoad) break;
-        std::optional<EmbeddedProvenanceState> incoming;
-        const auto branch = branchStates.find(inst.programCounter);
-        if (branch != branchStates.end()) {
-            incoming.emplace(std::move(branch->second));
-            branchStates.erase(branch);
-        }
-        if (fallthrough.has_value() && fallthroughPc == inst.programCounter) {
-            if (incoming.has_value()) {
-                incoming = mergeProvenanceState(*incoming, *fallthrough);
-            } else {
-                incoming = std::move(*fallthrough);
-            }
-        }
-        fallthrough.reset();
-        if (!incoming.has_value()) continue;
-        auto state = std::move(*incoming);
-        const std::uint32_t nextPc = inst.programCounter + inst.wordCount * 4u;
-        if (inst.op == RdnaOpcode::SEndpgm || inst.op == RdnaOpcode::SCodeEnd) continue;
-        if (IsDirectBranchOpcode(inst.op)) {
-            if (inst.op == RdnaOpcode::SSubvectorLoopBegin || inst.op == RdnaOpcode::SSubvectorLoopEnd) {
-                poisonProvenanceState(state);
-                fallthrough = std::move(state);
-                fallthroughPc = nextPc;
+    while (changed) {
+        changed = false;
+        for (std::size_t i = 0u; i < program.instructions.size(); i++) {
+            const auto& inst = program.instructions[i];
+            const auto found = entryStates.find(inst.programCounter);
+            if (found == entryStates.end()) continue;
+            auto state = found->second;
+            const bool hasNext = i + 1u < program.instructions.size();
+            const std::uint32_t nextPc = hasNext ? program.instructions[i + 1u].programCounter : 0u;
+            if (inst.op == RdnaOpcode::SEndpgm || inst.op == RdnaOpcode::SCodeEnd) continue;
+            if (IsDirectBranchOpcode(inst.op)) {
+                if (inst.op == RdnaOpcode::SSubvectorLoopBegin || inst.op == RdnaOpcode::SSubvectorLoopEnd) {
+                    poisonProvenanceState(state);
+                    if (hasNext) propagate(nextPc, state);
+                    continue;
+                }
+                if (instructionByPc.find(inst.branchTarget) != instructionByPc.end()) propagate(inst.branchTarget, state);
+                if (inst.op != RdnaOpcode::SBranch && hasNext) propagate(nextPc, state);
                 continue;
             }
-            propagate(inst.branchTarget, state);
-            if (inst.op != RdnaOpcode::SBranch) {
-                fallthrough = std::move(state);
-                fallthroughPc = nextPc;
+            if (leavesStraightLine(inst)) {
+                poisonProvenanceState(state);
+                if (hasNext) propagate(nextPc, state);
+                continue;
             }
-            continue;
-        }
-        if (leavesStraightLine(inst)) {
-            poisonProvenanceState(state);
-            fallthrough = std::move(state);
-            fallthroughPc = nextPc;
-            continue;
-        }
-        const bool vertexAdd = std::find(vertexAddPcs.begin(), vertexAddPcs.end(), inst.programCounter) != vertexAddPcs.end();
-        const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
-        const auto load = loadByPc.find(inst.programCounter);
-        const bool plannedLoad = load != loadByPc.end();
-        if (writesExec(inst) && !(state.entryLaneMaskOpen && setsEntryLaneMask(inst, waveSize))) poisonProvenanceState(state);
-        if (vertexAdd || instanceAdd || plannedLoad || instructionTouchesOrigin(state, inst)) state.entryLaneMaskOpen = false;
-        if ((inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) || ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u)) poisonProvenanceState(state);
-        if (plannedLoad) {
-            bool matches = isVectorOperand(inst.source0) && inst.source0.reg < state.origins.size();
-            if (matches) {
-                const auto& origin = state.origins[inst.source0.reg];
-                matches = origin.vertex && origin.instance && origin.vertexOffset == plan.vertexOffsetSgpr && origin.instanceOffset == plan.instanceOffsetSgpr;
-            }
-            if (matches) {
-                const auto& expected = plan.loads[load->second];
-                if (!isScalarOperand(inst.source1)) {
-                    matches = false;
+            const bool vertexAdd = std::find(vertexAddPcs.begin(), vertexAddPcs.end(), inst.programCounter) != vertexAddPcs.end();
+            const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
+            const bool plannedLoad = loadByPc.find(inst.programCounter) != loadByPc.end();
+            if (writesExec(inst) && !(state.entryLaneMaskOpen && setsEntryLaneMask(inst, waveSize))) {
+                if (state.entryLaneMaskOpen) {
+                    poisonProvenanceState(state);
                 } else {
-                    const auto slot = scalarSlot(inst.source1);
-                    matches = slot < state.scalars.size() && holdsLoadedDescriptor(state.scalars, slot) && state.scalars[slot].attributeId == expected.attributeId && state.scalars[slot].loadPcs == expected.prologLoads;
+                    invalidateExecDependentState(state);
                 }
             }
-            if (matches) proven[load->second] = true;
-        }
-        std::uint32_t sadZero = 0u;
-        const bool sadZeroConstant = inst.op != RdnaOpcode::VSadU32 || (tryConstantOperand(state.scalars, inst.source1, sadZero) && sadZero == 0u);
-        EmbeddedIndexOrigin next;
-        if ((vertexAdd || instanceAdd) && sadZeroConstant && isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size() && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < state.initialUserData.size() && state.initialUserData[scalarSlot(inst.source0)] && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1) && unmodified(inst.source2)) {
-            const auto& previous = state.origins[inst.destination.reg];
-            if (vertexAdd && inst.destination.reg == kVertexIndexVgpr && previous.vertex && !previous.instance && previous.vertexOffset == -1) {
-                next = previous;
-                next.vertexOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
+            if (vertexAdd || instanceAdd || plannedLoad || instructionTouchesOrigin(state, inst)) state.entryLaneMaskOpen = false;
+            if ((inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) || ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u)) poisonProvenanceState(state);
+            std::uint32_t sadZero = 0u;
+            const bool sadZeroConstant = inst.op != RdnaOpcode::VSadU32 || (tryConstantOperand(state.scalars, inst.source1, sadZero) && sadZero == 0u);
+            EmbeddedIndexOrigin next;
+            if ((vertexAdd || instanceAdd) && sadZeroConstant && isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size() && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < state.initialUserData.size() && state.initialUserData[scalarSlot(inst.source0)] && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1) && unmodified(inst.source2)) {
+                const auto& previous = state.origins[inst.destination.reg];
+                if (vertexAdd && inst.destination.reg == kVertexIndexVgpr && previous.vertex && !previous.instance && previous.vertexOffset == -1) {
+                    next = previous;
+                    next.vertexOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
+                }
+                if (instanceAdd && inst.destination.reg == kInstanceIndexVgpr && previous.instance && !previous.vertex && previous.instanceOffset == -1) {
+                    next = previous;
+                    next.instanceOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
+                }
+            } else if (inst.op == RdnaOpcode::VCndmaskB32 && isVectorOperand(inst.source0) && inst.source0.reg == kInstanceIndexVgpr && isVectorOperand(inst.source1) && inst.source1.reg == kVertexIndexVgpr && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1)) {
+                const auto& vertex = state.origins[kVertexIndexVgpr];
+                const auto& instance = state.origins[kInstanceIndexVgpr];
+                if (vertex.vertex && !vertex.instance && instance.instance && !instance.vertex) next = EmbeddedIndexOrigin{true, true, vertex.vertexOffset, instance.instanceOffset};
             }
-            if (instanceAdd && inst.destination.reg == kInstanceIndexVgpr && previous.instance && !previous.vertex && previous.instanceOffset == -1) {
-                next = previous;
-                next.instanceOffset = static_cast<std::int32_t>(scalarSlot(inst.source0));
-            }
-        } else if (inst.op == RdnaOpcode::VCndmaskB32 && isVectorOperand(inst.source0) && inst.source0.reg == kInstanceIndexVgpr && isVectorOperand(inst.source1) && inst.source1.reg == kVertexIndexVgpr && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1)) {
-            const auto& vertex = state.origins[kVertexIndexVgpr];
-            const auto& instance = state.origins[kInstanceIndexVgpr];
-            if (vertex.vertex && !vertex.instance && instance.instance && !instance.vertex) next = EmbeddedIndexOrigin{true, true, vertex.vertexOffset, instance.instanceOffset};
+            if (inst.op == RdnaOpcode::SMovreldB32 || inst.op == RdnaOpcode::SMovreldB64 || inst.op == RdnaOpcode::SMovrelsd2B32) state.initialUserData.fill(false);
+            const auto invalidateScalar = [&](const RdnaOperand& destination, std::uint32_t width) {
+                if (!isScalarOperand(destination)) return;
+                const auto first = scalarSlot(destination);
+                for (std::uint32_t j = 0u; j < width && first + j < state.initialUserData.size(); j++) state.initialUserData[first + j] = false;
+            };
+            invalidateScalar(inst.destination, overwrittenScalarDwords(inst, waveSize));
+            invalidateScalar(inst.destination2, overwrittenScalarDwords(inst, waveSize));
+            const auto invalidateVector = [&](const RdnaOperand& destination, std::uint32_t width) {
+                if (!isVectorOperand(destination)) return;
+                for (std::uint32_t j = 0u; j < width && destination.reg + j < state.origins.size(); j++) state.origins[destination.reg + j] = EmbeddedIndexOrigin{};
+            };
+            if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) state.origins.fill(EmbeddedIndexOrigin{});
+            invalidateVector(inst.destination, embeddedFetchDstSize(inst));
+            invalidateVector(inst.destination2, 2u);
+            if (inst.op == RdnaOpcode::VSwapB32) invalidateVector(inst.source0, 1u);
+            if (isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size()) state.origins[inst.destination.reg] = next;
+            applyScalarState(state.scalars, inst, waveSize, trackVectorLanes, state.lanes);
+            if (hasNext) propagate(nextPc, state);
         }
-        if (inst.op == RdnaOpcode::SMovreldB32 || inst.op == RdnaOpcode::SMovreldB64 || inst.op == RdnaOpcode::SMovrelsd2B32) state.initialUserData.fill(false);
-        const auto invalidateScalar = [&](const RdnaOperand& destination, std::uint32_t width) {
-            if (!isScalarOperand(destination)) return;
-            const auto first = scalarSlot(destination);
-            for (std::uint32_t i = 0u; i < width && first + i < state.initialUserData.size(); i++) state.initialUserData[first + i] = false;
-        };
-        invalidateScalar(inst.destination, overwrittenScalarDwords(inst, waveSize));
-        invalidateScalar(inst.destination2, overwrittenScalarDwords(inst, waveSize));
-        const auto invalidateVector = [&](const RdnaOperand& destination, std::uint32_t width) {
-            if (!isVectorOperand(destination)) return;
-            for (std::uint32_t i = 0u; i < width && destination.reg + i < state.origins.size(); i++) state.origins[destination.reg + i] = EmbeddedIndexOrigin{};
-        };
-        if (inst.op == RdnaOpcode::VMovreldB32 || inst.op == RdnaOpcode::VMovrelsdB32 || inst.op == RdnaOpcode::VMovrelsd2B32 || inst.op == RdnaOpcode::VSwaprelB32) state.origins.fill(EmbeddedIndexOrigin{});
-        invalidateVector(inst.destination, embeddedFetchDstSize(inst));
-        invalidateVector(inst.destination2, 2u);
-        if (inst.op == RdnaOpcode::VSwapB32) invalidateVector(inst.source0, 1u);
-        if (isVectorOperand(inst.destination) && inst.destination.reg < state.origins.size()) state.origins[inst.destination.reg] = next;
-        applyScalarState(state.scalars, inst, waveSize, trackVectorLanes, state.lanes);
-        fallthrough = std::move(state);
-        fallthroughPc = nextPc;
     }
     std::vector<EmbeddedFetchLoad> keptLoads;
     for (std::size_t i = 0u; i < plan.loads.size(); i++) {
-        if (proven[i]) keptLoads.push_back(plan.loads[i]);
+        const auto found = entryStates.find(plan.loads[i].programCounter);
+        if (found == entryStates.end()) continue;
+        const auto instIt = instructionByPc.find(plan.loads[i].programCounter);
+        if (instIt == instructionByPc.end()) continue;
+        const auto& state = found->second;
+        const auto& inst = program.instructions[instIt->second];
+        bool matches = isVectorOperand(inst.source0) && inst.source0.reg < state.origins.size();
+        if (matches) {
+            const auto& origin = state.origins[inst.source0.reg];
+            matches = origin.vertex && origin.instance && origin.vertexOffset == plan.vertexOffsetSgpr && origin.instanceOffset == plan.instanceOffsetSgpr;
+        }
+        if (matches) {
+            const auto& expected = plan.loads[i];
+            if (!isScalarOperand(inst.source1)) {
+                matches = false;
+            } else {
+                const auto slot = scalarSlot(inst.source1);
+                matches = slot < state.scalars.size() && holdsLoadedDescriptor(state.scalars, slot) && state.scalars[slot].attributeId == expected.attributeId && state.scalars[slot].loadPcs == expected.prologLoads;
+            }
+        }
+        if (matches) keptLoads.push_back(plan.loads[i]);
     }
     if (keptLoads.empty()) return false;
     plan.loads = std::move(keptLoads);

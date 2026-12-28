@@ -334,6 +334,31 @@ int IndexProvenanceAdmission() {
         timestampedOffset.erase(timestampedOffset.begin());
         timestampedOffset.insert(timestampedOffset.begin(), {0xf4900400u, 0xfa000000u});
         rejected("timestamp write overwrites the instance entry offset before its add", timestampedOffset);
+        auto execBeforeSelect = baseline;
+        execBeforeSelect.erase(execBeforeSelect.begin(), execBeforeSelect.begin() + 2);
+        execBeforeSelect.insert(execBeforeSelect.begin(), {0x02060b08u, 0xbefe0426u});
+        accepted("EXEC write before select and load", execBeforeSelect, 8u, {24u}, -1, -1);
+        auto execAfterOffsetAdd = baseline;
+        execAfterOffsetAdd.insert(execAfterOffsetAdd.begin() + 2u, 0xbefe0426u);
+        rejected("offset add then EXEC write then select and load", execAfterOffsetAdd);
+        auto execAfterSelect = baseline;
+        execAfterSelect.insert(execAfterSelect.begin() + 5u, 0xbefe0426u);
+        rejected("select then EXEC write then load", execAfterSelect);
+        auto cleanLoopBeforeLoad = baseline;
+        cleanLoopBeforeLoad.insert(cleanLoopBeforeLoad.begin() + 4u, {0xbf800000u, 0xbf85fffeu});
+        accepted("loop before load preserving v5, v8 and descriptor", cleanLoopBeforeLoad, 8u, {32u});
+        auto loopWritesV8BeforeLoad = baseline;
+        loopWritesV8BeforeLoad.insert(loopWritesV8BeforeLoad.begin() + 4u, {0x7e100280u, 0xbf85fffeu});
+        rejected("loop before load overwriting v8", loopWritesV8BeforeLoad);
+        auto loopWritesDescriptorBeforeLoad = baseline;
+        loopWritesDescriptorBeforeLoad.insert(loopWritesDescriptorBeforeLoad.begin() + 4u, {0xbe940380u, 0xbf85fffeu});
+        rejected("loop before load overwriting descriptor", loopWritesDescriptorBeforeLoad);
+        auto loopWritesV8AfterLoad = baseline;
+        loopWritesV8AfterLoad.insert(loopWritesV8AfterLoad.end() - 1u, {0x7e100280u, 0xbf85fff9u});
+        rejected("loop overwriting v8 after load in loop body", loopWritesV8AfterLoad);
+        auto loopWritesDescriptorAfterLoad = baseline;
+        loopWritesDescriptorAfterLoad.insert(loopWritesDescriptorAfterLoad.end() - 1u, {0xbe940380u, 0xbf85fff9u});
+        rejected("loop overwriting descriptor after load in loop body", loopWritesDescriptorAfterLoad);
     }
     return failures;
 }
