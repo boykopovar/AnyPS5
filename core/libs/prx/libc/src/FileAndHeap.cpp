@@ -1380,7 +1380,7 @@ static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t larg
 }
 #endif
 
-static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::size_t size, FileStream* stream, std::FILE* native, int previousError, char* scratch, std::size_t scratchBytes) {
+static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, FileStream* stream, std::FILE* native, int previousError, char* scratch, std::size_t scratchBytes) {
     std::size_t total = 0;
     while (total < bytes) {
         std::size_t chunk = std::min(scratchBytes, bytes - total);
@@ -1407,7 +1407,7 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
         }
         if (got < chunk) break;
     }
-    return total / size;
+    return total;
 }
 
 #ifdef _WIN32
@@ -1530,6 +1530,34 @@ static std::size_t BufferedInputBytes(std::FILE* native) {
     errno = savedErrno;
     return count;
 }
+
+static bool EndOfStreamNow(FileStream* stream, std::FILE* native, bool textMode) {
+    const int savedErrno = errno;
+    bool atEnd = false;
+    if (textMode) {
+        const auto available = TextModeDeliverable(native, 1);
+        atEnd = available && *available == 0;
+    } else {
+        const auto fileSize = RegularFileSize(native);
+        const auto position = stream->TellSeekable();
+        if (fileSize && position >= 0) {
+            const auto buffered = BufferedInputBytes(native);
+            const auto bufferedEnd = position + static_cast<std::int64_t>(buffered);
+            const auto fromDisk = *fileSize > bufferedEnd ? *fileSize - bufferedEnd : std::int64_t{0};
+            atEnd = buffered + static_cast<std::size_t>(fromDisk) == 0;
+        }
+    }
+    errno = savedErrno;
+    return atEnd;
+}
+
+static void MarkEndOfFile(std::FILE* native) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    std::atomic_ref<long>(state->flags).fetch_or(0x0008);
+    errno = savedErrno;
+}
 #endif
 
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -1562,6 +1590,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     const int previousError = errno;
     std::size_t deliverable = bytes;
 #ifdef _WIN32
+    bool textModeStream = false;
     if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
         errno = previousError;
         GuestFault_nid_no_patch("fread_nid_postfix");
@@ -1576,7 +1605,8 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         if (!textMode) {
             return 0;
         }
-        if (*textMode) {
+        textModeStream = *textMode;
+        if (textModeStream) {
             const auto available = TextModeDeliverable(handle, bytes);
             if (!available) {
                 return 0;
@@ -1601,9 +1631,10 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     }
 #endif
     std::vector<char> scratch;
+    const std::size_t fallbackLimit = deliverable == 0 ? 1 : deliverable;
     if (!wholeWritable) {
         try {
-            scratch.resize(std::min<std::size_t>(deliverable == 0 ? 1 : deliverable, 0x10000));
+            scratch.resize(std::min<std::size_t>(fallbackLimit, 0x10000));
         } catch (const std::bad_alloc&) {
             errno = ENOMEM;
             return 0;
@@ -1630,7 +1661,15 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
-        result = ReadThroughHostBuffer(static_cast<char*>(buffer), deliverable == 0 ? 1 : deliverable, size, stream, handle, previousError, scratch.data(), scratch.size());
+        const auto readBytes = ReadThroughHostBuffer(static_cast<char*>(buffer), fallbackLimit, stream, handle, previousError, scratch.data(), scratch.size());
+        result = readBytes / size;
+#ifdef _WIN32
+        if (fallbackLimit < bytes && readBytes == fallbackLimit) {
+            const int afterReadError = errno;
+            if (EndOfStreamNow(stream, handle, textModeStream)) MarkEndOfFile(handle);
+            errno = afterReadError;
+        }
+#endif
     }
     const int nativeError = errno;
     stream->SyncStatus();

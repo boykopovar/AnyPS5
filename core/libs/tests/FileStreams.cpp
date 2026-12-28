@@ -276,6 +276,35 @@ static void CheckBufferedTruncation(const std::string& base) {
     VirtualFree(pages, 0, MEM_RELEASE);
     std::filesystem::remove(path);
 }
+
+static void CheckCappedShortReadEof(const std::string& base) {
+    const std::string path = base + ".capped-short-eof";
+    const std::array<char, 10> original = {'0','1','2','3','4','5','6','7','8','9'};
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr);
+        Require(fwrite_nid_postfix(original.data(), 1, original.size(), writer) == original.size());
+        Require(fclose_nid_postfix(writer) == 0);
+    }
+    const auto run = [&](bool protectTail) {
+        auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(pages != nullptr);
+        if (protectTail) ProtectTransferPage(pages + TransferPage, false);
+        auto* stream = fopen_nid_postfix(path.c_str(), "rb");
+        Require(stream != nullptr);
+        errno = 0;
+        const auto count = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+        Require(count == original.size() && errno == 0, "capped short read count");
+        Require(feof_nid_postfix(stream) != 0 && ferror_nid_postfix(stream) == 0, "capped short read EOF");
+        Require(ftell_nid_postfix(stream) == 10, "capped short read position");
+        Require(fclose_nid_postfix(stream) == 0);
+        if (protectTail) ProtectTransferPage(pages + TransferPage, true);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    };
+    run(false);
+    run(true);
+    std::filesystem::remove(path);
+}
 #endif
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -3215,6 +3244,7 @@ int main(int argc, char** argv) {
     CheckTextModeShortRead(argv[1]);
     CheckEmptyFileEof(argv[1]);
     CheckBufferedTruncation(argv[1]);
+    CheckCappedShortReadEof(argv[1]);
 #endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);
