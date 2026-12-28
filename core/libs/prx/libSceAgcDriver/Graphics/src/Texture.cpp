@@ -10021,8 +10021,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             const bool kept = keptAtUnwatchHolds(from, layer);
             const bool byBytes = unknownBlocks.empty() ? compared[layer] : unknownBlocks[index] != 0;
             const bool cpuSeen = !unknownBlocks.empty() && !byBytes && cpuBlocks[index] != 0;
-            const bool keptByCpu = byBytes ? !cpuLeftUnchanged(layer, from, to, edge) : cpuSeen ? !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at)) : stampedKeptByCpu(layer, from, to);
-            const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && keptByCpu);
+            const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (byBytes ? !cpuLeftUnchanged(layer, from, to, edge) : cpuSeen ? !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at)) : stampedKeptByCpu(layer, from, to)));
             if (written && (!drawn.rect || (layerTracked && !byBytes && !kept && !unknown && cpuBlocks[index] == 0))) {
                 skippedAny = true;
                 skippedLayer[layer] = true;
