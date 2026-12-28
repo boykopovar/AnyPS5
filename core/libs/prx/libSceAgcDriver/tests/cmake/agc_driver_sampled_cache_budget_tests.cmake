@@ -82,8 +82,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_driver_sampled_texture_alternate COMMAND agc_driver_sampled_cache_budget_tests texture-alternate)
     set_tests_properties(agc_driver_sampled_texture_alternate PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_ALTERNATE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_sampled_texture_alternate_index COMMAND agc_driver_sampled_cache_budget_tests texture-alternate)
+    set_tests_properties(agc_driver_sampled_texture_alternate_index PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_ALTERNATE=1;APS5_TABLE_INDEX=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_sampled_texture_alternate PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_sampled_texture_alternate agc_driver_sampled_texture_alternate_index PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_sampled_lookup_memo_proofs COMMAND agc_driver_sampled_cache_budget_tests lookup-memo-proofs)

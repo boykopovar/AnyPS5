@@ -365,7 +365,13 @@ std::list<CachedTexture>::iterator findTexture(TextureCache& cache, const Textur
     return cache.entries.end();
 }
 
+bool TextureAlternateEnabled() {
+    static const bool enabled = std::getenv("APS5_TEXTURE_ALTERNATE") != nullptr;
+    return enabled;
+}
+
 bool AnyDormantTexture(const std::vector<std::shared_ptr<Texture>>& textures) {
+    if (!TextureAlternateEnabled()) return false;
     return std::any_of(textures.begin(), textures.end(), [](const std::shared_ptr<Texture>& texture) { return texture != nullptr && texture->Dormant(); });
 }
 
@@ -378,6 +384,10 @@ void eraseTextureView(TextureCache& cache, const StorageTexture* source, std::li
 }
 
 void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it, bool kept = false) {
+    if (TextureAlternateEnabled()) {
+        if (it->texture != nullptr) it->texture->SetDormant(true);
+        if (it->keptTexture != nullptr) it->keptTexture->SetDormant(true);
+    }
     cache.bytes -= it->accounted + it->keptAccounted;
     eraseTextureView(cache, it->source.get(), it);
     eraseTextureView(cache, it->keptSource.get(), it);
@@ -482,7 +492,8 @@ bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t inco
             ++cache.counts.uncached;
             return false;
         }
-        const bool keep = back->accounted + back->keptAccounted == 0 || (!over && back->texture.use_count() > 1);
+        const bool held = back->texture.use_count() > 1 || (back->keptTexture != nullptr && back->keptTexture.use_count() > 1);
+        const bool keep = back->accounted + back->keptAccounted == 0 || (!over && held);
         if (keep && cache.passed < cache.entries.size()) {
             cache.entries.splice(cache.entries.begin(), cache.entries, back);
             ++cache.passed;
@@ -1673,13 +1684,47 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
     std::vector<std::byte> recycled;
-    static const bool keepFlipped = std::getenv("APS5_TEXTURE_ALTERNATE") != nullptr;
+    const bool keepFlipped = TextureAlternateEnabled();
     struct Kept {
         std::shared_ptr<Texture> texture;
         std::shared_ptr<StorageTexture> source;
         DccKeys keys = DccKeys::Uncompressed;
         std::uint64_t accounted = 0;
     };
+    struct FlipRelease {
+        struct Item {
+            std::weak_ptr<Texture> texture;
+            std::uint64_t address = 0;
+            std::uint64_t accounted = 0;
+            bool pending = false;
+        };
+        Item items[2];
+        std::size_t pendingCount = 0;
+        ~FlipRelease() {
+            if (pendingCount == 0) return;
+            for (auto& item : items) {
+                if (!item.pending) continue;
+                auto texture = item.texture.lock();
+                if (texture == nullptr) continue;
+                if (TextureAlternateEnabled()) texture->SetDormant(true);
+                if (item.accounted != 0 && !texture->Released() && texture.use_count() > 1) noteReleased(texture, item.address);
+            }
+        }
+        void Track(std::size_t index, const std::shared_ptr<Texture>& texture, std::uint64_t address, std::uint64_t accounted) {
+            if (texture == nullptr) return;
+            items[index] = {texture, address, accounted, true};
+            ++pendingCount;
+        }
+        void Untrack(std::size_t index) {
+            if (!items[index].pending) return;
+            items[index].pending = false;
+            --pendingCount;
+        }
+        void Disarm() {
+            for (auto& item : items) item.pending = false;
+            pendingCount = 0;
+        }
+    } flipRelease;
     Kept leaving, returning;
     if (auto it = findTexture(cache, key); it != cache.entries.end()) {
         if (it->source != nullptr) {
@@ -1754,6 +1799,8 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             leaving = {it->texture, it->source, it->keys, it->accounted};
             leaving.texture->SetDormant(true);
             returning = {std::move(it->keptTexture), std::move(it->keptSource), it->keptKeys, it->keptAccounted};
+            flipRelease.Track(0, leaving.texture, address, leaving.accounted);
+            flipRelease.Track(1, returning.texture, address, returning.accounted);
             eraseTextureView(cache, returning.source.get(), it);
             it->keptKeys = DccKeys::Uncompressed;
         }
@@ -1792,8 +1839,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (returned) {
             entry.accounted = returning.accounted;
             entry.texture->SetDormant(false);
-        } else if (returning.accounted != 0 && returning.texture.use_count() > 1) {
-            noteReleased(returning.texture, address);
+        } else {
+            if (TextureAlternateEnabled()) returning.texture->SetDormant(true);
+            if (returning.accounted != 0 && returning.texture.use_count() > 1) noteReleased(returning.texture, address);
+            flipRelease.Untrack(1);
         }
     }
     if (leaving.texture != nullptr) {
@@ -1880,7 +1929,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     }
     if (!admitTexture(cache, key, entryBytes, admissionBudget)) {
         markReleased(texture);
-        if (entry.keptTexture != nullptr && entry.keptAccounted != 0 && entry.keptTexture.use_count() > 1) noteReleased(entry.keptTexture, address);
         logLookup(madeRecord());
         reportCacheCounts(cache, budget);
         reportTextureCounters();
@@ -1902,6 +1950,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     cache.index[key] = cache.entries.begin();
     if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
     if (cache.entries.begin()->keptSource != nullptr) cache.views.emplace(cache.entries.begin()->keptSource.get(), cache.entries.begin());
+    flipRelease.Disarm();
     reportCacheCounts(cache, budget);
     reportTextureCounters();
     if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
