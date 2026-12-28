@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <ranges>
 #include <source_location>
 #include <stdexcept>
 #include <vector>
@@ -466,6 +467,7 @@ static std::vector<std::uint8_t> MakeFilterTestPixels(std::uint32_t width, std::
 }
 
 static void RequireFilterParity() {
+    constexpr auto filterMasks = std::views::iota(1, Decoder::Png::FILTER_ALL + 1);
     const struct {
         std::uint32_t width;
         std::uint32_t height;
@@ -475,7 +477,7 @@ static void RequireFilterParity() {
         for (const std::uint32_t channels : {1u, 2u, 3u, 4u}) {
             for (const auto& shape : shapes) {
                 const auto pixels = MakeFilterTestPixels(shape.width, shape.height, channels, bitDepth);
-                for (std::uint8_t mask = 1; mask <= Decoder::Png::FILTER_ALL; ++mask) {
+                for (const std::uint8_t mask : filterMasks) {
                     const bool whiteBg = (mask == Decoder::Png::FILTER_ALL && shape.height == 5);
                     const auto png = Decoder::Png::Encode(pixels, shape.width, shape.height, channels, {0, mask, bitDepth, whiteBg});
                     RequireAllChunkCrcsValid(png);
