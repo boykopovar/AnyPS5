@@ -1,9 +1,9 @@
 #include "PassStream.hpp"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <stdexcept>
 #include <string_view>
-#include <utility>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -18,7 +18,6 @@ namespace {
 constexpr std::string_view HandlePrefix = "handle:";
 constexpr std::uint64_t RecordMark = 0x5041535342595445ull;
 constexpr std::uint64_t LongestName = 256;
-constexpr std::uint64_t LongestRun = 1ull << 32u;
 constexpr std::size_t BufferBytes = 1u << 20u;
 
 std::FILE* openHandle(std::string_view text, bool writing) {
@@ -59,47 +58,67 @@ void PassStream::write(const void* data, std::size_t bytes) {
     if (bytes != 0 && std::fwrite(data, 1, bytes, file.get()) != bytes) throw std::runtime_error("pass stream: cannot write, the reading side may have ended");
 }
 
-bool PassStream::read(void* data, std::size_t bytes) {
-    return bytes == 0 || std::fread(data, 1, bytes, file.get()) == bytes;
+template <class Value>
+bool PassStream::read(std::vector<Value>& values, std::uint64_t count) {
+    constexpr std::uint64_t Piece = BufferBytes / sizeof(Value);
+    while (values.size() < count) {
+        const auto known = values.size();
+        const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(Piece, count - known));
+        values.resize(known + wanted);
+        if (std::fread(values.data() + known, sizeof(Value), wanted, file.get()) != wanted) return false;
+    }
+    return true;
 }
 
-void PassStream::Send(const std::string& pass, std::span<const StreamedRun> runs) {
-    const std::array<std::uint64_t, 3> header{RecordMark, pass.size(), runs.size()};
+void PassStream::Send(const std::string& name, const StreamedPass& pass) {
+    const std::array<std::uint64_t, 4> header{RecordMark, name.size(), pass.runs.size(), pass.bytes.size()};
     write(header.data(), sizeof(header));
-    write(pass.data(), pass.size());
-    for (const auto& run : runs) {
-        const std::array<std::uint64_t, 2> place{run.address, run.bytes.size()};
-        write(place.data(), sizeof(place));
-        write(run.bytes.data(), run.bytes.size());
-    }
+    write(name.data(), name.size());
+    write(pass.runs.data(), pass.runs.size() * sizeof(StreamedPass::Run));
+    write(pass.bytes.data(), pass.bytes.size());
     if (std::fflush(file.get()) != 0) throw std::runtime_error("pass stream: cannot write, the reading side may have ended");
 }
 
-std::vector<StreamedRun> PassStream::Take(const std::string& pass) {
-    if (const auto found = early.find(pass); found != early.end()) {
-        auto runs = std::move(found->second);
+std::optional<std::pair<std::string, StreamedPass>> PassStream::next() {
+    std::array<std::uint64_t, 4> header{};
+    const auto started = std::fread(header.data(), 1, sizeof(header), file.get());
+    if (started == 0 && std::feof(file.get()) != 0) return std::nullopt;
+    if (started != sizeof(header)) throw std::runtime_error("pass stream: the reference ended inside the header of a pass");
+    if (header[0] != RecordMark || header[1] > LongestName) throw std::runtime_error("pass stream: the reference is not a pass stream");
+    std::vector<char> letters;
+    if (!read(letters, header[1])) throw std::runtime_error("pass stream: the reference ended inside the name of a pass");
+    std::string name(letters.begin(), letters.end());
+    StreamedPass pass;
+    if (!read(pass.runs, header[2]) || !read(pass.bytes, header[3])) throw std::runtime_error("pass stream: the reference ended inside pass " + name);
+    auto left = header[3];
+    for (const auto& run : pass.runs) {
+        if (run.bytes == 0 || run.bytes > left) throw std::runtime_error("pass stream: the runs of pass " + name + " do not fit its bytes");
+        left -= run.bytes;
+    }
+    if (left != 0) throw std::runtime_error("pass stream: the runs of pass " + name + " do not fit its bytes");
+    return std::pair{std::move(name), std::move(pass)};
+}
+
+StreamedPass PassStream::Take(const std::string& name) {
+    if (const auto found = early.find(name); found != early.end()) {
+        auto pass = std::move(found->second);
         early.erase(found);
-        return runs;
+        return pass;
     }
-    for (;;) {
-        std::array<std::uint64_t, 3> header{};
-        if (!read(header.data(), sizeof(header))) throw std::runtime_error("pass stream: the reference ended without pass " + pass);
-        if (header[0] != RecordMark || header[1] > LongestName) throw std::runtime_error("pass stream: the reference is not a pass stream");
-        std::string name(static_cast<std::size_t>(header[1]), '\0');
-        bool whole = read(name.data(), name.size());
-        std::vector<StreamedRun> runs;
-        for (std::uint64_t index = 0; whole && index < header[2]; ++index) {
-            std::array<std::uint64_t, 2> place{};
-            whole = read(place.data(), sizeof(place));
-            if (!whole) break;
-            if (place[1] > LongestRun) throw std::runtime_error("pass stream: the reference is not a pass stream");
-            auto& run = runs.emplace_back(StreamedRun{place[0], std::vector<std::byte>(static_cast<std::size_t>(place[1]))});
-            whole = read(run.bytes.data(), run.bytes.size());
-        }
-        if (!whole) throw std::runtime_error("pass stream: the reference ended inside pass " + name);
-        if (name == pass) return runs;
-        early.insert_or_assign(std::move(name), std::move(runs));
+    while (auto record = next()) {
+        if (record->first == name) return std::move(record->second);
+        if (!early.emplace(record->first, std::move(record->second)).second) throw std::runtime_error("pass stream: the reference holds pass " + record->first + " twice");
     }
+    throw std::runtime_error("pass stream: the reference ended without pass " + name);
+}
+
+void PassStream::End() {
+    if (early.empty()) {
+        auto record = next();
+        if (!record) return;
+        early.insert(std::move(*record));
+    }
+    throw std::runtime_error("pass stream: the reference holds pass " + early.begin()->first + ", which this replay did not run");
 }
 
 }

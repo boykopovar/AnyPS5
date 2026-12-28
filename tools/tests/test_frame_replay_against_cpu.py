@@ -49,6 +49,73 @@ class AgainstCpuTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 against.read_passes(path)
 
+    def compare_with(self, directory, card, cpu):
+        scripts = {"card": card, "cpu": cpu}
+        started = {}
+
+        def start(replay, capture, target, *_):
+            with open(target.with_suffix(".log"), "wb") as log:
+                started[target.name] = subprocess.Popen([sys.executable, "-c", scripts[target.name]], stdout=log)
+            self.addCleanup(started[target.name].wait)
+            self.addCleanup(started[target.name].kill)
+            return started[target.name]
+
+        with mock.patch.object(against, "start", start):
+            try:
+                return against.compare(Path("replay"), Path("capture"), [Path("driver")], Path(directory))
+            finally:
+                self.assertTrue(all(replay.poll() is not None for replay in started.values()))
+
+    def test_a_failed_replay_ends_the_other_one(self):
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(RuntimeError) as raised:
+            self.compare_with(directory, "import time; time.sleep(60)", "print('lost'); raise SystemExit(3)")
+        self.assertIn("cpu (exit 3): lost", str(raised.exception))
+        self.assertNotIn("card", str(raised.exception))
+
+    def test_names_both_devices(self):
+        selected = "print('[VulkanDevice.cpp:1 VulkanDevice] Selected GPU name={} vendor=0x1 device=0x2')"
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "card").mkdir()
+            (Path(directory) / "card" / "passes.jsonl").write_text(json.dumps(entry("0.0.1", 1)), encoding="utf-8")
+            devices, passes = self.compare_with(directory, selected.format("a card (x)"), selected.format("llvmpipe"))
+            self.assertEqual(devices, {"card": "a card (x)", "cpu": "llvmpipe"})
+            self.assertEqual(len(passes), 1)
+            with self.assertRaisesRegex(ValueError, "both replays ran on llvmpipe"):
+                self.compare_with(directory, selected.format("llvmpipe"), selected.format("llvmpipe"))
+            with self.assertRaisesRegex(ValueError, "does not name the device"):
+                self.compare_with(directory, "pass", selected.format("llvmpipe"))
+
+    def test_only_the_card_keeps_the_device_choice(self):
+        seen = {}
+
+        def start(replay, capture, target, option, descriptor, environment):
+            seen[target.name] = environment
+            if len(seen) == 2:
+                raise OSError("not started")
+
+        choice = {"ANYPS5_GPU": "a card", "ANYPS5_GPU_INDEX": "1", "VK_DRIVER_FILES": "card.json"}
+        with mock.patch.dict(against.os.environ, choice), mock.patch.object(against, "start", start), mock.patch.object(against, "stop"), tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(OSError):
+                against.compare(Path("replay"), Path("capture"), [Path("a.json"), Path("b.json")], Path(directory))
+        self.assertEqual((seen["card"]["ANYPS5_GPU"], seen["card"]["ANYPS5_GPU_INDEX"]), ("a card", "1"))
+        self.assertNotIn("VK_DRIVER_FILES", seen["card"])
+        self.assertFalse({"ANYPS5_GPU", "ANYPS5_GPU_INDEX"} & seen["cpu"].keys())
+        self.assertEqual(seen["cpu"]["VK_DRIVER_FILES"], against.os.pathsep.join(("a.json", "b.json")))
+
+    @unittest.skipUnless(sys.platform == "win32", "only Windows replays start again in a process of their own")
+    def test_stops_a_replay_that_started_again(self):
+        relaunch = "import subprocess, sys; child = subprocess.Popen([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(60)']); child.wait()"
+        replay = subprocess.Popen([sys.executable, "-c", relaunch], stdout=subprocess.PIPE)
+        self.addCleanup(replay.stdout.close)
+        replay.stdout.readline()
+        against.stop(replay)
+        self.assertEqual(replay.stdout.read(), b"")
+
+    def test_keeps_the_records_of_an_earlier_run(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(against, "compare") as compare, mock.patch("sys.stderr"):
+            self.assertEqual(against.main(["capture", "--replay", "replay", "--cpu-driver", "driver", "--out", directory]), 2)
+            compare.assert_not_called()
+
     def test_a_failed_start_ends_the_other_replay(self):
         started = []
 
@@ -62,16 +129,17 @@ class AgainstCpuTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(against, "start", start):
             with self.assertRaises(OSError):
-                against.compare(Path("replay"), Path("capture"), Path("driver"), Path(directory))
+                against.compare(Path("replay"), Path("capture"), [Path("driver")], Path(directory))
         self.assertIsNotNone(started[0].poll())
 
     def test_finds_the_cpu_driver(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
-                against.find_cpu_driver([directory])
-            wanted = Path(directory) / "lvp_icd.x86_64.json"
-            wanted.write_text("{}", encoding="utf-8")
-            self.assertEqual(against.find_cpu_driver([directory]), wanted)
+                against.find_cpu_drivers([directory])
+            wanted = [Path(directory) / name for name in ("lvp_icd.i686.json", "lvp_icd.x86_64.json")]
+            for path in wanted:
+                path.write_text("{}", encoding="utf-8")
+            self.assertEqual(against.find_cpu_drivers([directory]), wanted)
 
 
 if __name__ == "__main__":

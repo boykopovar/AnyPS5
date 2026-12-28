@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp Execution/src/FrameCapture.cpp)
+        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp tools/PassStream.cpp Execution/src/FrameCapture.cpp)
         target_include_directories(agc_driver_frame_replay_tests PRIVATE
                 ${LIBS_INCLUDE_DIR}
                 ${CMAKE_SOURCE_DIR}/core/shader/recompiler

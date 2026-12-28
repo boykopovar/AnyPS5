@@ -19,7 +19,7 @@ namespace {
 
 using AgcDriver::CompareWords;
 using AgcDriver::PassStream;
-using AgcDriver::StreamedRun;
+using AgcDriver::StreamedPass;
 using AgcDriver::WordCloseness;
 
 void Require(bool condition, const std::string& message) {
@@ -152,17 +152,10 @@ void CheckTail() {
     Require(refused, "ranges of different sizes were compared");
 }
 
-StreamedRun Run(std::uint64_t address, std::size_t bytes, unsigned char value) {
-    return {address, std::vector<std::byte>(bytes, std::byte{value})};
-}
-
-bool Equal(const std::vector<StreamedRun>& first, const std::vector<StreamedRun>& second) {
-    return std::ranges::equal(first, second, [](const StreamedRun& left, const StreamedRun& right) { return left.address == right.address && left.bytes == right.bytes; });
-}
-
-bool Refuses(PassStream& stream, const std::string& pass, std::string_view reason) {
+template <class Action>
+bool Refuses(const Action& action, std::string_view reason) {
     try {
-        static_cast<void>(stream.Take(pass));
+        action();
     } catch (const std::runtime_error& error) {
         return std::string_view(error.what()).find(reason) != std::string_view::npos;
     }
@@ -170,8 +163,10 @@ bool Refuses(PassStream& stream, const std::string& pass, std::string_view reaso
 }
 
 void CheckStream(const std::filesystem::path& file) {
-    const std::vector<StreamedRun> first{Run(0x1000, 4096, 1), Run(0x9000, 100, 2)};
-    const std::vector<StreamedRun> second{Run(0x2000, 8192, 3)};
+    const StreamedPass first{{{0x1000, 4096}, {0x9000, 100}}, std::vector<std::byte>(4196, std::byte{1})};
+    const StreamedPass second{{{0x2000, 3u << 20u}}, std::vector<std::byte>(3u << 20u, std::byte{3})};
+    const auto send = [&](const std::string& name, const StreamedPass& pass) { PassStream::Writer(file).Send(name, pass); };
+    const auto take = [&](const std::string& name) { static_cast<void>(PassStream::Reader(file).Take(name)); };
     {
         auto writer = PassStream::Writer(file);
         writer.Send("0.0", first);
@@ -180,21 +175,33 @@ void CheckStream(const std::filesystem::path& file) {
     }
     {
         auto reader = PassStream::Reader(file);
-        Require(Equal(reader.Take("32.0"), second), "a pass of another queue that comes later in the stream does not hold its bytes");
-        Require(Equal(reader.Take("0.0"), first), "a pass that was read ahead does not hold its bytes");
-        Require(reader.Take("0.1").empty(), "a pass that changed nothing holds bytes");
-        Require(Refuses(reader, "0.2", "ended without pass 0.2"), "a pass that the reference does not have was found");
+        Require(reader.Take("32.0") == second, "a pass of another queue that comes later in the stream does not hold its bytes");
+        Require(Refuses([&] { reader.End(); }, "holds pass 0.0, which this replay did not run"), "a pass that was read ahead and never asked for was not named");
+        Require(reader.Take("0.0") == first, "a pass that was read ahead does not hold its bytes");
+        Require(Refuses([&] { reader.End(); }, "holds pass 0.1, which this replay did not run"), "a pass at the end that was never asked for was not named");
+        Require(reader.Take("0.1") == StreamedPass{}, "a pass that changed nothing holds bytes");
+        reader.End();
+        Require(Refuses([&] { static_cast<void>(reader.Take("0.2")); }, "ended without pass 0.2"), "a pass that the reference does not have was found");
     }
-    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 100);
+    const auto whole = std::filesystem::file_size(file);
+    std::filesystem::resize_file(file, whole - 10);
+    Require(Refuses([&] { take("0.1"); }, "ended inside the header"), "a stream that ends inside a header was not refused");
+    std::filesystem::resize_file(file, whole - 100);
+    Require(Refuses([&] { take("0.1"); }, "ended inside pass 32.0"), "a stream that ends inside a pass was not refused");
+    for (const char letter : {'x', '\0'}) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << std::string(64, letter);
+        Require(Refuses([&] { take("0.0"); }, "is not a pass stream"), "a file that is no pass stream was not refused");
+    }
+    for (const auto& runs : {std::vector<StreamedPass::Run>{{0x1000, 9}}, std::vector<StreamedPass::Run>{{0x1000, 7}}, std::vector<StreamedPass::Run>{{0x1000, 8}, {0x2000, 0}}}) {
+        send("0.0", {runs, std::vector<std::byte>(8)});
+        Require(Refuses([&] { take("0.0"); }, "do not fit its bytes"), "runs that do not fit the bytes of their pass were not refused");
+    }
     {
-        auto reader = PassStream::Reader(file);
-        Require(Equal(reader.Take("0.0"), first) && Refuses(reader, "0.1", "ended inside pass"), "a stream that ends inside a pass was not refused");
+        auto writer = PassStream::Writer(file);
+        writer.Send("0.0", first);
+        writer.Send("0.0", first);
     }
-    std::ofstream(file, std::ios::binary | std::ios::trunc) << std::string(64, 'x');
-    {
-        auto reader = PassStream::Reader(file);
-        Require(Refuses(reader, "0.0", "is not a pass stream"), "a file that is no pass stream was not refused");
-    }
+    Require(Refuses([&] { take("0.1"); }, "holds pass 0.0 twice"), "a pass that the reference holds twice was not refused");
     std::filesystem::remove(file);
 }
 

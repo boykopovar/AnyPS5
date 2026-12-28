@@ -127,6 +127,7 @@ private:
     std::string compareWithReference(const std::string& pass, const std::vector<PageChange>& changes);
     std::byte* shadowOf(std::uint64_t address, std::uint64_t bytes);
     std::uint64_t& knownDigest(std::uint64_t address);
+    std::pair<std::uint64_t, std::uint64_t> pageAround(std::uint64_t address) const;
 
     void flush() const;
     std::vector<PageChange> scan(bool whole);

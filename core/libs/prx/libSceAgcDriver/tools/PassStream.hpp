@@ -7,14 +7,24 @@
 #include <filesystem>
 #include <map>
 #include <memory>
-#include <span>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
 
-struct StreamedRun {
-    std::uint64_t address = 0;
+struct StreamedPass {
+    struct Run {
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+
+        bool operator==(const Run&) const = default;
+    };
+
+    bool operator==(const StreamedPass&) const = default;
+
+    std::vector<Run> runs;
     std::vector<std::byte> bytes;
 };
 
@@ -23,8 +33,9 @@ public:
     static PassStream Writer(const std::filesystem::path& target);
     static PassStream Reader(const std::filesystem::path& source);
 
-    void Send(const std::string& pass, std::span<const StreamedRun> runs);
-    std::vector<StreamedRun> Take(const std::string& pass);
+    void Send(const std::string& name, const StreamedPass& pass);
+    StreamedPass Take(const std::string& name);
+    void End();
 
 private:
     struct Close {
@@ -33,10 +44,12 @@ private:
 
     explicit PassStream(std::FILE* opened);
     void write(const void* data, std::size_t bytes);
-    bool read(void* data, std::size_t bytes);
+    template <class Value>
+    bool read(std::vector<Value>& values, std::uint64_t count);
+    std::optional<std::pair<std::string, StreamedPass>> next();
 
     std::unique_ptr<std::FILE, Close> file;
-    std::map<std::string, std::vector<StreamedRun>> early;
+    std::map<std::string, StreamedPass> early;
 };
 
 }

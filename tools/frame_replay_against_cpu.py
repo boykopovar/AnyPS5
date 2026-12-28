@@ -10,20 +10,24 @@ import collections
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 BANDS = ("same", "rounding", "minor", "major")
 LINUX_DRIVERS = ("/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d")
 DRIVER_VARIABLES = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES")
+DEVICE_VARIABLES = ("ANYPS5_GPU", "ANYPS5_GPU_INDEX")
+SELECTED_DEVICE = re.compile(r"Selected GPU name=(.+) vendor=")
 
 
-def find_cpu_driver(directories=LINUX_DRIVERS):
+def find_cpu_drivers(directories=LINUX_DRIVERS):
     for directory in directories:
-        for path in sorted(Path(directory).glob("lvp_icd*.json")):
-            return path
+        if found := sorted(Path(directory).glob("lvp_icd*.json")):
+            return found
     raise ValueError("no CPU driver found: name the lvp_icd JSON file of Mesa's lavapipe with --cpu-driver")
 
 
@@ -109,10 +113,33 @@ def start(replay, capture, directory, option, descriptor, environment):
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=environment, **inherited)
 
 
-def compare(replay, capture, cpu_driver, out):
-    out.mkdir(parents=True, exist_ok=True)
+def stop(replay):
+    if os.name == "nt" and replay.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(replay.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    replay.kill()
+    replay.wait()
+
+
+def finish(replays, pause=0.1):
+    while True:
+        codes = {name: replay.poll() for name, replay in replays.items()}
+        failed = {name: code for name, code in codes.items() if code}
+        if failed or None not in codes.values():
+            return failed
+        time.sleep(pause)
+
+
+def device(log):
+    found = SELECTED_DEVICE.search(log.read_text(encoding="utf-8", errors="replace"))
+    if found is None:
+        raise ValueError(f"{log} does not name the device of the replay")
+    return found[1]
+
+
+def compare(replay, capture, cpu_drivers, out):
     card = {key: value for key, value in os.environ.items() if key not in DRIVER_VARIABLES}
-    cpu = {**card, "VK_DRIVER_FILES": str(cpu_driver), "VK_ICD_FILENAMES": str(cpu_driver)}
+    drivers = os.pathsep.join(str(path) for path in cpu_drivers)
+    cpu = {key: value for key, value in card.items() if key not in DEVICE_VARIABLES} | {"VK_DRIVER_FILES": drivers, "VK_ICD_FILENAMES": drivers}
     reading, writing = os.pipe()
     replays = {}
     try:
@@ -122,21 +149,20 @@ def compare(replay, capture, cpu_driver, out):
         replays["card"] = start(replay, capture, out / "card", "--against", reading, card)
         os.close(reading)
         reading = None
-        codes = {name: replays[name].wait() for name in ("card", "cpu")}
-    except BaseException:
-        for started in replays.values():
-            started.kill()
-            started.wait()
-        raise
+        failed = finish(replays)
     finally:
+        for started in replays.values():
+            stop(started)
         for descriptor in (reading, writing):
             if descriptor is not None:
                 os.close(descriptor)
-    failed = [name for name, code in codes.items() if code != 0]
     if failed:
-        tails = "\n".join(f"{name} (exit {codes[name]}): " + " | ".join((out / f"{name}.log").read_text(encoding="utf-8", errors="replace").splitlines()[-3:]) for name in failed)
+        tails = "\n".join(f"{name} (exit {code}): " + " | ".join((out / f"{name}.log").read_text(encoding="utf-8", errors="replace").splitlines()[-3:]) for name, code in failed.items())
         raise RuntimeError(f"a replay failed\n{tails}")
-    return read_passes(out / "card" / "passes.jsonl")
+    devices = {name: device(out / f"{name}.log") for name in replays}
+    if devices["card"] == devices["cpu"]:
+        raise ValueError(f"both replays ran on {devices['cpu']}: no graphics card was compared")
+    return devices, read_passes(out / "card" / "passes.jsonl")
 
 
 def main(argv=None):
@@ -144,13 +170,17 @@ def main(argv=None):
     parser.add_argument("capture", type=Path, help="directory of the frame capture")
     parser.add_argument("--replay", type=Path, required=True, help="agc_frame_replay of the build to check")
     parser.add_argument("--cpu-driver", type=Path, help="lvp_icd JSON file of Mesa's lavapipe; found on Linux by itself")
-    parser.add_argument("--out", type=Path, help="keeps the records and logs in this directory")
+    parser.add_argument("--out", type=Path, help="keeps the records and logs in this directory, which must not exist yet")
     parser.add_argument("--least", type=float, default=0.01, help="a pass differs from this share of its words on (default 0.01)")
     parser.add_argument("--top", type=int, default=10, help="length of the lists (default 10)")
     options = parser.parse_args(argv)
     out = options.out or Path(tempfile.mkdtemp(prefix="anyps5-against-cpu-"))
     try:
-        passes = compare(options.replay.resolve(), options.capture.resolve(), (options.cpu_driver or find_cpu_driver()).resolve(), out)
+        if options.out is not None:
+            out.mkdir(parents=True)
+        cpu_drivers = [path.resolve() for path in ([options.cpu_driver] if options.cpu_driver else find_cpu_drivers())]
+        devices, passes = compare(options.replay.resolve(), options.capture.resolve(), cpu_drivers, out)
+        print(f"{devices['card']} against {devices['cpu']}")
         print(render(passes, options.least, options.top))
     except (OSError, RuntimeError, ValueError) as error:
         print(f"frame_replay_against_cpu: {error}", file=sys.stderr)
