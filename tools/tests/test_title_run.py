@@ -197,6 +197,24 @@ def bmp(path, width, height, color):
     return path
 
 
+def bmp_rows(path, rows, top_down=True, bits=32):
+    height, width = len(rows), len(rows[0])
+    channels = bits // 8
+    stride = (width * channels + 3) & ~3
+    stored = rows if top_down else rows[::-1]
+    encoded = bytearray()
+    for row in stored:
+        pixels = bytearray()
+        for color in row:
+            pixels.extend(color[:3] if channels == 3 else (*color[:3], color[3] if len(color) > 3 else 255))
+        encoded.extend(pixels)
+        encoded.extend(bytes(stride - len(pixels)))
+    header = struct.pack("<2sIHHI", b"BM", 54 + len(encoded), 0, 0, 54)
+    info = struct.pack("<IiiHHIIiiII", 40, width, -height if top_down else height, 1, bits, 0, len(encoded), 0, 0, 0, 0)
+    path.write_bytes(header + info + encoded)
+    return path
+
+
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -394,6 +412,22 @@ class AnalysisTests(unittest.TestCase):
         cut = self.root / "cut.bmp"
         cut.write_bytes(noisy.read_bytes()[:-20])
         self.assertIsNone(title_run.frame_is_uniform(cut))
+
+    def test_blank_classification_uses_channel_ranges_in_both_bmp_orientations(self):
+        rows = [[(16, 16, 16)], [(0, 0, 0)], [(8, 8, 8)]]
+        for top_down in (True, False):
+            with self.subTest(top_down=top_down):
+                frame = bmp_rows(self.root / f"orientation-{top_down}.bmp", rows, top_down=top_down)
+                self.assertFalse(title_run.frame_is_uniform(frame, tolerance=8))
+
+    def test_blank_threshold_is_inclusive_and_alpha_is_ignored(self):
+        rows = [[(16, 24, 32)], [(8, 16, 24)], [(12, 20, 28)]]
+        for top_down in (True, False):
+            with self.subTest(top_down=top_down):
+                frame = bmp_rows(self.root / f"threshold-{top_down}.bmp", rows, top_down=top_down)
+                self.assertTrue(title_run.frame_is_uniform(frame, tolerance=8))
+        alpha = bmp_rows(self.root / "alpha.bmp", [[(8, 16, 24, 0), (8, 16, 24, 255)]])
+        self.assertTrue(title_run.frame_is_uniform(alpha, tolerance=8))
 
     def test_malformed_bmp_headers_are_unreadable(self):
         frame = bmp(self.root / "frame.bmp", 8, 4, lambda x, y: (0, 0, 0))
@@ -1031,6 +1065,8 @@ class PreparationTests(unittest.TestCase):
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":[1]}]}}}', "report must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"shaders":[1]}}]}}}', "shaders must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[1]}}]}}}', "missing must be a list of objects"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[{"calls":2}]}}]}}}',
+             "comparison title PPSA00001 report missing must be a list of named functions"),
         )
         for text, message in cases:
             with self.subTest(message=message):
@@ -2479,6 +2515,48 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(compared["PPSA00001"]["fps"], {"before": 30.0, "now": 45.5})
         self.assertEqual(compared["PPSA00001"]["name"], "Game PPSA00001")
 
+    def test_opt_in_fps_distribution_is_separate_by_cache_and_keeps_last_run_fps(self):
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 20.0},
+                                           {"outcome": "rendering", "cache": "cold", "fps": 40.0},
+                                           {"outcome": "rendering", "cache": "warm", "fps": 30.0}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 10.0},
+                                          {"outcome": "rendering", "cache": "cold", "fps": 30.0},
+                                          {"outcome": "rendering", "cache": "warm", "fps": 40.0},
+                                          {"outcome": "rendering", "cache": "warm", "fps": 50.0}])
+        title = feature("compare_runs")(summary, previous, include_fps_distribution=True)["PPSA00001"]
+        self.assertEqual(title["fps"], {"before": 30.0, "now": 50.0})
+        self.assertEqual(title["fpsDistribution"]["before"]["cold"],
+                         {"count": 2, "median": 30.0, "range": {"min": 20.0, "max": 40.0}})
+        self.assertEqual(title["fpsDistribution"]["now"]["cold"],
+                         {"count": 2, "median": 20.0, "range": {"min": 10.0, "max": 30.0}})
+        self.assertEqual(title["fpsDistribution"]["before"]["warm"]["count"], 1)
+        self.assertEqual(title["fpsDistribution"]["now"]["warm"]["median"], 45.0)
+        lines = feature("render_compare")({"PPSA00001": title})
+        self.assertIn("FPS distribution (cold)", "\n".join(lines))
+        self.assertIn("2 samples; median 30.0; range 20.0 to 40.0", "\n".join(lines))
+        document = json.loads(feature("compare_json")(summary, previous, include_fps_distribution=True))
+        self.assertIn("fpsDistribution", document["titles"]["PPSA00001"])
+        for value in (summary, previous):
+            value.update(build={"commit": "abc123", "dirty": False, "note": ""},
+                         machine={"os": "Windows", "gpu": "", "driver": "", "cpu": ""}, runs=3, seconds=60)
+            value["titles"]["PPSA00001"].update(version="01.000.000", seconds=60)
+            for run in value["titles"]["PPSA00001"]["runs"]:
+                run.setdefault("first_error", "")
+        report = feature("render_markdown")(summary, previous, include_fps_distribution=True)
+        self.assertIn("FPS distribution (warm)", report)
+
+    def test_fps_distribution_is_absent_by_default(self):
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "cache": "cold", "fps": 30.0}])
+        title = feature("compare_runs")(summary, summary)["PPSA00001"]
+        self.assertNotIn("fpsDistribution", title)
+
+    def test_fps_distribution_flag_requires_compare(self):
+        result = subprocess.run([sys.executable, str(title_run.ROOT / "tools/title_run.py"), "--games",
+                                 str(title_run.ROOT), "--fps-distribution"],
+                                cwd=title_run.ROOT, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--fps-distribution needs --compare", result.stderr)
+
     def test_a_run_that_did_not_start_has_no_fps(self):
         previous = self.summary(PPSA00001=[{"outcome": "relink-failed", "fps": 0.0}])
         summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 12.0}])
@@ -2528,6 +2606,36 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(compared["missingFunctions"])
         self.assertEqual(compared["missingFunctionsTruncated"], {"before": None, "now": None})
 
+    def test_persistent_missing_call_changes_rank_by_absolute_delta_and_mark_partial(self):
+        before = {"missing": [{"library": "libSceNet", "name": "A", "calls": 5},
+                              {"library": "libSceNet", "name": "Z", "calls": 0},
+                              {"library": "libSceNet", "name": "gone", "calls": 12}],
+                  "truncated": {"functions": 3}}
+        now = {"missing": [{"library": "libSceNet", "name": "A", "calls": 2},
+                           {"library": "libSceNet", "name": "Z", "calls": 200},
+                           {"library": "libSceNet", "name": "new", "calls": 80}],
+               "truncated": {"functions": 0}}
+        previous = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": before}])
+        summary = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0, "report": now}])
+        compared = feature("compare_runs")(summary, previous)["PPSA00001"]
+        self.assertEqual(compared["missingFunctionCallChanges"], {"partial": True, "changes": [
+            {"library": "libSceNet", "name": "Z", "before": 0, "now": 200, "delta": 200},
+            {"library": "libSceNet", "name": "A", "before": 5, "now": 2, "delta": -3},
+        ]})
+        lines = feature("render_compare")({"PPSA00001": compared})
+        ranking = next(line for line in lines if "largest persistent missing-function call changes" in line)
+        self.assertIn("(partial; retained entries only): libSceNet/Z +200, libSceNet/A -3", ranking)
+        self.assertNotIn("libSceNet/new", ranking)
+        self.assertNotIn("libSceNet/gone", ranking)
+
+    def test_named_missing_function_without_a_library_still_compares(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                         "report": {"missing": [{"name": "sceExample", "calls": 2}]}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                       "report": {"missing": []}}])
+        diff = feature("compare_runs")(now, before)["PPSA00001"]["missingFunctions"]
+        self.assertEqual(diff["onlyBefore"], [{"library": None, "name": "sceExample", "calls": 2}])
+
     def test_unsupported_instructions_are_diffed_by_encoding_opcode_and_modifiers(self):
         before = {"unsupported": [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": ["clamp"], "count": 2},
                                   {"encoding": None, "opcode": None, "opcodeValue": 9, "modifiers": None, "count": 1}]}
@@ -2567,7 +2675,8 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(title["averageFps"], {"before": None, "now": 60.0})
         self.assertEqual(title["shaders"]["compiled"], {"before": None, "now": 1})
         self.assertEqual(title["shaders"]["cacheHits"], {"before": None, "now": None})
-        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}], "onlyNow": [], "both": []})
+        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}],
+                                                       "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
         self.assertIsNone(title["unsupportedInstructions"])
         self.assertEqual(title["missingFunctionsCount"], {"before": 1, "now": 0})
 
@@ -2675,11 +2784,35 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         title = json.loads(result.stdout)["titles"]["PPSA00001"]
         warm = title["baseline"]["groups"]["warm"]
         self.assertEqual(warm["outcomes"], ["rendering", "stalled", "rendering", "rendering"])
+        self.assertEqual(warm["rendering"], {"count": 3, "total": 4, "percent": 75.0})
         self.assertEqual(warm["fps"], {"count": 2, "min": 10.0, "median": 20.0, "max": 30.0})
         self.assertEqual(title["baseline"]["groups"]["cold"]["fps"]["median"], 8.0)
         self.assertEqual(title["candidate"]["groups"]["cold"]["fps"],
                          {"count": 0, "min": None, "median": None, "max": None})
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
+
+    def test_rendering_rate_distinguishes_retries_with_the_same_worst_outcome(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            *({"cache": "warm", "outcome": "rendering", "fps": 60.0} for _ in range(9)),
+            {"cache": "warm", "outcome": "stalled", "fps": 0.0},
+        ]}}}
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+            *({"cache": "warm", "outcome": "stalled", "fps": 0.0} for _ in range(9)),
+        ]}}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["groups"]["warm"]["rendering"],
+                         {"count": 9, "total": 10, "percent": 90.0})
+        self.assertEqual(title["candidate"]["groups"]["warm"]["rendering"],
+                         {"count": 1, "total": 10, "percent": 10.0})
+        self.assertEqual(title["baseline"]["groups"]["warm"]["outcomes"][-1], "stalled")
+        self.assertEqual(title["candidate"]["groups"]["warm"]["outcomes"].count("stalled"), 9)
+        markdown = self.compare(baseline, candidate)
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertIn("9/10 (90.0%)", markdown.stdout)
+        self.assertIn("1/10 (10.0%)", markdown.stdout)
 
     def test_markdown_displays_titles_missing_from_one_side(self):
         baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
@@ -2693,7 +2826,7 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Old \\| Title | PPSA00001 | Baseline | 01.000.000 | cold", result.stdout)
         self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
-        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1 (0.0%) | 0/1", result.stdout)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
@@ -2825,6 +2958,14 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["unsupported"][0]["opcode"], "V_FOO")
         self.assertEqual(report["truncated"], {"functions": 0, "unsupported": 0})
 
+    def test_unidentifiable_covered_function_list_is_unavailable_without_losing_other_metrics(self):
+        document = self.report(missing={"functions": [
+            {"library": "libSceNet", "name": "sceNetFoo", "calls": 3}, {"calls": 2}]})
+        report = self.read(document)
+        self.assertIsNone(report["missing"])
+        self.assertEqual(report["averageFps"], 59.9)
+        self.assertEqual(report["shaders"]["compiled"], 12)
+
     def test_cache_hits_are_optional(self):
         document = self.report()
         del document["shaders"]["cacheHits"]
@@ -2895,10 +3036,13 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["shaders"], {"compiled": None, "failed": None, "cacheHits": None})
         self.assertIsNone(report["unsupported"])
 
-    def test_list_entries_that_are_not_objects_are_dropped(self):
+    def test_unidentifiable_function_entry_makes_the_covered_list_unavailable(self):
         report = self.read(self.report(missing={"functions": [1, {"name": "f", "calls": None}]}))
+        self.assertIsNone(report["missing"])
+
+    def test_named_function_without_a_library_is_kept(self):
+        report = self.read(self.report(missing={"functions": [{"name": "f", "calls": None}]}))
         self.assertEqual(report["missing"], [{"name": "f", "calls": None}])
-        self.assertEqual(title_run.tally(report["missing"], ["name"], "calls"), {'["f"]': 0})
 
 
 class InsideTests(unittest.TestCase):
@@ -3106,16 +3250,35 @@ class DiffEntriesTests(unittest.TestCase):
         self.assertIsNone(title_run.diff_entries(None, [], ["a"], "n"))
         self.assertIsNone(title_run.diff_entries([], None, ["a"], "n"))
 
-    def test_non_integer_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_malformed_counts_are_reported_and_excluded_from_numeric_diffs(self):
+        for value in ("x", True, -1):
+            with self.subTest(value=value):
+                diff = title_run.diff_entries([{"a": "sceExample", "n": value}],
+                                              [{"a": "sceExample", "n": 2}], ["a"], "n")
+                self.assertEqual(diff["onlyBefore"], [])
+                self.assertEqual(diff["onlyNow"], [])
+                self.assertEqual(diff["both"], [])
+                self.assertEqual(diff["invalidBefore"], [{"a": "sceExample", "n": value}])
+                self.assertEqual(diff["invalidNow"], [])
 
-    def test_boolean_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_valid_duplicate_counts_are_still_added(self):
+        diff = title_run.diff_entries([{"a": "sceExample", "n": 2}, {"a": "sceExample", "n": 3}],
+                                      [{"a": "sceExample", "n": 8}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": "sceExample", "before": 5, "now": 8}])
+        self.assertEqual(diff["invalidBefore"], [])
+        self.assertEqual(diff["invalidNow"], [])
+
+    def test_invalid_diagnostic_count_names_metric_and_row_in_markdown(self):
+        before = {"report": {"missing": [{"name": "sceExample", "calls": "many"}]}, "fps": 1.0}
+        now = {"report": {"missing": [{"name": "sceExample", "calls": 2}]}, "fps": 1.0}
+        summary = {"titles": {"PPSA00001": {"name": "Game", "runs": [now]}}}
+        previous = {"titles": {"PPSA00001": {"name": "Game", "runs": [before]}}}
+        text = "\n".join(title_run.render_compare(title_run.compare_runs(summary, previous)))
+        self.assertIn(f"missing functions calls: invalid count on baseline for sceExample (calls={json.dumps('many')}); excluded from numeric diff.", text)
 
     def test_empty_inputs_give_empty_lists(self):
-        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
+        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"),
+                         {"onlyBefore": [], "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
 
 
 class HostIsIntelTests(unittest.TestCase):
