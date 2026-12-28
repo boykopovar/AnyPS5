@@ -212,6 +212,28 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(title_run.first_error("[notification] Welcome\n[notification] PICO-8: could not get access to /data.\nMake sure elfldr is running\n"), "[notification] PICO-8: could not get access to /data.")
         self.assertEqual(title_run.first_error("[notification] Welcome\nunhandled exception 'St13runtime_error'\n"), "unhandled exception 'St13runtime_error'")
 
+    def test_run_logs_keep_stream_boundaries_for_diagnostics(self):
+        stdout = self.root / "stdout.log"
+        stderr = self.root / "stderr.log"
+        stdout.write_bytes(b"progress update")
+        stderr.write_bytes(b"[notification] stderr notification\n")
+        stdout_bytes, stderr_bytes = stdout.read_bytes(), stderr.read_bytes()
+
+        text = title_run.read_run_logs(self.root)
+
+        self.assertEqual(text, "progress update\n[notification] stderr notification\n")
+        self.assertEqual(title_run.first_error(text), "[notification] stderr notification")
+        self.assertEqual(stdout.read_bytes(), stdout_bytes)
+        self.assertEqual(stderr.read_bytes(), stderr_bytes)
+
+        stdout.write_bytes(b"FA")
+        stderr.write_bytes(b"TAL: abort()\n")
+        self.assertEqual(title_run.first_error(title_run.read_run_logs(self.root)), "")
+
+        stdout.write_bytes(b"FAIL: real stdout error")
+        stderr.write_bytes(b"[notification] later stderr notification\n")
+        self.assertEqual(title_run.first_error(title_run.read_run_logs(self.root)), "FAIL: real stdout error")
+
     def test_warning_counts(self):
         text = "[gpu] storage image 0x1 destroyed with GPU results pending\n" * 2
         self.assertEqual(title_run.warning_counts(text)["destroyed with GPU results pending"], 2)

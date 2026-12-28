@@ -729,6 +729,163 @@ void TestCommandBufferConstructorGuestPointers() {
 #endif
 }
 
+void TestAprAndAmmCommandBufferGuestPointers() {
+    const auto faults = [](const auto& call) {
+        errno = EILSEQ;
+        try {
+            call();
+        } catch (const std::exception& error) {
+            return errno == EILSEQ && std::string(error.what()).find("faults on") != std::string::npos;
+        }
+        return false;
+    };
+    constexpr std::uint64_t validAddress = 0x100000ull;
+    constexpr std::uint64_t validSource = 0x200000ull;
+    constexpr std::uint64_t validSize = 0x10000ull;
+    constexpr std::int32_t validProtection = 3;
+
+    const auto requireAllFault = [&](Apr::CommandBufferObject* object) {
+        Require(faults([&] { sceAmprAprCommandBufferMapEnd(object); }));
+        Require(faults([&] { sceAmprAprCommandBufferReadFileGather(object, nullptr, nullptr, 16, 0); }));
+        Require(faults([&] { sceAmprAprCommandBufferResetGatherScatterState(object); }));
+        Require(faults([&] { sceAmprAmmCommandBufferUnmap(object, validAddress, validSize); }));
+        Require(faults([&] { sceAmprAmmCommandBufferRemapIntoPrt(object, validAddress, validSource, validSize, validProtection, 0); }));
+        Require(faults([&] { sceAmprAmmCommandBufferUnmapToPrt(object, validAddress, validSize); }));
+    };
+
+    errno = EILSEQ;
+    Require(sceAmprAprCommandBufferMapEnd(nullptr) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferReadFileGather(nullptr, nullptr, nullptr, 16, 0) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferResetGatherScatterState(nullptr) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmap(nullptr, validAddress, validSize) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferRemapIntoPrt(nullptr, validAddress, validSource, validSize, validProtection, 0) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmapToPrt(nullptr, validAddress, validSize) == invalidArgument && errno == EILSEQ);
+
+    auto* const unmapped = reinterpret_cast<Apr::CommandBufferObject*>(0x10);
+    Require(sceAmprAprCommandBufferReadFileGather(unmapped, nullptr, nullptr, 0, 0) == invalidArgument && errno == EILSEQ);
+    requireAllFault(unmapped);
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 5, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 5, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<std::uint8_t*>(mapped);
+#endif
+    std::array<std::uint8_t, 512> backing{};
+    backing.fill(0xA5);
+    const auto backingBefore = backing;
+
+    auto* const spanning = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize - 16);
+    auto* const readOnlyActive = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 2);
+    auto* const readOnlyRejected = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 2 + 64);
+    auto* const readOnlyFull = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 2 + 128);
+    auto* const readOnlyUnboundMap = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 2 + 192);
+    auto* const readOnlyUnboundGather = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 2 + 256);
+    auto* const noAccess = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 4 + 64);
+    auto* const straddling = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize * 4 - 16);
+
+    const Apr::CommandBufferObject activeSeed{
+        Apr::BufferType::Apr,
+        static_cast<std::uint16_t>(Apr::MapActive | Apr::ScatterGatherValid),
+        0,
+        0,
+        static_cast<std::uint32_t>(backing.size()),
+        backing.data()};
+    const Apr::CommandBufferObject fullSeed{
+        Apr::BufferType::Apr,
+        static_cast<std::uint16_t>(Apr::MapActive | Apr::ScatterGatherValid),
+        0,
+        0,
+        0,
+        backing.data()};
+    const Apr::CommandBufferObject rejectedSeed{
+        Apr::BufferType::Apr,
+        0,
+        0,
+        0,
+        0,
+        nullptr};
+    const Apr::CommandBufferObject unboundMapSeed{
+        Apr::BufferType::Apr,
+        Apr::MapActive,
+        0,
+        0,
+        0,
+        nullptr};
+    const Apr::CommandBufferObject unboundGatherSeed{
+        Apr::BufferType::Apr,
+        Apr::ScatterGatherValid,
+        0,
+        0,
+        0,
+        nullptr};
+
+    std::memcpy(spanning, &activeSeed, sizeof(activeSeed));
+    errno = EILSEQ;
+    Require(sceAmprAprCommandBufferMapEnd(spanning) == 0 && errno == EILSEQ);
+    Require((spanning->recording & Apr::MapActive) == 0 && (spanning->recording & Apr::HostEncoded) != 0);
+    Require(sceAmprAprCommandBufferReadFileGather(spanning, nullptr, nullptr, 16, 0) == 0 && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferResetGatherScatterState(spanning) == 0 && errno == EILSEQ);
+    Require((spanning->recording & Apr::ScatterGatherValid) == 0 && (spanning->recording & Apr::HostEncoded) != 0);
+    Require(sceAmprAmmCommandBufferUnmap(spanning, validAddress, validSize) == 0 && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferRemapIntoPrt(spanning, validAddress, validSource, validSize, validProtection, 0) == 0 && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmapToPrt(spanning, validAddress, validSize) == 0 && errno == EILSEQ);
+    Require(spanning->numCommands == 6 && spanning->offset > 0);
+    backing.fill(0xA5);
+
+    std::memcpy(readOnlyActive, &activeSeed, sizeof(activeSeed));
+    std::memcpy(readOnlyRejected, &rejectedSeed, sizeof(rejectedSeed));
+    std::memcpy(readOnlyFull, &fullSeed, sizeof(fullSeed));
+    std::memcpy(readOnlyUnboundMap, &unboundMapSeed, sizeof(unboundMapSeed));
+    std::memcpy(readOnlyUnboundGather, &unboundGatherSeed, sizeof(unboundGatherSeed));
+    std::memcpy(noAccess, &activeSeed, sizeof(activeSeed));
+    std::memcpy(straddling, &activeSeed, sizeof(activeSeed));
+
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + pageSize * 2, pageSize, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize * 4, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(pages + pageSize * 2, pageSize, PROT_READ) == 0);
+    Require(mprotect(pages + pageSize * 4, pageSize, PROT_NONE) == 0);
+#endif
+
+    requireAllFault(readOnlyActive);
+    requireAllFault(readOnlyFull);
+    requireAllFault(noAccess);
+    requireAllFault(straddling);
+    Require(std::memcmp(readOnlyActive, &activeSeed, sizeof(activeSeed)) == 0);
+    Require(std::memcmp(readOnlyFull, &fullSeed, sizeof(fullSeed)) == 0);
+    Require(std::memcmp(straddling, &activeSeed, 16) == 0);
+    Require(backing == backingBefore);
+
+    errno = EILSEQ;
+    Require(sceAmprAprCommandBufferMapEnd(readOnlyRejected) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferMapEnd(readOnlyUnboundMap) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferReadFileGather(readOnlyRejected, nullptr, nullptr, 16, 0) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferReadFileGather(readOnlyUnboundGather, nullptr, nullptr, 16, 0) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAprCommandBufferResetGatherScatterState(readOnlyRejected) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmap(readOnlyRejected, validAddress, validSize) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmap(readOnlyActive, validAddress + 8, validSize) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferRemapIntoPrt(readOnlyRejected, validAddress, validSource, validSize, validProtection, 0) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferRemapIntoPrt(readOnlyActive, validAddress, validSource, 0, validProtection, 0) == invalidArgument && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmapToPrt(readOnlyRejected, validAddress, validSize) == permissionDenied && errno == EILSEQ);
+    Require(sceAmprAmmCommandBufferUnmapToPrt(readOnlyActive, validAddress, 0) == invalidArgument && errno == EILSEQ);
+    Require(backing == backingBefore);
+
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(mapped, pageSize * 5);
+#endif
+}
+
 void TestNopPadding() {
     Require(sceAmprMeasureCommandSizeNop(1) == 4 && sceAmprMeasureCommandSizeNop(16) == 64);
     Require(sceAmprMeasureCommandSizeNopWithData(1) == 4 && sceAmprMeasureCommandSizeNopWithData(16) == 64);
@@ -1221,7 +1378,7 @@ void TestPrefixedResolveWithoutSizes() {
 
 void TestMalformedCommandSizes() {
     const auto requireFailure = [](const void* record, std::size_t recordBytes, std::uint32_t bufferBytes, const char* expected) {
-        std::array<std::uint8_t, 16> memory{};
+        std::array<std::uint8_t, 24> memory{};
         std::memcpy(memory.data(), record, recordBytes);
         Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bufferBytes, 1, bufferBytes, memory.data()};
         bool rejected = false;
@@ -1248,6 +1405,13 @@ void TestMalformedCommandSizes() {
     requireFailure(&eightByteNop, sizeof(eightByteNop), sizeof(eightByteNop), "APR: unknown opcode 0");
     const std::uint32_t nops[2] = {Apr::NopHeader(0), Apr::NopHeader(0)};
     requireFailure(nops, sizeof(nops), 7u, "APR: truncated command buffer");
+    const std::array<std::uint32_t, 3> scatter{30u, 7u, 0x10000u};
+    requireFailure(scatter.data(), sizeof(scatter), 11u, "APR: truncated compact scatter command");
+    const std::array<std::uint32_t, 4> gatherScatter{31u, 7u, 0x10000u, 0u};
+    requireFailure(gatherScatter.data(), sizeof(gatherScatter), 15u, "APR: truncated compact scatter command");
+    const std::array<std::uint32_t, 5> wideGatherScatter{0x8000001fu, 7u, 0x10000u, 0u, 0x100u};
+    requireFailure(wideGatherScatter.data(), sizeof(wideGatherScatter), 19u, "APR: truncated compact scatter command");
+    requireFailure(wideGatherScatter.data(), sizeof(wideGatherScatter), 20u, "APR: malformed compact scatter offset");
 
     std::array<std::uint8_t, 2 * sizeof(Apr::CommandHeader)> memory{};
     const Apr::CommandHeader first{Apr::Opcode::PopMarker, sizeof(Apr::CommandHeader)};
@@ -1342,11 +1506,13 @@ void TestGatherScatter() {
     offset = recorder.Offset();
     commands = recorder.Commands();
     Require(sceAmprAprCommandBufferReadFileScatter(buffer, map, state, second.data(), 8) == 0);
-    RequireAppended(recorder, offset, commands, Apr::Opcode::ReadFileScatter, sceAmprMeasureCommandSizeReadFileScatter(second.data(), 8));
+    Require(sceAmprMeasureCommandSizeReadFileScatter(second.data(), 8) == 12);
+    Require(recorder.Offset() == offset + 12 && recorder.Commands() == commands + 1);
     offset = recorder.Offset();
     commands = recorder.Commands();
     Require(sceAmprAprCommandBufferReadFileGatherScatter(buffer, map, state, second.data() + 32, 4, 1000) == 0);
-    RequireAppended(recorder, offset, commands, Apr::Opcode::ReadFileGatherScatter, sceAmprMeasureCommandSizeReadFileGatherScatter(second.data() + 32, 4, 1000));
+    Require(sceAmprMeasureCommandSizeReadFileGatherScatter(second.data() + 32, 4, 1000) == 16);
+    Require(recorder.Offset() == offset + 16 && recorder.Commands() == commands + 1);
     Require(sceAmprAprCommandBufferReadFileGather(buffer, map, state, 4, 2000) == 0);
     Require(sceAmprAprCommandBufferReadFileScatter(buffer, map, state, first.data() + 40, 6) == 0);
     offset = recorder.Offset();
@@ -1383,7 +1549,47 @@ void TestGatherScatter() {
     Require(sceAmprMeasureCommandSizeReadFileScatter(first.data(), 0x100000001ull) == rejected);
     Require(sceAmprMeasureCommandSizeReadFileScatter(high, 4) == rejected);
     Require(sceAmprMeasureCommandSizeReadFileGatherScatter(first.data(), 4, 0x10000000000ull) == rejected);
-    Require(sceAmprMeasureCommandSizeReadFileGatherScatter(nullptr, 4, 0) == sizeof(Apr::ReadFileCommand));
+    Require(sceAmprMeasureCommandSizeReadFileGatherScatter(nullptr, 4, 0) == 16);
+    Require(sceAmprMeasureCommandSizeReadFileGatherScatter(first.data(), 4, 0x100000000ull) == 20);
+    Require(sceAmprMeasureCommandSizeReadFileScatter(nullptr, 4) == 12);
+}
+
+void TestMeasuredScatterBuffer() {
+    const char* path = "ampr_measured_scatter.bin";
+    constexpr std::uint64_t wideOffset = 0x100000000ull;
+    {
+        std::ofstream file(path, std::ios::binary);
+        for (std::size_t offset = 0; offset < 4096; ++offset) file.put(static_cast<char>(FileByte(offset)));
+    }
+    std::uint32_t fileId = 0;
+    std::uint32_t failed = 0;
+    Require(sceKernelAprResolveFilepathsToIds(&path, 1, &fileId, &failed) == 0);
+    std::array<std::uint8_t, 24> data{};
+    const auto measured = sceAmprMeasureCommandSizeReadFile(fileId, data.data(), 8, 100)
+        + sceAmprMeasureCommandSizeReadFileScatter(data.data() + 8, 8)
+        + sceAmprMeasureCommandSizeReadFileGatherScatter(data.data() + 16, 8, 1000);
+    Require(measured == 48);
+    Recorder recorder(static_cast<std::uint32_t>(measured));
+    auto* buffer = &recorder.buffer;
+    Require(sceAmprAprCommandBufferReadFile(buffer, &recorder.gatherState, &recorder.scatterState, fileId, data.data(), 8, 100) == 0);
+    Require(sceAmprAprCommandBufferReadFileScatter(buffer, &recorder.gatherState, &recorder.scatterState, data.data() + 8, 8) == 0);
+    Require(sceAmprAprCommandBufferReadFileGatherScatter(buffer, &recorder.gatherState, &recorder.scatterState, data.data() + 16, 8, 1000) == 0);
+    Require(recorder.Offset() == measured && buffer->size == measured && buffer->base == recorder.memory.data());
+    SubmitWithin10Seconds(recorder);
+    Require(MatchesFile(data.data(), 100, 16) && MatchesFile(data.data() + 16, 1000, 8));
+    std::remove(path);
+
+    Recorder wide(64);
+    Require(sceAmprAprCommandBufferReadFile(&wide.buffer, &wide.gatherState, &wide.scatterState, fileId, data.data(), 8, 0) == 0);
+    const auto offset = wide.Offset();
+    Require(sceAmprAprCommandBufferReadFileGatherScatter(&wide.buffer, &wide.gatherState, &wide.scatterState, data.data(), 8, wideOffset) == 0);
+    Require(wide.Offset() == offset + sceAmprMeasureCommandSizeReadFileGatherScatter(data.data(), 8, wideOffset));
+    Apr::CompactReadFileScatterCommand recorded{};
+    std::memcpy(&recorded, wide.memory.data() + offset, sizeof(recorded));
+    const auto address = reinterpret_cast<std::uintptr_t>(data.data());
+    Require(recorded.opcodeAndDestinationHigh == (static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGatherScatter) | static_cast<std::uint32_t>(address >> 32u) << 8u | Apr::CompactWideOffset));
+    Require(recorded.sizeMinusOne == 7 && recorded.destinationLow == static_cast<std::uint32_t>(address));
+    Require(recorded.offsetLow == 0 && recorded.offsetHigh == 1);
 }
 
 constexpr std::uint64_t page = 0x4000;
@@ -1518,6 +1724,8 @@ void TestAmm() {
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&apr.buffer, &done, 1) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounterOnCompletion(&apr.buffer, 30, 1) == permissionDenied);
     Require(sceAmprCommandBufferWriteKernelEventQueueOnCompletion(&apr.buffer, 1, 1, 0) == permissionDenied);
+    Require(sceAmprCommandBufferWriteAddress_04_00(&apr.buffer, &done, 1, 0) == permissionDenied);
+    Require(sceAmprCommandBufferWriteAddress_04_00(&apr.buffer, &done, 1, 1) == 0);
     Require(sceAmprCommandBufferWriteAddressFromCounter_04_00(&apr.buffer, &done, 30, 0) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounter_04_00(&apr.buffer, 30, 1, 5, 0, 0) == permissionDenied);
     Require(sceAmprCommandBufferWriteCounter_04_00(&apr.buffer, 30, 1, 5, 0, 1) == 0);
@@ -2065,8 +2273,11 @@ void TestWriteAddressCommand() {
     Require(sceAmprMeasureCommandSizeWriteAddress_04_00() == sizeof(Apr::WriteAddressCommand));
     Require(sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(0, 0, 0) == sizeof(Apr::WriteKernelEventQueueCommand));
     Require(sceAmprCommandBufferGetType(&recorder.buffer) == static_cast<std::uint32_t>(Apr::BufferType::Apr));
+    alignas(8) std::uint64_t atStart = 0;
+    Require(sceAmprCommandBufferWriteAddress_04_00(&recorder.buffer, &atStart, 0x8877665544332211ull, 1) == 0);
     Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
     Require(target == 0x1122334455667788ull);
+    Require(atStart == 0x8877665544332211ull);
     Apr::CommandBufferObject generic{};
     Require(sceAmprCommandBufferConstructor(&generic) == 0);
     Require(sceAmprCommandBufferGetType(&generic) == static_cast<std::uint32_t>(Apr::BufferType::Generic));
@@ -2559,6 +2770,7 @@ int main() try {
     TestRecording(std::string(300, 'a'));
     TestRejectedArguments();
     TestCommandBufferConstructorGuestPointers();
+    TestAprAndAmmCommandBufferGuestPointers();
     TestReadFileRecording();
     TestReadFileRejections();
     TestReadFileDescriptorOverlap();
@@ -2590,6 +2802,7 @@ int main() try {
     TestMalformedCommandSizes();
     TestResolveSymbolicLink();
     TestGatherScatter();
+    TestMeasuredScatterBuffer();
     std::uintptr_t windowBase = 0;
     std::size_t reservedBytes = 0;
     int reserveError = 0;

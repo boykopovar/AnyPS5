@@ -1664,8 +1664,13 @@ int main() {
     std::uint64_t accountIdA = 0x5a5a5a5a5a5a5a5aull;
     Require(sceNpGetAccountIdA(-1, &accountIdA) == InvalidArgument, "sceNpGetAccountIdA must reject an invalid user id");
     Require(sceNpGetAccountIdA(0x10000, nullptr) == InvalidArgument, "sceNpGetAccountIdA must reject a null output");
-    Require(sceNpGetAccountIdA(0x10000, &accountIdA) == SignedOut, "sceNpGetAccountIdA must report the user as signed out");
-    Require(accountIdA == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must leave the account id untouched");
+    Require(accountIdA == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must leave the account id untouched for an invalid argument");
+    for (const int userId : {InitialUserId, 0x10000}) {
+        std::uint64_t accountIds[2]{0x5a5a5a5a5a5a5a5aull, 0x5a5a5a5a5a5a5a5aull};
+        Require(sceNpGetAccountIdA(userId, accountIds) == SignedOut, "sceNpGetAccountIdA must report the user as signed out");
+        Require(accountIds[0] == 0 && accountIds[1] == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must clear the 8-byte account id of a signed-out user and nothing behind it");
+    }
+    Require(sceNpGetAccountIdA(InitialUserId, reinterpret_cast<std::uint64_t*>(0x10)) == SignedOut, "sceNpGetAccountIdA must report the user as signed out for an unmapped output");
     int userId = 0x5a5a;
     Require(sceNpGetUserIdByAccountId(0, &userId) == InvalidArgument, "sceNpGetUserIdByAccountId must reject account id 0");
     Require(sceNpGetUserIdByAccountId(0x1234, nullptr) == InvalidArgument, "sceNpGetUserIdByAccountId must reject a null output");

@@ -90,6 +90,54 @@ void RequireThrows(Action action) {
     Require(false);
 }
 
+void ForwardSearch() {
+    const auto text = Stack({u'a', 0xd83d, 0xde42, 0, u'a', 0xd83d, 0xde42, u'z'});
+    const auto pair = Stack(u"\U0001f642");
+    const auto empty = Stack(u"");
+    const auto bogus = Bogus();
+    const auto end = Stack(u"\U0001f642z");
+    const auto saved = text;
+    Require(_ZNK6icu_6813UnicodeString7indexOfERKS0__nid_postfix(&text, &pair) == 1);
+    Require(_ZNK6icu_6813UnicodeString7indexOfERKS0__nid_postfix(&text, &empty) == -1);
+    Require(_ZNK6icu_6813UnicodeString7indexOfERKS0__nid_postfix(&text, &bogus) == -1);
+    Require(_ZNK6icu_6813UnicodeString7indexOfERKS0_ii_nid_postfix(&text, &pair, 2, INT32_MAX) == 5);
+    Require(_ZNK6icu_6813UnicodeString7indexOfERKS0_ii_nid_postfix(&text, &pair, -9, 2) == -1);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEDsii_nid_postfix(&text, 0, 0, 8) == 3);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEDsii_nid_postfix(&text, 0xde42, 0, 8) == -1);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEDsii_nid_postfix(&text, 0xde42, 2, 6) == 2);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEiii_nid_postfix(&text, 0x1f642, 1, 1) == -1);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEiii_nid_postfix(&text, 0x1f642, 3, 5) == 5);
+    Require(_ZNK6icu_6813UnicodeString9doIndexOfEiii_nid_postfix(&text, 0x110000, 0, 8) == -1);
+    const auto find = _ZNK6icu_6813UnicodeString7indexOfEPKDsiiii_nid_postfix;
+    Require(find(&text, u"X\0a", 1, 2, -2, 8) == 3);
+    Require(find(&text, u"X\0a", 1, -1, 0, 8) == -1);
+    Require(find(&text, u"X\U0001f642z", 1, -1, 0, 8) == 5);
+    Require(find(&text, u"X\U0001f642z", 1, 3, 0, 7) == -1);
+    Require(find(&text, u"a", -1, 1, 0, 8) == -1);
+    Require(find(&text, u"long absent pattern", 0, -2, 3, 5) == 3);
+    Require(find(&text, u"", 0, -2, 3, 5) == -1);
+    Require(find(&text, nullptr, 0, 1, 0, 8) == -1);
+    Require(_ZNK6icu_6813UnicodeString8endsWithERKS0__nid_postfix(&text, &end));
+    Require(!_ZNK6icu_6813UnicodeString8endsWithERKS0__nid_postfix(&text, &pair));
+    Require(_ZNK6icu_6813UnicodeString8endsWithERKS0__nid_postfix(&text, &empty));
+    Require(!_ZNK6icu_6813UnicodeString8endsWithERKS0__nid_postfix(&text, &bogus));
+    const auto suffix = _ZNK6icu_6813UnicodeString8endsWithEPKDsii_nid_postfix;
+    Require(suffix(&text, u"X\U0001f642z", 1, -1));
+    Require(!suffix(&text, u"X\U0001f642z", 1, 2));
+    Require(suffix(&text, u"X\U0001f642z!", 1, 3));
+    Require(!suffix(&text, u"longer than the text", 0, -1));
+    Require(std::memcmp(&saved, &text, sizeof(text)) == 0);
+
+    const auto longText = std::u16string(1023, u'b') + u"\U0001f642z";
+    const auto external = Heap(longText, true);
+    Require(find(&external, longText.data(), 1023, -1, 900, INT32_MAX) == 1023);
+    Require(suffix(&external, longText.data(), 0, -1));
+    const auto* bad = reinterpret_cast<const char16_t*>(UINTPTR_MAX - 1);
+    Require(find(&external, bad, 0, 0, 0, INT32_MAX) == -1);
+    RequireThrows([&] { find(&external, bad, 1, 1, 0, INT32_MAX); });
+    RequireThrows([&] { suffix(&external, bad, 0, -1); });
+}
+
 }
 
 int main() {
@@ -147,6 +195,7 @@ int main() {
     Require(uhash_compareUnicodeString_nid_postfix(Key(&hello), Key(nullptr)) == 0);
     Require(uhash_compareCaselessUnicodeString_nid_postfix(Key(nullptr), Key(&hello)) == 0);
 
+    ForwardSearch();
     const auto* invalid = reinterpret_cast<const void*>(std::uintptr_t{0x10});
     RequireThrows([&] { uhash_hashUnicodeString_nid_postfix(Key(invalid)); });
     RequireThrows([&] { uhash_hashCaselessUnicodeString_nid_postfix(Key(invalid)); });

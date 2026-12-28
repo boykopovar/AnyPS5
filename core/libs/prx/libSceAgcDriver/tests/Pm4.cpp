@@ -536,9 +536,12 @@ void testContextAndBases() {
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x26, {0x1000, 0x10000}), 0); }, "unsupported index base alignment or address bits");
     execute(state, makePacket(0x13, {32}));
     execute(state, makePacket(0x26, {0x1000, 1}));
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x2a, {4}), 0); }, "unsupported index-type swap mode");
     execute(state, makePacket(0x2a, {1}));
     execute(state, makePacket(0x2f, {3}));
     check(state.indexBufferSize == 32 && state.indexBase == 0x100001000ull && state.indexType == 1 && state.instanceCount == 3, "draw setup state lost");
+    execute(state, makePacket(0x2a, {0x400}));
+    check(state.indexType == 0, "index type modifiers were not masked");
     execute(state, makePacket(0x10, {0x00636261}, 0x2c));
     check(state.markers.back() == "abc", "marker text lost");
     execute(state, makePacket(0x10, {0}, 0x30));
@@ -988,7 +991,6 @@ void testImmediateHighDword() {
     };
     for (const bool compute : {false, true}) {
         for (const std::uint8_t twoDwords : {0, 1}) {
-            if (!compute && twoDwords == 0) continue;
             const auto stores = run([&](CommandBuffer* buffer) {
                 const auto target = reinterpret_cast<std::uint64_t>(data.data());
                 if (compute) sceAgcAcbCopyData(buffer, 2, 0, target, 5, 0, immediate, twoDwords, 1);
@@ -1223,6 +1225,17 @@ void testTagMarkers() {
         check(!state.userConfig.contains(0x342u), "a tag marker wrote register state");
     }
     check(!AgcDriver::Pm4::IsTagMarker(makePacket(0x79, {0x343u, 0xc6000005u}, 4)), "a write to another register was a tag marker");
+    for (const auto prefix : {0xce000000u, 0xce200003u, 0xce208142u}) {
+        AgcDriver::QueueState reset;
+        execute(reset, makePacket(0x26, {0x1000, 1}));
+        execute(reset, makePacket(0x2f, {3}));
+        execute(reset, makePacket(0x10, {0x00636261}, 0x2c));
+        execute(reset, makePacket(0x79, {0x342u, (prefix & 0xcf600000u) | 0x800000u}, 4));
+        check(reset.indexBase == 0x100001000ull && reset.instanceCount == 3 && !reset.markers.empty(), "a queue reset suffix tag cleared queue state");
+        execute(reset, makePacket(0x79, {0x342u, prefix}, 4));
+        check(reset.indexBase == 0 && reset.instanceCount != 3 && reset.markers.empty() && reset.context == AgcDriver::InitialContextRegisters(),
+              "a queue reset tag left queue state in place");
+    }
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x79, {0x343u, 0xc6000005u}), 0x20u); }, "graphics packet in compute queue");
 }
 

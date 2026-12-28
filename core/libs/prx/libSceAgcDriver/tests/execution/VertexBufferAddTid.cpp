@@ -1,6 +1,9 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Recompiler.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -21,6 +24,8 @@ constexpr std::uint32_t Vertices = 96u;
 constexpr std::uint32_t BufferBytes = 4096u;
 constexpr std::uint32_t StructuredFormat = 0x01016facu;
 constexpr std::uint32_t RawFormat = 0x31016facu;
+constexpr std::uint32_t GcnFormat = 0x000a4facu;
+constexpr std::size_t LowBytes = 65536u;
 constexpr std::uint32_t AddTid = 1u << 23u;
 constexpr std::uint32_t Stored = 0x70000000u;
 constexpr std::uint8_t Fill = 0xa5u;
@@ -39,6 +44,8 @@ struct Case {
     std::uint32_t stride;
     std::uint32_t indexStride;
     bool swizzle;
+    bool gcn = false;
+    bool idxen = false;
 };
 
 std::array<std::uint32_t, 4> Descriptor(const void* bytes, std::uint32_t records, std::uint32_t stride, std::uint32_t word1Flags, std::uint32_t format) {
@@ -46,21 +53,33 @@ std::array<std::uint32_t, 4> Descriptor(const void* bytes, std::uint32_t records
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u) | word1Flags, records, format};
 }
 
-std::uint32_t Address(const Case& test, std::uint32_t lane) {
+std::uint8_t* LowBlock() {
+    static const auto block = [] {
+        const auto memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(LowBytes, LowBytes));
+        Require(memory != nullptr, "vertex ADD_TID: cannot allocate the GCN buffer block in the guest arena");
+        GuestArena::GuestArenaCommit_nid_postfix(memory, LowBytes, 0x04u, LowBytes);
+        return memory;
+    }();
+    return block;
+}
+
+std::uint32_t Address(const Case& test, std::uint32_t index) {
     const auto offset = (test.offen ? test.offset : 0u) + test.immediate;
-    if (!test.swizzle) return lane * test.stride + offset;
+    if (!test.swizzle) return index * test.stride + offset;
     const auto step = 8u << test.indexStride;
-    return ((lane / step) * test.stride + (offset & ~3u)) * step + (lane % step) * 4u + (offset & 3u);
+    return ((index / step) * test.stride + (offset & ~3u)) * step + (index % step) * 4u + (offset & 3u);
 }
 
 std::uint32_t Mubuf(std::uint32_t opcode, const Case& test) {
-    return 0xe0000000u | (opcode << 18u) | (test.offen ? 0x1000u : 0u) | test.immediate;
+    return 0xe0000000u | (opcode << 18u) | (test.offen ? 0x1000u : 0u) | (test.idxen ? 0x2000u : 0u) | test.immediate;
 }
 
 std::vector<std::uint32_t> Program(const Case& test) {
-    std::vector<std::uint32_t> code{0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u};
-    if (test.offen) code.push_back(0x7e080280u + test.offset);
-    code.insert(code.end(), {Mubuf(12u, test), 0x80020204u, 0x4a0602ffu, Stored, Mubuf(28u, test), 0x80000304u, 0x340c0a83u, 0xbf8c3f70u, 0xe0741000u, 0x80030106u});
+    std::vector<std::uint32_t> code{test.gcn ? 0xd2460001u : 0xd7650001u, 0x000100c1u, test.gcn ? 0xd2480001u : 0xd7660001u, 0x000202c1u};
+    if (test.idxen) code.push_back(test.gcn ? 0x7e180300u : 0x7e180305u);
+    if (test.offen) code.push_back((test.idxen ? 0x7e1a0280u : 0x7e080280u) + test.offset);
+    const auto address = test.idxen ? 12u : 4u;
+    code.insert(code.end(), {Mubuf(12u, test), 0x80020200u | address, 0x4a0602ffu, Stored, Mubuf(28u, test), 0x80000300u | address, test.gcn ? 0x340c0083u : 0x340c0a83u, 0xbf8c3f70u, 0xe0741000u, 0x80030106u});
     code.insert(code.end(), {0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e1602f2u, 0xf80008cfu, 0x0b0a0908u, 0xbf810000u});
     return code;
 }
@@ -74,10 +93,21 @@ void Draw(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave)
     const auto target = device.Target();
     std::vector<std::uint32_t> vertexUserData(16, 0u);
     const auto flags = test.swizzle ? 0x80000000u : 0u;
-    const auto format = StructuredFormat | (test.indexStride << 21u) | AddTid;
-    const auto load = Descriptor(Source.data(), BufferBytes / test.stride, test.stride, flags, format);
-    const auto output = Descriptor(Result.data(), sizeof(Result), 0u, 0u, RawFormat);
-    const auto store = Descriptor(Target.data(), BufferBytes / test.stride, test.stride, flags, format);
+    const auto format = (test.gcn ? GcnFormat : StructuredFormat) | (test.indexStride << 21u) | AddTid;
+    const std::uint8_t* source = Source.data();
+    const std::uint8_t* stored = Target.data();
+    const void* results = Result.data();
+    if (test.gcn) {
+        std::copy(Source.begin(), Source.end(), LowBlock());
+        std::copy(Target.begin(), Target.end(), LowBlock() + BufferBytes);
+        std::fill_n(LowBlock() + 2u * BufferBytes, sizeof(Result), std::uint8_t{0xffu});
+        source = LowBlock();
+        stored = LowBlock() + BufferBytes;
+        results = LowBlock() + 2u * BufferBytes;
+    }
+    const auto load = Descriptor(source, BufferBytes / test.stride, test.stride, flags, format);
+    const auto output = Descriptor(results, sizeof(Result), 0u, 0u, test.gcn ? GcnFormat : RawFormat);
+    const auto store = Descriptor(stored, BufferBytes / test.stride, test.stride, flags, format);
     std::copy(load.begin(), load.end(), vertexUserData.begin() + 8);
     std::copy(output.begin(), output.end(), vertexUserData.begin() + 12);
     std::copy(store.begin(), store.end(), vertexUserData.begin());
@@ -89,6 +119,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave)
         {0, 0, 0, 64}
     };
     vertex.useCache = false;
+    const ShaderRecompiler::ScopedGcnGuestShadersOverride guest(test.gcn);
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
@@ -125,12 +156,15 @@ void Draw(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave)
     state.blendConstants = {};
     device.Draw(state, AgcDriver::Pm4::DrawParameters{0, Vertices, 0, 1, 0, false}, shaders);
     device.WaitIdle();
+    if (!test.gcn) return;
+    AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(results), std::as_writable_bytes(std::span(Result)), 4);
+    AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(stored), std::as_writable_bytes(std::span(Target)), 4);
 }
 
 void Report(const Case& test, std::uint32_t wave, const char* what, std::uint32_t at, std::uint32_t actual, std::uint32_t expected) {
     if (++Failures > 24u) return;
-    std::fprintf(stderr, "wave=%u offen=%d offset=%u immediate=%u stride=%u indexStride=%u swizzle=%d %s at=%u actual=%08x expected=%08x\n",
-                 wave, test.offen, test.offset, test.immediate, test.stride, test.indexStride, test.swizzle, what, at, actual, expected);
+    std::fprintf(stderr, "gcn=%d idxen=%d wave=%u offen=%d offset=%u immediate=%u stride=%u indexStride=%u swizzle=%d %s at=%u actual=%08x expected=%08x\n",
+                 test.gcn, test.idxen, wave, test.offen, test.offset, test.immediate, test.stride, test.indexStride, test.swizzle, what, at, actual, expected);
 }
 
 std::uint32_t Word(const std::array<std::uint8_t, BufferBytes>& bytes, std::uint32_t address) {
@@ -139,7 +173,28 @@ std::uint32_t Word(const std::array<std::uint8_t, BufferBytes>& bytes, std::uint
     return value;
 }
 
+void VerifyIndexed(const Case& test, std::uint32_t wave) {
+    std::array<std::uint64_t, BufferBytes / 4u> writers{};
+    for (std::uint32_t vertex = 0u; vertex < Vertices; ++vertex) {
+        const auto lane = Result[vertex * 2u];
+        if (lane >= wave) {
+            Report(test, wave, "lane", vertex, lane, wave);
+            continue;
+        }
+        const auto address = Address(test, vertex + (test.gcn ? lane : 0u));
+        writers[address / 4u] |= std::uint64_t{1} << lane;
+        const auto expected = Word(Source, address);
+        if (Result[vertex * 2u + 1u] != expected) Report(test, wave, "load", vertex, Result[vertex * 2u + 1u], expected);
+    }
+    for (std::uint32_t index = 0u; index < writers.size(); ++index) {
+        const auto actual = Word(Target, index * 4u);
+        const bool written = actual >= Stored && actual < Stored + wave && ((writers[index] >> (actual - Stored)) & 1u) != 0u;
+        if (writers[index] == 0u ? actual != 0xa5a5a5a5u : !written) Report(test, wave, "indexed store", index * 4u, actual, writers[index] == 0u ? 0xa5a5a5a5u : Stored);
+    }
+}
+
 void Verify(const Case& test, std::uint32_t wave) {
+    if (test.idxen) return VerifyIndexed(test, wave);
     std::array<bool, 64> reported{};
     for (std::uint32_t vertex = 0u; vertex < Vertices; ++vertex) {
         const auto lane = Result[vertex * 2u];
@@ -180,16 +235,24 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        constexpr std::array<Case, 6> cases{{
+        constexpr std::array<Case, 12> cases{{
             {false, 0u, 0u, 16u, 0u, true},
             {true, 4u, 0u, 16u, 0u, true},
             {true, 8u, 4u, 32u, 1u, true},
             {false, 0u, 12u, 16u, 3u, true},
             {true, 12u, 0u, 16u, 2u, false},
             {false, 0u, 4u, 32u, 0u, false},
+            {true, 4u, 0u, 16u, 0u, true, false, true},
+            {true, 4u, 0u, 16u, 0u, true, true, false},
+            {true, 12u, 0u, 16u, 2u, false, true, false},
+            {true, 4u, 0u, 16u, 0u, true, true, true},
+            {false, 0u, 8u, 16u, 3u, true, true, true},
+            {true, 8u, 0u, 16u, 0u, false, true, true},
         }};
         for (const auto wave : {32u, 64u}) {
-            for (const auto& test : cases) Run(*device, test, wave);
+            for (const auto& test : cases) {
+                if (!test.gcn || wave == 64u) Run(*device, test, wave);
+            }
         }
         Require(Failures == 0u, "vertex buffer accesses with ADD_TID do not address the lane");
         std::puts("vertex buffer ADD_TID addresses the lane, wave32/wave64");

@@ -166,6 +166,7 @@ std::int32_t loadCreateCtrl(const AudiodecCtrl* guestCtrl, std::uint32_t codecTy
     if (!copyIn(&param, localCtrl.pParam, paramSize)) return ERROR_INVALID_PARAM_POINTER;
     if (!copyIn(&info, localCtrl.pBsiInfo, infoSize)) return ERROR_INVALID_BSI_INFO_POINTER;
     infoSizeOut = infoSize;
+    if (codecType == TYPE_AT9 && !Audiodec::ValidAt9Config(param.at9.ui_config_data)) return ERROR_AT9_INVALID_CONFIG_DATA;
     return validateWordSize(wordSizeOf(&param), codecType);
 }
 

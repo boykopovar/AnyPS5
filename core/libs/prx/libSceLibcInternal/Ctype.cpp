@@ -79,7 +79,7 @@ const std::uint16_t* APS5_VABI _ZNKSt5ctypeIwE9do_narrowEPKwS2_cPc_nid_postfix(c
 }
 
 const short* APS5_VABI _Getctyptab_nid_postfix() {
-    return _Getpctype_nid_postfix();
+    return _Getpctype_nid_no_patch();
 }
 
 }
