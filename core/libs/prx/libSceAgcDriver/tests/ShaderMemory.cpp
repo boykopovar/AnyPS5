@@ -14960,6 +14960,21 @@ void verifyFunctionLdsBound() {
         require(rebased == std::vector<std::uint32_t>{0u, 0u, 0u, 0u}, "function LDS: lane-strided slots must be addressed without the lane term");
     }
 
+    const auto [sharedOffsets, sharedRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
+        auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
+        auto& laneAddress = emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&lane, &constant(2u)});
+        for (std::uint32_t index = 0u; index < 100u; ++index) {
+            auto& address = emit(IrOpcode::IAdd32, IrType::U32, {&laneAddress, &constant(index * 4u)});
+            emit(IrOpcode::LoadSharedU32, IrType::U32, {&address, &active}, 0u);
+        }
+    });
+    {
+        std::set<std::uint32_t> offsets;
+        for (const auto& [inst, address] : sharedRequirements.functionLdsAddresses) offsets.insert(address);
+        require(sharedOffsets < FunctionLdsDwordLimit && offsets.size() == 100u && *offsets.begin() == 0u && *offsets.rbegin() == 396u,
+                "function LDS: repeated lane-affine loads must preserve each constant offset");
+    }
+
     const auto [mixed, mixedRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
         auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
         auto& address = emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&lane, &constant(2u)});
