@@ -122,8 +122,9 @@ private:
     void addWork(Lane& lane, const StagePrograms& stages);
     void addStores(Lane& lane, const ObservedPacket& packet, std::span<const Pm4::PacketStore> stores);
     void writeEntry(const std::string& entry, const std::vector<PageChange>& changes);
-    void keepShadow(const std::vector<PageChange>& changes);
-    void send(const std::string& pass, const std::vector<PageChange>& changes);
+    void keepShadow(const std::vector<MemoryRuns>& perRange);
+    MemoryRuns pagesOf(const std::vector<PageChange>& changes, const MemoryRuns& runs) const;
+    void send(const std::string& pass, const MemoryRuns& pages);
     std::string compareWithReference(const std::string& pass, const std::vector<PageChange>& changes);
     std::byte* shadowOf(std::uint64_t address, std::uint64_t bytes);
     std::uint64_t& knownDigest(std::uint64_t address);

@@ -34,6 +34,7 @@ public:
     static PassStream Reader(const std::filesystem::path& source);
 
     void Send(const std::string& name, const StreamedPass& pass);
+    void Finish();
     StreamedPass Take(const std::string& name);
     void End();
 
@@ -50,6 +51,7 @@ private:
 
     std::unique_ptr<std::FILE, Close> file;
     std::map<std::string, StreamedPass> early;
+    bool finished = false;
 };
 
 }

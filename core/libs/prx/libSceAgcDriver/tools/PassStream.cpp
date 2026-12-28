@@ -17,6 +17,7 @@ namespace {
 
 constexpr std::string_view HandlePrefix = "handle:";
 constexpr std::uint64_t RecordMark = 0x5041535342595445ull;
+constexpr std::uint64_t EndMark = 0x5041535353454e44ull;
 constexpr std::uint64_t LongestName = 256;
 constexpr std::size_t BufferBytes = 1u << 20u;
 
@@ -79,11 +80,22 @@ void PassStream::Send(const std::string& name, const StreamedPass& pass) {
     if (std::fflush(file.get()) != 0) throw std::runtime_error("pass stream: cannot write, the reading side may have ended");
 }
 
+void PassStream::Finish() {
+    const std::array<std::uint64_t, 4> header{EndMark};
+    write(header.data(), sizeof(header));
+    if (std::fflush(file.get()) != 0) throw std::runtime_error("pass stream: cannot write, the reading side may have ended");
+}
+
 std::optional<std::pair<std::string, StreamedPass>> PassStream::next() {
+    if (finished) return std::nullopt;
     std::array<std::uint64_t, 4> header{};
     const auto started = std::fread(header.data(), 1, sizeof(header), file.get());
     if (started == 0 && std::feof(file.get()) != 0) return std::nullopt;
     if (started != sizeof(header)) throw std::runtime_error("pass stream: the reference ended inside the header of a pass");
+    if (header == std::array<std::uint64_t, 4>{EndMark}) {
+        finished = true;
+        return std::nullopt;
+    }
     if (header[0] != RecordMark || header[1] > LongestName) throw std::runtime_error("pass stream: the reference is not a pass stream");
     std::vector<char> letters;
     if (!read(letters, header[1])) throw std::runtime_error("pass stream: the reference ended inside the name of a pass");
@@ -115,6 +127,7 @@ StreamedPass PassStream::Take(const std::string& name) {
 void PassStream::End() {
     if (early.empty()) {
         auto record = next();
+        if (!record && !finished) throw std::runtime_error("pass stream: the reference ends without its end mark, the replay that wrote it did not finish");
         if (!record) return;
         early.insert(std::move(*record));
     }

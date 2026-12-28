@@ -50,7 +50,7 @@ def differs(entry, least):
 
 
 def programs(entry):
-    return {(program["stage"], program.get("hash", f"address {program['address']:#x}")) for program in entry.get("programs", [])}
+    return {(program["stage"], program.get("hash", "without a hash")) for program in entry.get("programs", [])}
 
 
 def suspects(passes, least):
@@ -137,16 +137,15 @@ def device(log):
 
 
 def compare(replay, capture, cpu_drivers, out):
-    card = {key: value for key, value in os.environ.items() if key not in DRIVER_VARIABLES}
     drivers = os.pathsep.join(str(path) for path in cpu_drivers)
-    cpu = {key: value for key, value in card.items() if key not in DEVICE_VARIABLES} | {"VK_DRIVER_FILES": drivers, "VK_ICD_FILENAMES": drivers}
+    cpu = {key: value for key, value in os.environ.items() if key not in DRIVER_VARIABLES + DEVICE_VARIABLES} | {"VK_DRIVER_FILES": drivers, "VK_ICD_FILENAMES": drivers}
     reading, writing = os.pipe()
     replays = {}
     try:
         replays["cpu"] = start(replay, capture, out / "cpu", "--pass-bytes", writing, cpu)
         os.close(writing)
         writing = None
-        replays["card"] = start(replay, capture, out / "card", "--against", reading, card)
+        replays["card"] = start(replay, capture, out / "card", "--against", reading, dict(os.environ))
         os.close(reading)
         reading = None
         failed = finish(replays)

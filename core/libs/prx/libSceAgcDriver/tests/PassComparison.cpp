@@ -172,6 +172,7 @@ void CheckStream(const std::filesystem::path& file) {
         writer.Send("0.0", first);
         writer.Send("32.0", second);
         writer.Send("0.1", {});
+        writer.Finish();
     }
     {
         auto reader = PassStream::Reader(file);
@@ -183,7 +184,14 @@ void CheckStream(const std::filesystem::path& file) {
         reader.End();
         Require(Refuses([&] { static_cast<void>(reader.Take("0.2")); }, "ended without pass 0.2"), "a pass that the reference does not have was found");
     }
-    const auto whole = std::filesystem::file_size(file);
+    constexpr std::uintmax_t EndBytes = 32;
+    const auto whole = std::filesystem::file_size(file) - EndBytes;
+    std::filesystem::resize_file(file, whole);
+    {
+        auto reader = PassStream::Reader(file);
+        for (const char* const name : {"0.0", "32.0", "0.1"}) static_cast<void>(reader.Take(name));
+        Require(Refuses([&] { reader.End(); }, "did not finish"), "a reference whose replay did not finish was accepted");
+    }
     std::filesystem::resize_file(file, whole - 10);
     Require(Refuses([&] { take("0.1"); }, "ended inside the header"), "a stream that ends inside a header was not refused");
     std::filesystem::resize_file(file, whole - 100);

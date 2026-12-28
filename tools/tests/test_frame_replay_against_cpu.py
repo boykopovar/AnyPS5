@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,6 +40,14 @@ class AgainstCpuTests(unittest.TestCase):
     def test_a_pass_without_shaders(self):
         copy = {"pass": "0.0.1", "kind": "copy", "frame": 1, "compared": {"same": 0, "rounding": 0, "minor": 0, "major": 4, "higher": 0.0, "pages": {"exact": 1}}}
         self.assertIn("no shader", against.render([copy], 0.01, 10))
+
+    def test_names_no_address_of_the_title(self):
+        unknown = entry("0.0.1", 1000)
+        del unknown["programs"][0]["hash"]
+        text = against.render([unknown], 0.01, 10)
+        self.assertIn("pixel without a hash", text)
+        self.assertNotIn("0x100", text)
+        self.assertNotIn("256", text)
 
     def test_reads_only_compared_entries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -85,7 +94,7 @@ class AgainstCpuTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not name the device"):
                 self.compare_with(directory, "pass", selected.format("llvmpipe"))
 
-    def test_only_the_card_keeps_the_device_choice(self):
+    def test_only_the_card_keeps_the_driver_and_device_choice(self):
         seen = {}
 
         def start(replay, capture, target, option, descriptor, environment):
@@ -93,23 +102,25 @@ class AgainstCpuTests(unittest.TestCase):
             if len(seen) == 2:
                 raise OSError("not started")
 
-        choice = {"ANYPS5_GPU": "a card", "ANYPS5_GPU_INDEX": "1", "VK_DRIVER_FILES": "card.json"}
+        choice = {"ANYPS5_GPU": "a card", "ANYPS5_GPU_INDEX": "1", "VK_DRIVER_FILES": "card.json", "VK_ADD_DRIVER_FILES": "more.json"}
         with mock.patch.dict(against.os.environ, choice), mock.patch.object(against, "start", start), mock.patch.object(against, "stop"), tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(OSError):
                 against.compare(Path("replay"), Path("capture"), [Path("a.json"), Path("b.json")], Path(directory))
-        self.assertEqual((seen["card"]["ANYPS5_GPU"], seen["card"]["ANYPS5_GPU_INDEX"]), ("a card", "1"))
-        self.assertNotIn("VK_DRIVER_FILES", seen["card"])
-        self.assertFalse({"ANYPS5_GPU", "ANYPS5_GPU_INDEX"} & seen["cpu"].keys())
+        self.assertEqual({name: seen["card"][name] for name in choice}, choice)
+        self.assertFalse({"ANYPS5_GPU", "ANYPS5_GPU_INDEX", "VK_ADD_DRIVER_FILES"} & seen["cpu"].keys())
         self.assertEqual(seen["cpu"]["VK_DRIVER_FILES"], against.os.pathsep.join(("a.json", "b.json")))
 
     @unittest.skipUnless(sys.platform == "win32", "only Windows replays start again in a process of their own")
     def test_stops_a_replay_that_started_again(self):
         relaunch = "import subprocess, sys; child = subprocess.Popen([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(60)']); child.wait()"
         replay = subprocess.Popen([sys.executable, "-c", relaunch], stdout=subprocess.PIPE)
-        self.addCleanup(replay.stdout.close)
         replay.stdout.readline()
         against.stop(replay)
-        self.assertEqual(replay.stdout.read(), b"")
+        closed = threading.Thread(target=replay.stdout.read, daemon=True)
+        closed.start()
+        closed.join(10)
+        self.assertFalse(closed.is_alive(), "the replay that started again still runs")
+        replay.stdout.close()
 
     def test_keeps_the_records_of_an_earlier_run(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(against, "compare") as compare, mock.patch("sys.stderr"):

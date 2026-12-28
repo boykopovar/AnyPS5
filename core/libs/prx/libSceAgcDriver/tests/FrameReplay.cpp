@@ -2544,6 +2544,8 @@ void testPassRecord(const std::filesystem::path& tool) {
     layout.label[8] = Done;
     auto graphics = commands(later);
     sceAgcDcbDmaData(&graphics, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+    constexpr std::array<std::uint32_t, 2> Cleared{};
+    sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(filled), Cleared.data(), 2, 0, 1);
     writeDone(graphics, layout.label + 4);
     sceAgcDcbWaitRegMem(&graphics, 0, 3, 0, 0, layout.label + 5, Done, 0xffffffffu, 0);
     sceAgcDcbDmaData(&graphics, 0, DmaMemory, 0, at(behind), DmaMemory, 0, at(filled), DataBytes, 0, 1, 0);
@@ -2623,11 +2625,13 @@ void testPassRecord(const std::filesystem::path& tool) {
     }
     const auto holds = [&](std::size_t index, const std::uint32_t* word) { return std::ranges::any_of(streamed[index].runs, [&](const auto& run) { return at(word) >= run.address && at(word) < run.address + run.bytes; }); };
     check(holds(5, layout.label + 4) && !holds(5, layout.label + 5) && holds(6, layout.label + 5) && !holds(6, layout.label + 4) && !holds(5, layout.label + 8) && !holds(6, layout.label + 8), "the passes of two queues that store into one page do not hold their own label only, without the word that the CPU stored there");
+    check(holds(1, filled) && holds(5, filled) && !passes[5].after.contains(at(filled)), "the pass that clears a clock does not send the cleared word: " + passes[5].line);
     const auto otherFile = (capture / "other order.bin").string();
     const auto sendOtherOrder = [&](bool extra) {
         auto stream = AgcDriver::PassStream::Writer(otherFile);
         for (const std::size_t index : {0, 1, 2, 3, 4, 6, 5, 7, 8}) stream.Send(name(index), streamed[index]);
         if (extra) stream.Send("0.9.9", {});
+        stream.Finish();
     };
     sendOtherOrder(false);
     for (const auto& entry : recordPasses(tool, capture, "record against another order", " --against \"" + otherFile + "\"").entries) {
