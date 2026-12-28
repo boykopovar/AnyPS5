@@ -118,7 +118,6 @@ static_assert(std::is_trivially_copyable_v<WebCore::TransformOperation>);
 static_assert(std::is_trivially_copyable_v<WebCore::TranslateTransformOperation>);
 static_assert(std::is_trivially_copyable_v<WebCore::TransformationMatrix>);
 
-constexpr unsigned NumberRespectingIntegers = 1u << 1;
 
 template<typename T>
 T ReadGuestValue(const T* pointer, const char* function) {
@@ -319,27 +318,6 @@ TextStream& Text(TextStream& stream, const char* text) {
     return _ZN3WTF10TextStreamlsEPKc(&stream, text);
 }
 
-TextStream& RespectingIntegers(TextStream& stream, double value, const char* function) {
-    auto* const flagsPtr = reinterpret_cast<unsigned*>(
-        reinterpret_cast<unsigned char*>(&stream) + offsetof(TextStream, formattingFlags));
-    const unsigned previousFlags = ReadGuestValue(flagsPtr, function);
-    RequireWritableGuestValue(flagsPtr, function);
-    const unsigned updatedFlags = previousFlags | NumberRespectingIntegers;
-    if (!TryPublishGuestValue(flagsPtr, updatedFlags, previousFlags))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    struct Restore {
-        unsigned* target;
-        unsigned flags;
-        ~Restore() {
-            try {
-                static_cast<void>(GuestCopyOut_nid_no_patch(target, &flags, sizeof(flags)));
-            } catch (...) {
-            }
-        }
-    } restore{flagsPtr, previousFlags};
-    return _ZN3WTF10TextStreamlsEd(&stream, value);
-}
-
 void DumpType(TextStream& stream, WebCore::TransformOperation::Type type) {
     const char* name = nullptr;
     switch (type) {
@@ -371,7 +349,7 @@ void DumpType(TextStream& stream, WebCore::TransformOperation::Type type) {
     Text(stream, name);
 }
 
-void DumpLength(TextStream& stream, const WebCore::Length& length, const char* function) {
+void DumpLength(TextStream& stream, const WebCore::Length& length) {
     switch (length.type()) {
     case WebCore::LengthType::Auto:
         Text(stream, "auto");
@@ -383,46 +361,46 @@ void DumpLength(TextStream& stream, const WebCore::Length& length, const char* f
         Text(stream, "undefined");
         break;
     case WebCore::LengthType::Fixed:
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         Text(stream, "px");
         break;
     case WebCore::LengthType::Relative:
         Text(stream, "relative");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::Intrinsic:
         Text(stream, "intrinsic");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::MinIntrinsic:
         Text(stream, "min-intrinsic");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::MinContent:
         Text(stream, "min-content");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::MaxContent:
         Text(stream, "max-content");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::FillAvailable:
         Text(stream, "fill-available");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::FitContent:
         Text(stream, "fit-content");
         Text(stream, " ");
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         break;
     case WebCore::LengthType::Percent:
-        RespectingIntegers(stream, LengthValue(length), function);
+        NKWebKit::WtfAbi::AppendRespectingIntegers(stream, LengthValue(length));
         Text(stream, "%");
         break;
     case WebCore::LengthType::Calculated:
@@ -613,13 +591,14 @@ void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStream
     CheckedConst(self, "dump");
     const auto local = ReadGuestValue(self, __func__);
     RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
+    RequireWritableGuestBytes(&stream, NKWebKit::WtfAbi::StreamSize(stream), __func__);
     DumpType(stream, local.m_type);
     Text(stream, "(");
-    DumpLength(stream, local.m_x, __func__);
+    DumpLength(stream, local.m_x);
     Text(stream, ", ");
-    DumpLength(stream, local.m_y, __func__);
+    DumpLength(stream, local.m_y);
     Text(stream, ", ");
-    DumpLength(stream, local.m_z, __func__);
+    DumpLength(stream, local.m_z);
     Text(stream, ")");
 }
 

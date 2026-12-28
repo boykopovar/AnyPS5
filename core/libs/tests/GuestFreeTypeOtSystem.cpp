@@ -1,5 +1,6 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libSceFreeTypeOt/include/System.hpp"
+#include "tests/LongHostDirectory.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -175,6 +176,21 @@ void OpenFile() {
     Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a file frame is allocated from the stream memory");
     FT_Stream_Close_nid_postfix(&stream);
     Require(!stream.descriptor && stream.size == 0 && !stream.base && stream.memory == memory, "closing releases the file and clears the size");
+}
+
+void OpenLongHostPath() {
+    const auto bytes = Pattern(300);
+    LongHostDirectory directory(std::filesystem::current_path() / "app0");
+    Write(directory.File("data.bin"), bytes);
+    const std::string path = directory.GuestFile("/app0", "data.bin");
+    Library owner;
+    GuestStreamRec stream{};
+    stream.memory = &owner.recorder.memory;
+    Require(FT_Stream_Open_nid_postfix(&stream, path.c_str()) == 0 && stream.size == 300, "a file under a long host path opens");
+    std::uint8_t buffer[16]{};
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 284, buffer, 16) == 0 && std::memcmp(buffer, bytes.data() + 284, 16) == 0,
+            "a file under a long host path is read");
+    FT_Stream_Close_nid_postfix(&stream);
 }
 
 std::uint64_t APS5_VABI CountEmptyRead(GuestStreamRec*, std::uint64_t, std::uint8_t*, std::uint64_t count) {
@@ -511,6 +527,7 @@ int main() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
     OpenFile();
+    OpenLongHostPath();
     HugeOffsets();
     NewStream();
     GuessForks();
