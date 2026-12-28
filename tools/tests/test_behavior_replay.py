@@ -23,6 +23,22 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(subject.compare_behavior([a, b], [b, a], "threads")["matching"], 2)
         self.assertEqual(subject.compare_behavior([a, b], [b, a])["matching"], 0)
 
+    def test_missing_thread_preserves_unrelated_identities(self):
+        for kind in ("$handle", "$pointer"):
+            with self.subTest(kind=kind):
+                extra = dict(thread="a", function="read", args=[{kind: 1}], result=0)
+                first = dict(extra, thread="b", args=[{kind: 2}])
+                second = dict(first, thread="c")
+                reference = [extra, first, second]
+                actual = [dict(second, args=[{kind: 7}]), dict(first, args=[{kind: 7}])]
+                for left, right in ((reference, actual), (actual, reference)):
+                    result = subject.compare_behavior(left, right, "threads")
+                    self.assertEqual(result["matching"], 2)
+                    self.assertEqual(list(result["mismatches"]), ["a"])
+                actual[0] = dict(second, args=[{kind: 8}])
+                result = subject.compare_behavior(reference, actual, "threads")
+                self.assertEqual(list(result["mismatches"]), ["a", "c"])
+
     def test_track_errors_locate_the_offending_call(self):
         row = dict(function="f", args=[], result=0)
         tagged = dict(row, thread="worker", case="read")
