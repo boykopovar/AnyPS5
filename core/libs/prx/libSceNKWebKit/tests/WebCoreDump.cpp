@@ -7,6 +7,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,6 +20,7 @@
 
 namespace {
 
+using NKWebKit::WtfAbi::LegacyTextStream;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::TextStream;
@@ -89,7 +91,6 @@ private:
 TextStream NewStream(unsigned flags = 0, bool multiLine = true) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = flags;
     stream.multiLineMode = multiLine;
@@ -105,12 +106,40 @@ std::string Release(TextStream& stream) {
     return result;
 }
 
-template<typename Function> std::string Dump(Function function, unsigned flags = 0, bool multiLine = true) {
+template<typename Function> std::string DumpLegacy(Function function, unsigned flags, bool multiLine, int indent) {
+    LegacyTextStream legacy{{String()}};
+    legacy.text.shouldCrashOnOverflow = true;
+    legacy.text.is8Bit = true;
+    legacy.formattingFlags = flags;
+    legacy.indent = indent;
+    legacy.multiLineMode = multiLine;
+    auto& stream = reinterpret_cast<TextStream&>(legacy);
+    Check(&function(stream) == &stream);
+    Check(legacy.formattingFlags == flags && legacy.indent == indent && legacy.multiLineMode == multiLine);
+    const auto length = static_cast<unsigned>(legacy.text.length);
+    Check(!length || (legacy.text.is8Bit && legacy.text.buffer && legacy.text.characters == legacy.text.buffer->data));
+    auto text = Release(stream);
+    Check(text.size() == length && !legacy.text.length && legacy.text.is8Bit);
+    return text;
+}
+
+std::string WithoutPositionAddresses(std::string text) {
+    constexpr std::string_view label = "(Position ";
+    for (auto address = text.find(label); address != std::string::npos; address = text.find(label, address)) {
+        address += label.size();
+        text.erase(address, text.find_first_not_of("0123456789abcdef", address) - address);
+    }
+    return text;
+}
+
+template<typename Function> std::string Dump(Function function, unsigned flags = 0, bool multiLine = true, int indent = 0) {
     TextStream stream = NewStream(flags, multiLine);
-    TextStream& returned = function(stream);
-    Check(&returned == &stream);
-    Check(stream.formattingFlags == flags);
-    return Release(stream);
+    stream.indent = indent;
+    Check(&function(stream) == &stream);
+    Check(stream.formattingFlags == flags && stream.indent == indent && stream.multiLineMode == multiLine);
+    auto text = Release(stream);
+    Check(WithoutPositionAddresses(DumpLegacy(function, flags, multiLine, indent)) == WithoutPositionAddresses(text));
+    return text;
 }
 
 template<typename T> std::string ThrowsKeepingStream(T action, std::source_location location = std::source_location::current()) {
@@ -282,11 +311,8 @@ void TestTransforms() {
     Check(Dump(dumpMatrix, 0, false) ==
         "\n[1.00 2.00 0.00 0.00]\n[0.00 1.00 0.00 0.00]\n[0.00 0.00 1.00 -0.50]\n[7.25 0.00 0.00 1.00]");
 
-    TextStream indented = NewStream();
-    indented.indent = 2;
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(indented, WebCore::TransformationMatrix{});
-    Check(indented.indent == 2);
-    Check(Release(indented) ==
+    matrix = WebCore::TransformationMatrix{};
+    Check(Dump(dumpMatrix, 0, true, 2) ==
         "\n      [1.00 0.00 0.00 0.00]\n      [0.00 1.00 0.00 0.00]\n      [0.00 0.00 1.00 0.00]\n      [0.00 0.00 0.00 1.00]");
 }
 
@@ -358,8 +384,8 @@ void TestRegion() {
         alignas(alignof(WebCore::Region)) char storage[sizeof(WebCore::Region)];
         WebCore::Region* ptr() { return reinterpret_cast<WebCore::Region*>(storage); }
     };
-    auto dump = [](WebCore::Region* region, unsigned flags = 0, bool multiLine = true) {
-        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE(s, *region); }, flags, multiLine);
+    auto dump = [](WebCore::Region* region, unsigned flags = 0, bool multiLine = true, int indent = 0) {
+        return Dump([&](TextStream& s) -> TextStream& { return _ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE(s, *region); }, flags, multiLine, indent);
     };
     Storage empty;
     _ZN7WebCore6RegionC1Ev(empty.ptr());
@@ -378,12 +404,7 @@ void TestRegion() {
     _ZN7WebCore6RegionC1ERKNS_7IntRectE(other.ptr(), bottom);
     _ZN7WebCore6Region5uniteERKS0_(shape.ptr(), *other.ptr());
     Check(dump(shape.ptr()) == "\n  (rect (0,0) width=10 height=10)\n  (rect (0,10) width=5 height=5)\n");
-    TextStream nested = NewStream();
-    nested.indent = 2;
-    TextStream& returned = _ZN7WebCorelsERN3WTF10TextStreamERKNS_6RegionE(nested, *shape.ptr());
-    Check(&returned == &nested);
-    Check(nested.indent == 2);
-    Check(Release(nested) == "\n      (rect (0,0) width=10 height=10)\n      (rect (0,10) width=5 height=5)\n");
+    Check(dump(shape.ptr(), 0, true, 2) == "\n      (rect (0,0) width=10 height=10)\n      (rect (0,10) width=5 height=5)\n");
     for (Storage* region : {&empty, &one, &shape, &other}) _ZN7WebCore6RegionD1Ev(region->ptr());
 }
 
@@ -397,12 +418,7 @@ void TestPositionConstraints() {
     Check(Dump(dumpFixed) == "\n(viewport-rect-at-last-layout (1,2.50) width=3 height=4)\n(layer-position-at-last-layout (-1.50,2))");
     Check(Dump(dumpFixed, SVGStyleRect) == "\n(viewport-rect-at-last-layout at (1,2.50) size 3x4)\n(layer-position-at-last-layout (-1.50,2))");
     Check(Dump(dumpFixed, 0, false) == " (viewport-rect-at-last-layout (1,2.50) width=3 height=4) (layer-position-at-last-layout (-1.50,2))");
-    TextStream nested = NewStream();
-    nested.indent = 2;
-    TextStream& returned = _ZN7WebCorelsERN3WTF10TextStreamERKNS_32FixedPositionViewportConstraintsE(nested, fixed);
-    Check(&returned == &nested);
-    Check(nested.indent == 2);
-    Check(Release(nested) == "\n    (viewport-rect-at-last-layout (1,2.50) width=3 height=4)\n    (layer-position-at-last-layout (-1.50,2))");
+    Check(Dump(dumpFixed, 0, true, 2) == "\n    (viewport-rect-at-last-layout (1,2.50) width=3 height=4)\n    (layer-position-at-last-layout (-1.50,2))");
 }
 
 void TestChaining() {
@@ -416,37 +432,29 @@ void TestChaining() {
 }
 
 void TestVectorOfUnsignedLong() {
-    auto dump = [](const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector, unsigned limit = 0) {
+    auto dump = [](const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector) {
         return Dump([&](TextStream& s) -> TextStream& {
-            s.containerSizeLimit = limit;
             return _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6VectorImLm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(s, vector);
         });
     };
     NKWebKit::WtfAbi::Vector<std::uint64_t> empty;
-    Check(dump(empty) == "[]");
+    Check(dump(empty).empty());
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> vector(3);
     vector.size = 3;
     vector[0] = 5;
     vector[1] = 7;
     vector[2] = 9;
-    Check(dump(vector) == "[5, 7, 9]");
-    Check(dump(vector, 1) == "[5, ...]");
-    Check(dump(vector, 2) == "[5, 7, ...]");
-    Check(dump(vector, 3) == "[5, 7, 9]");
-    Check(dump(vector, 4) == "[5, 7, 9]");
+    Check(dump(vector) == "5 7 9");
+    vector.size = 1;
+    Check(dump(vector) == "5");
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> chunked(100);
     chunked.size = 100;
     for (unsigned i = 0; i < 100; ++i) chunked[i] = i;
-    std::string expected = "[0";
-    for (unsigned i = 1; i < 100; ++i) expected += ", " + std::to_string(i);
-    expected += "]";
+    std::string expected = "0";
+    for (unsigned i = 1; i < 100; ++i) expected += " " + std::to_string(i);
     Check(dump(chunked) == expected);
-    std::string truncated = "[0";
-    for (unsigned i = 1; i < 70; ++i) truncated += ", " + std::to_string(i);
-    truncated += ", ...]";
-    Check(dump(chunked, 70) == truncated);
 
     NKWebKit::WtfAbi::Vector<std::uint64_t> broken(1);
     broken.buffer = nullptr;

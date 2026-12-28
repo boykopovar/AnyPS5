@@ -98,6 +98,26 @@ class PatchAdvisorJsonTests(unittest.TestCase):
         self.assertEqual(self.run_json(), (2, {"schemaVersion": 1, "status": "error", "entries": [],
                                               "error": "param.json must be an object"}))
 
+    def test_json_module_conflicts_fail_before_catalog_verification(self):
+        self.write_index([self.entry])
+        conflicts = (("--module-dir", "Media/Modules"), ("--executable", "eboot.bin"))
+        for option, value in conflicts:
+            for arguments in (("--skip-sce-module", option, value), (option, value, "--skip-sce-module")):
+                with self.subTest(arguments=arguments):
+                    output = io.StringIO()
+                    with patch.object(suggest_patches.subprocess, "run", side_effect=AssertionError("verification ran")), \
+                            contextlib.redirect_stdout(output):
+                        code = suggest_patches.main([
+                            "--catalog", str(self.catalog), "--param-json", str(self.param),
+                            "--input", str(self.input), "--relinker", str(self.relinker),
+                            "--json", *arguments,
+                        ])
+                    data = json.loads(output.getvalue())
+                    self.assertEqual(code, 2)
+                    self.assertEqual(data["status"], "error")
+                    self.assertIn(f"--skip-sce-module conflicts with {option}", data["error"])
+                    self.assertEqual(data["entries"], [])
+
     def test_json_verification_rejection_reasons(self):
         mismatch_out = ("mismatch: Media/Modules/module.prx va=0x1000 off=0x1000 expected 00 found 01\n"
                         "Verified 1 patches: 0 ok, 0 not-checked, 1 mismatch\n")
@@ -152,6 +172,38 @@ class PatchAdvisorJsonTests(unittest.TestCase):
                 self.assertEqual((code, data["status"]), (2, "error"))
                 self.assertIn(expected_error, data["error"])
                 self.assertNotIn("reason", data["entries"][0])
+
+    def test_timeout_json_keeps_bounded_partial_diagnostics_and_later_success(self):
+        timeout = subprocess.TimeoutExpired(
+            [], 7, output=b"progress before timeout \xe2\x82", stderr="begin " + "x" * 5000 + " stderr-tail")
+        verified = subprocess.CompletedProcess([], 0, VERIFIED, "")
+        self.write_index([self.entry, dict(self.entry, id="later")])
+        code, data = self.run_json(side_effect=[timeout, verified])
+        self.assertEqual((code, data["status"], data["recommended_entry"]), (0, "recommended", 2))
+        timed_out = data["entries"][0]
+        self.assertEqual((timed_out["status"], timed_out["reason"]), ("rejected", "verification_timeout"))
+        diagnostics = timed_out["verification"]
+        self.assertEqual(diagnostics["timeout_seconds"], 120)
+        self.assertTrue(diagnostics["stdout_tail"].endswith("\ufffd"))
+        self.assertFalse(diagnostics["stdout_truncated"])
+        self.assertLessEqual(len(diagnostics["stderr_tail"]), suggest_patches.TIMEOUT_OUTPUT_LIMIT)
+        self.assertTrue(diagnostics["stderr_tail"].startswith("[earlier output truncated]\n"))
+        self.assertTrue(diagnostics["stderr_tail"].endswith("stderr-tail"))
+        self.assertTrue(diagnostics["stderr_truncated"])
+        self.assertEqual(data["entries"][1]["status"], "verified")
+
+    def test_empty_timeout_json_has_empty_stream_tails(self):
+        self.write_index()
+        code, data = self.run_json(side_effect=subprocess.TimeoutExpired([], 7))
+        self.assertEqual((code, data["status"], data["entries"][0]["reason"]),
+                         (1, "rejected", "verification_timeout"))
+        self.assertEqual(data["entries"][0]["verification"], {
+            "timeout_seconds": 120,
+            "stdout_tail": "",
+            "stdout_truncated": False,
+            "stderr_tail": "",
+            "stderr_truncated": False,
+        })
 
     def test_json_conversion_options_preserve_repeated_arguments_and_spaces(self):
         self.additional_executable()
