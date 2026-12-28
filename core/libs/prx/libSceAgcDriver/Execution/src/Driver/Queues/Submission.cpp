@@ -906,7 +906,14 @@ std::shared_ptr<IRenderingWait> Driver::captureWait(const Submission& submission
     if (outputClosedSince(submission, handle)) return std::make_shared<ClosedOutputWait>();
     const auto output = outputs.find(handle);
     require(output != outputs.end(), "rendering wait references an unregistered video output");
-    auto wait = late ? output->second->CaptureReachedFlipsWait(index) : output->second->CaptureRenderingWait(index);
+    std::shared_ptr<IRenderingWait> wait;
+    try {
+        wait = late ? output->second->CaptureReachedFlipsWait(index) : output->second->CaptureRenderingWait(index);
+    } catch (const std::exception&) {
+        const auto submitted = submission.submittedWaits.find({handle, index});
+        if (submitted == submission.submittedWaits.end()) throw;
+        wait = submitted->second;
+    }
     require(wait != nullptr, "video output returned a null rendering wait");
     return wait;
 }
@@ -1064,6 +1071,7 @@ bool Driver::executeRewrittenRoot(Submission& submission) {
     GuestMemory::FlushGpuWrites(reinterpret_cast<std::uint64_t>(submission.root), submission.rootWords * sizeof(std::uint32_t));
     source.labelWrites = std::move(submission.labelWrites);
     source.outputs = submission.outputs;
+    for (const auto& [cursor, wait] : submission.renderingWaits) source.submittedWaits.try_emplace({submission.commands[cursor + 1], submission.commands[cursor + 2]}, wait);
     source.progress = submission.progress;
     executeCommandsAt(source, timing, true);
     submission.labelWrites = std::move(source.labelWrites);
@@ -1076,6 +1084,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
     Submission tail{};
     tail.queue = stalled.queue;
     tail.outputs = stalled.outputs;
+    tail.submittedWaits = stalled.submittedWaits;
     if (APS5_ENABLE_TIMING_LOG) tail.receivedAt = std::chrono::steady_clock::now();
     auto& released = releasedTails();
     if (!released.empty() && released.front() == stalled.rewindTail - 1) {

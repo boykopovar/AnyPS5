@@ -142,11 +142,15 @@ bool WaitEndsBeforeALaterFlip(std::chrono::milliseconds head) {
     const auto reached = ReserveFlip(cfg, queue);
     const auto later = ReserveFlip(cfg, queue);
     reached->GpuReached();
+    std::atomic<bool> entered{false};
     std::atomic<bool> ended{false};
     std::jthread waiter([&, wait = ReachedFlipsWait_nid_no_patch(cfg, 0)] {
+        entered.store(true);
+        entered.notify_one();
         wait->Wait();
         ended.store(true);
     });
+    entered.wait(false);
     std::this_thread::sleep_for(head);
     const bool early = ended.load();
     later->GpuReached();
