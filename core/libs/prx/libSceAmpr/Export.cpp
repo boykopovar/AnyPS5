@@ -131,35 +131,46 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
         allocation.release();
         return 0;
     }
+    {
+        const ErrnoGuard guard;
+        if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
     void* raw = nullptr;
     try {
-        raw = GuestHeap::GuestHeapReallocate_nid_postfix(expanded->second.allocation, newSize);
+        raw = GuestHeap::GuestHeapAllocate_nid_postfix(newSize);
     } catch (const std::bad_alloc&) {
         return SCE_KERNEL_ERROR_ENOMEM;
     }
     if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
-    auto* allocation = static_cast<std::uint8_t*>(raw);
-    expanded->second.allocation = allocation;
-    local.base = allocation;
+    std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
+        static_cast<std::uint8_t*>(raw),
+        GuestHeap::GuestHeapFree_nid_postfix);
+    if (local.offset != 0u) {
+        std::memcpy(allocation.get(), expanded->second.allocation, local.offset);
+    }
+    std::uint8_t* oldAllocation = expanded->second.allocation;
+    local.base = allocation.get();
     local.size = newSize;
     const ErrnoGuard guard;
-    return GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    expanded->second.allocation = allocation.release();
+    GuestHeap::GuestHeapFree_nid_postfix(oldAllocation);
+    return 0;
 }
 
 static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     const auto expanded = g_expandedCommandBuffers.find(buffer);
     if (expanded == g_expandedCommandBuffers.end()) return false;
-    GuestHeap::GuestHeapFree_nid_postfix(expanded->second.allocation);
     Apr::CommandBufferObject local{};
     const ErrnoGuard guard;
-    if (GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) {
-        local.base = expanded->second.originalBase;
-        local.size = expanded->second.originalSize;
-        local.offset = 0;
-        local.numCommands = 0;
-        GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local));
-    }
+    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return false;
+    local.base = expanded->second.originalBase;
+    local.size = expanded->second.originalSize;
+    local.offset = 0;
+    local.numCommands = 0;
+    if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return false;
+    GuestHeap::GuestHeapFree_nid_postfix(expanded->second.allocation);
     g_expandedCommandBuffers.erase(expanded);
     return true;
 }
@@ -213,7 +224,13 @@ static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_
     local.offset += bytes;
     ++local.numCommands;
     local.recording = static_cast<std::uint16_t>((local.recording | Apr::HostEncoded) & ~clearFlags);
-    return GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
+    auto* const rawBuffer = reinterpret_cast<std::uint8_t*>(buffer);
+    if (!GuestCopyOut_nid_no_patch(rawBuffer + offsetof(Apr::CommandBufferObject, offset), &local.offset, sizeof(local.offset)) ||
+        !GuestCopyOut_nid_no_patch(rawBuffer + offsetof(Apr::CommandBufferObject, numCommands), &local.numCommands, sizeof(local.numCommands)) ||
+        !GuestCopyOut_nid_no_patch(rawBuffer + offsetof(Apr::CommandBufferObject, recording), &local.recording, sizeof(local.recording))) {
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
+    return 0;
 }
 
 template<class TCommand>
