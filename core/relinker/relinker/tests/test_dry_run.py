@@ -107,8 +107,13 @@ def check_formats(relinker, root):
 
 
 def check_modules(relinker, root):
-    for target in ("linux", "windows", "macos"):
-        case = root / target
+    root = root.resolve()
+    cases = ["linux", "windows", "macos"]
+    if os.name == "posix":
+        cases.append("linked")
+    for name in cases:
+        target = "linux" if name == "linked" else name
+        case = root / name
         command, paths, _ = prepare_secondary(case, target == "windows")
         if target == "macos":
             command.insert(0, "--macos")
@@ -122,6 +127,12 @@ def check_modules(relinker, root):
             output_directory = case / "out" / "nested"
             paths = {kind: output_directory / path.relative_to(case) for kind, path in paths.items()}
             command[-1] = paths["executable"]
+        elif name == "linked":
+            physical = case / "physical"
+            (physical / "sub").mkdir(parents=True)
+            (case / "current").symlink_to(physical / "sub")
+            command[-1] = case / "current" / ".." / paths["executable"].name
+            paths = {kind: physical / path.relative_to(case) for kind, path in paths.items()}
         before_files = {path for path in case.rglob("*") if path.is_file()}
         result = run(relinker, case, command)
         check_plan(result, paths.values())
@@ -142,6 +153,8 @@ def check_modules(relinker, root):
         run(relinker, case, command, dry=False)
         created = {path for path in case.rglob("*") if path.is_file()} - before_files
         assert set(plan(result)) == created, (plan(result), created)
+        if name == "linked":
+            assert not (case / "app0").exists()
         run(relinker, case, command)
 
 
