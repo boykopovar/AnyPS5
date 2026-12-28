@@ -167,6 +167,21 @@ private:
     struct Link {
         Page* page;
         Load document;
+        std::size_t messageHolds = 0;
+        std::vector<std::function<void()>> heldMessages;
+
+        void ForgetDocuments();
+    };
+
+    class MessageHold {
+    public:
+        explicit MessageHold(std::shared_ptr<Link> link);
+        MessageHold(const MessageHold&) = delete;
+        MessageHold& operator=(const MessageHold&) = delete;
+        ~MessageHold() noexcept(false);
+
+    private:
+        std::shared_ptr<Link> link;
     };
 
     struct Question {
