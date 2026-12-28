@@ -56,7 +56,7 @@ async function one(scenario) {
       createComment: async () => { calls.push('createComment'); return { data: {} }; },
     },
   };
-  const others = Array.from({ length: scenario.others }, (_, index) => ({ number: 90 + index, user: { login: 'author' } }));
+  const others = scenario.pullList ?? Array.from({ length: scenario.others }, (_, index) => ({ number: 90 + index, user: { login: 'author' } }));
   const github = {
     rest,
     paginate: async (method) => {
@@ -97,6 +97,21 @@ SCENARIOS = [
     {"name": "reopened inside the limit with 25 merged", "action": "reopened", "permission": "read", "merged": 25,
      "others": 0, "label_removed": True, "closed": False, "warned": False},
     {"name": "reopened over the limit", "action": "reopened", "permission": "read", "merged": 0, "others": 1,
+     "label_removed": False, "closed": True, "warned": False},
+    {"name": "opened ignores a newer same-author PR", "action": "opened", "permission": "read", "merged": 0,
+     "pullList": [{"number": 14001, "user": {"login": "author"}}],
+     "label_removed": False, "closed": False, "warned": False},
+    {"name": "reopened counts a newer same-author PR", "action": "reopened", "permission": "read", "merged": 0,
+     "pullList": [{"number": 14001, "user": {"login": "author"}}],
+     "label_removed": False, "closed": True, "warned": False},
+    {"name": "19 distinct older PRs plus duplicate rows and other authors stay within 20", "action": "reopened",
+     "permission": "read", "merged": 1,
+     "pullList": ([{"number": 13980 + index, "user": {"login": "author"}} for index in range(19)] +
+                  [{"number": 13980, "user": {"login": "author"}},
+                   {"number": 13999, "user": {"login": "other"}}]),
+     "label_removed": True, "closed": False, "warned": False},
+    {"name": "20 distinct older PRs exceed the 20 limit", "action": "reopened", "permission": "read", "merged": 1,
+     "pullList": [{"number": 13980 + index, "user": {"login": "author"}} for index in range(20)],
      "label_removed": False, "closed": True, "warned": False},
     {"name": "opened inside the limit", "action": "opened", "permission": "read", "merged": 0, "others": 0,
      "label_removed": False, "closed": False, "warned": False},
