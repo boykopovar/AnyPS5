@@ -215,7 +215,7 @@ for (const primaryError of ["conversion failed", null]) {
   assert.equal(errors[0].message, translate("en", "errorPrefixed", { name: "broken.zip", message }));
   assert.equal(conversion.progress.some(item => item.type === "complete"), false);
   assert.equal(closes, 1);
-  assert.equal(archiveOptions.length, 0);
+  assert.equal(archiveOptions.length, primaryError ? 0 : 1);
 }
 {
   let closes = 0;
