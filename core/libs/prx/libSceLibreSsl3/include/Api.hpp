@@ -252,6 +252,8 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
 void APS5_VABI ECDSA_SIG_free_nid_postfix(LibreSsl3EcdsaSig* signature);
 int APS5_VABI RSA_bits_nid_postfix(const LibreSsl3Rsa* rsa);
 int APS5_VABI BN_is_negative_nid_postfix(const Bignum* value);
+int APS5_VABI BIO_write_nid_disambig1_nid_postfix(LibreSsl::Bio* bio, const void* source, int size);
+Bignum* APS5_VABI BN_bin2bn_nid_disambig1_nid_postfix(const unsigned char* bytes, int length, Bignum* result);
 int APS5_VABI EVP_CIPHER_nid_nid_postfix(const LibreSsl3EvpCipher* cipher);
 void APS5_VABI ERR_load_ERR_strings_nid_postfix();
 void* APS5_VABI ENGINE_by_id_nid_disambig1_nid_postfix(const char* id);
