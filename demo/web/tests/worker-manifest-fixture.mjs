@@ -89,6 +89,7 @@ const rejectedStream = await load(valid("linux"), { streamFailure: new TypeError
 await rejectedStream.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
 await rejectedStream.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
 assert.equal(rejectedStream.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
+assert.equal(rejectedStream.cancelled(), true);
 const localConverterTypeError = await load(valid("linux"), {
   Archive: networkArchive,
   loadRelinkerFailure: new TypeError("converter module failed to load")
