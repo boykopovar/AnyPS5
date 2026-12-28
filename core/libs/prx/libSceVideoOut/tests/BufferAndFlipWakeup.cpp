@@ -100,28 +100,64 @@ void CheckFlipQueueWakeup(ReleaseAction action) {
     }
 }
 
-void CheckReadyFlipIsReached() {
-    auto cfg = std::make_shared<VideoOutConfig>();
-    cfg->opened = true;
-    cfg->flipStatus.flipPendingNum = 1;
-    cfg->bufferPending[0] = 1;
+std::shared_ptr<FlipRequest> ReserveFlip(const std::shared_ptr<VideoOutConfig>& cfg, const std::shared_ptr<FlipQueue>& queue) {
     auto request = std::make_shared<FlipRequest>();
     request->cfg = cfg;
-    request->queue = std::make_shared<FlipQueue>();
-    request->queue->reservations.store(1);
+    request->queue = queue;
+    ++queue->reservations;
+    ++cfg->flipStatus.flipPendingNum;
+    ++cfg->bufferPending[0];
     request->generation = cfg->generation;
     request->index = 0;
     request->reserved = true;
     request->reuseTicket = cfg->bufferReuse[0].Reserve();
-    Require(cfg->bufferReuse[0].Reached().empty(), "a reserved flip counts as reached before the GPU got to it");
+    return request;
+}
+
+void CheckReadyFlipIsReached() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    const auto queue = std::make_shared<FlipQueue>();
+    const auto& reuse = cfg->bufferReuse[0];
+    const auto request = ReserveFlip(cfg, queue);
+    Require(reuse.Reached().empty(), "a reserved flip counts as reached before the GPU got to it");
     request->GpuReached();
-    Require(cfg->bufferReuse[0].Reached().size() == 1, "a flip the GPU got to does not count as reached");
-    request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(1));
-    Require(cfg->bufferReuse[0].Reached().size() == 1, "a ready flip does not count as reached");
+    Require(reuse.Reached().size() == 1, "a flip the GPU got to does not count as reached");
     request->Cancel();
-    Require(cfg->bufferReuse[0].Reached().empty(), "a cancelled flip still counts as reached");
+    Require(reuse.Reached().empty(), "a cancelled flip still counts as reached");
     request->GpuReached();
-    Require(cfg->bufferReuse[0].Reached().empty(), "a cancelled flip counts as reached again");
+    Require(reuse.Reached().empty(), "a cancelled flip counts as reached again");
+    const auto immediate = ReserveFlip(cfg, queue);
+    immediate->GpuReady(std::make_shared<AgcDriver::FrameTiming>(1));
+    Require(reuse.Reached().size() == 1, "a flip that was ready at once does not count as reached");
+    immediate->Cancel();
+    queue->requests.clear();
+}
+
+void CheckWaitCoversReachedFlips() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    const auto queue = std::make_shared<FlipQueue>();
+    const auto reached = ReserveFlip(cfg, queue);
+    const auto later = ReserveFlip(cfg, queue);
+    reached->GpuReached();
+    std::atomic<bool> started{false};
+    std::atomic<bool> ended{false};
+    std::jthread waiter([&, wait = ReachedFlipsWait_nid_no_patch(cfg, 0)] {
+        started.store(true);
+        started.notify_all();
+        wait->Wait();
+        ended.store(true);
+        ended.notify_all();
+    });
+    started.wait(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!ended.load(), "a wait did not wait for the flip that the GPU got to before");
+    later->GpuReached();
+    reached->Cancel();
+    ended.wait(false);
+    Require(cfg->bufferReuse[0].Reached().size() == 1, "the later flip ended before the wait");
+    later->Cancel();
 }
 
 void CheckVblankTimesIgnoreALateThread() {
@@ -167,6 +203,7 @@ int main() {
     CheckFlipQueueWakeup(ReleaseAction::Fail);
     CheckRegisteredSetRefusesMoreBuffers();
     CheckReadyFlipIsReached();
+    CheckWaitCoversReachedFlips();
     std::puts("video_out_buffer_and_flip_wakeup: ok");
     return 0;
 }

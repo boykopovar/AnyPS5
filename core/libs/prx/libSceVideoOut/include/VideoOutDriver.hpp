@@ -277,6 +277,7 @@ struct FlipQueue {
     bool stopping = false;
 };
 
+std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index);
 int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {
