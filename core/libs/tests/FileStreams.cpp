@@ -225,6 +225,57 @@ static void CheckTextModeShortRead(const std::string& base) {
     VirtualFree(pages, 0, MEM_RELEASE);
     std::filesystem::remove(path);
 }
+
+static void CheckEmptyFileEof(const std::string& base) {
+    const std::string path = base + ".empty-eof";
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr);
+        Require(fclose_nid_postfix(writer) == 0);
+    }
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    ProtectTransferPage(pages + TransferPage, false);
+    auto* stream = fopen_nid_postfix(path.c_str(), "rb");
+    Require(stream != nullptr);
+    errno = 0;
+    const auto count = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+    Require(count == 0 && errno == 0, "empty-file read");
+    Require(feof_nid_postfix(stream) != 0 && ferror_nid_postfix(stream) == 0, "empty-file EOF");
+    Require(fclose_nid_postfix(stream) == 0);
+    ProtectTransferPage(pages + TransferPage, true);
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::filesystem::remove(path);
+}
+
+static void CheckBufferedTruncation(const std::string& base) {
+    const std::string path = base + ".buffered-truncation";
+    const std::array<char, 10> original = {'0','1','2','3','4','5','6','7','8','9'};
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr);
+        Require(fwrite_nid_postfix(original.data(), 1, original.size(), writer) == original.size());
+        Require(fclose_nid_postfix(writer) == 0);
+    }
+    auto* stream = fopen_nid_postfix(path.c_str(), "rb");
+    Require(stream != nullptr);
+    char first = 0;
+    Require(fread_nid_postfix(&first, 1, 1, stream) == 1 && first == original[0], "truncation prefix");
+    std::error_code error;
+    std::filesystem::resize_file(path, 0, error);
+    Require(!error, "truncation resize");
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    ProtectTransferPage(pages + TransferPage, false);
+    errno = 0;
+    const auto count = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+    Require(count == original.size() - 1 && errno == 0, "buffered truncation read");
+    Require(std::memcmp(pages, original.data() + 1, count) == 0, "buffered truncation content");
+    Require(fclose_nid_postfix(stream) == 0);
+    ProtectTransferPage(pages + TransferPage, true);
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::filesystem::remove(path);
+}
 #endif
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -3162,6 +3213,8 @@ int main(int argc, char** argv) {
     CheckUpdateShortRead(argv[1]);
     CheckReadOnlyShortReadFault(argv[1]);
     CheckTextModeShortRead(argv[1]);
+    CheckEmptyFileEof(argv[1]);
+    CheckBufferedTruncation(argv[1]);
 #endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);

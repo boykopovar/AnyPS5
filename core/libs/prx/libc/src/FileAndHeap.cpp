@@ -1520,6 +1520,16 @@ static std::optional<std::size_t> TextModeDeliverable(std::FILE* native, std::si
     errno = savedErrno;
     return produced;
 }
+
+static std::size_t BufferedInputBytes(std::FILE* native) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    const long flags = std::atomic_ref<long>(state->flags).load();
+    const auto count = (flags & 0x0002) == 0 && state->count > 0 ? static_cast<std::size_t>(state->count) : std::size_t{0};
+    errno = savedErrno;
+    return count;
+}
 #endif
 
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -1578,7 +1588,10 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
                 errno = previousError;
                 GuestFault_nid_no_patch("fread_nid_postfix");
             }
-            const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
+            const auto buffered = BufferedInputBytes(handle);
+            const auto bufferedEnd = position + static_cast<std::int64_t>(buffered);
+            const auto fromDisk = *fileSize > bufferedEnd ? *fileSize - bufferedEnd : std::int64_t{0};
+            const auto remaining = buffered + static_cast<std::size_t>(fromDisk);
             deliverable = std::min(bytes, remaining);
         }
         if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
@@ -1590,7 +1603,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     std::vector<char> scratch;
     if (!wholeWritable) {
         try {
-            scratch.resize(std::min<std::size_t>(deliverable, 0x10000));
+            scratch.resize(std::min<std::size_t>(deliverable == 0 ? 1 : deliverable, 0x10000));
         } catch (const std::bad_alloc&) {
             errno = ENOMEM;
             return 0;
@@ -1617,7 +1630,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
-        result = ReadThroughHostBuffer(static_cast<char*>(buffer), deliverable, size, stream, handle, previousError, scratch.data(), scratch.size());
+        result = ReadThroughHostBuffer(static_cast<char*>(buffer), deliverable == 0 ? 1 : deliverable, size, stream, handle, previousError, scratch.data(), scratch.size());
     }
     const int nativeError = errno;
     stream->SyncStatus();
