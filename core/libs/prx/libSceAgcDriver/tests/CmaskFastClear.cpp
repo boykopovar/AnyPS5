@@ -221,7 +221,7 @@ void finish(std::uint64_t address, std::size_t bytes, bool submitted = false) {
     }
 }
 
-void finishedClear(AgcDriver::VulkanDevice& device) {
+bool finishedClear(AgcDriver::VulkanDevice& device) {
     auto color = target(ColorTileMode::RenderTarget);
     const auto cmask = importableCmask(color.cmaskBytes);
     color.cmaskAddress = reinterpret_cast<std::uintptr_t>(cmask.data());
@@ -232,7 +232,7 @@ void finishedClear(AgcDriver::VulkanDevice& device) {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         if (!device.FillBuffer(color.cmaskAddress, color.cmaskBytes, std::array<std::uint32_t, 4>{})) {
             std::printf("the case of a finished clear is left out, the device does not import guest memory\n");
-            return;
+            return false;
         }
     }
     finish(color.cmaskAddress, color.cmaskBytes);
@@ -264,6 +264,7 @@ void finishedClear(AgcDriver::VulkanDevice& device) {
     }
     expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Stale; }, partly);
     Require(std::ranges::all_of(cmask, [](std::uint8_t value) { return value == 0xffu; }), partly + ": the CMASK was not left expanded");
+    return true;
 }
 
 void unknownCode(AgcDriver::VulkanDevice& device) {
@@ -404,7 +405,7 @@ int main() {
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
         queuedClear(*device);
-        finishedClear(*device);
+        const bool importsMemory = finishedClear(*device);
         unknownCode(*device);
         oneFragment(*device);
         dccTarget(*device);
@@ -422,6 +423,7 @@ int main() {
             mutation.Remove(LayerKeys.data());
             mutation.Remove(OtherStorage.data());
         }
+        if (!importsMemory) return VulkanTestSkipped;
         std::cout << "CMASK fast clear draw and eliminate tests passed\n";
         return 0;
     } catch (const std::exception& error) {

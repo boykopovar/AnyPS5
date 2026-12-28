@@ -347,6 +347,7 @@ int main() {
         if (imported) ExecuteAfterFinishedFill();
         else std::puts("the case of a finished fill is left out, the device does not import guest memory");
         AgcDriverShutdown_nid_postfix();
+        if (!imported) return VulkanTestSkipped;
         std::puts("SGPR pattern fill key tests passed");
         return 0;
     } catch (const std::exception& error) {
