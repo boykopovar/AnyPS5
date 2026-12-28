@@ -614,6 +614,35 @@ void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Con
     Require(lost == 0, "overlapping pending images: the store overwrote a guest write beside the image");
 }
 
+void RewatchForStore(std::uint64_t address, std::size_t bytes) {
+    if (hookCalls.fetch_add(1, std::memory_order_relaxed) != 0) return;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + bytes}}};
+    AgcDriver::GuestMemory::RewatchSettled(span);
+}
+
+void StoreAcrossRewatch(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
+    const auto texels = Texels(SurfaceBytes, 12);
+    FillGuest(surface, 0, texels);
+    const auto image = StorageTexture::Create(context, *context.detiler, StorageSurface(surface.Address(), 2u * Width), 0);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    FillGuest(surface, 0, Texels(SurfaceBytes, 3));
+    AgcDriver::GuestMemory::UnwatchImportBookkeeping(surface.Address(), SurfaceBytes);
+    image->MarkWholeWritten();
+    Require(!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes), "overlapping pending images: the surface is write-watched before its store");
+    hookCalls.store(0, std::memory_order_relaxed);
+    StorageTexture::SetStorePreparedHookForTest(&RewatchForStore);
+    image->WriteBack();
+    StorageTexture::SetStorePreparedHookForTest(nullptr);
+    Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the store across a rewatch did not reach its hook");
+    Require(AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes), "overlapping pending images: the write watch did not come back during the store");
+    std::vector<std::byte> stored(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    std::size_t missing = 0;
+    for (std::size_t at = 0; at < SurfaceBytes; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
+    std::printf("overlapping pending images, the write watch comes back behind the keep decision: %zu of %zu image bytes are missing\n", missing, SurfaceBytes);
+    Require(missing == 0, "overlapping pending images: a write watch that came back during the store counted as a guest write");
+}
+
 void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
     constexpr std::uint64_t olderOffset = 0x1000;
     constexpr std::uint64_t drawnEnd = 0x1800;
@@ -698,6 +727,10 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     }
     StoreBesideNeighbor(surface, *device);
     device->WaitIdle();
+    if (!imported && AgcDriver::GuestMemory::RewatchSupported()) {
+        StoreAcrossRewatch(surface, device->graphicsContext());
+        device->WaitIdle();
+    }
     std::puts("overlapping pending images test passed");
     return 0;
 }
