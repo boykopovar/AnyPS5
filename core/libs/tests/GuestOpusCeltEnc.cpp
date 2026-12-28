@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <thread>
 #include <opus.h>
+#include <opus_multistream.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -255,6 +256,98 @@ void SetWord(std::uint8_t* data, std::size_t offset, std::uint32_t value) {
 
 int EncoderError(std::uint32_t offset) {
     return static_cast<int>(0x813F0000u + offset);
+}
+
+struct MultistreamCreateCase {
+    int sampleRate;
+    int streams;
+    int coupledStreams;
+    std::array<std::uint8_t, 12> mapping;
+    bool createEx;
+};
+
+void RequireCreatedMultistreamState(const std::uint8_t* state, std::size_t stateBytes, std::uint8_t canary) {
+    constexpr std::size_t multistreamStateBytes = 0x2A0u;
+    constexpr std::size_t markerOffset = 0x98u;
+    std::uint32_t marker = 0;
+    std::memcpy(&marker, state + markerOffset, sizeof marker);
+    Require(marker == 0x17B2u);
+    for (std::size_t offset = 0; offset < multistreamStateBytes; ++offset) {
+        if (offset >= markerOffset && offset < markerOffset + sizeof marker) continue;
+        Require(state[offset] == 0);
+    }
+    for (std::size_t offset = multistreamStateBytes; offset < stateBytes; ++offset) Require(state[offset] == canary);
+}
+
+void RequireMultistreamCreate(int callerApplication) {
+    constexpr int codecApplication = OPUS_APPLICATION_RESTRICTED_CELT;
+    constexpr std::size_t stateBytes = 1024;
+    constexpr std::uint8_t canary = 0x5A;
+    const std::array<std::uint8_t, 12> identity{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const std::array<MultistreamCreateCase, 10> cases{{
+        {8000, 1, 0, identity, false},
+        {12000, 1, 1, identity, true},
+        {16000, 2, 0, identity, false},
+        {24000, 2, 1, identity, true},
+        {48000, 2, 1, {2, 1, 0}, false},
+        {48000, 3, 1, identity, true},
+        {48000, 4, 2, identity, false},
+        {48000, 6, 6, identity, true},
+        {48000, 12, 0, identity, false},
+        {48000, 8, 4, identity, true},
+    }};
+
+    std::uint32_t context = 0;
+    Require(sceOpusCeltEncInitialize(&context) == 0);
+
+    for (const auto& testCase : cases) {
+        std::array<std::uint8_t, stateBytes> state{};
+        state.fill(canary);
+        const int channels = testCase.streams + testCase.coupledStreams;
+        errno = 71;
+        const int created = testCase.createEx
+            ? sceOpusCeltMultistreamEncCreateEx(&context, ToMultistreamState(state), testCase.sampleRate, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), callerApplication)
+            : sceOpusCeltMultistreamEncCreate(ToMultistreamState(state), testCase.sampleRate, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), callerApplication);
+        Require(created == 0);
+        Require(errno == 71);
+        RequireCreatedMultistreamState(state.data(), state.size(), canary);
+        RequireThrows([&] { sceOpusCeltMultistreamEncCtl(ToMultistreamState(state), 4000); });
+        Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(state), 3999) == EncoderError(0x08));
+        int opusError = OPUS_OK;
+        OpusMSEncoder* reference = opus_multistream_encoder_create(testCase.sampleRate, channels, testCase.streams, testCase.coupledStreams, testCase.mapping.data(), codecApplication, &opusError);
+        Require(reference != nullptr && opusError == OPUS_OK);
+        opus_multistream_encoder_destroy(reference);
+    }
+
+    std::array<std::uint8_t, stateBytes> replaced{};
+    replaced.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(replaced), 48000, 1, 0, identity.data(), callerApplication) == 0);
+    Require(sceOpusCeltMultistreamEncCreateEx(&context, ToMultistreamState(replaced), 24000, 2, 1, identity.data(), callerApplication) == 0);
+    RequireCreatedMultistreamState(replaced.data(), replaced.size(), canary);
+
+    std::array<std::uint8_t, stateBytes> untouched{};
+    untouched.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(untouched), 48000, 2, 1, identity.data(), OPUS_APPLICATION_VOIP) == EncoderError(0x11));
+    Require(untouched[0] == canary && untouched[0x98] == canary && untouched[0x2A0] == canary);
+
+    const std::uint32_t unknownContext = 0xFFFFFFFFu;
+    RequireThrows([&] { sceOpusCeltMultistreamEncCreateEx(&unknownContext, ToMultistreamState(untouched), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(untouched[0] == canary && untouched[0x98] == canary);
+
+    auto* const unmapped = reinterpret_cast<OpusCeltMultistreamEncoder*>(static_cast<std::uintptr_t>(0x10));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreate(unmapped, 48000, 1, 0, identity.data(), callerApplication); });
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreateEx(&context, unmapped, 48000, 1, 0, identity.data(), callerApplication); });
+
+    const std::size_t page = PageBytes();
+    std::uint8_t* readOnly = MapPages(page, true);
+    Require(readOnly != nullptr);
+    std::memset(readOnly, canary, page);
+    Require(ProtectReadOnly(readOnly, page));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreate(reinterpret_cast<OpusCeltMultistreamEncoder*>(readOnly), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(readOnly[0] == canary && readOnly[0x2A0 - 1] == canary);
+    UnmapPages(readOnly, page);
+
+    RequireThrows([&] { sceOpusCeltEncTerminate(&context); });
 }
 
 void RequireEarlyAnswers(int callerApplication) {
@@ -736,6 +829,7 @@ int main() {
     Require(sceOpusCeltEncDestroy(ToState(liveState)) == 0);
     RequireCtl(callerApplication, codecApplication);
     RequireEarlyAnswers(callerApplication);
+    RequireMultistreamCreate(callerApplication);
     RequireConcurrentDestroyAndIndependentEncoders(callerApplication, codecApplication);
     RequireGuestStatePointers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
