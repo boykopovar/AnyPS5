@@ -86,6 +86,30 @@ def render_build(build):
     return ", ".join(parts) if parts else None
 
 
+def red_zone_count(value):
+    if type(value) is int:
+        return value if 0 <= value <= MAX_REPORT_COUNT else None
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        integer = int(value)
+        return integer if 0 <= integer <= MAX_REPORT_COUNT else None
+    return None
+
+
+def render_red_zone(run):
+    rz = run.get("redZone")
+    if not isinstance(rz, dict):
+        return None
+    leaves = red_zone_count(rz.get("leaves"))
+    unframed = red_zone_count(rz.get("unframed"))
+    missing_bounds = red_zone_count(rz.get("imagesWithoutBounds"))
+    if any(value is None for value in (leaves, unframed, missing_bounds)):
+        return None
+    summary = f"{unframed}/{leaves} unframed"
+    if missing_bounds:
+        summary += f", {count_text(missing_bounds, 'image')} without bounds"
+    return summary
+
+
 def render_frame_times(run):
     parts = []
     frame_ms = run.get("frameMs")
@@ -180,6 +204,9 @@ def render(report, recipe=None):
             lines.append(f"Frame times: {frame_times}")
     else:
         lines.append("Rendering: milestone data was not collected")
+    red_zone = render_red_zone(run)
+    if red_zone:
+        lines.append(f"Red-zone: {red_zone}")
 
     gpu = system.get("gpu")
     gpu_name = gpu.get("name") if isinstance(gpu, dict) else None
@@ -287,7 +314,7 @@ def triage_count(value, field, minimum=0):
     return value
 
 
-def triage_record(report):
+def triage_record(report, *, validate_red_zone=True):
     validate_report(report)
     build = report.get("anyps5")
     if not isinstance(build, dict):
@@ -331,7 +358,20 @@ def triage_record(report):
         coverage = "partial"
     else:
         coverage = "complete"
-    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions)
+    rz = run.get("redZone")
+    red_zone = None
+    if validate_red_zone:
+        if isinstance(rz, dict):
+            values = []
+            for key in ("leaves", "unframed", "imagesWithoutBounds"):
+                parsed = red_zone_count(rz.get(key))
+                if parsed is None:
+                    raise ValueError(f"invalid report field 'run.redZone.{key}'")
+                values.append(parsed)
+            red_zone = tuple(values)
+        elif rz is not None:
+            raise ValueError("invalid report field 'run.redZone'")
+    return run_id, identity, (outcome, coverage, run["recovered"], run["incomplete"], functions, red_zone)
 
 
 def summarize_group(identity, records):
@@ -340,7 +380,7 @@ def summarize_group(identity, records):
     calls = Counter()
     runs_by_function = Counter()
     recovered = incomplete = 0
-    for outcome, status, was_recovered, was_incomplete, functions in records:
+    for outcome, status, was_recovered, was_incomplete, functions, _ in records:
         outcomes[outcome] += 1
         coverage[status] += 1
         if status == "complete" and not functions:
@@ -399,12 +439,26 @@ def triage(paths):
             continue
         seen[run_id] = (identity, record)
         groups[identity].append(record)
-    return {
+    result = {
         "format": "anyps5-run-triage", "version": 1,
         "input_reports": len(paths), "unique_runs": len(seen), "duplicate_reports": len(paths) - len(seen),
         "groups": [summarize_group(identity, groups[identity])
                    for identity in sorted(groups, key=lambda key: tuple(map(str, key)))],
     }
+    red_zone_gaps = []
+    for identity in sorted(groups, key=lambda key: tuple(map(str, key))):
+        counts = Counter(record[5] for record in groups[identity]
+                         if record[5] is not None and (record[5][1] > 0 or record[5][2] > 0))
+        for (leaves, unframed, missing_bounds), runs in sorted(counts.items()):
+            red_zone_gaps.append({
+                "title_id": identity[0], "content_version": identity[1],
+                "build_commit": identity[2], "build_release": identity[3], "build_modified": identity[4],
+                "leaves": leaves, "unframed": unframed, "images_without_bounds": missing_bounds,
+                "runs": runs,
+            })
+    if red_zone_gaps:
+        result["red_zone_gaps"] = red_zone_gaps
+    return result
 
 
 def write_stdout(text):

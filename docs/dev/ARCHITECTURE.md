@@ -299,3 +299,31 @@ A T#'s MIN_LOD is applied through `VK_EXT_image_view_min_lod`. A device that als
 The native operations carry `NoContraction`, without which Mesa turns `v_rcp_f32` of a `v_rcp_f32` into the first operand. AMD's compiler merges a reciprocal and the square root it reads into one reciprocal square root in spite of it, also through a multiplication, which is off by one unit in the last place; where the probe sees that, the square root keeps its selections. They alone do not always separate the two: for an operand that is never negative the compiler moves the native reciprocal into them. `EmitFPSqrt` therefore also takes the integer maximum of the root and a value below the root of every normal number, which changes no result. Literal operands keep the selections, which fold to a constant: a driver folds the bare operation itself, and AMD's compiler and Mesa both return the square root and logarithm of a denormal literal instead of those of zero. The series of `v_exp_f32` near 0 and of `v_log_f32` near 1 stay in both forms. A shader that keeps f32 denormals (`FLOAT_MODE` bits 4-5 not 0), the f16 forms and KosmicKrisp, whose graphics stages do not share the f32 flush of its compute shaders, keep the selections. The probe measures compute shaders, and the graphics stages rely on the same device behaviour.
 
 The flags are part of the cache key and of recorded pipeline inputs; recompile requests saved with `APS5_DUMP_SHADERS` do not carry them, and `agc_shader_replay --native-f32-unary=HEXMASK` sets them on a replay. `APS5_NO_NATIVE_F32_UNARY` skips the probe.
+
+### Shader request fields
+
+`RequestSerializer` writes a recompile request as text for captures and replays. A new optional property of a request does not need a format version of its own. It gets one file in `core/shader/recompiler/ControlFlow/src/RequestFields` (the first field creates the folder), and [`RequestFields.cmake`](../../core/shader/recompiler/ControlFlow/RequestFields.cmake) collects these files into a table. Do not add new version numbers: the version with the list has a fixed layout, so a property that only a version of its own writes is lost as soon as a request also has a field.
+
+- The file is named `Field<id>Name.cpp` and defines an object of the same name. The id is the number of the pull request that adds it, so two pull requests never choose the same one. The number is known only once the pull request is open: rename the file and the object then. The configure step refuses two files with the same id, so a pull request with several properties writes them all in one field.
+- `present` tells whether the request differs from the default. If no field is present, the text is the same as without the list.
+- `write` writes the value and `read` reads exactly the same bytes back. A field with unread bytes, an unknown id, and ids that are repeated or out of order are refused.
+- A property that is a span needs storage in `DeserializedRequest`, which `read` fills first.
+- The list only covers captures and replays. A property that changes the generated shader also belongs in the cache key ([`CacheKey.hpp`](../../core/shader/recompiler/CacheKey.hpp)).
+- An id and its byte layout stay as they are once merged, because captures contain them. A changed layout is a new field.
+
+For a `std::uint32_t` target property `exampleLimit` with the default 0, added by pull request 12345, `Field12345ExampleLimit.cpp` is:
+
+```cpp
+#include "ControlFlow/RequestFields.hpp"
+
+namespace ShaderRecompiler {
+
+extern const RequestField Field12345ExampleLimit{
+    [](const RecompileRequest& request) { return request.target.exampleLimit != 0u; },
+    [](RequestWriter& writer, const RecompileRequest& request) { writer.WriteU32(request.target.exampleLimit); },
+    [](RequestReader& reader, DeserializedRequest& result) { result.request.target.exampleLimit = reader.ReadU32(); }};
+
+}
+```
+
+A test in `RequestSerializerTests.cpp` sets the property, serializes and reads the request back, and checks the value.
