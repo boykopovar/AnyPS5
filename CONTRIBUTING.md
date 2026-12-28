@@ -87,7 +87,7 @@ A change to a library below also replays the results measured on a PS5 for it. [
 | libc | `libc` |
 | libkernel | `kernel kernelx posix` |
 | libSceRtc | `rtc` |
-| libSceAgc packet builders | `agc agcbuild` |
+| libSceAgc packet builders | `agc agcargs agcbuild agccmd` |
 | libSceNet, libSceHttp, libSceSystemService | `nethttp` |
 | libSceUserService | `userservice` |
 
@@ -96,7 +96,7 @@ cmake --build build --target library_oracle_replay libs
 python3 tools/library-oracle/library_oracle.py kernel kernelx posix
 ```
 
-It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. A listed case also passes when its wrong result changes, so check those by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
+It fails on a result that differs from the console and is not in [known.tsv](tools/library-oracle/known.tsv). Fix a new difference instead of listing it, unless the entry explains why it is intended or cannot be compared. For a listed `diff`, the reported fields and values must match the last column in order. A `*` is a wildcard within a value. Check listed cases by hand if you touch their function. Only some functions are measured, so a pass says nothing about the others. The `library_oracle` test in CTest checks only the script and does not replace this.
 
 ## Branches and pull requests
 
