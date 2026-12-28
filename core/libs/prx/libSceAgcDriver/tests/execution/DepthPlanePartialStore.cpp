@@ -257,6 +257,19 @@ struct LeftPlane {
         Require(Holds(LastGuestDepth) == UnitTexels && Holds(NewerDepth) == LeftTexels - UnitTexels, "a depth store took a guest write behind a newer draw or the draw itself");
     }
 
+    void IsRecordedAs(float value, bool leftUnit) const {
+        constexpr float NotRecorded = -1.0f;
+        std::vector<float> recorded(LeftTexels, NotRecorded);
+        static_cast<void>(AgcDriver::Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+            if (address < base || address >= base + PlaneBytes) return;
+            Require(bytes.size() <= base + PlaneBytes - address, "a frame capture recorded bytes behind the depth plane");
+            std::memcpy(reinterpret_cast<std::byte*>(recorded.data()) + (address - base), bytes.data(), bytes.size());
+        }));
+        const auto left = recorded.begin() + LeftUnit * UnitTexels;
+        Require(std::count(left, left + UnitTexels, leftUnit ? value : NotRecorded) == UnitTexels, leftUnit ? "a frame capture did not record a depth clear over the guest's write" : "a frame capture recorded host depth over the guest's write");
+        Require(std::count(recorded.begin(), recorded.end(), value) == LeftTexels - (leftUnit ? 0u : UnitTexels), "a frame capture did not record the depth only the host holds");
+    }
+
     void ShowsGuestWriteThroughBothSlices() {
         for (const std::uint32_t slice : {1u, 0u}) {
             surface.slice = slice;
@@ -394,6 +407,18 @@ constexpr LeftCase LeftCases[]{
         StoreGap::Around(plane.base + LeftUnit * Block, [&] { FillUnit(plane.plane, LeftUnit, LateGuestDepth); }, [&] { plane.Flushes(LeftUnit, Units - LeftUnit); });
         Require(plane.Holds(LateGuestDepth) == UnitTexels, "a depth store did not keep a guest write made before it");
         plane.FillsHtile(0u);
+        plane.Flushes();
+        plane.HoldsClear();
+    }},
+    {"frame capture", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.IsRecordedAs(DrawnDepth, false);
+        Require(plane.ShowsBeyond(0.6f) == UnitTexels, "a draw behind a frame capture does not see the guest's write");
+    }},
+    {"frame capture of a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.FillsHtile(0u);
+        plane.IsRecordedAs(ClearedDepth, true);
         plane.Flushes();
         plane.HoldsClear();
     }},

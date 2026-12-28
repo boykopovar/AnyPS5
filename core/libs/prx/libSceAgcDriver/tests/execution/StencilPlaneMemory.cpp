@@ -562,6 +562,17 @@ struct LeftPlane {
         Require(Shows(value) == LateGuestBytes, "a draw does not see the guest's write");
     }
 
+    void IsRecordedAs(std::uint8_t value, std::size_t expected) const {
+        std::size_t recorded = 0;
+        std::size_t matching = 0;
+        static_cast<void>(AgcDriver::Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+            if (address < stencilBase || address >= stencilBase + LeftStencilBytes) return;
+            recorded += bytes.size();
+            matching += static_cast<std::size_t>(std::count(bytes.begin(), bytes.end(), std::byte{value}));
+        }));
+        Require(recorded == expected && matching == expected, "a frame capture recorded " + std::to_string(recorded) + " stencil bytes, " + std::to_string(matching) + " of them as expected, instead of " + std::to_string(expected));
+    }
+
     void ShowsGuestWriteThroughBothSlices() {
         for (const std::uint32_t slice : {1u, 0u}) {
             surface.slice = slice;
@@ -626,6 +637,18 @@ constexpr LeftCase LeftCases[]{
     {"clear", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.Clears();
+        plane.HoldsClear();
+    }},
+    {"frame capture", [](LeftPlane& plane) {
+        plane.IsRecordedAs(DrawnStencil, LeftStencilBytes);
+        plane.StoresBesideGuestWrite();
+        plane.IsRecordedAs(DrawnStencil, 0u);
+        Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw behind a frame capture does not see the guest's write");
+    }},
+    {"frame capture of a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.IsRecordedAs(ClearedStencil, LeftStencilBytes);
         plane.HoldsClear();
     }},
     {"clear and draw", [](LeftPlane& plane) {
