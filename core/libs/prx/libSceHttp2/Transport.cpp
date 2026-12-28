@@ -1295,6 +1295,7 @@ int Request::Send(const void* data, std::size_t size) {
         const void* payload = nativeBody.empty() ? data : nativeBody.data();
         std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
+            if (state->cancelled.load()) state->Check(state->Total());
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
             Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");

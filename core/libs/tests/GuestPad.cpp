@@ -1758,7 +1758,8 @@ static void CheckInjectedTimelineBetweenReads(const std::filesystem::path& path)
     } while (std::chrono::steady_clock::now() < deadline);
     Require((first.buttons & 0x2000) != 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const int count = Pad::Read(samples, 64);
+    const int count = Pad::Read(samples, 6);
+    Require(count == 6);
     int presses = 0;
     std::uint32_t previous = 0;
     for (int index = 0; index < count; ++index) {
