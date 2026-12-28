@@ -78,7 +78,8 @@ std::uintptr_t straddlingDescriptor = 0;
 std::uintptr_t protectTrigger = 0;
 bool straddlingProtected = false;
 
-void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t) {
+void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (bytes > sizeof(Representation) && replacementWrite == 0) replacementWrite = address;
     if (address < straddlingDescriptor || address >= straddlingDescriptor + sizeof(Representation)) return;
     if (address == straddlingDescriptor && !snapshotTaken) {
         snapshotTaken = true;
@@ -297,6 +298,7 @@ void TestUnwritableDescriptorPage() {
     protectTrigger = straddlingDescriptor + 16;
     straddlingProtected = false;
     snapshotTaken = false;
+    replacementWrite = 0;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectingDescriptorWriteHook);
     bool rejected = false;
     try {
@@ -310,6 +312,7 @@ void TestUnwritableDescriptorPage() {
     std::array<unsigned char, sizeof(Representation)> after{};
     std::memcpy(after.data(), descriptor, after.size());
     Require(after == expected);
+    Require(replacementWrite != 0 && GuestAllocations::GuestAllocationsLookup_nid_postfix(replacementWrite, false) == nullptr);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false) != nullptr);
     for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x300 + index));
 #ifdef _WIN32
