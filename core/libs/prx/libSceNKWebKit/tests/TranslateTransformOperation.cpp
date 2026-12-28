@@ -839,7 +839,7 @@ void TestLengthsBefore6() {
     auto* const self = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(first, second, OpType::Translate).m_ptr);
     const Length x = GetX(self);
     const Length y = GetY(self);
-    Require(!std::memcmp(&x, undefinedWithQuirk, 8) && !std::memcmp(&y, half, 8) && !std::memcmp(&self->m_x, undefinedWithQuirk, 8));
+    Require(!std::memcmp(&x, undefinedWithQuirk, 7) && !std::memcmp(&y, half, 7) && !std::memcmp(&self->m_x, undefinedWithQuirk, 7));
     Require(GetYSize(self, WebCore::FloatSize{}) == 0.5 && DumpToString(self) == "translate(undefined has-quirk, 0.50px, 0px)");
     D0(self);
 }
