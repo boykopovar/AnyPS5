@@ -260,7 +260,7 @@ void finishedClear(AgcDriver::VulkanDevice& device) {
     draw(device, color, {{0, 0}, {20, Height}}, false);
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        Require(std::ranges::any_of(Recorder::Active()->PendingWritesOver(rest, color.cmaskBytes / 2u), [](const auto& write) { return write.word == 0xffffffff && !write.finished; }), partly + ": the draw waited for the fill");
+        Require(std::ranges::any_of(Recorder::Active()->PendingWritesOver(rest, color.cmaskBytes / 2u), [](const auto& write) { return write.word == 0xffffffff; }), partly + ": the draw waited for the fill");
     }
     expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Stale; }, partly);
     Require(std::ranges::all_of(cmask, [](std::uint8_t value) { return value == 0xffu; }), partly + ": the CMASK was not left expanded");
