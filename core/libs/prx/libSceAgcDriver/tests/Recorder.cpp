@@ -20777,7 +20777,8 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
         return;
     }
     constexpr std::uint32_t side = 64;
-    constexpr std::size_t bytes = 65536;
+    constexpr std::size_t planeBytes = 65536;
+    constexpr std::size_t bytes = planeBytes * 4;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
@@ -20818,8 +20819,23 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
     Require(targetView != VK_NULL_HANDLE, "the depth surface has no view");
     Require(RepeatDepthSurfaceView(context, target, false, false) == targetView, "the proved depth surface did not repeat its view");
     auto differentTarget = target;
-    differentTarget.address += bytes;
+    differentTarget.address += planeBytes;
     Require(RepeatDepthSurfaceView(context, differentTarget, false, false) == VK_NULL_HANDLE, "a different depth identity repeated the old view");
+    auto allLayers = target;
+    allLayers.address += planeBytes;
+    allLayers.lastSlice = 2;
+    allLayers.layers = 3;
+    auto lastLayers = allLayers;
+    lastLayers.address += planeBytes;
+    lastLayers.firstSlice = 1;
+    lastLayers.layers = 2;
+    const auto allLayersView = DepthSurfaceView(context, allLayers);
+    const auto serial = DepthSurfacesSerial();
+    const auto lastLayersView = DepthSurfaceView(context, lastLayers);
+    Require(lastLayersView != allLayersView, "the last two of three depth layers were drawn through the view of all three");
+    Require(DepthSurfaceView(context, allLayers) == allLayersView && DepthSurfaceView(context, lastLayers) == lastLayersView, "layered depth targets over the same slices did not keep their views");
+    Require(DepthSurfacesSerial() == serial, "the last two of three depth layers were not drawn into the image of all three");
+    static_cast<void>(DepthSurfaceView(context, target));
     ShaderRecompiler::RecompileResult program;
     ShaderRecompiler::DescriptorBinding binding;
     binding.kind = ShaderRecompiler::DescriptorKind::SampledImage;
