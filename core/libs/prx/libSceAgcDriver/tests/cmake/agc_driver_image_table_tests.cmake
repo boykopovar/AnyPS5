@@ -1,6 +1,14 @@
+target_link_libraries(agc_driver_image_table_tests PRIVATE libkernel)
+
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_image_table PROPERTIES TIMEOUT 30
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    add_test(NAME agc_driver_image_table_lazy_alias COMMAND agc_driver_image_table_tests --lazy-alias)
+    set_tests_properties(agc_driver_image_table_lazy_alias PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_LAZY=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_image_table_lazy_alias PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_nested_image_table COMMAND agc_driver_image_table_tests --nested)
     add_test(NAME agc_driver_nested_image_table_large COMMAND agc_driver_image_table_tests --nested-large)
     add_test(NAME agc_driver_nested_image_table_budget COMMAND agc_driver_image_table_tests --nested-budget)
@@ -23,6 +31,16 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pointer_vsharp_fixed_table COMMAND agc_driver_image_table_tests --pointer-vsharp-fixed)
     add_test(NAME agc_driver_pointer_vsharp_fixed_offset_table COMMAND agc_driver_image_table_tests --pointer-vsharp-fixed-offset)
     add_test(NAME agc_driver_nested_image_table_shared_scan COMMAND agc_driver_image_table_tests --nested-shared-scan)
+    add_test(NAME agc_driver_nested_image_table_runtime_fields COMMAND agc_driver_image_table_tests --nested)
+    add_test(NAME agc_driver_direct_image_runtime_fields COMMAND agc_driver_image_table_tests --direct-runtime-fields)
+    set_tests_properties(agc_driver_nested_image_table_runtime_fields agc_driver_direct_image_runtime_fields PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_RUNTIME_DESCRIPTOR_FIELDS=1"
+            ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:"
+            SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_property(TEST agc_driver_nested_image_table_runtime_fields agc_driver_direct_image_runtime_fields APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_image_table_conversion_uint COMMAND agc_driver_image_table_tests --conversion-uint)
     add_test(NAME agc_driver_image_table_conversion_unorm COMMAND agc_driver_image_table_tests --conversion-unorm)
     add_test(NAME agc_driver_image_table_conversion_float COMMAND agc_driver_image_table_tests --conversion-float)

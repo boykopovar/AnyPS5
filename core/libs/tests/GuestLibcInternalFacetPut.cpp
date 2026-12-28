@@ -3,7 +3,9 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports.hpp"
+#include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <array>
@@ -700,22 +702,47 @@ void CheckWideNumPutConstruction() {
     Require(threwObject && threwInfo, "num_put<wchar_t> constructor rejects null object or _Locinfo");
 
     GuestLocale::Facet complete{&g_testFacet, 9, 7};
-    libSceLibcInternalInventory_133_nid_no_patch(&complete, &info, 0x500000003);
+    _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(&complete, &info, 0x500000003);
     Require(complete.vtable == facet.vtable && complete.references == 3 && complete.reserved == 5,
         "num_put<wchar_t> C1 installs the C2 vtable and the whole reference count");
     bool completeThrewObject = false;
     try {
-        libSceLibcInternalInventory_133_nid_no_patch(nullptr, &info, 0);
+        _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(nullptr, &info, 0);
     } catch (const std::invalid_argument&) {
         completeThrewObject = true;
     }
     bool completeThrewInfo = false;
     try {
-        libSceLibcInternalInventory_133_nid_no_patch(&complete, nullptr, 0);
+        _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_no_patch(&complete, nullptr, 0);
     } catch (const std::invalid_argument&) {
         completeThrewInfo = true;
     }
     Require(completeThrewObject && completeThrewInfo, "num_put<wchar_t> C1 rejects null object or _Locinfo as C2 does");
+}
+
+void CheckPutFacetConstructors() {
+    using Constructor = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using LocinfoConstructor = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    const std::size_t references = 0x200000001ULL;
+    const GuestLocale::LocinfoStorage info{};
+    const auto* numPutVtable = reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[2]);
+    for (Constructor construct : {&_ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix, &_ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix}) {
+        GuestLocale::Facet facet{nullptr, 9, 9};
+        construct(&facet, references);
+        Require(facet.vtable == numPutVtable && facet.references == 1 && facet.reserved == 2, "num_put<char> default constructor");
+    }
+    for (LocinfoConstructor construct : {&_ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix, &_ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix}) {
+        GuestLocale::Facet facet{nullptr, 9, 9};
+        construct(&facet, &info, 5);
+        Require(facet.vtable == numPutVtable && facet.references == 5 && facet.reserved == 0, "num_put<char> _Locinfo constructor");
+    }
+    GuestLocale::Facet reference{};
+    _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(&reference, 0);
+    for (LocinfoConstructor construct : {&_ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix, &_ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix}) {
+        GuestLocale::Facet facet{nullptr, 9, 9};
+        construct(&facet, &info, references);
+        Require(facet.vtable == reference.vtable && facet.references == 1 && facet.reserved == 2, "time_put<wchar_t> _Locinfo constructor");
+    }
 }
 
 }
@@ -753,6 +780,7 @@ int main(int argc, char** argv) {
     CheckWideTimePutGetcat();
     CheckTimePutGuestMemory();
     CheckWideNumPutConstruction();
+    CheckPutFacetConstructors();
 
     std::puts("libc internal num_put and time_put put checks passed");
     return 0;

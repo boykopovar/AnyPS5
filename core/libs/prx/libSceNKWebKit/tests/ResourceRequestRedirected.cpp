@@ -155,7 +155,7 @@ struct Redirected {
         const auto& map = Map(base);
         for (unsigned index = 0; index < map.common.size; ++index) {
             const auto& header = map.common.buffer[index];
-            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key)];
+            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key.Name().value())];
             text += "=" + Contents(header.value.impl) + ";";
         }
         for (unsigned index = 0; index < map.uncommon.size; ++index)

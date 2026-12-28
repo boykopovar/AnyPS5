@@ -50,7 +50,7 @@ void TestUnreadable() {
 }
 
 void TestAdd1ChainCertZeroRefRollsBackStack() {
-    LibreSsl3SslCtx context{};
+    LibreSslCtx context{};
     LibreSsl3X509 cert{};
     context.extraCerts = nullptr;
     cert.references = 0;
@@ -62,7 +62,7 @@ void TestAdd1ChainCertZeroRefRollsBackStack() {
 void TestAdd1ChainCertPushThrowRollsBackRef() {
     LibreSslStack badStack{};
     badStack.num = -1;
-    LibreSsl3SslCtx context{};
+    LibreSslCtx context{};
     context.extraCerts = &badStack;
     LibreSsl3X509 cert{};
     cert.references = 2;
@@ -84,7 +84,7 @@ void TestAdd1ChainCertUnreadableContextPreservesErrnoAndRefs() {
     bool threw = false;
     try {
         SSL_CTX_add1_chain_cert_nid_postfix(
-            reinterpret_cast<LibreSsl3SslCtx*>(std::uintptr_t{0x10}), &cert);
+            reinterpret_cast<LibreSslCtx*>(std::uintptr_t{0x10}), &cert);
     } catch (const std::exception&) {
         threw = true;
     }
@@ -96,7 +96,7 @@ void TestAdd1ChainCertUnreadableContextPreservesErrnoAndRefs() {
 void TestAdd1ChainCertSuccess() {
     std::array<char*, 4> slots{};
     LibreSslStack stack{0, slots.data(), 0, static_cast<int>(slots.size()), nullptr};
-    LibreSsl3SslCtx context{};
+    LibreSslCtx context{};
     context.extraCerts = &stack;
     LibreSsl3X509 cert{};
     cert.references = 1;

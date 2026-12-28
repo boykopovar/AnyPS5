@@ -28,7 +28,7 @@ alignas(256) std::array<std::uint32_t, 64> storageTexture{};
 std::array<GuestData, 3> overlapGuests{};
 std::array<GuestData, 12> guest;
 constexpr std::array<std::uint32_t, 23> code{0xbf068002u, 0xbf850013u, 0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x93109010u, 0xf4200406u, 0x20000004u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u, 0xbf800000u};
-constexpr std::array<std::uint32_t, 17> bindlessLoadCode{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf0000f08u, 0x00050000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 19> bindlessLoadCode{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0x7e000280u, 0x7e020280u, 0xf0000f08u, 0x00050000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 7> storeImageCode{0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x11111111u, 0xf0200108u, 0x00010200u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 7> storeImageCode2{0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x22222222u, 0xf0200108u, 0x00010200u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 1> noopCode{0xbf810000u};
@@ -69,6 +69,22 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, regions}, device.Target(), {0u, 0u, 0u, 128u}};
         const auto shader = Recompile(request);
         Require(shader.bindlessHeap == heap, "materialization fixture did not select the requested image table ABI");
+        if (heap && iteration == 0u) {
+            Require(shader.runtimeImageCount == 0u, "the heap-limit fixture uses a direct runtime image");
+            Require(request.target.descriptorLimits.has_value(), "the heap-limit fixture has no device descriptor limits");
+            const auto limited = [&] {
+                auto copy = request;
+                copy.target.descriptorLimits->afterBindStageResources = copy.target.descriptorLimits->heapSampledImages;
+                return copy;
+            }();
+            bool refused = false;
+            try {
+                static_cast<void>(Recompile(limited));
+            } catch (const std::runtime_error& error) {
+                refused = std::string_view(error.what()).find("the bindless heap layout exceeds a descriptor limit") != std::string_view::npos;
+            }
+            Require(refused, "the over-limit bindless-only layout was not refused at recompile time");
+        }
         if (artifact.variantId == 0u) artifact = shader;
         else Require(shader.cacheHit && shader.variantId == artifact.variantId, "bindless table changed the compiled artifact");
         if (iteration == 1u && !heap) {

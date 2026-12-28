@@ -235,11 +235,12 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     if (!pixelResult.stencilReferences.empty()) {
         Require(pixelResult.stencilReferenceDword * sizeof(std::uint32_t) + sizeof(std::uint32_t) == pixelResult.pushConstants.size(), "dynamic reference is not reserved after the stage payload");
         LastReplayStored = false;
-        for (std::size_t cursor = 5; cursor < pixelResult.spirv.size();) {
-            const auto count = pixelResult.spirv[cursor] >> 16u;
-            LastReplayStored = LastReplayStored || (pixelResult.spirv[cursor] & 0xffffu) == spv::OpConvertUToPtr;
-            Require(count != 0u && count <= pixelResult.spirv.size() - cursor, "invalid materialized replay module");
-            Require((pixelResult.spirv[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
+        const auto pixelWords = pixelResult.spirv.Words();
+        for (std::size_t cursor = 5; cursor < pixelWords.size();) {
+            const auto count = pixelWords[cursor] >> 16u;
+            LastReplayStored = LastReplayStored || (pixelWords[cursor] & 0xffffu) == spv::OpConvertUToPtr;
+            Require(count != 0u && count <= pixelWords.size() - cursor, "invalid materialized replay module");
+            Require((pixelWords[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
             cursor += count;
         }
     }
@@ -282,8 +283,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto* recorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
         const bool guestWorkBefore = recorder->OpenGuestWorkForTest();
+        const auto countBefore = AgcDriver::Graphics::Recorder::OpenGuestWork();
         device.Draw(state, draw, shaders, {}, nullptr, ActiveDrawTrace);
         DrawGuestWork = !guestWorkBefore && recorder->OpenGuestWorkForTest();
+        const auto counted = AgcDriver::Graphics::Recorder::OpenGuestWork() - countBefore;
+        Require(counted <= 1, "stencil replay counted one guest draw as " + std::to_string(counted) + " for the idle cap");
         device.WaitIdle();
     }
     LastDraws = GraphicsDraws.load() - drawsBefore;

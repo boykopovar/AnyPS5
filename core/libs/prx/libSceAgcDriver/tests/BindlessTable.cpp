@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
+#include "execution/FixtureDeviceSelection.hpp"
 #include <SDL_loadso.h>
 #include <algorithm>
 #include <array>
@@ -63,6 +64,8 @@ struct Push {
     std::uint32_t iterations;
     std::uint32_t listMask;
     std::uint32_t pc;
+    std::uint32_t samplerClass;
+    std::array<std::uint32_t, 4> samplerWords;
 };
 
 class Device {
@@ -108,18 +111,22 @@ public:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+            const auto selection = RequestedFixtureDeviceRequest();
             int selectedRank = -1;
+            std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
             VkPhysicalDeviceRobustness2FeaturesEXT supportedRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             std::uint32_t family = 0;
             std::uint32_t selectedTimestampBits = 0;
-            for (const auto physical : devices) {
+            for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+                const auto physical = devices[deviceIndex];
                 VkPhysicalDeviceProperties candidate{};
                 physicalProperties(physical, &candidate);
                 if (candidate.apiVersion < VK_API_VERSION_1_2) continue;
-                const int rank = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+                if (!FixtureDeviceMatchesRequest(candidate, deviceIndex, selection)) continue;
+                const int rank = FixtureDeviceRank(candidate.deviceType, selection);
                 if (rank <= selectedRank) continue;
                 std::uint32_t extCount = 0;
                 if (extensions(physical, nullptr, &extCount, nullptr) != VK_SUCCESS) continue;
@@ -163,6 +170,7 @@ public:
                 supported = features;
                 family = candidateFamily;
                 selectedTimestampBits = families[candidateFamily].timestampValidBits;
+                selectedDeviceIndex = static_cast<std::uint32_t>(deviceIndex);
                 selectedRank = rank;
             }
             if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
@@ -223,7 +231,7 @@ public:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << ", subgroup " << subgroup.subgroupSize << '\n';
+            std::cout << "Vulkan device [" << selectedDeviceIndex << "]: " << properties.deviceName << ", subgroup " << subgroup.subgroupSize << '\n';
         } catch (...) {
             release();
             throw;
@@ -566,7 +574,7 @@ struct Fixture {
     }
 
     Push MakePush(std::uint32_t mode, std::uint32_t iterations, const Buffer& results, std::uint32_t pc) const {
-        return Push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results.DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), mode, iterations, listMask, pc};
+        return Push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results.DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), mode, iterations, listMask, pc, 0u, {}};
     }
 
     Context context;
@@ -701,6 +709,19 @@ void gpuTests(const Device& device) {
     Require(staleRefused, "a slot was released twice");
     const auto fresh = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(9u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Require(Abi::SlotIndex(fresh) != retiredIndex, "a slot was reused before its retire serial completed");
+    const auto unpublished = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    Require(!table.Heap().Live(DescriptorHeap::Array::SampledImages, unpublished) && table.Heap().PendingReleases() == 1u, "a rolled back slot stayed live or waited for a retire serial");
+    const auto rolledAgain = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Require(Abi::SlotIndex(rolledAgain) == Abi::SlotIndex(unpublished) && Abi::SlotGeneration(rolledAgain) != Abi::SlotGeneration(unpublished), "a rolled back slot was not reused at once with a new generation");
+    bool staleRollbackRefused = false;
+    try {
+        table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    } catch (const std::runtime_error&) {
+        staleRollbackRefused = true;
+    }
+    Require(staleRollbackRefused, "a slot was rolled back through a stale generation");
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, rolledAgain);
     table.Publish(recorder);
     Require(table.Heap().PendingReleases() == 1u, "a slot was freed while its batch was open");
     auto* slotWords = reinterpret_cast<std::uint32_t*>(fixture.slotList->Bytes().data());

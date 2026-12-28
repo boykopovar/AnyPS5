@@ -94,7 +94,9 @@ struct Buffer {
     bool syncThrows{};
     bool xsputnThrows{};
     std::int64_t accepted{std::numeric_limits<std::int64_t>::max()};
+    std::size_t characterSize{sizeof(char)};
     std::int64_t xsputnCalls{};
+    std::int64_t xsputnCount{};
     char sent[32]{};
     std::size_t sentCount{};
     int overflowResult{};
@@ -113,10 +115,12 @@ int APS5_VABI Sync(Buffer* buffer) {
 
 std::int64_t APS5_VABI Xsputn(Buffer* buffer, const char* data, std::int64_t count) {
     ++buffer->xsputnCalls;
+    buffer->xsputnCount = count;
     if (buffer->xsputnThrows) ThrowGuest();
     const auto accepted = std::min(count, buffer->accepted);
-    std::memcpy(buffer->sent + buffer->sentCount, data, static_cast<std::size_t>(accepted));
-    buffer->sentCount += static_cast<std::size_t>(accepted);
+    const auto bytes = static_cast<std::size_t>(accepted) * buffer->characterSize;
+    std::memcpy(buffer->sent + buffer->sentCount, data, bytes);
+    buffer->sentCount += bytes;
     return accepted;
 }
 
@@ -360,6 +364,17 @@ void TestWrite() {
     Write(&stream, "x", 0);
     Require(buffer.xsputnCalls == 1);
 
+    Buffer wideBuffer;
+    InitBuffer(wideBuffer);
+    wideBuffer.accepted = 1;
+    wideBuffer.characterSize = sizeof(char16_t);
+    WideStream wide;
+    InitStream(wide, &wideBuffer);
+    const char16_t text[] = u"hi";
+    Require(_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(&wide, text, 2) == &wide);
+    Require(wideBuffer.xsputnCalls == 1 && wideBuffer.xsputnCount == 2 && wide.ios.base.state == BadBit);
+    Require(wideBuffer.sentCount == sizeof(char16_t) && std::memcmp(wideBuffer.sent, text, sizeof(char16_t)) == 0);
+
     buffer.accepted = 2;
     Write(&stream, "world", 5);
     Require(buffer.xsputnCalls == 2 && buffer.sentCount == 7 && stream.ios.base.state == BadBit);
@@ -386,6 +401,109 @@ void TestWrite() {
     stream.ios.base.state = FailBit;
     Write(&stream, "z", 1);
     Require(buffer.xsputnCalls == 5 && stream.ios.base.state == FailBit);
+}
+
+struct Source : Buffer {
+    std::string text;
+    std::size_t next{};
+    std::size_t chunk{};
+    int underflowCalls{};
+    int uflowCalls{};
+    bool underflowThrows{};
+};
+
+int APS5_VABI Underflow(Source* source) {
+    ++source->underflowCalls;
+    if (source->underflowThrows) ThrowGuest();
+    if (source->next == source->text.size()) return Eof;
+    if (source->chunk == 0) return static_cast<unsigned char>(source->text[source->next]);
+    const auto size = std::min(source->chunk, source->text.size() - source->next);
+    source->getStart = source->getCurrent = source->text.data() + source->next;
+    source->getEnd = source->getStart + size;
+    source->next += size;
+    return static_cast<unsigned char>(*source->getCurrent);
+}
+
+int APS5_VABI Uflow(Source* source) {
+    ++source->uflowCalls;
+    return static_cast<unsigned char>(source->text[source->next++]);
+}
+
+const void* const sourceVtable[14]{
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    reinterpret_cast<const void*>(&Underflow), reinterpret_cast<const void*>(&Uflow), nullptr, nullptr, nullptr,
+};
+
+void InitSource(Source& source, const std::string& text, std::size_t chunk) {
+    source.vtable = sourceVtable;
+    source.text = text;
+    source.chunk = chunk;
+}
+
+void* InsertSource(void* stream, void* source) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(stream, source);
+}
+
+void TestInsertBuffer() {
+    for (const std::size_t chunk : {0u, 1u, 3u, 100u}) {
+        Buffer buffer;
+        InitBuffer(buffer);
+        WideStream stream;
+        InitStream(stream, &buffer);
+        stream.ios.base.flags = UnitBuffered;
+        Source source;
+        InitSource(source, {'a', '\0', static_cast<char>(0xff), 'd', 'e'}, chunk);
+        Require(InsertSource(&stream, &source) == &stream);
+        Require(stream.ios.base.state == 0 && buffer.putCurrent == buffer.area + 5 && buffer.syncCalls == 1);
+        Require(std::memcmp(buffer.area, source.text.data(), 5) == 0);
+        Require(source.next == 5 && source.getCurrent == source.getEnd && source.uflowCalls == (chunk == 0 ? 5 : 0));
+        InsertSource(&stream, &source);
+        Require(stream.ios.base.state == FailBit && buffer.putCurrent == buffer.area + 5);
+        const auto calls = source.underflowCalls;
+        InsertSource(&stream, &source);
+        Require(source.underflowCalls == calls);
+    }
+
+    Buffer buffer;
+    InitBuffer(buffer);
+    buffer.putEnd = buffer.area + 2;
+    buffer.overflowResult = Eof;
+    WideStream stream;
+    InitStream(stream, &buffer);
+    Source source;
+    InitSource(source, "abcd", 4);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == 0 && buffer.overflowCalls == 1 && buffer.overflowValue == 'c');
+    Require(source.getCurrent == source.text.data() + 2);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit && buffer.overflowCalls == 2 && source.getCurrent == source.text.data() + 2);
+
+    stream.ios.base.state = 0;
+    InsertSource(&stream, nullptr);
+    Require(stream.ios.base.state == BadBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireFailure([&] { InsertSource(&stream, nullptr); });
+    Require(stream.ios.base.state == BadBit);
+
+    source.getCurrent = source.getEnd;
+    source.underflowThrows = true;
+    stream.ios.base.state = 0;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == (FailBit | BadBit));
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit | BadBit;
+    RequireGuestError([&] { InsertSource(&stream, &source); });
+    Require(stream.ios.base.state == (FailBit | BadBit));
+
+    source.vtable = nullptr;
+    stream.ios.base.state = 0;
+    RequireInvalid([&] { InsertSource(&stream, &source); });
+    RequireInvalid([&] { InsertSource(nullptr, &source); });
 }
 
 void TestFlush() {
@@ -594,6 +712,7 @@ int main() {
     TestSentry();
     TestPut();
     TestWrite();
+    TestInsertBuffer();
     TestFlush();
     TestDestructors();
     TestGuestVtables();

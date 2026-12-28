@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1097,6 +1098,68 @@ void CheckFlushRetainsConcurrentObjectPcm() {
 
 }
 
+void CheckObjectRouting() {
+    Require(sceAudio3dInitialize(0) == 0, "initialize for object routing");
+    const Audio3dOpenParameters parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for object routing");
+    std::uint32_t object = 0;
+    Require(sceAudio3dObjectReserve(0, &object) == 0, "reserve object for routing");
+
+    constexpr std::uint32_t passthroughNone = 0;
+    constexpr std::uint32_t passthroughLeft = 1;
+    constexpr std::uint32_t passthroughRight = 2;
+    constexpr std::uint32_t ambisonicsNone = 0xFFFFFFFF;
+    constexpr std::uint32_t ambisonicsAcn0 = 64;
+    struct Case {
+        float x;
+        std::uint32_t passthrough;
+        std::uint32_t ambisonics;
+        bool left;
+        bool right;
+        const char* message;
+    };
+    const Case cases[] = {
+        {1.0f, passthroughNone, ambisonicsNone, false, true, "an object to the right plays on the right only"},
+        {-1.0f, passthroughNone, ambisonicsNone, true, false, "an object to the left plays on the left only"},
+        {1.0f, passthroughLeft, ambisonicsNone, true, false, "left passthrough ignores the position"},
+        {-1.0f, passthroughRight, ambisonicsNone, false, true, "right passthrough ignores the position"},
+        {1.0f, passthroughNone, ambisonicsAcn0, true, true, "an ambisonic channel has no position"},
+    };
+    const std::vector<float> samples(parameters.granularity, 0.5f);
+    const Audio3dPcm pcm{1, samples.data(), parameters.granularity};
+    const std::uint8_t restricted = 1;
+    for (const auto& entry : cases) {
+        const float position[3] = {entry.x, 0.0f, 0.0f};
+        const Audio3dAttribute attributes[] = {
+            {3, 0, position, sizeof(position)},
+            {6, 0, &entry.passthrough, sizeof(entry.passthrough)},
+            {9, 0, &entry.ambisonics, sizeof(entry.ambisonics)},
+            {10, 0, &restricted, sizeof(restricted)},
+            {1, 0, &pcm, sizeof(pcm)},
+        };
+        Require(sceAudio3dObjectSetAttributes(0, object, std::size(attributes), attributes) == 0, "set routing attributes");
+        Require(sceAudio3dPortAdvance(0) == 0, "advance the routed object");
+        Require(sceAudio3dPortFlush(0) == 0, "submit the routed object");
+    }
+    Require(sceAudio3dObjectUnreserve(0, object) == 0, "unreserve the routed object");
+    Require(sceAudio3dPortClose(0) == 0, "close after object routing");
+    Require(sceAudio3dTerminate() == 0, "terminate after object routing");
+
+    std::ifstream capture("audio3d-routing.raw", std::ios::binary);
+    Require(capture.is_open(), "the SDL disk driver captured the routed output");
+    std::vector<std::array<std::int16_t, 2>> frames;
+    std::array<std::int16_t, 2> frame{};
+    while (capture.read(reinterpret_cast<char*>(frame.data()), sizeof(frame))) {
+        if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
+    }
+    Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto& entry = cases[index / parameters.granularity];
+        Require((frames[index][0] != 0) == entry.left && (frames[index][1] != 0) == entry.right, entry.message);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "capture-mix") {
 #ifdef _WIN32
@@ -1118,6 +1181,17 @@ int main(int argc, char** argv) {
         setenv("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw", 1);
 #endif
         CheckFlushRetainsConcurrentObjectPcm();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "capture-routing") {
+#ifdef _WIN32
+        _putenv_s("SDL_AUDIODRIVER", "disk");
+        _putenv_s("SDL_DISKAUDIOFILE", "audio3d-routing.raw");
+#else
+        setenv("SDL_AUDIODRIVER", "disk", 1);
+        setenv("SDL_DISKAUDIOFILE", "audio3d-routing.raw", 1);
+#endif
+        CheckObjectRouting();
         return 0;
     }
 #ifdef _WIN32
@@ -1149,4 +1223,5 @@ int main(int argc, char** argv) {
     Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
     Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-routing", false) == 0, "the object routing checks must pass");
 }
