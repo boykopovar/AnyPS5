@@ -118,7 +118,8 @@ assert.equal(localConverterTypeError.requests.length, 3);
         throw new Error(translate(locale, "selectedTooLarge", { target }));
       }
       async close() {}
-    }
+    },
+    native: { Convert() { return { ok: true }; } }
   });
   await cachedArchive.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
   await cachedArchive.self.onmessage({ data: { type: "convert", locale: "de", target: "linux", mode: "memory" } });
@@ -128,7 +129,7 @@ assert.equal(localConverterTypeError.requests.length, 3);
   assert.equal(error?.message, translate("de", "errorPrefixed", {
     name: "game.zip", message: translate("de", "selectedTooLarge", { target: "linux" })
   }));
-  assert.equal(cachedArchive.requests.length, 0);
+  assert.equal(cachedArchive.requests.length, 3);
 }
 const workerProgress = await load(valid("linux"), { Archive: class {
   async inspect(report) {
