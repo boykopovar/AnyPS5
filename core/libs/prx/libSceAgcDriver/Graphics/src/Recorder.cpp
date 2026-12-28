@@ -7394,12 +7394,13 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     } finishingScope{*this, batch, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
+    const bool unvalidated = !batch->validations.empty() && (result != VK_SUCCESS || deviceLost);
     if (result != VK_SUCCESS) {
-        skipCompletions(*batch, !batch->completions.empty(), result);
+        skipCompletions(*batch, unvalidated || !batch->completions.empty(), result);
         Check(result, failedWait);
     }
     if (!publishActions || validationFailure != nullptr) {
-        if (deviceLost) skipCompletions(*batch, !batch->completions.empty(), VK_ERROR_DEVICE_LOST);
+        if (deviceLost) skipCompletions(*batch, unvalidated || !batch->completions.empty(), VK_ERROR_DEVICE_LOST);
         batch->validations.clear();
         batch->completions.clear();
         batch->kept.clear();
@@ -7491,7 +7492,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
             }
         }
     }
-    if (stopped) skipCompletions(*batch, ran != batch->completions.size(), VK_ERROR_DEVICE_LOST);
+    if (stopped) skipCompletions(*batch, unvalidated || ran != batch->completions.size(), VK_ERROR_DEVICE_LOST);
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

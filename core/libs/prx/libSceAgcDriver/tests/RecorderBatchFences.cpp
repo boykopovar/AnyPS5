@@ -1252,9 +1252,9 @@ void BudgetStopsAtAFailedWait(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
-void UnlockedWaitSeesSkippedBatch(Mode mode, VkResult result, bool later) {
+void UnlockedWaitSeesSkippedBatch(Mode mode, VkResult result, bool later, bool validation) {
     if (mode == Mode::NoTimeline || (!later && mode != Mode::Fenced)) return;
-    const std::string what = std::string("an unlocked sync whose ") + (later ? "later" : "own") + " batch another thread finished with Vulkan result " + std::to_string(static_cast<int>(result));
+    const std::string what = std::string("an unlocked sync whose ") + (later ? "later" : "own") + (validation ? " validation-only" : "") + " batch another thread finished with Vulkan result " + std::to_string(static_cast<int>(result));
     Begin(mode);
     auto& mutex = AgcDriver::GuestMemory::GpuMutex();
     std::mutex gate;
@@ -1273,7 +1273,9 @@ void UnlockedWaitSeesSkippedBatch(Mode mode, VkResult result, bool later) {
                 QueuedSubmits::Drain();
                 if (later) mock.submitResult = result;
             }
-            recorder->OnComplete([&completions, index] { ++completions[index]; });
+            const auto count = [&completions, index] { ++completions[index]; };
+            if (validation) recorder->OnValidated(count);
+            else recorder->OnComplete(count);
             Batch(*recorder, index);
         }
         QueuedSubmits::Drain();
@@ -2423,8 +2425,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             for (const auto path : {DrainPath::Sync, DrainPath::FinishUpTo, DrainPath::SyncThrough, DrainPath::UnlockedSyncThrough, DrainPath::PendingFailure}) DrainStopsAtAFailedWait(mode, path);
             BudgetStopsAtAFailedWait(mode);
             for (const auto result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
-                UnlockedWaitSeesSkippedBatch(mode, result, true);
-                UnlockedWaitSeesSkippedBatch(mode, result, false);
+                for (const bool validation : {false, true}) {
+                    UnlockedWaitSeesSkippedBatch(mode, result, true, validation);
+                    UnlockedWaitSeesSkippedBatch(mode, result, false, validation);
+                }
             }
         }
         TimelineCreationFails();
