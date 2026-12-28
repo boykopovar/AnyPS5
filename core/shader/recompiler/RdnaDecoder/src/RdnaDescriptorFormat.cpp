@@ -14,7 +14,7 @@ struct FormatInfo {
     bool sint32;
 };
 
-constexpr std::array<FormatInfo, 110> kFormatInfoTable {{
+constexpr std::array<FormatInfo, 114> kFormatInfoTable {{
     {IrBufferFormat::Format8UNorm, true, false, false},
     {IrBufferFormat::Format8SNorm, true, false, false},
     {IrBufferFormat::Format8UScaled, true, false, false},
@@ -96,6 +96,10 @@ constexpr std::array<FormatInfo, 110> kFormatInfoTable {{
     {IrBufferFormat::Format1_5_5_5UNorm, true, false, false},
     {IrBufferFormat::Format4_4_4_4UNorm, true, false, false},
     {IrBufferFormat::Format8_24UNorm, true, false, false},
+    {IrBufferFormat::Format8_24UInt, true, true, false},
+    {IrBufferFormat::Format24_8UNorm, true, false, false},
+    {IrBufferFormat::Format24_8UInt, true, true, false},
+    {IrBufferFormat::FormatX24_8_32UInt, true, true, false},
     {IrBufferFormat::Format4_4UNorm, true, false, false},
     {IrBufferFormat::FormatX24_8_32Float, true, false, false},
     {IrBufferFormat::Fmask8_S2_F1, true, false, false},
