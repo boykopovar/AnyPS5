@@ -211,6 +211,7 @@ void TestContentLanguage() {
         {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language content=''>", ""},
         {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language>", "fr"},
         {u"<meta http-equiv=content-language>", nullptr},
+        {u"<meta http-equiv='content&#13;language' content=fr>", nullptr},
         {u"<meta http-equiv='content-language ' content=fr><meta name=content-language content=fr>", nullptr},
         {u"<template><meta http-equiv=content-language content=fr></template>", nullptr},
         {u"<svg><g http-equiv=content-language content=fr /></svg>", nullptr},
