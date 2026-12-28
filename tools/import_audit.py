@@ -1860,6 +1860,9 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
     if summary["library_mismatch"]:
         lines.append("")
         lines.append(f"{summary['library_mismatch']} imports are exported only by a library other than the one they name: they resolve on Linux and can fail on Windows")
+        mismatched = [record for record in records if record["library_mismatch"]]
+        lines.extend(f"  {label(record)}: requested {record['library']}; observed providers: {', '.join(sorted(record['providers']))}"
+                     for record in mismatched)
     return "\n".join(lines)
 
 
@@ -1931,7 +1934,7 @@ def main(argv=None, *, linux_output=None):
             for entry in stops:
                 stop = entry["stop"] or {}
                 row = {"registry": entry["registry"], "nid": stop.get("nid"), "library": stop.get("library"), "name": stop.get("name")}
-                for key in ("linux_lookup", "guest_libc_fallback"):
+                for key in ("linux_lookup", "guest_libc_fallback", "name_verified"):
                     if key in stop:
                         row[key] = stop[key]
                 json_stops.append(row)

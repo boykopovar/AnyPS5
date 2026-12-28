@@ -115,6 +115,39 @@ void RequireDecoding(const Api& api) {
     Require(api.terminate(&context) == 0);
 }
 
+void RequireFirstPacketLossAt24KhzMono() {
+    std::uint32_t context = 0;
+    Require(sceOpusDecInitialize(&context) == 0);
+    std::array<std::array<std::uint8_t, 640>, 4> states{};
+    for (auto& state : states) Require(sceOpusDecCreateEx(&context, state.data(), 24000, 1) == 0);
+
+    std::array<float, 514> pcm{};
+    pcm.fill(2.0f);
+    RequireThrows([&] { sceOpusDecDecodeFloat(states[0].data(), nullptr, 0, pcm.data() + 1, 239); });
+    Require(std::all_of(pcm.begin(), pcm.end(), [](float value) { return value == 2.0f; }));
+
+    const auto checkCapacity = [&](std::size_t state, int capacity, int expectedSamples) {
+        int opusError = 0;
+        auto* reference = opus_decoder_create(24000, 1, &opusError);
+        Require(reference != nullptr && opusError == OPUS_OK);
+        std::array<float, 480> expected{};
+        Require(opus_decode_float(reference, nullptr, 0, expected.data(), expectedSamples, 0) == expectedSamples);
+        pcm.fill(2.0f);
+        Require(sceOpusDecDecodeFloat(states[state].data(), nullptr, 0, pcm.data() + 1, capacity) ==
+                expectedSamples * static_cast<int>(sizeof(float)));
+        Require(std::equal(expected.begin(), expected.begin() + expectedSamples, pcm.begin() + 1));
+        Require(std::all_of(pcm.begin(), pcm.begin() + 1, [](float value) { return value == 2.0f; }));
+        Require(std::all_of(pcm.begin() + expectedSamples + 1, pcm.end(), [](float value) { return value == 2.0f; }));
+        opus_decoder_destroy(reference);
+    };
+    checkCapacity(1, 240, 60);
+    checkCapacity(2, 479, 60);
+    checkCapacity(3, 2048, 480);
+
+    for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
+    Require(sceOpusDecTerminate(&context) == 0);
+}
+
 void RequireTimeoutVariants() {
     std::uint32_t context = 0;
     Require(sceOpusDecInitialize(&context) == 0);
@@ -171,5 +204,6 @@ int main() {
         RequireValidation(*api);
         RequireDecoding(*api);
     }
+    RequireFirstPacketLossAt24KhzMono();
     RequireTimeoutVariants();
 }

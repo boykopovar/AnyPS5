@@ -662,6 +662,64 @@ class SourceCollectionTests(unittest.TestCase):
         self.assertIn("Bad.cpp", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
 
+    def test_where_reports_nested_directory_traversal_errors_without_partial_json(self):
+        self.write_source('APS5_EXPORT("6OkOa1SOKuY", exampleUnknown00);\n')
+        denied = self.module / "runtime" / "blocked"
+        denied.mkdir(parents=True)
+        (denied / "Missing.cpp").write_text("int sceMissing;\n", encoding="utf-8")
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path) == denied:
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_scandir(path)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(nid_names.os, "scandir", side_effect=scandir), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--where", "--nid", "6OkOa1SOKuY", "--json"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(str(denied).replace("\\", "\\\\"), stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_database_scan_reports_nested_directory_traversal_errors_without_partial_json(self):
+        self.write_source('APS5_EXPORT("6OkOa1SOKuY", exampleUnknown00);\n')
+        denied = self.module / "runtime" / "blocked"
+        denied.mkdir(parents=True)
+        (denied / "Missing.cpp").write_text("int sceMissing;\n", encoding="utf-8")
+        database = self.root / "aerolib.csv"
+        database.write_text("6OkOa1SOKuY sceExample\n", encoding="utf-8")
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path) == denied:
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_scandir(path)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(nid_names.os, "scandir", side_effect=scandir), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            nid_names.main(["--db", str(database), "--json"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn(str(denied).replace("\\", "\\\\"), stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_denied_pruned_test_directory_does_not_fail_where_scan(self):
+        self.write_source('int sceAvailable_nid_postfix = 0;\n')
+        denied = self.module / "tests"
+        denied.mkdir()
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if Path(path) == denied:
+                raise PermissionError(errno.EACCES, "denied", str(path))
+            return real_scandir(path)
+
+        stdout = io.StringIO()
+        with patch.object(nid_names.os, "scandir", side_effect=scandir), contextlib.redirect_stdout(stdout):
+            self.assertEqual(nid_names.main(["--where", "--nid", "6OkOa1SOKuY", "--json"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue()), {"locations": []})
+
     def test_report_preserves_unicode_paths_with_legacy_stdout(self):
         self.write_source('APS5_EXPORT("P+ssLMT0p9s", exampleUnknown00);\n', "\u8cc7\u6599.cpp")
         database = self.root / "aerolib.csv"

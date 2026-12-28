@@ -269,13 +269,22 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
             return nullptr;
         }
         if (resolved == nullptr) {
-            resolved = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(PathMax));
-            if (resolved == nullptr) {
+            char* const allocation = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(PathMax));
+            if (allocation == nullptr) {
                 errno = NoMemory;
                 return nullptr;
             }
-            std::memcpy(resolved, result.c_str(), result.size() + 1);
-            return resolved;
+            try {
+                if (GuestCopyOut_nid_no_patch(allocation, result.c_str(), result.size() + 1)) return allocation;
+            } catch (const std::bad_alloc&) {
+                ApplicationHeapFree_nid_no_patch(allocation);
+                errno = NoMemory;
+                return nullptr;
+            } catch (const std::exception&) {
+            }
+            ApplicationHeapFree_nid_no_patch(allocation);
+            errno = 14;
+            return nullptr;
         }
         if (!GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1)) {
             errno = 14;

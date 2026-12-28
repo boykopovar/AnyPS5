@@ -74,6 +74,7 @@ public:
     explicit PositionedTransferLock(std::shared_ptr<std::mutex> mutex) : _mutex(std::move(mutex)), _lock(*_mutex) {}
     PositionedTransferLock(PositionedTransferLock&&) = default;
     PositionedTransferLock& operator=(PositionedTransferLock&&) = delete;
+    void lock() { _lock.lock(); }
     void unlock() { _lock.unlock(); }
 
 private:

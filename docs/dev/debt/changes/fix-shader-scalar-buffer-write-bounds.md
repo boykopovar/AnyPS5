@@ -1,0 +1,5 @@
+# shader
+
+## change [Scalar buffer descriptors]
+
+- [Scalar buffer descriptors](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) - no scalar store or atomic is measured, nor the PS5's gfx1013, nor a V# with a null base. Scalar loads, stores and atomics use only the base address, stride and record count: the fourth word is normalized to zero for resources accessed exclusively by them, and a [V# read at run time](../../../core/shader/recompiler/SpirvBackend/src/SpirvRuntimeBuffer.cpp) does not fault on its type. Measured for `s_buffer_load_dword` and `_dwordx4` on RDNA2 (gfx1036): every `OOB_SELECT`, `TYPE`, `FORMAT` 0, `ADD_TID_ENABLE` and `INDEX_STRIDE` reads as 0x31016fac does; the range is `NUM_RECORDS` bytes with stride 0, else `STRIDE` × `NUM_RECORDS`, whatever `SWIZZLE_ENABLE`; a dword not wholly in range reads 0. Stores and atomics (GFX10.1 only) take the same rule from the Vega ISA (7.2.1) and drop a dword out of range. Vector and mixed accesses retain descriptor validation.

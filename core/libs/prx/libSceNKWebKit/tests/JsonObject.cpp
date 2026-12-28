@@ -95,7 +95,7 @@ static bool GetString(const ObjectBase& object, const String& key, String& out) 
 }
 
 static std::string Serialize(const Value* value) {
-    NKWebKit::JsonAbi::StringBuilder output{String(), nullptr, nullptr, false, true, 0, true};
+    NKWebKit::JsonAbi::StringBuilder output{String()};
     try {
         value->vptr->writeJSON(value, output);
     } catch (...) {
@@ -443,7 +443,7 @@ static void TestWriteJSONInvalidStorage() {
 
     Require(Serialize(object.Get()) == "{\"key\":1}");
 
-    NKWebKit::JsonAbi::StringBuilder output{String(), nullptr, nullptr, false, true, 0, true};
+    NKWebKit::JsonAbi::StringBuilder output{String()};
     bool threw = false;
     try {
         object->vptr->writeJSON(nullptr, output);
@@ -451,6 +451,32 @@ static void TestWriteJSONInvalidStorage() {
         threw = true;
     }
     Require(threw);
+}
+
+static NKWebKit::JsonAbi::StringBuilder* NestedOutput;
+
+static void APS5_VABI RecordOutput(const Value*, NKWebKit::JsonAbi::StringBuilder& output) {
+    NestedOutput = &output;
+}
+
+static void TestNestedOutput() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    auto value = _ZN3WTF8JSONImpl5Value6createEi(1);
+    auto& vptr = value->vptr;
+    const auto* const original = vptr;
+    auto recording = *original;
+    recording.writeJSON = &RecordOutput;
+    vptr = &recording;
+    Set(*object, Make("key"), std::move(value));
+    NKWebKit::WtfAbi::LegacyStringBuilder builder{};
+    builder.shouldCrashOnOverflow = true;
+    builder.is8Bit = true;
+    auto& output = reinterpret_cast<NKWebKit::JsonAbi::StringBuilder&>(builder);
+    object->vptr->writeJSON(object.Get(), output);
+    vptr = original;
+    Require(NestedOutput == &output && builder.length == 8 && !builder.string.impl);
+    Require(std::string(static_cast<const char*>(builder.characters), 8) == "{\"key\":}");
+    NKWebKit::WtfAbi::Release(builder.buffer);
 }
 
 static void TestNullObject() {
@@ -489,6 +515,7 @@ int main() {
     TestWriteJSONNested();
     TestWriteJSONEscapesKeys();
     TestWriteJSONInvalidStorage();
+    TestNestedOutput();
     TestNullObject();
     return 0;
 }
