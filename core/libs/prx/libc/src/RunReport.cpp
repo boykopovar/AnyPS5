@@ -287,6 +287,38 @@ std::int64_t WholeGiB(std::uint64_t bytes) {
 
 }
 
+std::optional<RedZoneInfo> ParseRedZoneRecord(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size < 12u) return std::nullopt;
+    const auto readLeU32 = [](const std::uint8_t* bytes) noexcept {
+        return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8u)
+            | (static_cast<std::uint32_t>(bytes[2]) << 16u) | (static_cast<std::uint32_t>(bytes[3]) << 24u);
+    };
+    return RedZoneInfo{readLeU32(data), readLeU32(data + 4u), readLeU32(data + 8u)};
+}
+
+std::optional<RedZoneInfo> ReadExecutableRedZoneRecord() noexcept {
+#ifdef _WIN32
+    const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    if (base == nullptr) return std::nullopt;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return std::nullopt;
+    const auto ntOffset = static_cast<std::size_t>(dos->e_lfanew);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + ntOffset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return std::nullopt;
+    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        const auto& section = sections[index];
+        if (std::memcmp(section.Name, ".rzframe", 8u) != 0) continue;
+        if (section.VirtualAddress > imageSize || imageSize - section.VirtualAddress < 12u) return std::nullopt;
+        const std::size_t sectionSize = std::max<std::size_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (sectionSize < 12u) return std::nullopt;
+        return ParseRedZoneRecord(base + section.VirtualAddress, 12u);
+    }
+#endif
+    return std::nullopt;
+}
+
 SystemInfo ProbeHost() {
     SystemInfo info;
     info.cpu = CpuBrand();
@@ -1005,6 +1037,13 @@ std::string RenderReport(const Report& report) {
         json.Null("frameMs");
     }
     if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
+    if (report.redZone) {
+        json.BeginObject("redZone");
+        json.Int("leaves", static_cast<std::int64_t>(report.redZone->leaves));
+        json.Int("unframed", static_cast<std::int64_t>(report.redZone->unframed));
+        json.Int("imagesWithoutBounds", static_cast<std::int64_t>(report.redZone->imagesWithoutBounds));
+        json.EndObject();
+    }
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -1591,6 +1630,7 @@ Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exi
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     report.exit = exit;
     report.exitCode = exitCode;
+    report.redZone = settings.redZone;
     report.stop = std::move(stop);
     report.observed = Observe();
     if (report.observed.lostObservations) report.incomplete = true;
@@ -2023,6 +2063,7 @@ bool StartRunReport() noexcept {
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
         settings.input = RunReport::ProcessInputSetup();
+        settings.redZone = RunReport::ReadExecutableRedZoneRecord();
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;

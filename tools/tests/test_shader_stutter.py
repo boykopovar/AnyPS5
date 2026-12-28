@@ -65,6 +65,26 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(subject.category("Vulkan.ShaderWait"), "wait")
         self.assertEqual(subject.category("Vulkan.PipelineBarrierWait"), "wait")
 
+    def test_graphics_module_preparation_across_presents(self):
+        presents = [dict(ph="i", name="present", ts=t, args=dict(present=i))
+                    for i, t in enumerate([0, 20000, 40000])]
+        preparation = dict(ph="X", tid=1, ts=12000, dur=9000, name="Vulkan.GraphicsPipeline.modules_and_state")
+        trace = Trace(presents + [
+            dict(ph="X", tid=1, ts=12000, dur=11000, name="Vulkan.GraphicsPipeline"),
+            preparation,
+            dict(ph="X", tid=1, ts=21000, dur=2000, name="Vulkan.GraphicsPipeline.create"),
+            dict(ph="X", tid=2, ts=0, dur=1000, name="unrelated.modules_and_state")])
+        result = subject.analyze_stutter(trace, 16)
+        self.assertEqual(result["frames_with_activity"], 2)
+        self.assertEqual([row["by_phase_ms"] for row in result["slow"]],
+                         [{"prepare": 8}, {"prepare": 1, "create": 2}])
+        self.assertEqual(result["slow_overlap_ms"], 11)
+
+        prebuild = dict(ph="X", tid=1, ts=11000, dur=12000, name="Vulkan.GraphicsPipelinePrebuild")
+        nested = subject.analyze_stutter(Trace(presents + [prebuild, preparation]), 16)
+        self.assertEqual(nested["slow_overlap_ms"], 12)
+        self.assertEqual([row["by_phase_ms"] for row in nested["slow"]], [{"prepare": 9}, {"prepare": 3}])
+
     def test_union_of_intervals(self):
         self.assertEqual(subject.union_ms([(0, 1000), (500, 2000), (3000, 4000)]), 3.0)
         self.assertEqual(subject.union_ms([(5000, 6000), (0, 1000)]), 2.0)
