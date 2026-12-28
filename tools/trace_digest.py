@@ -1000,6 +1000,7 @@ def frame_duration_ms(start, end):
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
+    total_excess = 0
     current = None
     for _, begin, end, present in frames:
         duration = frame_duration_ms(begin, end)
@@ -1013,8 +1014,10 @@ def hitch_runs(frames, budget, top):
         current["last"] = present
         current["frames"] += 1
         current["peak_ms"] = max(current["peak_ms"], duration)
-        current["excess_ms"] += duration - budget
-    return {"over_budget": slow, "runs": len(runs),
+        excess = duration - budget
+        current["excess_ms"] += excess
+        total_excess += excess
+    return {"over_budget": slow, "runs": len(runs), "total_excess_ms": total_excess,
             "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
 
 
@@ -1168,7 +1171,8 @@ def frame_diagnostics(trace, end, budget, top):
 def diagnostic_markdown(report):
     batches = report["batches"]
     lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
-             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs, "
+             f"{report['total_excess_ms']:.3f} ms total excess.",
              "Only retained slices are measured. Gaps do not establish idle time.", ""]
     for run in report["hitches"]:
         lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "

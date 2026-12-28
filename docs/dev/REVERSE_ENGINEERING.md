@@ -143,7 +143,8 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    The assembly listing also labels these functions and the TLS descriptor trampoline (`elf_tlsdesc_plt`).
    Look for `; ===== elf_init_array_0` to find the first initializer and `; -> elf_init_array_0` to find
    direct calls and jumps to it. Disassembly restarts at `DT_INIT`, `DT_FINI` and `DT_TLSDESC_PLT` so that
-   padding before an entry cannot hide its first instruction. Array targets get labels only at decoded
+   padding before an entry cannot hide its first instruction. It also restarts at an exported function
+   that data before it would hide. Array targets get labels only at decoded
    instruction starts. Existing exports, import slots and stubs keep their names. If the array metadata
    is malformed, the listing skips array labels with a warning. The Ghidra export rejects malformed arrays.
 
@@ -255,4 +256,6 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   `python3 tools/sce_error.py EINVAL --library libkernel`.
   An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
   names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
+  Name queries are case-insensitive substring searches by default; add `--exact-name` to match a pasted identifier
+  exactly, including case. Facility and library filters still apply.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.
