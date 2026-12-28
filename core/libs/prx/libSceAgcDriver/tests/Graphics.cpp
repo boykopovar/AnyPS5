@@ -5383,13 +5383,16 @@ void multisampleTests() {
         for (const auto input : {ShaderRecompiler::PixelInput::PerspectiveCentroid, ShaderRecompiler::PixelInput::LinearCentroid, ShaderRecompiler::PixelInput::PerspectiveSample, ShaderRecompiler::PixelInput::LinearSample, ShaderRecompiler::PixelInput::Ancillary, ShaderRecompiler::PixelInput::SampleCoverage}) expectFailure([&] { DecodeState(withInputs(eqaaStencil, {input})); }, "fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input");
         refuses([](auto& refused) { refused.context[0x203] = 0x150u; refused.context[0x1c4] = 9u; }, "fewer samples than the rasterizer with a depth or sample-mask export");
         refuses([](auto& refused) { refused.context[0x201] = 0x02052202u; }, "fewer samples than the rasterizer with overrasterization");
-        refuses([](auto& refused) { refused.context[0x200] = 0x007007c3u; }, "fewer samples than the rasterizer with a depth test and Z interpolation");
+        refuses([](auto& refused) { refused.context[0x200] = 0x007007c3u; refused.context[0x201] = 0x00092202u; }, "fewer samples than the rasterizer with a depth test and source Z interpolation");
         refuses([](auto& refused) { refused.context[0x292] = 2u; }, "a multisampled depth target rasterized without MSAA_ENABLE with Z interpolation");
         auto testedWithoutInterpolation = eqaaStencil;
         testedWithoutInterpolation.context[0x200] = 0x007007c3u;
         testedWithoutInterpolation.context[0x201] = 0x00012202u;
         state = DecodeState(testedWithoutInterpolation);
         Require(state.samples == 2 && state.depthTest, "a depth test into a two-sample depth target under a four-sample rasterizer without Z interpolation was refused");
+        testedWithoutInterpolation.context[0x201] = 0x00052202u;
+        state = DecodeState(testedWithoutInterpolation);
+        Require(state.samples == 2 && state.depthTest && state.leadingSamples, "a depth test into a two-sample depth target under a four-sample rasterizer with INTERPOLATE_COMP_Z did not rasterize the two stored samples");
         auto eightSamples = eqaaStencil;
         eightSamples.context[0x2f8] = 0x00300003u;
         eightSamples.context[0x010] = 0x8000018bu;
@@ -5797,6 +5800,16 @@ void multisampleTests() {
     auto packed = rasterizedResolve;
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (6u << 2u);
     expectFailure([&] { DecodeColorMetadataPass(packed); }, "CB resolves of 10_11_11 unorm color targets");
+    auto nibbles = rasterizedResolve;
+    for (const auto offset : {0x31cu, 0x32bu}) nibbles.context[offset] = (nibbles.context[offset] & ~0x41f7cu) | (19u << 2u) | (2u << 11u);
+    const auto nibblePass = DecodeColorMetadataPass(nibbles);
+    Require(nibblePass.has_value() && nibblePass->mode == ColorMetadataPass::Mode::Resolve && nibblePass->source.has_value() && nibblePass->source->packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets.size() == 1, "a CB resolve of a 4_4_4_4 unorm target was refused");
+    auto oneSample = nibbles;
+    oneSample.context[0x31d] = 0x1000u;
+    oneSample.context[0x292] &= ~1u;
+    expectFailure([&] { DecodeColorMetadataPass(oneSample); }, "4_4_4_4 unorm color target that stores one sample");
+    nibbles.context[0x32b] |= 0x40000u;
+    expectFailure([&] { DecodeColorMetadataPass(nibbles); }, "4_4_4_4 unorm color targets of different layouts or ROUND_MODE");
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (7u << 2u) | (7u << 8u) | (2u << 11u) | 0x40000u;
     const auto floatPass = DecodeColorMetadataPass(packed);
     Require(floatPass.has_value() && floatPass->mode == ColorMetadataPass::Mode::Resolve && floatPass->source.has_value() && floatPass->source->packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && floatPass->source->samples == 2 && floatPass->targets.size() == 1, "a CB resolve of an 11_11_10 float target was refused");
@@ -6139,6 +6152,41 @@ void eqaaColorTargetTests() {
     queue = eqaa();
     queue.context[0x3a0] = 0x100u;
     expectFailure([&] { DecodeState(queue); }, "invalid FMASK address extension");
+    {
+        const auto plain = [&] {
+            auto uncompressed = eqaa();
+            uncompressed.context[0x31c] = 0x00009028u;
+            uncompressed.context[0x201] = 0x00052202u;
+            for (std::uint32_t pixel = 0; pixel < 4; ++pixel) uncompressed.context[0x2fe + pixel * 4u] = 0x22eea66au;
+            for (const auto offset : {0x31fu, 0x398u, 0x321u, 0x3a0u}) uncompressed.context.erase(offset);
+            return uncompressed;
+        };
+        auto uncompressed = plain();
+        std::vector<AgcDriver::Graphics::RegisterRead> plainReads;
+        {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&plainReads);
+            state = DecodeState(uncompressed);
+        }
+        for (const auto read : plainReads) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a register the decode of an uncompressed EQAA target reads: " + std::to_string(read.offset));
+        Require(state.samples == 2 && state.leadingSamples && state.colors.size() == 1 && state.colors[0].samples == 2 && state.colors[0].coverageSamples == 2 && state.colors[0].eqaaFragments == 0 && state.colors[0].fmaskAddress == 0 && state.colors[0].cmaskAddress == 0, "a 4-sample 2-fragment target without FMASK (PPSA24156) did not decode as a two-sample target drawn at the leading samples");
+        Require(state.customSampleLocations && state.sampleLocations[0] == 0x6au && state.sampleLocations[1] == 0xa6u && state.sampleLocations[2] == 0u, "a 4-sample 2-fragment target without FMASK did not take coverage samples 0 and 1's locations");
+        Require(AgcDriver::Graphics::DrawRejection(uncompressed, false).empty(), "the precheck refused a draw into a 4-sample 2-fragment target without FMASK");
+        uncompressed.context[0x31d] = 0x00013000u;
+        uncompressed.context[0x2f8] = 0x00300003u;
+        for (std::uint32_t pixel = 0; pixel < 4; ++pixel) uncompressed.context[0x2ff + pixel * 4u] = 0x9773f95bu;
+        state = DecodeState(uncompressed);
+        Require(state.samples == 4 && state.colors[0].samples == 4, "an 8-sample 4-fragment target without FMASK did not decode as a four-sample target");
+        const auto refuses = [&](auto change, std::string_view reason) {
+            auto refused = plain();
+            change(refused);
+            expectFailure([&] { DecodeState(refused); }, reason);
+        };
+        refuses([](auto& refused) { refused.context[0x31c] = 0x10009028u; }, "fewer fragments than samples (EQAA) are supported only with FMASK");
+        refuses([](auto& refused) { refused.context[0x31d] = 0x00013000u; }, "a color target's sample count differs from the rasterizer's");
+        refuses([](auto& refused) { refused.context[0x292] = 2u; }, "a color target's sample count differs from the rasterizer's");
+        refuses([](auto& refused) { refused.context[0x293] = 0x10000u; }, "fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
+        refuses([](auto& refused) { refused.context[0x2dc] = 0x0000aa01u; }, "fewer samples than the rasterizer is unsupported with alpha-to-coverage");
+    }
 
     queue = eqaa();
     queue.context[0x0] = 0;
@@ -6149,6 +6197,12 @@ void eqaaColorTargetTests() {
     queue.context[0x3b1] = queue.context[0x3b0];
     queue.context[0x3b9] = queue.context[0x3b8];
     const auto pass = DecodeColorMetadataPass(queue);
+    auto plainResolve = queue;
+    plainResolve.context[0x31c] = 0x00008028u;
+    const auto plainPass = DecodeColorMetadataPass(plainResolve);
+    Require(plainPass.has_value() && plainPass->mode == ColorMetadataPass::Mode::Resolve && plainPass->source.has_value() && plainPass->source->samples == 2 && plainPass->source->eqaaFragments == 0, "a CB resolve of a 4-sample 2-fragment target without FMASK did not decode with its two stored samples");
+    plainResolve.context[0x31d] = 0x00013000u;
+    expectFailure([&] { DecodeColorMetadataPass(plainResolve); }, "CB resolve from a target whose sample count differs from the rasterizer's");
     Require(pass.has_value() && pass->mode == ColorMetadataPass::Mode::Resolve && pass->source.has_value() && pass->source->samples == 4 && pass->source->eqaaFragments == 2 && pass->targets.size() == 1 && pass->targets[0].samples == 1 && pass->targets[0].eqaaFragments == 0, "a CB resolve of an EQAA target did not decode with the target's coverage samples");
 
     ColorTarget target{};
@@ -6365,7 +6419,7 @@ void multisampledDepthTests() {
     Require(DecodeState(queue).colors[0].fmaskAddress == 0u, "an uncompressed one-fragment color target noted an FMASK address");
     queue = oneFragment();
     queue.context[0x31d] = 0xa000;
-    expectFailure([&] { DecodeState(queue); }, "fewer fragments than samples (EQAA) are supported only with FMASK");
+    expectFailure([&] { DecodeState(queue); }, "a color target's sample count differs from the rasterizer's");
     queue = oneFragment();
     queue.context[0x31d] = 0x8000;
     expectFailure([&] { DecodeState(queue); }, "color targets with more fragments than samples are unsupported");
@@ -8675,12 +8729,9 @@ void limitDescriptorRunTests() {
 void guestBufferViewBytesTests() {
     using AgcDriver::Graphics::GuestBufferMemory;
     for (const std::uint64_t bytes : {2ull, 3ull, 4ull, 6ull, 7ull, 16ull, 4096ull, 4098ull}) {
-        for (const std::uint32_t adjustment : {0u, 4u, 16u, 256u}) {
-            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == bytes + adjustment, "a view whose adjustment is a whole number of DWORDs did not add the adjustment");
-        }
-        for (const std::uint32_t adjustment : {1u, 2u, 3u, 5u, 7u}) {
+        for (const std::uint32_t adjustment : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 16u, 256u}) {
             const auto expected = 4 * ((adjustment + bytes + 3) / 4);
-            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == expected, "an off-DWORD view did not cover every byte in its range");
+            Require(GuestBufferMemory::ViewBytes(bytes, adjustment) == expected, "a view did not cover the whole DWORDs around its bytes");
         }
     }
 }
@@ -15417,7 +15468,16 @@ void unorm10_11_11TargetTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 10_11_11 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_11_11 unorm color targets");
+    const auto truncating = AgcDriver::Graphics::DecodeState(changed);
+    Require(truncating.color.format == state.color.format && truncating.color.componentMapping == state.color.componentMapping && truncating.color.packing == ColorExportPacking::Unorm10_11_11Truncated, "a 10_11_11 unorm target with ROUND_MODE set did not decode as a truncating packed target");
+    const std::vector<ColorExportPacking> truncatedExports{ColorExportPacking::UnormTruncated8, ColorExportPacking::UnormTruncated16, ColorExportPacking::UnormTruncated10_10_10_2, ColorExportPacking::UnormTruncated5_6_5, ColorExportPacking::UnormTruncated5_5_5_1};
+    std::vector<ColorExportPacking> classified;
+    for (std::uint32_t value = 0; value <= static_cast<std::uint32_t>(ShaderRecompiler::LastColorExportPacking); ++value) {
+        if (ShaderRecompiler::TruncatesUnorm(static_cast<ColorExportPacking>(value))) classified.push_back(static_cast<ColorExportPacking>(value));
+    }
+    Require(classified == truncatedExports, "the packings whose exports the pixel shader truncates in place are not the last five in the order the shader compares them, or include a packed word");
+    Require(ColorExportPacking::Unorm4_4_4_4Truncated < ColorExportPacking::UnormTruncated8 && ColorExportPacking::Unorm10_11_11Truncated < ColorExportPacking::UnormTruncated8, "a truncating packed word comes after UnormTruncated8, from where on the shader truncates the export in place");
+    Require(AgcDriver::Graphics::ExportPackings(truncating)[0] == ColorExportPacking::Unorm10_11_11Truncated, "export 0 of a truncating 10_11_11 unorm target did not carry its packing");
 
     constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
     const auto request = packedExportRequest(queue, state, code);
@@ -18501,6 +18561,133 @@ void pipelineDeferredBuildMemoryTests() {
     Require(mock.live == 0, "the deferred build leaked Vulkan objects");
 }
 
+void pipelineDeferredBuildBatchTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    struct Barrier {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::mutex createMutex;
+        int entered = 0;
+        bool release = false;
+
+        static Barrier& State() {
+            static Barrier instance;
+            return instance;
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+            auto& state = State();
+            {
+                std::unique_lock lock(state.mutex);
+                ++state.entered;
+                state.changed.notify_all();
+                state.changed.wait(lock, [&] { return state.release; });
+            }
+            std::lock_guard lock(state.createMutex);
+            return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateModule(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module) {
+            std::lock_guard lock(State().createMutex);
+            return mockCreateShaderModule(device, info, allocator, module);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyShaderModule(device, module, allocator);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkPipelineLayout* layout) {
+            std::lock_guard lock(State().createMutex);
+            return mockCreatePipelineLayout(device, info, allocator, layout);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyPipelineLayout(device, layout, allocator);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyPipeline(device, pipeline, allocator);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass* renderPass) {
+            std::lock_guard lock(State().createMutex);
+            *renderPass = makeHandle<VkRenderPass>();
+            ++mock.live;
+            return VK_SUCCESS;
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyRenderPass(VkDevice, VkRenderPass renderPass, const VkAllocationCallbacks*) {
+            std::lock_guard lock(State().createMutex);
+            if (renderPass != VK_NULL_HANDLE) --mock.live;
+        }
+    };
+    auto& barrier = Barrier::State();
+    barrier.entered = 0;
+    barrier.release = false;
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        const std::string_view proc(name);
+        if (proc == "vkCreateGraphicsPipelines") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::Create);
+        if (proc == "vkCreateShaderModule") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateModule);
+        if (proc == "vkDestroyShaderModule") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyModule);
+        if (proc == "vkCreatePipelineLayout") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateLayout);
+        if (proc == "vkDestroyPipelineLayout") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyLayout);
+        if (proc == "vkDestroyPipeline") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyPipeline);
+        if (proc == "vkCreateRenderPass") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateRenderPass);
+        if (proc == "vkDestroyRenderPass") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyRenderPass);
+        return mockProc(device, name);
+    };
+    context.graphicsPipelineLibrary = false;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 413;
+    fragment.variantId = 414;
+    const auto singleBytes = vertex.spirv.size() * sizeof(std::uint32_t);
+    const auto singleCost = CompileMemory::EstimateHostBytes(singleBytes);
+    std::atomic<std::uint64_t> headroom{CompileMemory::BuildBytes + singleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, std::chrono::seconds(30));
+    context.compileMemory = &memory;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State first{}, second{};
+    first.rasterizerDiscard = true;
+    second.rasterizerDiscard = true;
+    second.cullMode = VK_CULL_MODE_FRONT_BIT;
+    const auto start = [&](const State& state) {
+        return ResidentPipelineOrDeferredBuild(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr);
+    };
+    Require(start(first) == nullptr && start(second) == nullptr, "cold deferred pipelines were returned before their builds");
+    bool concurrent = false;
+    {
+        std::unique_lock lock(barrier.mutex);
+        concurrent = barrier.changed.wait_for(lock, std::chrono::seconds(5), [&] { return barrier.entered >= 2; });
+        barrier.release = true;
+        barrier.changed.notify_all();
+    }
+    Require(concurrent, "two deferred builds never ran at once");
+    Require(waitUntil([&] { return start(first) != nullptr && start(second) != nullptr; }), "concurrent deferred builds never became resident");
+    {
+        const CompileMemory::Background fits(memory, 0);
+        Require(fits.Admitted(), "a background build was held for more than one deferred build after a concurrent batch");
+    }
+    headroom.store(CompileMemory::BuildBytes + singleCost - 1);
+    {
+        const CompileMemory::Background refused(memory, 0);
+        Require(!refused.Admitted(), "a background build started without room for one deferred build after a concurrent batch");
+    }
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "concurrent deferred builds leaked Vulkan objects");
+}
+
 void pipelineLibraryRelinkStopTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
@@ -21382,6 +21569,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-growth") {
             pipelineStoreGrowthTests(std::getenv("APS5_PIPELINE_STORE_ENTRIES") != nullptr);
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-batch") {
+            pipelineDeferredBuildBatchTests();
+            std::cout << "concurrent deferred builds count as one compile at use\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-memory") {

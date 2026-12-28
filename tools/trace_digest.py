@@ -88,7 +88,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "gpu_idle", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -528,7 +528,8 @@ def recorded_span(trace, tid, frames, full_at):
 
 
 def slowest_frames(trace, frames, worst):
-    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    limit = slice(worst).indices(len(frames))[1]
+    ranked = heapq.nsmallest(limit, frames, key=lambda frame: frame[1] - frame[2])
     if not ranked:
         return []
     chronological = sorted(ranked)

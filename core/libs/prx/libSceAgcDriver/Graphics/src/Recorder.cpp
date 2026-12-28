@@ -11,6 +11,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
@@ -628,6 +629,9 @@ void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     }
 }
 std::atomic<std::uint64_t> workSinceSubmit{0};
+std::atomic<std::uint64_t> openGuestWork{0};
+std::atomic<std::uint64_t> workAtIdleProbe{0};
+std::atomic<bool> submittedEarly{false};
 
 // APS5_COUNT_ALL_COMPLETION_LABELS=1: a completion label also stored on the GPU counts as pending
 // from its registration, as before (see Recorder::AfterCompletions).
@@ -1451,7 +1455,7 @@ static bool PrepareCheckpointMarker(const Context& context) {
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = memoryType;
         VkDeviceMemory memory = VK_NULL_HANDLE;
-        if (allocateMemory(context.device, &allocation, nullptr, &memory) != VK_SUCCESS || memory == VK_NULL_HANDLE) {
+        if (MemoryAccounting::Allocate(allocateMemory, context.device, 0, allocation, &memory) != VK_SUCCESS || memory == VK_NULL_HANDLE) {
             auto destroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(context.deviceProc(context.device, "vkDestroyBuffer"));
             if (destroyBuffer != nullptr) destroyBuffer(context.device, buffer, nullptr);
             return false;
@@ -1460,7 +1464,7 @@ static bool PrepareCheckpointMarker(const Context& context) {
             auto destroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(context.deviceProc(context.device, "vkDestroyBuffer"));
             auto freeMemory = reinterpret_cast<PFN_vkFreeMemory>(context.deviceProc(context.device, "vkFreeMemory"));
             if (destroyBuffer != nullptr) destroyBuffer(context.device, buffer, nullptr);
-            if (freeMemory != nullptr) freeMemory(context.device, memory, nullptr);
+            if (freeMemory != nullptr) MemoryAccounting::Free(freeMemory, context.device, memory);
             return false;
         }
         void* mapping = nullptr;
@@ -1468,7 +1472,7 @@ static bool PrepareCheckpointMarker(const Context& context) {
             auto destroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(context.deviceProc(context.device, "vkDestroyBuffer"));
             auto freeMemory = reinterpret_cast<PFN_vkFreeMemory>(context.deviceProc(context.device, "vkFreeMemory"));
             if (destroyBuffer != nullptr) destroyBuffer(context.device, buffer, nullptr);
-            if (freeMemory != nullptr) freeMemory(context.device, memory, nullptr);
+            if (freeMemory != nullptr) MemoryAccounting::Free(freeMemory, context.device, memory);
             return false;
         }
         std::memset(mapping, 0, bufferInfo.size);
@@ -1569,7 +1573,7 @@ void TeardownCheckpointMarkers() noexcept {
     try {
         if (state.mapping != nullptr && state.unmapMemory != nullptr) state.unmapMemory(state.device, state.memory);
         if (state.buffer != VK_NULL_HANDLE && state.destroyBuffer != nullptr) state.destroyBuffer(state.device, state.buffer, nullptr);
-        if (state.memory != VK_NULL_HANDLE && state.freeMemory != nullptr) state.freeMemory(state.device, state.memory, nullptr);
+        if (state.memory != VK_NULL_HANDLE && state.freeMemory != nullptr) MemoryAccounting::Free(state.freeMemory, state.device, state.memory);
     } catch (...) {
     }
     state = CheckpointMarkerDevice{};
@@ -1707,6 +1711,9 @@ Recorder::~Recorder() {
         writeBackCompletions.store(0, std::memory_order_release);
         validationCompletions.store(0, std::memory_order_release);
         workSinceSubmit.store(0, std::memory_order_release);
+        openGuestWork.store(0, std::memory_order_release);
+        workAtIdleProbe.store(0, std::memory_order_release);
+        submittedEarly.store(false, std::memory_order_release);
     }
     {
         // A thread that released the mutex around a wait on this recorder re-checks the id when it
@@ -1823,6 +1830,7 @@ bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteGuestWork");
     if (open == nullptr || open->commands != commands) return false;
     open->guestWork = true;
+    if (activeRecorder == this) openGuestWork.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1832,6 +1840,28 @@ bool Recorder::OpenGuestWorkForTest() const {
 
 void Recorder::CountRecordedWork() {
     workSinceSubmit.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::OpenGuestWork() {
+    return openGuestWork.load(std::memory_order_relaxed);
+}
+
+bool Recorder::HasOpenWork() {
+    return RecordedWorkSinceSubmit() != 0 || OpenGuestWork() != 0 || submittedEarly.load(std::memory_order_relaxed);
+}
+
+bool Recorder::IdleProbeDue(std::uint64_t step) {
+    return step != 0 && OpenGuestWork() >= workAtIdleProbe.load(std::memory_order_relaxed) + step;
+}
+
+void Recorder::NoteIdleProbe() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteIdleProbe");
+    workAtIdleProbe.store(OpenGuestWork(), std::memory_order_relaxed);
+}
+
+void Recorder::NoteEarlySubmit() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteEarlySubmit");
+    submittedEarly.store(true, std::memory_order_relaxed);
 }
 
 namespace {
@@ -4683,7 +4713,10 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+    auto& charged = open->keptOwners.try_emplace(owner, 0).first->second;
+    if (bytes <= charged) return;
+    open->keptBytes += bytes - charged;
+    charged = bytes;
 }
 
 void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
@@ -5012,6 +5045,14 @@ void Recorder::retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stam
     unwrittenSnapshots.clear();
     unwrittenBytes = 0;
     unwrittenStamp = stamp;
+}
+
+std::shared_ptr<Buffer> Recorder::TessellationCaptureItems(const Context& context, std::size_t bytes) {
+    if (captureItems == nullptr || captureItemBytes < bytes) {
+        captureItems = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        captureItemBytes = bytes;
+    }
+    return captureItems;
 }
 
 std::shared_ptr<Buffer> Recorder::UnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, VkDeviceSize* offset) {
@@ -6337,7 +6378,12 @@ void Recorder::Submit() {
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
-    if (activeRecorder == this) workSinceSubmit.store(0, std::memory_order_relaxed);
+    if (activeRecorder == this) {
+        workSinceSubmit.store(0, std::memory_order_relaxed);
+        openGuestWork.store(0, std::memory_order_relaxed);
+        workAtIdleProbe.store(0, std::memory_order_relaxed);
+        submittedEarly.store(false, std::memory_order_relaxed);
+    }
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
@@ -7203,9 +7249,13 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 std::lock_guard headsetLock(HeadsetQueueMutex());
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
-            Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            if (idle != VK_SUCCESS) {
+                removeLabels(*batch);
+                Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            }
         }
         if (result != VK_SUCCESS) {
+            removeLabels(*batch);
             release(*batch);
             Check(result, failedWait);
         }

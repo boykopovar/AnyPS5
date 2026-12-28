@@ -54,6 +54,8 @@ constexpr std::uint32_t ImageHeight = 120;
 constexpr std::uint8_t Sentinel = 0xc7;
 constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 constexpr std::size_t VertexOffset = 0x2000;
+constexpr std::uint32_t ComputeQueue = 0x30;
+constexpr std::uint32_t Signalled = 1;
 
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
@@ -220,6 +222,25 @@ void Submit(const std::vector<std::uint32_t>& words, const char* what) {
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("queued indirect read: the submission failed for ") + what);
 }
 
+std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
+    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
+}
+
+void WriteImageBehindQueuedDraw(const char* what) {
+    auto words = WaitRegMem(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&Signalled)), Signalled);
+    const auto write = ImageWrite();
+    words.insert(words.end(), write.begin(), write.end());
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, ComputeQueue);
+    const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> poolRange{{{poolAddress, poolAddress + PoolBytes}}};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(poolRange)) {
+        Require(std::chrono::steady_clock::now() < deadline, std::string("queued indirect read: ") + what + ": the compute queue's image write left no pending result to order against");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 std::vector<std::uint32_t> CopyPool(std::size_t bytes) {
     const auto source = reinterpret_cast<std::uintptr_t>(Pool);
     const auto destination = reinterpret_cast<std::uintptr_t>(Copied);
@@ -230,10 +251,6 @@ void RequireCopiedImage(std::size_t bytes, const char* phase) {
     std::size_t differing = 0;
     for (std::size_t i = 0; i < bytes; ++i) differing += Copied[i] != Pool[i] ? 1u : 0u;
     Require(differing == 0, std::string("queued indirect read: ") + phase + ": " + std::to_string(differing) + " of " + std::to_string(bytes) + " copied bytes miss the image's results over the copy source");
-}
-
-std::vector<std::uint32_t> WaitRegMem(std::uint64_t address, std::uint32_t reference) {
-    return {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), reference, 0xffffffffu, 0u};
 }
 
 bool IndicesIntact() {
@@ -314,11 +331,11 @@ void WaitForCommits() {
     }
 }
 
-void WaitForHeldRange(std::uint64_t address, std::size_t bytes, const char* what) {
+void RequireHeldRange(std::uint64_t address, std::size_t bytes, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool held = AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes);
-    GateOpen = true;
+    if (!held) GateOpen = true;
     Require(held, std::string("queued indirect read: the queued draw holds no read of its ") + what + " range");
 }
 
@@ -332,7 +349,8 @@ void CopyPendingImage(std::size_t bytes, const char* phase) {
     GateOpen = false;
     GateUntilQueued();
     Submit(CopyPool(bytes), phase);
-    WaitForHeldRange(poolAddress, bytes, "copy source");
+    RequireHeldRange(poolAddress, bytes, "copy source");
+    GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     LandPool();
@@ -342,12 +360,20 @@ void CopyPendingImage(std::size_t bytes, const char* phase) {
 constexpr std::size_t RecordOffset = 0x3000;
 constexpr std::size_t CountOffset = 0x3100;
 
-std::vector<std::uint32_t> IndirectDraw(bool countIndirect) {
-    auto words = Draw(Pool + VertexOffset, Vertices.size());
+constexpr std::uint32_t DrawIndexLocation = 0x90;
+
+std::vector<std::uint32_t> IndirectState(const void* vertices) {
+    auto words = Draw(vertices, Vertices.size());
     words.resize(words.size() - 5);
     const auto poolAddress = reinterpret_cast<std::uintptr_t>(Pool);
     words.insert(words.end(), {0xc0021100u, 1u, static_cast<std::uint32_t>(poolAddress), static_cast<std::uint32_t>(poolAddress >> 32u)});
     SetRegister(words, SetUconfigReg, 0x24a, 0u);
+    return words;
+}
+
+std::vector<std::uint32_t> IndirectDraw(bool countIndirect) {
+    auto words = IndirectState(Pool + VertexOffset);
+    const auto poolAddress = reinterpret_cast<std::uintptr_t>(Pool);
     if (!countIndirect) {
         words.insert(words.end(), {0xc0032400u, static_cast<std::uint32_t>(RecordOffset), 0u, 0u, 2u});
     } else {
@@ -357,19 +383,83 @@ std::vector<std::uint32_t> IndirectDraw(bool countIndirect) {
     return words;
 }
 
-void WriteIndirectRecords() {
+void WriteRecord(std::byte* destination) {
     const std::array<std::uint32_t, 4> record{static_cast<std::uint32_t>(Indices.size()), 1u, 0u, 0u};
-    std::memcpy(Pool + RecordOffset, record.data(), sizeof(record));
+    std::memcpy(destination, record.data(), sizeof(record));
+}
+
+void WriteIndirectRecords() {
+    WriteRecord(Pool + RecordOffset);
     *reinterpret_cast<std::uint32_t*>(Pool + CountOffset) = 1u;
+}
+
+std::vector<std::uint32_t> DrawOfFirstTexel(bool readsOnCpu) {
+    auto words = IndirectState(Copied + VertexOffset);
+    if (!readsOnCpu) {
+        words.insert(words.end(), {0xc0032400u, 0u, 0u, 0u, 2u});
+    } else {
+        SetRegister(words, SetShReg, 0x08b, 5u << 1u);
+        words.insert(words.end(), {0xc0082c00u, 0u, 0u, 0u, (1u << 31u) | DrawIndexLocation, 1u, 0u, 0u, 16u, 2u});
+    }
+    return words;
+}
+
+void DrawRecordsOfEarlierImage(bool readsOnCpu, const char* what) {
+    std::memcpy(Copied + VertexOffset, Vertices.data(), sizeof(Vertex) * Vertices.size());
+    const auto draw = DrawOfFirstTexel(readsOnCpu);
+    for (const bool imageFirst : {false, true, false, true}) {
+        ResetPool();
+        WriteRecord(Pool);
+        std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+        if (imageFirst) {
+            Submit(ImageWrite(), what);
+            AgcDriverWaitIdle_nid_postfix();
+            Require(AgcDriver::Graphics::StorageTexture::AnyPending(), std::string("queued indirect read: ") + what + ": the image write left no pending result to order against");
+        }
+        Submit(draw, what);
+        WaitForCommits();
+        AgcDriverWaitIdle_nid_postfix();
+        if (!imageFirst) {
+            RequireTriangle(what);
+            continue;
+        }
+        Require(WrittenPixels() == 0, std::string("queued indirect read: ") + what + ": the draw used the record from before the image's write, which set its vertex count to 0");
+        LandPool();
+    }
+}
+
+void DrawRecordsBesideHeldRecord(const char* what) {
+    const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
+    ResetPool();
+    WriteIndirectRecords();
+    std::memcpy(Copied + VertexOffset, Vertices.data(), sizeof(Vertex) * Vertices.size());
+    std::fill_n(ColorMemory, ColorBytes, std::byte{0});
+    const auto record = PoolWord(RecordOffset);
+    GateOpen = false;
+    GateUntilQueued();
+    Submit(IndirectDraw(false), what);
+    RequireHeldRange(poolAddress + RecordOffset, sizeof(std::uint32_t) * 4, "indirect argument");
+    WriteImageBehindQueuedDraw(what);
+    const auto& pipeline = AgcDriver::DriverDetail::DrawPipeline::Queue0();
+    const auto waits = pipeline.DrainWaits();
+    Submit(DrawOfFirstTexel(true), what);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pipeline.DrainWaits() == waits && PoolWord(RecordOffset) == record && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool waited = pipeline.DrainWaits() != waits;
+    const bool kept = PoolWord(RecordOffset) == record;
+    if (!kept) WriteIndirectRecords();
+    GateOpen = true;
+    AgcDriverWaitIdle_nid_postfix();
+    Require(kept, std::string("queued indirect read: ") + what + ": the image's results landed over a record that a queued draw still reads");
+    Require(waited, std::string("queued indirect read: ") + what + ": the read of the second record never waited for the queued draw");
+    RequireTriangle(what);
+    LandPool();
 }
 
 void RunCase(bool countIndirect, const char* what) {
     const auto poolAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Pool));
     ResetPool();
     WriteIndirectRecords();
-    Submit(ImageWrite(), what);
-    AgcDriverWaitIdle_nid_postfix();
-    Require(AgcDriver::Graphics::StorageTexture::AnyPending(), std::string("queued indirect read: ") + what + ": the image write left no pending result to order against");
     const bool readsOnCpu = countIndirect && !DeviceIndirectCount;
     if (!readsOnCpu) {
         GateOpen = false;
@@ -380,11 +470,13 @@ void RunCase(bool countIndirect, const char* what) {
     if (readsOnCpu) {
         std::printf("%s: the device has no indirect count draws, so the arguments are read on the CPU before the draw is queued; only its result is checked\n", what);
     } else {
-        WaitForHeldRange(poolAddress + RecordOffset, 16, "indirect argument");
+        RequireHeldRange(poolAddress + RecordOffset, 16, "indirect argument");
         if (countIndirect) {
             Require(AgcDriver::DriverDetail::DrawPipeline::HeldReads(poolAddress + CountOffset, 4), std::string("queued indirect read: ") + what + ": the queued draw holds no read of its count word");
         }
     }
+    WriteImageBehindQueuedDraw(what);
+    GateOpen = true;
     WaitForCommits();
     AgcDriverWaitIdle_nid_postfix();
     RequireTriangle(what);
@@ -417,6 +509,9 @@ int main() {
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {Negative[i], Negative[i], Negative[i], 0.0f}};
         RunCase(false, "the indirect draw whose arguments the image covers");
         RunCase(true, "the count-indirect draw whose arguments and count word the image covers");
+        DrawRecordsOfEarlierImage(false, "the indirect draw behind the image that wrote its record");
+        DrawRecordsOfEarlierImage(true, "the indirect draw with a draw index behind the image that wrote its record");
+        DrawRecordsBesideHeldRecord("the record read on the CPU beside the record of a queued draw");
         std::puts("queued indirect read vs. deferred storage write-back tests passed");
         AgcDriverShutdown_nid_postfix();
         return 0;

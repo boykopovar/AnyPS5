@@ -26,6 +26,9 @@
 static void Require(bool value) { if (!value) std::abort(); }
 
 static std::uintptr_t g_hostWriteOutput = 0;
+static unsigned g_hostWriteCount = 0;
+
+static void CountingHostWriteHook(std::uintptr_t, std::size_t) { ++g_hostWriteCount; }
 
 static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
     throw std::runtime_error("host read hook failure");
@@ -115,6 +118,13 @@ int main() {
     char* allocated = realpath_nid_postfix((guest + "/file.txt").c_str(), nullptr);
     Require(allocated != nullptr && guest + "/file.txt" == allocated);
     free_nid_postfix(allocated);
+
+    g_hostWriteCount = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountingHostWriteHook);
+    char* bracketed = realpath_nid_postfix((guest + "/file.txt").c_str(), nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(bracketed != nullptr && guest + "/file.txt" == bracketed && g_hostWriteCount != 0);
+    free_nid_postfix(bracketed);
 
     Require(Fails(nullptr, 22));
     char guardedOutput[1024];
