@@ -13,6 +13,8 @@ namespace NKWebKitTest {
 
 #ifdef _WIN32
 
+constexpr bool CanKeepFreedLibraryBlocks = true;
+
 struct FreedBlock {
     std::span<std::byte> bytes;
     std::byte value;
@@ -48,9 +50,11 @@ inline bool AreFreedLibraryBlocksUntouched() {
 
 #else
 
-inline bool KeepFreedLibraryBlocks() { return true; }
+constexpr bool CanKeepFreedLibraryBlocks = false;
+
+inline bool KeepFreedLibraryBlocks() { return false; }
 inline void FillFreedLibraryBlocksWith(std::byte) {}
-inline bool AreFreedLibraryBlocksUntouched() { return true; }
+inline bool AreFreedLibraryBlocksUntouched() { return false; }
 
 #endif
 

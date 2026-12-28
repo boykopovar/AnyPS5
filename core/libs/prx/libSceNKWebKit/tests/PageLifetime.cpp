@@ -182,7 +182,8 @@ void TestSharedProcess() {
 }
 
 int main() {
-    Require(NKWebKitTest::KeepFreedLibraryBlocks());
+    if (NKWebKitTest::CanKeepFreedLibraryBlocks) Require(NKWebKitTest::KeepFreedLibraryBlocks());
+    else std::puts("skipped: only the Windows test looks for writes to freed blocks");
     for (const auto freedByte : {std::byte{0xdd}, std::byte{0}}) {
         NKWebKitTest::FillFreedLibraryBlocksWith(freedByte);
         TestReplacedPreferences();
@@ -191,5 +192,5 @@ int main() {
         TestSharedGroup();
         TestSharedProcess();
     }
-    Require(NKWebKitTest::AreFreedLibraryBlocksUntouched());
+    if (NKWebKitTest::CanKeepFreedLibraryBlocks) Require(NKWebKitTest::AreFreedLibraryBlocksUntouched());
 }
