@@ -1,73 +1,177 @@
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WTF/wtf/RunLoop.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WTF/wtf/generic/RunLoopGeneric.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from neonmodder123/PS5-WebKit-11.x/Source/WebKit/UIProcess/API/C/neko/WKRunLoop.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+/*
+ * Copyright (C) 2010 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
+ * Copyright (C) 2016 Konstantin Tokavev <annulen@yandex.ru>
+ * Copyright (C) 2016 Yusuke Suzuki <utatane.tea@gmail.com>
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+/*
+ * Copyright (C) 2021 Sony Interactive Entertainment Inc.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
-#include <atomic>
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libc/include/General.hpp"
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <iterator>
 #include <mutex>
-#include <queue>
-#include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 std::mutex s_mutex;
-std::condition_variable s_cv;
-std::queue<std::pair<WKRunLoopFunction, void*>> s_taskQueue;
-std::atomic<bool> s_stopRequested{false};
-std::atomic<bool> s_isRunning{false};
-std::atomic<bool> s_isInitialized{false};
-std::thread::id s_mainThreadId;
+std::condition_variable s_readyToRun;
+std::deque<std::function<void()>> s_currentIteration;
+std::deque<std::function<void()>> s_nextIteration;
+bool s_pendingTasks = false;
+
+enum class Status { Clear, Stopping };
+std::vector<Status*> s_runningLoops;
+
+class RunningLoop {
+public:
+    RunningLoop() {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_runningLoops.push_back(&status);
+    }
+    RunningLoop(const RunningLoop&) = delete;
+    RunningLoop& operator=(const RunningLoop&) = delete;
+
+    ~RunningLoop() {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_runningLoops.pop_back();
+    }
+
+    bool StartIteration() {
+        std::unique_lock<std::mutex> lock(s_mutex);
+        s_readyToRun.wait(lock, [this] { return s_pendingTasks || !s_currentIteration.empty() || status == Status::Stopping; });
+        if (status == Status::Stopping) return false;
+        s_pendingTasks = false;
+        s_currentIteration.insert(s_currentIteration.end(), std::make_move_iterator(s_nextIteration.begin()), std::make_move_iterator(s_nextIteration.end()));
+        s_nextIteration.clear();
+        return true;
+    }
+
+private:
+    Status status = Status::Clear;
+};
+
+std::function<void()> TakeTask() {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_currentIteration.empty()) return nullptr;
+    auto task = std::move(s_currentIteration.front());
+    s_currentIteration.pop_front();
+    return task;
 }
+}
+
+namespace NKWebKit {
+
+void DispatchOnMainRunLoop(std::function<void()> task) {
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_nextIteration.push_back(std::move(task));
+        s_pendingTasks = true;
+    }
+    s_readyToRun.notify_all();
+}
+
+}  // namespace NKWebKit
 
 extern "C" {
 
 void APS5_VABI WKRunLoopInitializeMain() {
-    std::lock_guard<std::mutex> lock(s_mutex);
-    s_mainThreadId = std::this_thread::get_id();
-    s_isInitialized.store(true, std::memory_order_release);
-    s_stopRequested.store(false, std::memory_order_release);
-    std::queue<std::pair<WKRunLoopFunction, void*>> emptyQueue;
-    std::swap(s_taskQueue, emptyQueue);
+    _ZN3WTF20initializeMainThreadEv();
 }
 
 void APS5_VABI WKRunLoopRunMain() {
-    s_isRunning.store(true, std::memory_order_release);
-    while (!s_stopRequested.load(std::memory_order_acquire)) {
-        std::pair<WKRunLoopFunction, void*> task{nullptr, nullptr};
-        {
-            std::unique_lock<std::mutex> lock(s_mutex);
-            s_cv.wait(lock, [] {
-                return s_stopRequested.load(std::memory_order_acquire) || !s_taskQueue.empty();
-            });
-            if (s_stopRequested.load(std::memory_order_acquire)) {
-                break;
-            }
-            if (!s_taskQueue.empty()) {
-                task = s_taskQueue.front();
-                s_taskQueue.pop();
-            }
-        }
-        if (task.first) {
-            task.first(task.second);
-        }
+    if (!_ZN3WTF13isMainRunLoopEv()) NotImplemented_nid_no_patch("WKRunLoopRunMain: the run loop of another thread than the main thread");
+    RunningLoop loop;
+    while (loop.StartIteration()) {
+        while (const auto task = TakeTask()) task();
     }
-    s_isRunning.store(false, std::memory_order_release);
 }
 
 void APS5_VABI WKRunLoopStopMain() {
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_stopRequested.store(true, std::memory_order_release);
+        if (s_runningLoops.empty()) return;
+        *s_runningLoops.back() = Status::Stopping;
     }
-    s_cv.notify_all();
+    s_readyToRun.notify_all();
 }
 
 void APS5_VABI WKRunLoopCallOnMainThread(WKRunLoopFunction function, void* context) {
-    if (!function) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_taskQueue.push({function, context});
-    }
-    s_cv.notify_one();
+    if (function) NKWebKit::DispatchOnMainRunLoop([function, context] { function(context); });
 }
 
 }

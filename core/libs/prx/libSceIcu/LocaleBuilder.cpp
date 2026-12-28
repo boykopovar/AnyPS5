@@ -43,7 +43,7 @@ struct BuilderVtable {
     const void* type;
     void (APS5_VABI* complete)(LocaleBuilder*);
     void (APS5_VABI* deleting)(LocaleBuilder*);
-    int (APS5_VABI* dynamicClassId)();
+    const void* (APS5_VABI* dynamicClassId)(const void*);
 };
 
 constinit const BuilderVtable Vtable{
