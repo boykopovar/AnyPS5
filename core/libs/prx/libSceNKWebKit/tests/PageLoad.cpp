@@ -756,6 +756,9 @@ void TestNeedsThatDifferByVersion() {
         {"<div shadowrootmode=open><template shadowrootmode=x></template><template title=open></template></div>", none, nullptr},
         {"<link rel=ModulePreload href=x>", webKit616, "the element link"},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
+        {"<video src></video>", webKit613, "the element video"},
+        {"<audio src=' '></audio>", webKit613, "the element audio"},
+        {"<template><video src=''></video></template><svg><audio src=''/></svg>", none, nullptr},
         {"<p style='background: url(#a)'>", webKit610, "the style text url("},
         {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
@@ -1608,6 +1611,55 @@ void TestOriginOfALocalPage() {
     Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetWebSecurityEnabled(preferences, !isOn); }) == "file:// universal quirk 0");
     Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetNeedsStorageAccessFromFileURLsQuirk(preferences, !isOn); }) == "null separate 0");
     Require(originAfter([](const void* preferences, bool isOn) { WKPreferencesSetStorageBlockingPolicy(preferences, isOn ? kWKBlockAllStorage : kWKBlockThirdPartyStorage); }) == "null separate quirk 2");
+}
+
+void FillFreedMemory() {
+    std::vector<void*> blocks;
+    for (std::size_t size = 16; size <= 1536; size += 8)
+        for (int index = 0; index < 128; ++index) blocks.push_back(std::memset(_ZN3WTF10fastMallocEm(size), 0xaa, size));
+    for (void* block : blocks) _ZN3WTF8fastFreeEPv(block);
+}
+
+void TestElementsThatExportsRead() {
+    struct Export {
+        std::string name;
+        void* function;
+    };
+#define NamedExport(function) {#function, reinterpret_cast<void*>(&function)}
+    const Export inputExports[] = {
+        NamedExport(_ZN7WebCore16HTMLInputElement5filesEv),
+        NamedExport(_ZN7WebCore16HTMLInputElement11selectColorEN3WTF10StringViewE),
+        NamedExport(_ZNK7WebCore16HTMLInputElement5widthEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement6heightEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement11valueAsDateEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement13valueAsNumberEv),
+        NamedExport(_ZNK7WebCore16HTMLInputElement21autoFillButtonElementEv),
+    };
+#undef NamedExport
+    const auto answerOf = [](const Export& input, NKWebKit::WebCoreAbi::Node* element) -> std::string {
+        try {
+            reinterpret_cast<std::uint64_t (APS5_VABI*)(void*)>(input.function)(element);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "no error";
+    };
+    const ProgramOf program(0x06000000);
+    FillFreedMemory();
+    std::vector<std::size_t> sizes;
+    {
+        Scene scene("the elements that exports read");
+        LoadBytes(scene, "<video></video><audio controls></audio><input><input type=image><p></p><svg><video/></svg>", "text/html", "latin1");
+        scene.Turn();
+        const auto* body = _ZNK7WebCore8Document4bodyEv(AllDocuments().front());
+        for (auto* element = _ZNK7WebCore13ContainerNode17firstElementChildEv(body); element; element = _ZNK7WebCore4Node18nextElementSiblingEv(element)) {
+            sizes.push_back(_ZN3WTF14fastMallocSizeEPKv(element));
+            if (sizes.size() <= 2) Require(_ZNK7WebCore16HTMLMediaElement12networkStateEv(element) == 0 && _ZNK7WebCore16HTMLMediaElement5errorEv(element) == 0);
+            if (sizes.size() == 3 || sizes.size() == 4)
+                for (const auto& input : inputExports) ExpectEvents(answerOf(input, element), input.name + " requires an object with a delegate", __LINE__);
+        }
+    }
+    Require(sizes == std::vector<std::size_t>({1416, 1344, 264, 264, 120, 120}));
 }
 
 void TestContentsOfPlainText() {
@@ -3448,6 +3500,7 @@ int main() {
     TestDocumentsAProgramCanFind();
     TestOriginOfALocalPage();
     TestContentsOfPlainText();
+    TestElementsThatExportsRead();
     TestTerminate();
     TestCallsWhileAPageWaitsForAProcess();
     TestListenerReplacedWhileItAnswers();
