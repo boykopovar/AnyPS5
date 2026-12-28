@@ -102,6 +102,30 @@ test("translate substitutes placeholders", () => {
   assert.equal(translate("de", "unsafeZipPath", { name: "evil.txt" }), messages.de.unsafeZipPath.replace("{name}", "evil.txt"));
 });
 
+test("startup follows the first supported browser language unless a saved locale exists", t => {
+  const storage = { value: null, getItem() { return this.value; }, setItem(_key, value) { this.value = value; } };
+  const browser = { languages: ["pt-BR", "de-DE"], language: "en-US" };
+  const fakeDocument = stubDocument([new FakeElement({ i18n: "heroTitle" })]);
+  stubGlobal("navigator", browser, t);
+  stubGlobal("localStorage", storage, t);
+  stubGlobal("document", fakeDocument, t);
+
+  assert.equal(current(), "pt-BR");
+  browser.languages = ["de-DE"];
+  assert.equal(current(), "de");
+  browser.languages = ["unsupported-ZZ", "ar-EG"];
+  apply(current());
+  assert.equal(current(), "ar");
+  assert.equal(fakeDocument.documentElement.dir, "rtl");
+
+  storage.value = "es";
+  assert.equal(current(), "es");
+  storage.value = "unsupported";
+  browser.languages = [];
+  browser.language = "fr-CA";
+  assert.equal(current(), "fr");
+});
+
 test("apply sets lang, dir, text content and attributes for a locale", t => {
   const textNode = new FakeElement({ i18n: "cancelButton" });
   const attrNode = new FakeElement({ i18nAttr: "aria-label:themeToggle" });
