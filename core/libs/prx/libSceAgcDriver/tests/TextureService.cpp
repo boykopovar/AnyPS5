@@ -4443,8 +4443,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--ps4-tables") {
-            ps4TableTests(*device);
             ps4RefusalTests(*device);
+            ps4TableTests(*device);
             return 0;
         }
         if (mode == "--one-dimensional-array") {
