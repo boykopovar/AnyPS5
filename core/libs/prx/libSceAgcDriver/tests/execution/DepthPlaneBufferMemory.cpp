@@ -473,6 +473,10 @@ void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearH
     reached(4);
     const auto samples = draw(false);
     Require(samples >= whole - (storesAgain ? LoadThreads : 0u), std::to_string(samples) + " of " + std::to_string(whole) + " samples hold the draw that came " + (storesAgain ? "between two plain stores" : "after a plain store") + " into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory" + (leavesWatch < 0 ? std::string() : ", which left the write watch at step " + std::to_string(leavesWatch) + " and returned at step " + std::to_string(returnsToWatch)));
+    if (!storesAgain || leavesWatch >= 0) return;
+    Draw(device, Compile(device, stencils), any, {.depthTest = false});
+    const auto held = static_cast<std::size_t>(std::count(stencils, stencils + Block, std::uint8_t{11}));
+    Require(held >= whole - LoadThreads, std::to_string(held) + " of " + std::to_string(whole) + " bytes in memory hold the draw that came between two plain stores into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory");
 }
 
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
