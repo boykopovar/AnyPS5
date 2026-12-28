@@ -410,6 +410,44 @@ void CheckFlush() {
     Require(sceAudioOutClose(nextHandle) == 0, "close the independently opened output");
 }
 
+void CheckPushWithConcurrentOutput() {
+    auto parameters = Defaults();
+    parameters.granularity = 0x1000;
+    parameters.queue_depth = 8;
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for concurrent push");
+    const int first = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
+    const int second = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
+    Require(first > 0 && second > first, "open two associated outputs");
+    const std::vector<std::int16_t> block(parameters.granularity * 2, 256);
+    for (std::uint32_t i = 0; i < parameters.queue_depth; ++i) {
+        Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill first output");
+    }
+    Require(sceAudio3dAudioOutOutput(second, block.data()) == 0, "queue second output");
+    int result = -1;
+    std::thread push([&] { result = sceAudio3dPortPush(0, 1); });
+    int refill = NOT_READY;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (refill == NOT_READY && std::chrono::steady_clock::now() < deadline) {
+        refill = sceAudio3dAudioOutOutput(first, block.data());
+        if (refill == NOT_READY) std::this_thread::yield();
+    }
+    Require(refill == 0, "refill the first output during push");
+    std::uint64_t secondTime = 0;
+    Require(sceAudioOutGetLastOutputTime(second, &secondTime) == 0 && secondTime == 0, "refill before the second output");
+    push.join();
+    Require(result == 0, "push both associated outputs");
+    Require(sceAudioOutGetLastOutputTime(second, &secondTime) == 0 && secondTime != 0, "push reached the second output");
+    for (std::uint32_t i = 1; i < parameters.queue_depth; ++i) {
+        Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill the remaining queue slots");
+    }
+    Require(sceAudio3dAudioOutOutput(first, block.data()) == NOT_READY, "push must leave the refill for the next push");
+    Require(sceAudio3dPortPush(0, 1) == 0, "push the refilled queue");
+    Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "next push freed queue space");
+    Require(sceAudio3dAudioOutClose(first) == 0 && sceAudio3dAudioOutClose(second) == 0, "close associated outputs");
+    Require(sceAudio3dPortClose(0) == 0, "close port after concurrent push");
+}
+
 void CheckAudioOutPorts() {
     const std::uint32_t granularity = Defaults().granularity;
     Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 1) == INVALID_PORT, "audio out open needs an open port");
@@ -1213,6 +1251,7 @@ int main(int argc, char** argv) {
     CheckPushKeepsRealTime();
     CheckFlush();
     CheckAudioOutPorts();
+    CheckPushWithConcurrentOutput();
     CheckRejectedOpenKeepsFrameSize();
     CheckObjectAttributes();
     CheckObjectAttributeGuestMemory();

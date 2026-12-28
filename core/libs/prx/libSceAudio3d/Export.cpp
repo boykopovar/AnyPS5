@@ -318,35 +318,18 @@ std::size_t AudioOutBufferBytes(std::uint32_t len, std::uint32_t param) {
 }
 
 int DrainAssociatedAudioOuts() {
-    while (true) {
-        int handle = 0;
-        Audio3dAudioOut* output = nullptr;
-        std::list<std::vector<std::uint8_t>> frame;
-        {
-            std::lock_guard lock(g_mutex);
-            const auto entry = std::find_if(g_port.audio_out_ports.begin(), g_port.audio_out_ports.end(),
-                [](const auto& candidate) { return !candidate.second.pending.empty(); });
-            if (entry == g_port.audio_out_ports.end()) return 0;
-            handle = entry->first;
-            output = &entry->second;
-            frame.splice(frame.end(), output->pending, output->pending.begin());
-            output->flushing = 1;
+    std::unique_lock lock(g_mutex);
+    for (auto& [handle, output] : g_port.audio_out_ports) {
+        for (auto remaining = output.pending.size(); remaining != 0; --remaining) {
+            const auto& frame = output.pending.front();
+            lock.unlock();
+            const int result = AudioOutOutput_nid_no_patch(handle, output.generation, frame.data(), frame.size());
+            if (result < 0) return result;
+            lock.lock();
+            output.pending.pop_front();
         }
-        const auto finish = [&](bool submitted) {
-            std::lock_guard lock(g_mutex);
-            if (!submitted) output->pending.splice(output->pending.begin(), frame);
-            output->flushing = 0;
-        };
-        int result = 0;
-        try {
-            result = AudioOutOutput_nid_no_patch(handle, output->generation, frame.front().data(), frame.front().size());
-        } catch (...) {
-            finish(false);
-            throw;
-        }
-        finish(result >= 0);
-        if (result < 0) return result;
     }
+    return 0;
 }
 
 template<typename Frames>
