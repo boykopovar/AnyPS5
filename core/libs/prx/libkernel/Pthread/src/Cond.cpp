@@ -203,6 +203,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
         m->_count = previousCount;
         lock.release();
+        TimedWait::DeliverDeferred();
         return finishWait(condition, timedOut);
     }
     WaiterGuard waiter(condition.get());
@@ -213,6 +214,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
     waiter.Release();
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
     lock.release();
+    TimedWait::DeliverDeferred();
     return finishWait(condition, timedOut);
 }
 
@@ -360,7 +362,9 @@ int APS5_VABI scePthreadCondSignalto(PthreadCond* cond, Pthread thread) {
         return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestThreadIsLive(thread))
         return SCE_KERNEL_ERROR_ESRCH;
-    if (!IsWaiting(resolved.get(), thread))
+    const bool waiting = IsWaiting(resolved.get(), thread);
+    TimedWait::DeliverDeferred();
+    if (!waiting)
         return SCE_KERNEL_ERROR_EPERM;
     resolved->NotifyAll();
     return 0;
