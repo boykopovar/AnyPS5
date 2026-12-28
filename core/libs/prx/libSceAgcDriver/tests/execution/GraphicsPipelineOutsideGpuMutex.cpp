@@ -28,7 +28,9 @@ constexpr std::array<std::uint32_t, 3> ChannelOrders{0xfacu, 0xf2eu, 0xfa5u};
 constexpr std::size_t SourceDraws = 4;
 constexpr std::uint32_t FirstVertex = 0x240u;
 constexpr std::uint32_t LastVertex = 0x80240u;
-constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 3> RectListModes{{{FirstVertex, 0u}, {LastVertex, 0u}, {FirstVertex, 0xf8u}}};
+constexpr std::uint32_t UnitClip = 0x80000u;
+constexpr std::uint32_t DepthClamp = 0x0c000000u;
+constexpr std::array<std::array<std::uint32_t, 3>, 5> RectListModes{{{UnitClip, FirstVertex, 0u}, {UnitClip, LastVertex, 0u}, {UnitClip, FirstVertex, 0xf8u}, {UnitClip | DepthClamp, FirstVertex, 0u}, {0u, FirstVertex, 0u}}};
 constexpr std::size_t Draws = SourceDraws + ChannelOrders.size() + 1;
 constexpr std::size_t Groups = 1 + ChannelOrders.size() + 1;
 std::size_t rectLists = 0;
@@ -74,7 +76,7 @@ std::vector<std::uint32_t> EveryDraw() {
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
-        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, FirstVertex},
+        {0x206, 0x43f}, {0x204, UnitClip}, {0x205, FirstVertex},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
@@ -114,8 +116,8 @@ std::vector<std::uint32_t> EveryDraw() {
     Append(commands, 0x2d, {3, 2});
     Append(commands, 0x79, {0x242, 17});
     for (std::size_t i = 0; i < rectLists; ++i) {
-        Append(commands, 0x69, {0x205, RectListModes[i].first});
-        Append(commands, 0x69, {0x208, RectListModes[i].second});
+        Append(commands, 0x69, {0x204, RectListModes[i][0], RectListModes[i][1]});
+        Append(commands, 0x69, {0x208, RectListModes[i][2]});
         Append(commands, 0x2d, {3, 2});
     }
     return commands;
@@ -170,7 +172,7 @@ int main(int argc, char** argv) {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
-            if (device->Target().tessellation) rectLists = RectListModes.size();
+            if (device->Target().tessellation) rectLists = RectListModes.size() - (device->graphicsContext().depthClipControl ? 0u : 1u);
             if ((ahead || notAhead) && !device->GraphicsPipelineLibraries()) {
                 std::cout << "skipped, the device builds no graphics pipeline libraries\n";
                 return VulkanTestSkipped;

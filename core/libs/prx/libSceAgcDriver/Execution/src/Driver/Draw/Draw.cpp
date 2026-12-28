@@ -240,7 +240,7 @@ bool BuildsEarlyTestsModule(const std::shared_ptr<VulkanDevice>& device, const G
 
 void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Graphics::State& graphics, const std::vector<Graphics::CompiledShader>& stages, const std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>>& compiledStages, const std::vector<StageCapture>& captures, const std::vector<StageDataHit>& stageData, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::shared_ptr<DispatchVariant>>& fresh) {
     static const bool enabled = std::getenv("APS5_NO_LIBRARIES_AHEAD") == nullptr;
-    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages, graphics.provokingVertexMode)) return;
+    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages, graphics)) return;
     std::vector<std::shared_ptr<const void>> candidates(compiledStages.begin(), compiledStages.end());
     for (const auto& capture : captures) candidates.insert(candidates.end(), {capture.compiled, capture.registeredViews});
     for (const auto& hit : stageData) candidates.push_back(hit.compiled);
@@ -258,9 +258,9 @@ void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Grap
         return true;
     };
     if (!std::ranges::all_of(stages, [&](const Graphics::CompiledShader& stage) { return own(stage.program) && own(stage.registeredImageViews); })) return;
-    SubmitUrgentLibraryPrebuild([device, stageSet = graphics.stages, rectList = graphics.rectList, provokingVertexMode = graphics.provokingVertexMode, stages, owners = std::move(owners)] {
+    SubmitUrgentLibraryPrebuild([device, graphics, stages, owners = std::move(owners)] {
         try {
-            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(stageSet, stages, true, rectList, provokingVertexMode));
+            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages, true, graphics));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
@@ -1857,7 +1857,7 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
 void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable, bool allowIndexWait, bool pipelineRequested) {
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     const bool earlyTestsModule = BuildsEarlyTestsModule(localDevice, graphics, stages);
-    if (localDevice != nullptr && !earlyTestsModule && !pipelineRequested) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages, false, graphics.rectList, graphics.provokingVertexMode);
+    if (localDevice != nullptr && !earlyTestsModule && !pipelineRequested) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages, false, graphics);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);
