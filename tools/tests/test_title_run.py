@@ -215,14 +215,18 @@ class NativeProvenanceTests(unittest.TestCase):
     def test_capture_identity_is_kept_when_only_periodic_frames_are_counted(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"
-            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "presents": 60, "window": {"ms": 1000}}
+            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "interval_end_s": 1, "presents": 60, "window": {"ms": 1000}}
             capture = {"commit": "b" * 12, "dirty": False, "presents": 1000, "window": {"ms": 1000}}
-            path.write_text("\n".join(map(json.dumps, [periodic, capture])), encoding="utf-8")
-            parsed = title_run.read_summary(path)
-            self.assertEqual(parsed["fps"], 60.0)
-            run = {"native": {"summary": parsed.get("native", [])}}
-            result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
-            self.assertEqual(result["status"], "conflicting")
+            incomplete = periodic.copy()
+            del incomplete["interval_end_s"]
+            for row, expected in ((periodic, 60.0), (incomplete, 1000.0)):
+                with self.subTest(row=row):
+                    path.write_text("\n".join(map(json.dumps, [row, capture])), encoding="utf-8")
+                    parsed = title_run.read_summary(path)
+                    self.assertEqual(parsed["fps"], expected)
+                    run = {"native": {"summary": parsed.get("native", [])}}
+                    result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
+                    self.assertEqual(result["status"], "conflicting")
 
     def test_integer_dirty_cannot_merge_with_false_during_summary_deduplication(self):
         with tempfile.TemporaryDirectory() as directory:
