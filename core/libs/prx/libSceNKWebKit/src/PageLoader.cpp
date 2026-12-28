@@ -257,6 +257,7 @@
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -358,10 +359,8 @@ void NoteSite(WebProcess& process, const RequestURL& url) {
     process.site = std::move(site);
 }
 
-bool EqualsIgnoringCase(std::string_view text, std::string_view lowered) {
-    return std::equal(text.begin(), text.end(), lowered.begin(), lowered.end(), [](char left, char right) {
-        return (left >= 'A' && left <= 'Z' ? left - 'A' + 'a' : left) == right;
-    });
+bool EqualsLetters(std::string_view text, std::string_view lowercaseLetters) {
+    return WtfAbi::EqualLettersIgnoringASCIICase({text.data(), static_cast<unsigned>(text.size()), true}, lowercaseLetters);
 }
 
 std::string_view WithoutFragment(std::string_view url) {
@@ -449,8 +448,8 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     if (baseURL.empty()) baseURL = "about:blank";
     const auto request = ParseURL(baseURL);
     if (request.scheme == "javascript") NotImplemented_nid_no_patch((std::string(function) + ": a javascript base address").c_str());
-    const bool isMarkup = EqualsIgnoringCase(mimeType, "text/html");
-    if (!isMarkup && !EqualsIgnoringCase(mimeType, "text/plain"))
+    const bool isMarkup = EqualsLetters(mimeType, "text/html");
+    if (!isMarkup && !EqualsLetters(mimeType, "text/plain"))
         NotImplemented_nid_no_patch((std::string(function) + ": the MIME type \"" + mimeType + "\"").c_str());
     if (page.customTextEncodingName && !page.customTextEncodingName->empty())
         NotImplemented_nid_no_patch((std::string(function) + ": a custom text encoding").c_str());

@@ -52,6 +52,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -114,7 +115,8 @@ bool IsBlank(const StringImpl* string) {
 
 bool IsJavaScriptLanguage(const StringImpl* language) {
     if (_ZN7WebCore16MIMETypeRegistry29isSupportedJavaScriptMIMETypeERKN3WTF6StringE(WtfAbi::MakeString(u"text/" + UnitsOf(language)))) return true;
-    return std::any_of(std::begin(LegacyJavaScriptLanguages), std::end(LegacyJavaScriptLanguages), [&](std::string_view name) { return EqualsLettersIgnoringAsciiCase(language, name); });
+    const auto equals = ProgramWebKitVersion() == WebKitVersion::V610 ? WtfAbi::EqualsIgnoringAsciiCase : EqualsLettersIgnoringAsciiCase;
+    return std::any_of(std::begin(LegacyJavaScriptLanguages), std::end(LegacyJavaScriptLanguages), [&](std::string_view name) { return equals(language, name); });
 }
 
 ScriptType DetermineScriptType(const StringImpl* type, const StringImpl* language, bool isHtmlDocument) {

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -157,6 +158,22 @@ void TestDocumentElement() {
         Require(document->compatibilityMode == CompatibilityMode::Quirks);
     }
     Require(Html::ParseDocument(u"<!DOCTYPE html>", false)->compatibilityMode == CompatibilityMode::NoQuirks);
+}
+
+void TestPolicyInMetadata() {
+    const String relative = WtfAbi::MakeString(u"a");
+    const auto complete = [&](std::u16string_view name) {
+        const auto document = Html::ParseDocument(u"<meta http-equiv='" + std::u16string(name) + u"' content=\"base-uri 'none'\"><base href=http://base.example/>", false);
+        return Is(Dom::CompleteUrl(*document, relative, false), "http://base.example/a");
+    };
+    Require(complete(u"content&#13;security&#13;policy") && complete(u"Content-Security-Policy-Report-Only"));
+    bool isStopped = false;
+    try {
+        complete(u"Content-Security-Policy");
+    } catch (const std::runtime_error&) {
+        isStopped = true;
+    }
+    Require(isStopped);
 }
 
 void TestTemplateDocuments() {
@@ -319,6 +336,7 @@ int main() {
     TestDocumentsMap();
     TestUrl();
     TestDocumentElement();
+    TestPolicyInMetadata();
     TestTemplateDocuments();
     TestTemplateContentOutlivesTemplate();
     TestDestructionReachedFromListener();

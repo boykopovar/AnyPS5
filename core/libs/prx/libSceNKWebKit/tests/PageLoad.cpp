@@ -694,6 +694,9 @@ void TestDocumentsThatStop() {
         {"<p style='a\\62'>", "the style text \\"},
         {"<p style='background: image-set(x)'>", "the style text image-set("},
         {"<style>@import 'x';</style>", "the style text @import"},
+        {"<style type=''>@import 'x';</style>", "the style text @import"},
+        {"<style type='Text&#15;css'>@import 'x';</style>", "the style text @import"},
+        {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
         {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
     };
@@ -728,6 +731,7 @@ void TestDocumentsThatNeedNothing() {
         "<video><track default src=x><track kind=Captions default src=x><track kind=forced default src=x><track kind=subtitles default src=x></video>",
         "<video><track kind=metadata src=x><track kind=metadata default src=' '><p><track kind=metadata default src=x></p></video><track kind=metadata default src=x>",
         "<object></object><embed><video></video><audio><p></audio><body background=''>",
+        "<svg><style type='Text/css'>@import 'x';</style><style type='text&#15;css'>@import 'x';</style></svg>",
         "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
@@ -888,7 +892,7 @@ void TestData() {
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'a\xef\xbf\xbd'");
     }
-    for (const auto& [type, isMarkup] : {std::pair{"Text/HTML", true}, std::pair{"TEXT/Plain", false}}) {
+    for (const auto& [type, isMarkup] : {std::pair{"Text/HTML", true}, std::pair{"TEXT/Plain", false}, std::pair{"text\017html", true}, std::pair{"text\017Plain", false}}) {
         Scene scene("MIME type in other letters");
         LoadBytes(scene, "<title>x</title>", type, "utf-8");
         scene.Turn();
@@ -915,6 +919,7 @@ void TestDeclaredEncodings() {
         {"<meta charset=shift_jis>", "shift_jis"},
         {"<meta charset=' EUC-JP '>", "EUC-JP"},
         {"<META HTTP-EQUIV=Content-Type CONTENT='text/html; charset=Big5'>", "Big5"},
+        {"<meta http-equiv='content&#13;Type' content='charset=gbk'>", "gbk"},
         {"<meta content='charset; charset = \"koi8-r\"' http-equiv=content-type>", "koi8-r"},
         {"<meta http-equiv=content-type content=x content='charset=gbk'>", "gbk"},
         {"<body>" + longText.substr(7) + "<meta charset=gbk>", "gbk"},

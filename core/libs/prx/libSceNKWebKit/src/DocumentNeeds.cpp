@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -315,8 +316,9 @@ private:
     }
 
     void checkStyleElement(const Element& element) const {
-        const auto type = Lowered(valueOf(element, NodeName::typeAttr));
-        if (type.empty() || type == u"text/css") CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");
+        const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
+        const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
+        if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");
     }
 
     void checkInput(const Element& element) {
