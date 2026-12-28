@@ -1767,6 +1767,53 @@ std::vector<std::size_t> FindBoxes(std::span<const std::uint8_t> movie, std::str
     return found;
 }
 
+void TestVariableDurationVideoSeek() {
+    std::vector<std::uint8_t> movie(AnamorphicMovie.begin(), AnamorphicMovie.end());
+    const auto box = [&](std::string_view name) {
+        const auto boxes = FindBoxes(movie, name);
+        Check(boxes.size() == 1, "unexpected variable-duration fixture layout");
+        return boxes.front();
+    };
+    const auto read = [&](std::size_t at) {
+        return std::uint32_t{movie[at]} << 24 | std::uint32_t{movie[at + 1]} << 16 | std::uint32_t{movie[at + 2]} << 8 | movie[at + 3];
+    };
+    const auto write = [&](std::size_t at, std::uint32_t value) {
+        for (std::size_t byte = 0; byte < 4; ++byte) movie[at + byte] = static_cast<std::uint8_t>(value >> (24 - 8 * byte));
+    };
+    const auto stts = box("stts");
+    Check(box("mdat") < box("moov") && read(box("mdhd") + 20) == 15360, "unexpected video time base or layout");
+    Check(read(stts) == 24 && read(stts + 12) == 1 && read(stts + 16) == 3 && read(stts + 20) == 512, "unexpected video sample timing");
+    const std::array containers{box("moov"), box("trak"), box("mdia"), box("minf"), box("stbl"), stts};
+    movie.insert(movie.begin() + stts + 24, 8, 0);
+    for (const auto at : containers) write(at, read(at) + 8);
+    write(stts + 12, 2);
+    write(stts + 16, 1);
+    write(stts + 20, 768);
+    write(stts + 24, 2);
+    write(stts + 28, 384);
+    {
+        std::ofstream file("app0/avplayer-variable.mp4", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write variable-duration movie");
+    }
+    for (const auto position : {40u, 50u, 74u, 75u}) {
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "variable-duration init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer-variable.mp4") == 0, "variable-duration add source failed");
+        Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "variable-duration enable video failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "variable-duration no-sync mode rejected");
+        Check(sceAvPlayerJumpToTime(player, position) == 0, "variable-duration jump failed");
+        Check(sceAvPlayerStart(player) == 0, "variable-duration start failed");
+        AvPlayerFrameInfoEx frame{};
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after variable-duration jump");
+        const auto expected = position < 50 ? 0u : position < 75 ? 50u : 75u;
+        Check(frame.timestamp == expected, "jump to " + std::to_string(position) + " ms returned frame at " + std::to_string(frame.timestamp));
+        Check(sceAvPlayerClose(player) == 0, "variable-duration close failed");
+    }
+}
+
 void TestCoarseVideoTimeBaseOrigin() {
     auto movie = Movie;
     const auto read = [&](std::size_t at) {
@@ -3224,6 +3271,7 @@ int main(int argc, char** argv) {
         TestChangeStream();
         TestExtendedExports();
         TestSampleAspect();
+        TestVariableDurationVideoSeek();
         TestFullRangeVideo();
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
