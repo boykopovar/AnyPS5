@@ -36,19 +36,36 @@ function errorText(error) {
   return error && typeof error.message === "string" ? error.message : String(error);
 }
 
+function localFailureText(error, locale) {
+  return error?.name === "TypeError"
+    ? translate(locale, "converterFailure", { message: errorText(error) })
+    : errorText(error);
+}
+
 function archiveCloseText(error, locale) {
   return translate(locale, "archiveCloseFailed", { message: errorText(error) });
+}
+
+function networkFailure(locale, cause) {
+  const error = new Error(translate(locale, "cannotReachReleaseFiles"), { cause });
+  error.name = "NetworkFailure";
+  return error;
+}
+
+async function request(url, options, locale) {
+  try { return await fetch(url, options); }
+  catch (error) { throw networkFailure(locale, error); }
 }
 
 export async function downloadLibraries(target, locale = "en") {
   if (target !== "linux" && target !== "windows") throw new Error(translate(locale, "invalidLibraryTarget"));
   report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries" });
-  const response = await fetch("./release.json", { cache: "no-cache" });
+  const response = await request("./release.json", { cache: "no-cache" }, locale);
   if (!response.ok) throw new Error(translate(locale, "cannotLoadManifest", { status: response.status }));
   const release = await response.json();
   const asset = releaseAsset(release, target);
   if (!asset) throw new Error(translate(locale, "invalidReleaseManifest"));
-  const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
+  const latestResponse = await request("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } }, locale);
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
       && (latestResponse.headers.get("x-ratelimit-remaining") === "0" || latestResponse.headers.has("retry-after")));
@@ -58,7 +75,7 @@ export async function downloadLibraries(target, locale = "en") {
     const latest = await latestResponse.json();
     if (latest.tag_name !== release.tag) throw new Error(translate(locale, "releasePublishing"));
   }
-  const download = await fetch(asset.path);
+  const download = await request(asset.path, undefined, locale);
   if (!download.ok) throw new Error(translate(locale, "cannotDownloadLibraries", { status: download.status }));
   if (!download.body) throw new Error(translate(locale, "incompleteDownload"));
   const reader = download.body.getReader();
@@ -66,7 +83,10 @@ export async function downloadLibraries(target, locale = "en") {
   let size = 0;
   try {
     for (;;) {
-      const { value, done } = await reader.read();
+      let next;
+      try { next = await reader.read(); }
+      catch (error) { throw networkFailure(locale, error); }
+      const { value, done } = next;
       if (done) break;
       size += value.byteLength;
       if (size > asset.size) throw new Error(translate(locale, "incompleteDownload"));
@@ -125,7 +145,7 @@ async function convertInput(item, index, native, libraries, data, destination, d
   try { await current.close(); }
   catch (error) { closeFailure = error; }
   if (failure || closeFailure) {
-    const message = [failure && errorText(failure), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean).join("\n");
+    const message = [failure && localFailureText(failure, locale), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean).join("\n");
     throw new Error(translate(locale, "errorPrefixed", { name: item.name, message }));
   }
   return result;
@@ -159,7 +179,9 @@ self.onmessage = async ({ data }) => {
           summaries.push(summary);
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          failure = error;
+          failure = error?.name === "TypeError"
+            ? new Error(translate(locale, "converterFailure", { message: errorText(error) }))
+            : error;
         }
         if (!failure && inputs.length === 1) {
           archive = current;
@@ -260,7 +282,10 @@ self.onmessage = async ({ data }) => {
       summaries = [];
     } else throw new Error(translate(locale, "unknownWorkerRequest"));
   } catch (error) {
-    self.postMessage({ type: "error", message: error instanceof TypeError ? translate(locale, "cannotReachReleaseFiles") : error instanceof Error ? error.message : String(error) });
+    const message = error?.name === "NetworkFailure" ? translate(locale, "cannotReachReleaseFiles")
+      : error?.name === "TypeError" ? translate(locale, "converterFailure", { message: errorText(error) })
+      : errorText(error);
+    self.postMessage({ type: "error", message });
   } finally {
     busy = false;
   }
