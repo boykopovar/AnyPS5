@@ -710,9 +710,14 @@ void ConstructRootParam(RootParam* root) {
     const RootParam prefix {};
     if (!GuestCopyOut_nid_no_patch(root, &prefix, offsetof(RootParam, nullValue))) GuestFault_nid_no_patch(__func__);
     auto* value = static_cast<Value*>(AllocateRequired(sizeof(Value)));
-    InitValue(*value);
-    SetType(*value, TypeNull);
-    if (!GuestCopyOut_nid_no_patch(&root->nullValue, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    try {
+        InitValue(*value);
+        SetType(*value, TypeNull);
+        if (!GuestCopyOut_nid_no_patch(&root->nullValue, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    } catch (...) {
+        Release(value);
+        throw;
+    }
 }
 
 void ConstructInitializer(Initializer* self) {

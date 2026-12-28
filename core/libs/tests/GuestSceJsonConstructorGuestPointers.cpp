@@ -104,6 +104,7 @@ void CheckRootParamConstructed(const RootParam& root) {
     CHECK(root.callback == nullptr);
     CHECK(root.context == nullptr);
     CHECK(root.nullValue != nullptr);
+    CHECK(root.nullValue->type == TypeNull);
 }
 
 void CheckBytes(const void* memory, unsigned char expected, std::size_t bytes) {
