@@ -17,11 +17,14 @@ async function load(release, options = {}) {
   const context = vm.createContext({ console, Uint8Array, TextDecoder, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
     self: { postMessage(event) { progress.push(event); } }, fetch: async url => {
       requests.push(url);
+      if (options.fetchFailure) throw options.fetchFailure;
       if (url === "./release.json") return { ok: true, json: async () => release };
       if (url.startsWith("https:")) return options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
       if (options.noBody) return new Response(null, { status: 204 });
       const contents = options.contents ?? bytes;
-      return { ok: true, body: new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
+      return { ok: true, body: options.streamFailure
+        ? new ReadableStream({ pull() { throw options.streamFailure; }, cancel() { cancelled = true; } })
+        : new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
     } });
   const module = new vm.SourceTextModule(readFileSync(new URL("../worker.mjs", import.meta.url), "utf8"), {
     context
@@ -32,6 +35,7 @@ async function load(release, options = {}) {
       : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
           async loadRelinker() {
+            if (options.loadRelinkerFailure) throw options.loadRelinkerFailure;
             if (!options.native) throw new Error("fixture-stop");
             return options.native;
           },
@@ -56,6 +60,36 @@ for (const release of invalid) {
 const unsupported = await load(valid("linux"));
 await assert.rejects(unsupported.api.downloadLibraries("macos"), /Invalid library target/);
 assert.deepEqual(unsupported.requests, []);
+const localTypeError = await load(valid("linux"), { Archive: class {
+  async inspect() { throw new TypeError("invalid local archive metadata"); }
+  async close() {}
+} });
+await localTypeError.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "broken.zip" }] } });
+assert.deepEqual(localTypeError.requests, []);
+assert.equal(localTypeError.progress.find(item => item.type === "error")?.message,
+  translate("en", "converterFailure", { message: "invalid local archive metadata" }));
+const networkArchive = class {
+  async inspect() { return { selectedBytes: 0 }; }
+  async conversionInput() { return { outputName: "app.elf" }; }
+  async close() {}
+};
+const rejectedFetch = await load(valid("linux"), { fetchFailure: new TypeError("network unavailable"), Archive: networkArchive, native: { Convert() { return { ok: true }; } } });
+await rejectedFetch.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await rejectedFetch.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(rejectedFetch.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
+const rejectedStream = await load(valid("linux"), { streamFailure: new TypeError("stream disconnected"), Archive: networkArchive, native: { Convert() { return { ok: true }; } } });
+await rejectedStream.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await rejectedStream.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(rejectedStream.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
+const localConverterTypeError = await load(valid("linux"), {
+  Archive: networkArchive,
+  loadRelinkerFailure: new TypeError("converter module failed to load")
+});
+await localConverterTypeError.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await localConverterTypeError.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(localConverterTypeError.progress.find(item => item.type === "error")?.message,
+  translate("en", "converterFailure", { message: "converter module failed to load" }));
+assert.equal(localConverterTypeError.requests.length, 3);
 const workerProgress = await load(valid("linux"), { Archive: class {
   async inspect(report) {
     report({ phase: translate("en", "inspectingFiles"), phaseKey: "inspectingFiles", input: "main.elf", completed: 1, total: 2 });
