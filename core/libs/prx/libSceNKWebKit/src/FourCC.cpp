@@ -49,9 +49,13 @@
 #include "prx/libSceNKWebKit/include/FourCCExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include <bit>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -66,26 +70,13 @@ void RequireCopied(bool copied, int savedErrno, const char* what) {
     if (!copied) throw std::invalid_argument(std::string("FourCC::fromString: unreadable ") + what);
 }
 
-}
-
-extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(OptionalFourCC* result, const String* string) {
-    if (!result || !string) throw std::invalid_argument("null FourCC result or String reference");
-    const int savedErrno = errno;
-    const GuestArena::HostWrite guard(result, sizeof(*result));
-    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
-    errno = savedErrno;
-    if (!writable) throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
+std::optional<std::uint32_t> ReadFourCC(const String* string, int savedErrno) {
     const StringImpl* guestImpl = nullptr;
     RequireCopied(GuestCopyIn_nid_no_patch(&guestImpl, &string->impl, sizeof(guestImpl)), savedErrno, "string");
     StringImpl impl{};
     if (guestImpl) RequireCopied(GuestCopyIn_nid_no_patch(&impl, guestImpl, sizeof(impl)), savedErrno, "string implementation");
     if (guestImpl && impl.length && !impl.data) throw std::invalid_argument("null WTF::StringImpl characters");
-    if (!guestImpl || impl.length != 4) {
-        const bool engaged = false;
-        if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)))
-            throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
-        return result;
-    }
+    if (!guestImpl || impl.length != 4) return {};
     const bool is8Bit = impl.hashAndFlags & 4;
     unsigned char characters[4 * sizeof(char16_t)];
     RequireCopied(GuestCopyIn_nid_no_patch(characters, impl.data, is8Bit ? 4 : sizeof(characters)), savedErrno, "string characters");
@@ -96,9 +87,32 @@ extern "C" OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6Stri
         const auto byte = ch && (ch < 0x20 || ch > 0x7f) ? '?' : ch;
         value = (value << 8) | byte;
     }
-    const bool engaged = true;
+    return value;
+}
+
+void ReadFourCCInto(OptionalFourCC* result, const String* string, int savedErrno) {
+    const GuestArena::HostWrite guard(result, sizeof(*result));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
+    const auto value = ReadFourCC(string, savedErrno);
+    const bool engaged = value.has_value();
     if (!GuestCopyOut_nid_no_patch(result, &engaged, sizeof(engaged)) ||
-        !GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(result) + offsetof(OptionalFourCC, value), &value, sizeof(value)))
+        (engaged && !GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(result) + offsetof(OptionalFourCC, value), &*value, sizeof(*value))))
         throw std::invalid_argument("FourCC::fromString: unwritable FourCC result");
-    return result;
+}
+
+}
+
+extern "C" std::uint64_t APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(void* first, const void* second) {
+    constexpr unsigned engagedBit = 32;
+    const int savedErrno = errno;
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
+        if (!first) throw std::invalid_argument("null FourCC String reference");
+        const auto value = ReadFourCC(static_cast<const String*>(first), savedErrno);
+        return value ? std::uint64_t{1} << engagedBit | *value : 0;
+    }
+    if (!first || !second) throw std::invalid_argument("null FourCC result or String reference");
+    ReadFourCCInto(static_cast<OptionalFourCC*>(first), static_cast<const String*>(second), savedErrno);
+    return std::bit_cast<std::uint64_t>(first);
 }

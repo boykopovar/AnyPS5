@@ -86,6 +86,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleZeroColor.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
@@ -1667,6 +1668,7 @@ struct VulkanDevice::State {
             Graphics::ClearMultisampleTargets(device);
             Graphics::ClearSampleOrders(device);
             Graphics::ClearStagedMerges(device);
+            Graphics::ClearSampleZeroColors(device);
             {
                 std::lock_guard pipelines(computePipelinesMutex);
                 computePipelines.clear();
@@ -4318,11 +4320,6 @@ bool VulkanDevice::RecordedWritesSettled(std::uint64_t address, std::size_t byte
     const auto& recorder = *state->recorder;
     if (!recorder.PendingWriteSettled(address, bytes)) return false;
     return Graphics::Recorder::PendingCompletionLabels() == 0 || !recorder.CompletionLabelIn(address, bytes);
-}
-
-void VulkanDevice::SyncRecordedWrites(std::uint64_t address, std::size_t bytes) {
-    std::lock_guard gpu(GuestMemory::GpuMutex());
-    if (state->recorder && state->recorder->PendingWriteOverlaps(address, bytes)) state->recorder->SyncThrough(address, bytes, true);
 }
 
 bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) const {
@@ -7739,7 +7736,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             entry.programAddress = record.programAddress;
             entry.variantId = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0;
             entry.stage = static_cast<std::uint32_t>(AgcDriver::FaultStage::compute);
-            entry.queue = GuestMemory::GpuLockThreadTag();
+            entry.queue = GuestMemory::CurrentPacket().queue;
             entry.recorderId = recorder.Id();
             entry.argBuffer = 0;
             entry.argOffset = 0;

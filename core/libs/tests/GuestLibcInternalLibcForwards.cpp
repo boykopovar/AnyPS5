@@ -31,7 +31,7 @@ extern const TypeRecord _ZTISt12system_error_nid_postfix;
 extern const void* const _ZTVSt18bad_variant_access_nid_postfix[5];
 
 void APS5_VABI SceV2Catch(Thrower thrower, const void* argument);
-int APS5_VABI libSceLibcInternalInventory_275_nid_no_patch(const void* table);
+int APS5_VABI _new_setup_nid_no_patch(const void* table);
 [[noreturn]] void APS5_VABI sceLibcInternalPending4_123_nid_no_patch(const char* message, const GuestLocale::String* path1,
     const GuestLocale::String* path2, LibcException::ErrorCode code);
 
@@ -136,14 +136,14 @@ void CheckBadException() {
 void CheckFacetDeletingDestructors() {
     using Destructor = void (APS5_VABI *)(void*);
     const std::array<std::pair<Destructor, const char*>, 8> destructors{{
-        {libSceLibcInternalInventory_110_nid_no_patch, "collate<wchar_t> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_116_nid_no_patch, "num_get<char> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_124_nid_no_patch, "num_get<wchar_t> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_131_nid_no_patch, "num_put<char> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_136_nid_no_patch, "num_put<wchar_t> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_208_nid_no_patch, "money_get<char> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_212_nid_no_patch, "money_get<wchar_t> D0 releases the facet through operator delete"},
-        {libSceLibcInternalInventory_223_nid_no_patch, "money_put<char> D0 releases the facet through operator delete"},
+        {_ZNSt7collateIwED0Ev_nid_no_patch, "collate<wchar_t> D0 releases the facet through operator delete"},
+        {_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch, "num_get<char> D0 releases the facet through operator delete"},
+        {_ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_no_patch, "num_get<wchar_t> D0 releases the facet through operator delete"},
+        {_ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch, "num_put<char> D0 releases the facet through operator delete"},
+        {_ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_no_patch, "num_put<wchar_t> D0 releases the facet through operator delete"},
+        {_ZNSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch, "money_get<char> D0 releases the facet through operator delete"},
+        {_ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_no_patch, "money_get<wchar_t> D0 releases the facet through operator delete"},
+        {_ZNSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch, "money_put<char> D0 releases the facet through operator delete"},
     }};
     for (const auto& [destructor, label] : destructors) {
         void* allocated = _Znwm_nid_postfix(16);
@@ -184,13 +184,13 @@ struct CrtSetupTable {
 
 void CheckNewSetup() {
     CrtSetupTable table{};
-    Require(libSceLibcInternalInventory_275_nid_no_patch(nullptr) == 0, "_new_setup accepts a null table");
+    Require(_new_setup_nid_no_patch(nullptr) == 0, "_new_setup accepts a null table");
     table.size = 0x4f;
-    Require(libSceLibcInternalInventory_275_nid_no_patch(&table) == 1, "_new_setup refuses a table shorter than 0x50 bytes");
+    Require(_new_setup_nid_no_patch(&table) == 1, "_new_setup refuses a table shorter than 0x50 bytes");
     table.size = 0x50;
-    Require(libSceLibcInternalInventory_275_nid_no_patch(&table) == 0, "_new_setup accepts a table without slots");
+    Require(_new_setup_nid_no_patch(&table) == 0, "_new_setup accepts a table without slots");
     table.primary[0] = 0x1000;
-    Require(libSceLibcInternalInventory_275_nid_no_patch(&table) == 1, "_new_setup refuses a partly filled slot group");
+    Require(_new_setup_nid_no_patch(&table) == 1, "_new_setup refuses a partly filled slot group");
 }
 
 GuestLocale::String ShortGuestString(const char* text) {
