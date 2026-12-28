@@ -14,7 +14,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 using NKWebKit::WebCoreAbi::OptionalFourCC;
 using NKWebKit::WtfAbi::String;
@@ -84,16 +97,17 @@ static bool RejectedResult(OptionalFourCC* result, const String& string) {
 }
 
 static unsigned char* MapGuardedPage() {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return pages;
 }
@@ -102,7 +116,7 @@ static void UnmapGuardedPage(unsigned char* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -120,17 +134,18 @@ static void TestGuestPointers() {
     Require(Rejected(&string));
 
     unsigned char* pages = MapGuardedPage();
-    std::memcpy(pages + 4096 - 4, "mp4a", 4);
-    impl.data = pages + 4096 - 4;
+    const std::size_t pageSize = HostPageSize();
+    std::memcpy(pages + pageSize - 4, "mp4a", 4);
+    impl.data = pages + pageSize - 4;
     impl.hashAndFlags = 4;
     Check(string, true, 0x6d703461);
     impl.hashAndFlags = 0;
     Require(Rejected(&string));
     const char16_t wide[] = u"mp4a";
-    std::memcpy(pages + 4096 - 8, wide, 8);
-    impl.data = pages + 4096 - 8;
+    std::memcpy(pages + pageSize - 8, wide, 8);
+    impl.data = pages + pageSize - 8;
     Check(string, true, 0x6d703461);
-    Require(RejectedResult(reinterpret_cast<OptionalFourCC*>(pages + 4096), string));
+    Require(RejectedResult(reinterpret_cast<OptionalFourCC*>(pages + pageSize), string));
     UnmapGuardedPage(pages);
     string.impl = nullptr;
     std::puts("FourCC::fromString: unreadable strings throw and keep errno, reads stay within the four characters");

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -21,7 +22,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
-constexpr std::uint32_t Width = 8;
+std::uint32_t Width = 8;
 constexpr std::uint32_t Layers = 3;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Type1DArray = 12;
@@ -64,7 +65,7 @@ std::array<std::uint32_t, 4> SamplerDescriptor(std::uint32_t clamp) {
 }
 
 std::uint8_t Red(std::uint32_t layer, std::uint32_t x) {
-    return static_cast<std::uint8_t>((layer * Width + x) * 10u + 5u);
+    return static_cast<std::uint8_t>((layer * Width + x) * 2u + 5u);
 }
 
 void FillTexels() {
@@ -83,12 +84,35 @@ void FillTexels() {
     }
 }
 
-void FillInput() {
+float EdgeCoordinate(std::uint32_t tid, std::uint32_t width) {
+    const double edge = static_cast<double>(static_cast<int>(tid / 8u * 5u) - 4) + 0.5;
+    const auto below = static_cast<float>((edge - 1.0 / 512.0) / width);
+    switch (tid % 8u) {
+        case 0u: return static_cast<float>((edge - 3.0 / 1024.0) / width);
+        case 1u: return static_cast<float>((edge - 1.0 / 1024.0) / width);
+        case 2u: return static_cast<float>((edge + 1.0 / 1024.0) / width);
+        case 3u: return std::nextafter(below, -8.0f);
+        case 4u: return below;
+        case 5u: return std::nextafter(below, 8.0f);
+        case 6u: return std::nextafter(std::nextafter(below, 8.0f), 8.0f);
+        default: return std::nextafter(std::nextafter(below, -8.0f), -8.0f);
+    }
+}
+
+float FarCoordinate(std::uint32_t tid) {
+    constexpr std::array<float, 16> values{63.96875f, -63.96875f, 64.0f, -64.0f, 65.3125f, -65.3125f, 1000.4375f, -1000.4375f, 65537.75f, -65537.75f, 16777218.0f, -16777218.0f,
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 3.0e38f};
+    return values[tid % values.size()];
+}
+
+enum class Coordinates { Spread, Edges, Far };
+
+void FillInput(Coordinates coordinates) {
     constexpr std::array<float, 8> layers{0.0f, 1.0f, 2.0f, 0.4f, 1.6f, 2.4f, -1.0f, 5.0f};
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto offset = static_cast<std::int32_t>(tid % 11u) - 5;
         Input[tid * 4u + 0u] = (static_cast<std::uint32_t>(offset) & 0x3fu) | (tid % 3u == 0u ? 0x3f00u : 0u);
-        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(-0.3f + 0.05f * static_cast<float>(tid));
+        Input[tid * 4u + 1u] = std::bit_cast<std::uint32_t>(coordinates == Coordinates::Edges ? EdgeCoordinate(tid, Width) : coordinates == Coordinates::Far ? FarCoordinate(tid) : -0.3f + 0.05f * static_cast<float>(tid));
         Input[tid * 4u + 2u] = std::bit_cast<std::uint32_t>(layers[tid % layers.size()]);
         Input[tid * 4u + 3u] = 0u;
     }
@@ -100,9 +124,15 @@ std::uint32_t Texel(int x, std::uint32_t layer, std::uint32_t clamp) {
     return Red(layer, static_cast<std::uint32_t>(address));
 }
 
+int Left(float u, std::uint32_t width) {
+    double coordinate = std::isnan(u) ? 0.0 : std::isinf(u) ? std::copysign(64.0, u) : u;
+    if (std::abs(coordinate) > 64.0) coordinate = std::fmod(coordinate, 2.0) + std::copysign(64.0, coordinate);
+    return static_cast<int>(std::floor((std::floor(coordinate * width * 256.0 + 0.5) - 128.0) / 256.0));
+}
+
 std::array<std::uint32_t, 4> Expected(std::uint32_t tid, const Variant& variant) {
     const float u = std::bit_cast<float>(Input[tid * 4u + 1u]);
-    int left = static_cast<int>(std::floor(u * static_cast<float>(Width) - 0.5f));
+    int left = Left(u, Width);
     if (variant.offset) {
         const auto field = Input[tid * 4u] & 0x3fu;
         left += static_cast<int>(field ^ 0x20u) - 0x20;
@@ -146,7 +176,7 @@ void Run(AgcDriver::VulkanDevice& device, const Variant& variant) {
         for (std::uint32_t component = 0; component < 4u; ++component) {
             const float actual = Output[tid * 4u + component];
             const float scaled = actual * 255.0f;
-            Require(std::fabs(scaled - std::round(scaled)) < 1e-3f && static_cast<std::uint32_t>(std::lround(scaled)) == expected[component], std::string(variant.name) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(scaled) + "/255, expected " + std::to_string(expected[component]) + "/255");
+            Require(std::fabs(scaled - std::round(scaled)) < 1e-3f && static_cast<std::uint32_t>(std::lround(scaled)) == expected[component], std::string(variant.name) + ", width " + std::to_string(Width) + ", u " + std::to_string(std::bit_cast<float>(Input[tid * 4u + 1u])) + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(scaled) + "/255, expected " + std::to_string(expected[component]) + "/255");
         }
     }
 }
@@ -157,12 +187,17 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        FillTexels();
-        FillInput();
-        Run(*device, {Gather1DArray, false, ClampEdge, "1D array gather, clamp to edge"});
-        Run(*device, {Gather1DArray, false, ClampWrap, "1D array gather, wrap"});
-        Run(*device, {Gather1DArrayOffset, true, ClampEdge, "1D array gather with offsets, clamp to edge"});
-        Run(*device, {Gather1DArrayOffset, true, ClampWrap, "1D array gather with offsets, wrap"});
+        for (const auto width : {8u, 37u}) {
+            Width = width;
+            FillTexels();
+            for (const auto coordinates : {Coordinates::Spread, Coordinates::Edges, Coordinates::Far}) {
+                FillInput(coordinates);
+                Run(*device, {Gather1DArray, false, ClampEdge, "1D array gather, clamp to edge"});
+                Run(*device, {Gather1DArray, false, ClampWrap, "1D array gather, wrap"});
+                Run(*device, {Gather1DArrayOffset, true, ClampEdge, "1D array gather with offsets, clamp to edge"});
+                Run(*device, {Gather1DArrayOffset, true, ClampWrap, "1D array gather with offsets, wrap"});
+            }
+        }
         std::puts("image 1D array gather tests passed");
         return 0;
     } catch (const std::exception& error) {

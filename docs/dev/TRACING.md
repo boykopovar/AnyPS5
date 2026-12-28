@@ -77,6 +77,18 @@ determines whether it falls inside the window. Records without a logged interval
 stages are ranked by recorded total duration and respect `--match` and `--top`. These inclusive timings can
 overlap. The interval measures host flip completions. With `--json`, requesting outliers adds an `outliers` array.
 
+To inspect the stages recorded for the flip with the longest logged interval, combine the two filters:
+
+```sh
+python3 tools/frame_timing_report.py frame-timing.log --outliers 1 --match Driver.Draw --json
+```
+
+The tool ranks flips before filtering stage names. If the 80 ms record lists only waits
+and the 20 ms record lists a draw, the 80 ms record still wins. Its filtered `stages` list
+is empty even though the aggregate report contains `Driver.Draw`. Rerun without `--match`
+to see all stages recorded for that flip. The worker can start the next frame before the
+flip completes, so a draw during the interval can appear on another log line.
+
 ## GPU and memory
 
 | Switch | Output |
@@ -249,6 +261,8 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 
 `SDL_AUDIODRIVER` is inherited and defaults to `dummy` (silent); set it to `wasapi` or another SDL driver to exercise a title's audio path.
 
+On Windows, pass `--frame-red-zone` to opt into relinker red-zone framing (it is off by default for both smoke and performance runs). When `relink.log` reports red-zone framing counts, `summary.json` records `red_zone` (`leaves`, `unframed`, `images_without_bounds`, `skipped`, and `extra_executables` when additional executables are converted) per title. For smoke runs, `summary.md` covers titles whose final relink pass emitted `red_zone` data (titles whose final pass fails before emitting coverage data are omitted, even if an earlier relink emitted counts), reports how many completed conversions are without coverage gaps (excluding failed conversions with final-pass data as incomplete), and lists titles with gaps and their skip reasons; `--compare` includes `Red-zone unframed (main conversion)` (the main conversion including its converted guest modules, excluding `extra_executables` to avoid double-counting shared modules) when recorded on either side. If Ctrl+C interrupts a title before any run completes, any recorded coverage appears under `cancelled.red_zone` in `summary.json` (not `summary.titles`, and not in `summary.md`). Performance runs write `summary.json` only.
+
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
@@ -279,6 +293,18 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+### Checking a present gap before exporting intervals
+
+Run `python3 tools/trace_intervals_csv.py summary.jsonl --require-complete` before importing
+a capture into a comparison sheet. If the command reports an unexpected present number, open
+the two adjacent interval records in the source file. Add the earlier record's `presents` to
+its `window.first_present`.
+
+For example, a window starting at present 120 with 30 presents requires the next window to start
+at 150. A start of 151 leaves one present unaccounted for even if the time boundaries touch.
+The strict export exits 2 before writing CSV. Inspect the source capture for a missing interval
+before using the default export to examine individual rows.
 
 ## AnyPS5 Diagnostics
 

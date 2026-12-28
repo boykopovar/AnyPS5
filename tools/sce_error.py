@@ -99,7 +99,14 @@ def parse_error_code(text):
     if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
         return int(raw, 16)
     if re.fullmatch(r"-?[0-9]+", raw):
-        value = int(raw, 10)
+        negative = raw.startswith("-")
+        digits = raw[1:] if negative else raw
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 10:
+            return None
+        value = int(significant, 10)
+        if negative:
+            value = -value
         if -(1 << 31) <= value < (1 << 32):
             return value & 0xFFFFFFFF
     return None
@@ -284,9 +291,10 @@ def query_code(definitions, code):
     }
 
 
-def query_name(definitions, pattern):
+def query_name(definitions, pattern, *, exact=False):
     needle = pattern.lower()
-    matches = [item for item in definitions if needle in item.name.lower()]
+    matches = [item for item in definitions if item.name == pattern] if exact else [
+        item for item in definitions if needle in item.name.lower()]
     return {
         "kind": "name",
         "query": pattern,
@@ -415,6 +423,7 @@ def main(argv=None):
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively")
     args = parser.parse_args(argv)
 
     facility_filter = None
@@ -450,6 +459,8 @@ def main(argv=None):
         return 0
 
     if not args.queries:
+        if args.exact_name:
+            parser.error("--exact-name requires a name query")
         if args.library is None and facility_filter is None:
             parser.error("provide a query, --library, --facility, --facilities, or --conflicts")
         if args.json:
@@ -461,10 +472,12 @@ def main(argv=None):
     results = []
     for query in args.queries:
         code = parse_error_code(query)
+        if code is None and re.fullmatch(r"-?[0-9]+", query):
+            parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
             results.append(query_code(definitions, code))
         else:
-            results.append(query_name(definitions, query))
+            results.append(query_name(definitions, query, exact=args.exact_name))
 
     if args.json:
         write_stdout(json.dumps(results, indent=2) + "\n")
