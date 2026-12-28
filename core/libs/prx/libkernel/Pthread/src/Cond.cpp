@@ -75,16 +75,19 @@ std::multimap<const TimedWait::Condition*, Pthread>& Waiters() {
 }
 
 std::multimap<const TimedWait::Condition*, Pthread>::iterator AddWaiter(const TimedWait::Condition* condition) {
+    TimedWait::DeliveryDeferral deferral;
     std::lock_guard lock(WaiterMutex());
     return Waiters().emplace(condition, scePthreadSelf());
 }
 
 void RemoveWaiter(std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter) {
+    TimedWait::DeliveryDeferral deferral;
     std::lock_guard lock(WaiterMutex());
     Waiters().erase(waiter);
 }
 
 bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
+    TimedWait::DeliveryDeferral deferral;
     std::lock_guard lock(WaiterMutex());
     const auto [first, last] = Waiters().equal_range(condition);
     for (auto waiter = first; waiter != last; ++waiter)
@@ -92,13 +95,21 @@ bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
     return false;
 }
 
+std::size_t CountWaiters(const TimedWait::Condition* condition) {
+    TimedWait::DeliveryDeferral deferral;
+    std::lock_guard lock(WaiterMutex());
+    return Waiters().count(condition);
+}
+
 struct WaiterGuard {
-    std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter;
+    std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter{};
     bool active = false;
     TimedWait::ThreadExitCleanup exitCleanup;
 
-    explicit WaiterGuard(const TimedWait::Condition* condition)
-        : waiter(AddWaiter(condition)), active(true) {
+    explicit WaiterGuard(const TimedWait::Condition* condition) {
+        TimedWait::DeliveryDeferral deferral;
+        waiter = AddWaiter(condition);
+        active = true;
         exitCleanup.Register(&RemoveOnThreadExit, this);
     }
 
@@ -107,6 +118,8 @@ struct WaiterGuard {
     WaiterGuard& operator=(const WaiterGuard&) = delete;
 
     void Release() {
+        if (!active) return;
+        TimedWait::DeliveryDeferral deferral;
         if (!active) return;
         exitCleanup.Unregister();
         active = false;
@@ -220,6 +233,18 @@ int CondOperations::LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& 
     if (!attr) return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return SCE_KERNEL_ERROR_EFAULT;
     return handle ? 0 : SCE_KERNEL_ERROR_EINVAL;
+}
+
+std::size_t CondOperations::WaiterCount(const PthreadCond* cond) {
+    if (!cond) return 0;
+    std::shared_ptr<TimedWait::Condition> condition;
+    {
+        std::lock_guard lock(InitializationMutex());
+        const auto current = std::atomic_ref<const PthreadCond>(*cond).load(std::memory_order_acquire);
+        if (!current || current == destroyedCond()) return 0;
+        condition = current->_cv;
+    }
+    return CountWaiters(condition.get());
 }
 
 int CondOperations::SetName(PthreadCond* cond, const char* name) {
