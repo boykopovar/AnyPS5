@@ -1637,7 +1637,6 @@ struct WriteTracker {
     struct Leaf {
         std::array<std::uint64_t, LeafBlocks> blocks{};
         std::array<std::uint64_t, LeafBlocks> cpuBlocks{};
-        std::array<std::uint64_t, LeafBlocks> writtenBlocks{};
         std::array<std::uint64_t, LeafBlocks> driverBlocks{};
         std::array<std::uint64_t, LeafBlocks / CoarseBlocks> coarseBlocks{};
 #ifdef _WIN32
@@ -2073,23 +2072,20 @@ struct WriteTracker {
         return leaf != nullptr ? leaf->blocks[block % LeafBlocks] : 0;
     }
 
-    std::uint64_t writtenOf(std::uint64_t block) const {
-        const auto& leaf = leaves[block / LeafBlocks];
-        return leaf != nullptr ? leaf->writtenBlocks[block % LeafBlocks] : 0;
-    }
-
     static constexpr std::size_t UnstampedSlots = 1u << 16;
     std::vector<std::uint64_t> unstampedStores;
 
-    struct UnwatchedWrites {
+    struct OwnWrites {
         DriverPieces pieces;
         std::uint64_t forgotten = 0;
     };
-    std::unordered_map<std::uint64_t, UnwatchedWrites> unwatchedWrites;
+    std::unordered_map<std::uint64_t, OwnWrites> ownWrites;
+    std::unordered_map<std::uint64_t, CpuPages> guestPages;
 
-    void noteUnwatchedWrite(std::uint64_t address, std::uint64_t end) {
+    void noteOwnWrite(std::uint64_t address, std::uint64_t end) {
+        if (savingImages || !AliasTracking()) return;
         for (auto begin = address / WriteBlockBytes * WriteBlockBytes; begin < end; begin += WriteBlockBytes) {
-            auto& entry = unwatchedWrites[begin / WriteBlockBytes];
+            auto& entry = ownWrites[begin / WriteBlockBytes];
             const auto forgotten = ForgetStamp(begin, WriteBlockBytes);
             if (entry.forgotten != forgotten) entry = {{}, forgotten};
             const auto from = static_cast<std::uint32_t>(std::max(address, begin) - begin);
@@ -2098,11 +2094,11 @@ struct WriteTracker {
         }
     }
 
-    bool writtenUnwatched(std::uint64_t address, std::uint64_t end, std::uint64_t since) const {
-        if (unwatchedWrites.empty()) return false;
+    bool ownWritten(std::uint64_t address, std::uint64_t end, std::uint64_t since) const {
+        if (ownWrites.empty()) return false;
         for (auto begin = address / WriteBlockBytes * WriteBlockBytes; begin < end; begin += WriteBlockBytes) {
-            const auto found = unwatchedWrites.find(begin / WriteBlockBytes);
-            if (found == unwatchedWrites.end() || found->second.forgotten != ForgetStamp(begin, WriteBlockBytes)) continue;
+            const auto found = ownWrites.find(begin / WriteBlockBytes);
+            if (found == ownWrites.end() || found->second.forgotten != ForgetStamp(begin, WriteBlockBytes)) continue;
             const auto& pieces = found->second.pieces;
             if (pieces.possibleWhole > since || pieces.possibleDropped > since) return true;
             const auto from = std::max(address, begin) - begin;
@@ -2113,7 +2109,7 @@ struct WriteTracker {
     }
 
     void noteUnstampedStore(std::uint64_t address, std::uint64_t end) {
-        if (!savingImages && AliasTracking()) noteUnwatchedWrite(address, end);
+        noteOwnWrite(address, end);
         ForgetComparedPages(address, static_cast<std::size_t>(end - address));
         if (unstampedStores.empty()) unstampedStores.assign(UnstampedSlots, 0);
         const auto first = address / WriteBlockBytes;
@@ -2310,7 +2306,6 @@ struct WriteTracker {
         auto& leaf = leafFor(block);
         if (stored) {
             leaf.blocks[block % LeafBlocks] = stampGeneration;
-            if (!savingImages) leaf.writtenBlocks[block % LeafBlocks] = stampGeneration;
             auto& coarse = leaf.coarseBlocks[(block % LeafBlocks) / CoarseBlocks];
             coarse = std::max(coarse, stampGeneration);
         }
@@ -2455,8 +2450,12 @@ struct StampRuns {
 
 void noteWrittenRun(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end, std::uint64_t generation, bool changed = true) {
     if (runs.kind == StampKind::Driver) runs.tracker.noteWalkStore(begin, end, generation);
-    else if (changed && runs.kind != StampKind::ImportWindow) runs.tracker.noteCpuStore(begin, end, generation);
-    else runs.tracker.noteCpuTouch(begin, end, generation);
+    else if (changed && runs.kind != StampKind::ImportWindow) {
+        runs.tracker.noteCpuStore(begin, end, generation);
+#ifndef _WIN32
+        if (runs.kind == StampKind::Cpu && AliasTracking()) runs.tracker.notePages(runs.tracker.guestPages, begin, end, generation);
+#endif
+    } else runs.tracker.noteCpuTouch(begin, end, generation);
 }
 
 void stampWrittenRun(void* context, std::uintptr_t begin, std::uintptr_t end) {
@@ -3961,6 +3960,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
                 watched = false;
                 continue;
             }
+            tracker.noteOwnWrite(range.first, range.second);
             for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
                 if (tracker.stampOf(block) != tracker.generation) tracker.stamp(block, tracker.generation, StampKind::Driver);
         }
@@ -4077,6 +4077,7 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
         }
         if (runs.stamped != 0) ++tracker.generation;
     }
+    tracker.noteOwnWrite(address, address + bytes);
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
     for (auto block = first; block <= last; ++block) {
@@ -4377,15 +4378,21 @@ bool WrittenBesidesImageSavesSince(std::uint64_t address, std::size_t bytes, std
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || generation == 0 || bytes == 0) return false;
-    if (tracker.writtenUnwatched(address, address + bytes, generation)) return true;
+    if (tracker.ownWritten(address, address + bytes, generation)) return true;
+#ifndef _WIN32
     if (!tracker.covers(address, bytes)) return false;
     const auto end = address + bytes;
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
-        if (tracker.writtenOf(block) <= generation) continue;
-        const auto from = std::max(address, tracker.blockBegin(block));
-        const auto to = std::min<std::uint64_t>(end, tracker.blockBegin(block) + WriteBlockBytes);
-        if (to - from == WriteBlockBytes || tracker.storedOver(from, to, generation, false, true)) return true;
+        const auto found = tracker.guestPages.find(block);
+        if (found == tracker.guestPages.end()) continue;
+        const auto begin = tracker.blockBegin(block);
+        const auto from = std::max(address, begin) - begin;
+        const auto to = std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin;
+        for (auto page = from / WritePageBytes; page <= (to - 1) / WritePageBytes; ++page) {
+            if (found->second.pages[page] > generation) return true;
+        }
     }
+#endif
     return false;
 }
 

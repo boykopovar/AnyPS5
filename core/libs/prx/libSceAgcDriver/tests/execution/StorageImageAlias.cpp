@@ -115,10 +115,24 @@ int main() {
         Require(Save(*device, image) == newer, "a write beside a storage image, in the same 64 KiB through another address, kept the image from being stored");
         Require(Filled(image + Beside, 0x11111111u), "saving a storage image undid a write beside it");
 
+        if (AgcDriver::GuestMemory::Watched(AddressOf(image), Block) && AgcDriver::GuestMemory::Watched(AddressOf(other), Block)) {
+            Store(*device, other, Older);
+            Store(*device, image, Newer);
+            static_cast<void>(Save(*device, other));
+            Fill(*device, other + Beside, 0x33333333u);
+            Require(Save(*device, image) == newer, "an older image saved through another address and a write beside it kept a newer image from being stored");
+            Require(Filled(image + Beside, 0x33333333u), "saving a storage image undid a write beside it that followed an older image's save");
+        }
+
         Store(*device, image, Older);
         Fill(*device, other, 0x22222222u);
         static_cast<void>(Save(*device, image));
         Require(Filled(image, 0x22222222u), "a storage image was stored over memory written since through another address");
+
+        Store(*device, image, Older);
+        std::memset(other, 0x44, FillBytes);
+        static_cast<void>(Save(*device, image));
+        Require(Filled(image, 0x44444444u), "a storage image was stored over memory the CPU wrote since through another address");
 
         std::puts("storage image alias tests passed");
         return 0;
