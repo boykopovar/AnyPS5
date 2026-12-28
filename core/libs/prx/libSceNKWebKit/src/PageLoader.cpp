@@ -372,6 +372,10 @@ ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
 }
 
+Preferences& PreferencesOf(const Page& page) {
+    return static_cast<Preferences&>(*page.preferences);
+}
+
 void ThrowOnMainRunLoop(const FirstError& error) {
     if (error) DispatchOnMainRunLoop([error] { error.Throw(); });
 }
@@ -416,6 +420,7 @@ PageLoader::PageLoader(Page& page, std::shared_ptr<WebProcess> process)
     this->process->pages.push_back(&page);
     static_cast<PageGroup&>(*page.configuration->pageGroup).pages.push_back(&page);
     page.preferences = page.configuration->preferences;
+    PreferencesOf(page).AddPage(*this);
     page.inspector = Make<Inspector>();
     page.inspector->page = &page;
 }
@@ -427,6 +432,7 @@ PageLoader::~PageLoader() {
     activeListener = nullptr;
     FirstError error;
     if (!page.isClosed) error.Keep([this] { Close(); });
+    PreferencesOf(page).RemovePage(*this);
     std::erase(static_cast<PageGroup&>(*page.configuration->pageGroup).pages, &page);
     process = std::make_shared<WebProcess>();
     ThrowOnMainRunLoop(error);
@@ -445,7 +451,31 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 
 void PageLoader::InitializeWebPage() {
     if (!hasRunningProcess()) return;
+    startSettings();
     post([isFocused = page.view && page.view->isFocused](PageLoader& loader) { loader.didCreateMainFrame(isFocused); });
+}
+
+void PageLoader::SetPreferences(Retained<Object> preferences) {
+    if (page.preferences.Get() == preferences.Get()) return;
+    PreferencesOf(page).RemovePage(*this);
+    page.preferences = std::move(preferences);
+    PreferencesOf(page).AddPage(*this);
+    PreferencesDidChange();
+}
+
+void PageLoader::PreferencesDidChange() {
+    if (!hasRunningProcess() || !settings) return;
+    changeSettings([preferences = PreferencesOf(page).ExactCopy(), supportsAsyncScrolling = supportsAsyncScrolling](WebCoreAbi::Settings& changed) {
+        WebCoreAbi::ApplyPreferences(changed, *preferences, supportsAsyncScrolling);
+    });
+}
+
+void PageLoader::BackgroundExtendsBeyondPageDidChange() {
+    changeSettings([extends = page.backgroundExtendsBeyondPage](WebCoreAbi::Settings& changed) { changed.values.backgroundShouldExtendBeyondPage = extends; });
+}
+
+void PageLoader::UseFixedLayoutDidChange() {
+    changeSettings([isFixed = page.useFixedLayout](WebCoreAbi::Settings& changed) { changed.values.fixedElementsLayoutRelativeToFrame = isFixed; });
 }
 
 void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function) {
@@ -465,7 +495,8 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     load->mimeType = mimeType;
     load->source = {data, encoding ? *encoding : std::u16string(), request.url, isMarkup, std::u16string(mimeType.begin(), mimeType.end())};
     load->settings = documentSettings();
-    load->content = ReadDocument(load->source, load->settings, function);
+    if (!hasRunningProcess()) startSettings();
+    load->content = ReadDocument(load->source, load->settings, settings.get(), function);
     if (!load->content.decoded.usesDefaultEncoding) RequireEncoding(*load, function);
     load->usesNetwork = IsOfNetwork(request);
 
@@ -539,11 +570,27 @@ void PageLoader::Terminate() {
 }
 
 DocumentSettings PageLoader::documentSettings() const {
-    const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    const Preferences& preferences = PreferencesOf(page);
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
             preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
+}
+
+void PageLoader::startSettings() {
+    if (ProgramWebKitVersion() != WebKitVersion::V613) return;
+    if (!settings) settings = WebCoreAbi::CreateSettings();
+    const Preferences& preferences = PreferencesOf(page);
+    supportsAsyncScrolling = WebCoreAbi::SupportsAsyncScrolling(preferences);
+    WebCoreAbi::StartPage(*settings, preferences, {page.backgroundExtendsBeyondPage, page.useFixedLayout});
+}
+
+void PageLoader::changeSettings(std::function<void(WebCoreAbi::Settings&)> change) {
+    if (!hasRunningProcess() || !settings) return;
+    DispatchOnMainRunLoop([changed = std::shared_ptr<WebCoreAbi::Settings>(WebCoreAbi::ShareSettings(*settings)), sender = std::weak_ptr(process), change = std::move(change)] {
+        const auto sending = sender.lock();
+        if (sending && sending->running) change(*changed);
+    });
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -742,6 +789,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.inspector->page = nullptr;
     policyLoad = nullptr;
     provisionalLoad = nullptr;
+    settings = nullptr;
     link->Show(nullptr);
     FirstError error;
     error.Keep([this] { endQuestions(); });
@@ -993,9 +1041,9 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     const auto& userContent = static_cast<const UserContentController&>(*page.configuration->userContentController);
     if (!userContent.userScripts.empty()) NotImplemented_nid_no_patch("NKWebKit page load: user scripts");
     for (const auto& sheet : userContent.userStyleSheets) CheckStyle(sheet->source, "NKWebKit page load: a user style sheet");
-    if (auto settings = documentSettings(); settings != load->settings) {
-        load->settings = std::move(settings);
-        load->content = ReadDocument(load->source, load->settings, "NKWebKit page load");
+    if (auto current = documentSettings(); current != load->settings) {
+        load->settings = std::move(current);
+        load->content = ReadDocument(load->source, load->settings, settings.get(), "NKWebKit page load");
     }
     RequireEncoding(*load, "NKWebKit page load");
     provisionalLoad = nullptr;

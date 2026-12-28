@@ -66,6 +66,7 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -157,6 +158,10 @@ public:
     std::int32_t ProcessIdentifier() const;
     Object& Context() const;
 
+    void SetPreferences(Retained<Object> preferences);
+    void PreferencesDidChange();
+    void BackgroundExtendsBeyondPageDidChange();
+    void UseFixedLayoutDidChange();
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
@@ -178,6 +183,8 @@ private:
     };
 
     DocumentSettings documentSettings() const;
+    void startSettings();
+    void changeSettings(std::function<void(WebCoreAbi::Settings&)> change);
     bool hasRunningProcess() const;
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
@@ -231,6 +238,8 @@ private:
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
 
+    WebCoreAbi::SettingsHandle settings;
+    bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;
 };
