@@ -41,6 +41,42 @@ std::string errorOf(TRun&& run) {
     return {};
 }
 
+std::size_t TessellationLimits() {
+    std::size_t mismatches = 0;
+    struct Expectation {
+        const char* name;
+        std::uint32_t inputControlPoints;
+        std::uint32_t outputControlPoints;
+        std::uint32_t patchesPerGroup;
+    };
+    constexpr std::array expectations{
+        Expectation{"minimum", 1u, 1u, 1u},
+        Expectation{"maximum", 32u, 32u, 256u},
+    };
+    constexpr std::array stages{ShaderStageKind::Local, ShaderStageKind::TessellationControl, ShaderStageKind::TessellationEvaluation};
+    for (const auto stage : stages) {
+        for (const auto& expectation : expectations) {
+            GuestContext context{};
+            context.waveSize = 64u;
+            context.vertex = vertexInputs({{0x10000u, 16u, 100u, 0u}});
+            const TessellationConfiguration tessellation{expectation.inputControlPoints, expectation.outputControlPoints, 1u, 2u, 2u, expectation.patchesPerGroup};
+            const auto builtError = errorOf([&] { static_cast<void>(BuildShaderStageInputInfo(stage, context, 64u, nullptr, &tessellation)); });
+            const auto validationError = errorOf([&] { ValidateVertexStageInputs(stage, context, nullptr, &tessellation); });
+            if (!builtError.empty() || !validationError.empty()) {
+                ++mismatches;
+                std::fprintf(stderr, "%s tessellation limits were rejected for stage %d: build \"%s\", validation \"%s\"\n", expectation.name, static_cast<int>(stage), builtError.c_str(), validationError.c_str());
+                continue;
+            }
+            const auto built = BuildShaderStageInputInfo(stage, context, 64u, nullptr, &tessellation);
+            if (built.vertex == nullptr || built.vertex->tess.inputControlPoints != expectation.inputControlPoints || built.vertex->tess.outputControlPoints != expectation.outputControlPoints || built.vertex->tess.patchesPerGroup != expectation.patchesPerGroup) {
+                std::fprintf(stderr, "%s tessellation counts were not preserved for stage %d\n", expectation.name, static_cast<int>(stage));
+                ++mismatches;
+            }
+        }
+    }
+    return mismatches;
+}
+
 }
 
 int main() {
@@ -129,6 +165,7 @@ int main() {
             std::fprintf(stderr, "no case raised \"%s\"\n", message);
         }
     }
+    mismatches += TessellationLimits();
     GuestContext meshContext{};
     meshContext.waveSize = 64u;
     meshContext.vertex = vertexInputs({{0x10000u, 16u, 100u, 0u}});
