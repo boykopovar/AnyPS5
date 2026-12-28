@@ -613,7 +613,12 @@ static Ngs2ParamControl CopyParam(const Ngs2VoiceParamHeader& param) {
 }
 
 static bool SetupPending(const Ngs2Voice& voice) {
-    return std::any_of(voice.pendingControls.begin(), voice.pendingControls.end(), [](const auto& control) { return std::holds_alternative<Ngs2ParamControl>(control); });
+    return std::any_of(voice.pendingControls.begin(), voice.pendingControls.end(), [&](const auto& control) {
+        const auto* value = std::get_if<Ngs2ParamControl>(&control);
+        if (!value) return false;
+        const auto id = PendingParam(*value).id;
+        return IsSamplerSetup(voice, id) || id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP;
+    });
 }
 
 static Ngs2MatrixControl CaptureMatrixControl(const Ngs2Voice& voice, std::uint32_t index, const float* levels, std::uint32_t count) {
@@ -725,7 +730,16 @@ static Ngs2SamplerVoiceFilterParam SamplerFilterParam(const Ngs2VoiceParamHeader
     return filter;
 }
 
+static void CheckPeakMeterMode(std::uint32_t detectType) {
+    if (detectType > 2) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
+}
+
 static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
+        Ngs2CustomGainIndex(voice, param.id);
+        ParamAs<Ngs2CustomVoiceGainParam>(param);
+        return CopyParam(param);
+    }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
         Ngs2CheckDelayControl(voice, param);
         return CopyParam(param);
@@ -763,6 +777,12 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         value.fbw_level = std::clamp(value.fbw_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN);
         value.lfe_level = std::clamp(value.lfe_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN);
         return value;
+    }
+    if ((voice.rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER) ||
+        (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER)) {
+        const auto& meter = ParamAs<Ngs2VoicePeakMeterParam>(param);
+        CheckPeakMeterMode(meter.detect_type);
+        return meter;
     }
     if (IsMasteringEffect(voice, param.id)) {
         CheckMasteringEffect(param);
@@ -933,6 +953,7 @@ void Ngs2Voice::ApplyPendingControls() {
                 else if constexpr (std::is_same_v<TValue, Ngs2VoicePortMatrixParam>) ports[value.port].matrix = value.matrix_id;
                 else if constexpr (std::is_same_v<TValue, Ngs2MatrixControl>) matrices[value.index] = std::move(value.levels);
                 else if constexpr (std::is_same_v<TValue, Ngs2SamplerVoicePitchParam>) pitch = value.ratio;
+                else if constexpr (std::is_same_v<TValue, Ngs2VoicePeakMeterParam>) Ngs2SetPeakMeter(*this, value.detect_type);
                 else if constexpr (std::is_same_v<TValue, Ngs2MasteringVoiceGainParam>) masteringGain = Ngs2MasteringGain{value.fbw_level, value.lfe_level};
                 else if constexpr (std::is_same_v<TValue, Ngs2SubmixerVoiceUserFxParam>) {
                     userFxHandler = value.handler;
@@ -1147,7 +1168,7 @@ void Ngs2SetFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam& param) {
 }
 
 void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType) {
-    if (detectType > 2) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
+    CheckPeakMeterMode(detectType);
     if (voice.peakMeterMode != detectType) {
         voice.peakMeterHistory.clear();
         voice.masteringChannelPeaks.clear();
@@ -1368,10 +1389,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                 auto queue = CurrentShape(voice);
                 if (!QueueBlocks(queue, ParamAs<Ngs2SamplerVoiceWaveformBlocksParam>(*param), voice.rack->maxWaveformBlocks)) return FULL_WAVEFORM_BLOCKS;
             }
-            if ((param->id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
-                const auto result = Ngs2ApplyCustomGainParam(voice, *param);
-                if (result != SCE_NGS2_OK) return result;
-            } else ApplyParam(voice, *param);
+            ApplyParam(voice, *param);
             if (param->next == 0) break;
         }
     } catch (const Ngs2ReturnCode& result) {
@@ -1628,7 +1646,10 @@ int APS5_VABI sceNgs2VoiceQueryInfo(uintptr_t voice_handle, uint32_t info_id, vo
     const Ngs2Lock lock;
     const Ngs2VoiceAccess access(voice_handle);
     auto* found = access.voice;
-    if (found == nullptr) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
+    if (found == nullptr) {
+        if (PS4_LIBRARY || voice_handle >= 0x10000) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
+        GuestFault_nid_no_patch(__func__);
+    }
     const auto& voice = *found;
     switch (info_id) {
         case SCE_NGS2_VOICE_INFO_CHANNELS: {

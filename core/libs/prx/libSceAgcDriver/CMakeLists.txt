@@ -365,6 +365,23 @@ foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-
     )
     list(APPEND agcSampleOrderShaderHeaders ${agcSampleOrderShaderHeader})
 endforeach()
+foreach(agcSampleZeroColorVariant IN ITEMS "R8;r8ui" "R16;r16ui" "R32;r32ui" "RG32;rg32ui" "RGBA32;rgba32ui")
+    list(GET agcSampleZeroColorVariant 0 agcSampleZeroColorName)
+    list(GET agcSampleZeroColorVariant 1 agcSampleZeroColorFormat)
+    set(agcSampleZeroColorShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/SampleZeroColor.comp)
+    set(agcSampleZeroColorShaderSpv ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}.spv)
+    set(agcSampleZeroColorShaderHeader ${agcTextureDetileGeneratedDir}/SampleZeroColor${agcSampleZeroColorName}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcSampleZeroColorShaderHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -DTEXEL_FORMAT=${agcSampleZeroColorFormat} -o "${agcSampleZeroColorShaderSpv}" "${agcSampleZeroColorShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcSampleZeroColorShaderSpv} -DOUTPUT=${agcSampleZeroColorShaderHeader}
+            -DSYMBOL=SAMPLE_ZERO_COLOR_${agcSampleZeroColorName}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcSampleZeroColorShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcSampleZeroColorShaderHeaders ${agcSampleZeroColorShaderHeader})
+endforeach()
 foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" "Linear;frag;1;0" "SmoothFragCoord;frag;0;1" "LinearFragCoord;frag;1;1")
     list(GET agcBarycentricProbeVariant 0 agcBarycentricProbeName)
     list(GET agcBarycentricProbeVariant 1 agcBarycentricProbeExtension)
@@ -385,7 +402,7 @@ foreach(agcBarycentricProbeVariant IN ITEMS "Vertex;vert;0;0" "Smooth;frag;0;0" 
     )
     list(APPEND agcBarycentricProbeShaderHeaders ${agcBarycentricProbeShaderHeader})
 endforeach()
-foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed)
+foreach(agcFirstSampleClass IN ITEMS Float Uint Sint Packed Nibble NibbleTruncated)
     string(TOUPPER "${agcFirstSampleClass}" agcFirstSampleSymbol)
     set(agcFirstSampleShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstSample.frag)
     set(agcFirstSampleShaderSpv ${agcTextureDetileGeneratedDir}/FirstSample${agcFirstSampleClass}.spv)
@@ -524,12 +541,14 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderDeviceProfile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Pm4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/NanSpeculationCounters.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ResultWarnings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubmissionCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameRecorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OpenXr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16FmaProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
@@ -601,11 +620,13 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PassHazards.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RecordingPool.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleOrder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/SampleZeroColor.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/StagedMerge.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarrierBatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/UnitShadow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Sampler.cpp
         ${agcSampleOrderShaderHeaders}
+        ${agcSampleZeroColorShaderHeaders}
         ${agcBarycentricProbeShaderHeaders}
         ${agcTextureDetileShaderHeader}
         ${agcReadbackHeaders}
@@ -1039,6 +1060,16 @@ if(BUILD_TESTING)
         target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
         target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
     endif()
+    add_library(agc_guest_memory_test_objects OBJECT
+            Execution/src/GuestMemory.cpp
+            Execution/src/ProfileOutput.cpp
+            Graphics/src/RuntimeSwitches.cpp
+            Execution/src/PerformanceTraceThread.cpp
+    )
+    target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
+    set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)
@@ -1280,6 +1311,8 @@ configure_windows_unwind(agc_shader_replay)
 add_executable(agc_frame_replay EXCLUDE_FROM_ALL
         tools/FrameReplay.cpp
         tools/PassRecorder.cpp
+        tools/PassStream.cpp
+        tools/WordCloseness.cpp
         Execution/src/FrameCapture.cpp
 )
 target_include_directories(agc_frame_replay PRIVATE ${LIBS_INCLUDE_DIR})
