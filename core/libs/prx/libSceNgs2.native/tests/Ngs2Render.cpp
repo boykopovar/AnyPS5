@@ -847,6 +847,29 @@ static void TestPeakMeterHistory() {
     }
 
     {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        std::vector<std::int16_t> levels(256 + 64 + 128 + 128, 8192);
+        std::fill_n(levels.begin(), 256 + 64 - 3, 16384);
+        const auto sampler = samplerFor(system, 2, levels);
+        Patch(sampler, master);
+        Control(sampler, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER, Ngs2VoicePeakMeterParam{{}, 2, 0});
+        Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+        const auto renderRms = [&](std::uint32_t frames) {
+            Require(sceNgs2SystemSetGrainSamples(system, frames) == SCE_NGS2_OK);
+            RenderI16(system, frames);
+            Ngs2SamplerVoiceState state{};
+            Require(sceNgs2VoiceGetState(sampler, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+            return state.peak_height;
+        };
+        Require(Near(renderRms(256), std::sqrt(253 * 0.25f / 256)));
+        Require(Near(renderRms(64), std::sqrt(317 * 0.25f / 320)));
+        Require(Near(renderRms(128), std::sqrt((64 * 0.25f + 128 * 0.0625f) / 192)));
+        Require(Near(renderRms(128), 0.25f));
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
         std::vector<std::int16_t> half(Grain, 0);
         for (std::uint32_t i = 0; i < Grain / 2; i++) half[i] = static_cast<std::int16_t>(16384);
         const auto system = CreateSystem();
