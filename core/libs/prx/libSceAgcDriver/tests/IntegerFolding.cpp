@@ -157,6 +157,18 @@ int main() {
         return b.Folds(highTop, false) && b.Keeps(highFits) && b.Folds(fieldLow, false) && b.Folds(fieldTop, false) && b.Keeps(fieldFits) && b.Folds(maskedLow, false) && b.Folds(mergedLow, false) && b.Keeps(mergedFits) && b.Folds(flippedLow, false) && b.Keeps(flippedFits);
     });
 
+    passed &= run("known bits swap through inversion and reverse through bit reversal", [] {
+        Builder b;
+        auto& reversed = b.Emit(IrOpcode::BitReverse32, IrType::U32, {&b.Binary(IrOpcode::BitwiseAnd32, b.Unknown(), 0xffu)});
+        auto& complemented = b.Emit(IrOpcode::BitwiseNot32, IrType::U32, {&b.Binary(IrOpcode::BitwiseOr32, b.Unknown(), 1u)});
+        auto& unconstrained = b.Emit(IrOpcode::BitReverse32, IrType::U32, {&b.Unknown()});
+        const auto reversedImpossible = b.Equal(reversed, 1u);
+        const auto complementedOdd = b.Equal(complemented, 3u);
+        const auto unconstrainedStillDynamic = b.Equal(unconstrained, 1u);
+        b.Fold();
+        return b.Folds(reversedImpossible, false) && b.Folds(complementedOdd, false) && b.Keeps(unconstrainedStillDynamic);
+    });
+
     passed &= run("known bits of a sum stop at the first unknown bit and include the carries below it", [] {
         Builder b;
         auto& offset = b.Binary(IrOpcode::IAdd32, b.Shifted(2u), 1u);
