@@ -10260,7 +10260,7 @@ StorageTexture::StoreDecision StorageTexture::decideStores(const std::vector<boo
                 continue;
             }
             if (written && drawn.rect) skippedLayer[layer] = true;
-            if (!blocksResolved.empty() && blocksResolved[blockOf(at)]) continue;
+            if (!composing && !blocksResolved.empty() && blocksResolved[blockOf(at)]) continue;
             if (leavesUnnamed && (to <= accessBlocks.first || from >= accessBlocks.second)) {
                 leftPending = true;
                 skippedLayer[layer] = true;
