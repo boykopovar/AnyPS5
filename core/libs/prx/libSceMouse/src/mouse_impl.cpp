@@ -18,6 +18,7 @@ std::mutex mouseMutex;
 std::array<MouseData, MOUSE_MAX_DATA_NUM> history{};
 int head = 0;
 int count = 0;
+bool tailIsMotion = false;
 bool initialized = false;
 bool opened = false;
 int openedUser = 0;
@@ -157,17 +158,14 @@ bool sharesRecord(const AbsoluteSample& first, const AbsoluteSample& second) {
     return first.connected && second.connected && first.buttons == second.buttons;
 }
 
-void enqueue(const MouseData& data) {
+void enqueue(const MouseData& data, bool isMotion = false) {
     if (count == MOUSE_MAX_DATA_NUM) {
         head = (head + 1) % MOUSE_MAX_DATA_NUM;
         --count;
     }
     history[(head + count) % MOUSE_MAX_DATA_NUM] = data;
     ++count;
-}
-
-bool motionOnly(const MouseData& data) {
-    return data.wheel == 0 && data.tilt == 0 && (data.x_axis != 0 || data.y_axis != 0);
+    tailIsMotion = isMotion;
 }
 
 std::int32_t saturatedSum(std::int32_t a, std::int32_t b) {
@@ -175,9 +173,9 @@ std::int32_t saturatedSum(std::int32_t a, std::int32_t b) {
 }
 
 bool mergeMotion(const MouseData& data) {
-    if (count == 0 || !motionOnly(data)) return false;
+    if (count == 0 || !tailIsMotion) return false;
     MouseData& tail = history[(head + count - 1) % MOUSE_MAX_DATA_NUM];
-    if (!motionOnly(tail) || tail.buttons != data.buttons || tail.connected != data.connected) return false;
+    if (tail.buttons != data.buttons || tail.connected != data.connected) return false;
     tail.timestamp = data.timestamp;
     tail.x_axis = saturatedSum(tail.x_axis, data.x_axis);
     tail.y_axis = saturatedSum(tail.y_axis, data.y_axis);
@@ -470,8 +468,8 @@ void Publish(const MouseInputEvent& event) {
     }
     if (!opened) return;
     const bool countsGiven = event.countsX != 0 || event.countsY != 0;
-    const bool noReport = event.button == 0 && !event.resetButtons && !event.connectionChange && event.wheel == 0 && event.tilt == 0;
-    if (noReport && event.x == 0 && event.y == 0 && !countsGiven) return;
+    const bool motionOnly = event.button == 0 && !event.resetButtons && !event.connectionChange && event.wheel == 0 && event.tilt == 0;
+    if (motionOnly && event.x == 0 && event.y == 0 && !countsGiven) return;
     if (event.resetButtons) buttons = 0;
     if (event.button != 0) {
         if (event.pressed) buttons |= event.button;
@@ -479,7 +477,7 @@ void Publish(const MouseInputEvent& event) {
     }
     const std::uint64_t timestamp = sceKernelGetProcessTime();
     enqueueAbsolute(AbsoluteSample{timestamp, buttons, countsGiven ? event.countsX : event.x, countsGiven ? event.countsY : event.y, event.wheel, event.tilt, connected});
-    if (noReport && event.x == 0 && event.y == 0) return;
+    if (motionOnly && event.x == 0 && event.y == 0) return;
     MouseData data{};
     data.timestamp = timestamp;
     data.connected = connected;
@@ -488,8 +486,8 @@ void Publish(const MouseInputEvent& event) {
     data.y_axis = event.y;
     data.wheel = event.wheel;
     data.tilt = event.tilt;
-    if (event.button == 0 && !event.resetButtons && mergeMotion(data)) return;
-    enqueue(data);
+    if (motionOnly && mergeMotion(data)) return;
+    enqueue(data, motionOnly);
 }
 
 }

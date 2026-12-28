@@ -170,6 +170,66 @@ void RequireDecoding(const Api& api, const std::vector<std::vector<std::uint8_t>
     Require(api.terminate(&context) == 0);
 }
 
+void RequireInterleavedStreams(const Api& api, const std::vector<std::vector<std::uint8_t>>& packets) {
+    std::uint32_t context = 0;
+    Require(api.initialize(&context) == 0);
+    std::array<std::uint8_t, 640> stateA{}, stateB{};
+    Require(api.createEx(&context, stateA.data(), 48000, 2) == 0);
+    Require(api.createEx(&context, stateB.data(), 48000, 2) == 0);
+    Reference referenceA(48000);
+    Reference unscaledA(48000);
+    Reference referenceB(48000);
+    opus_uint32 rangeA = 0;
+    opus_uint32 unscaledRangeA = 0;
+    opus_uint32 rangeB = 0;
+    for (std::size_t index = 0; index < 4; ++index) {
+        const auto expectedA = referenceA.Decode(packets[index], &rangeA);
+        Require(Decode(api, stateA.data(), packets[index], 960) == expectedA);
+        Require(static_cast<opus_uint32>(Get(api, stateA.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeA);
+        Require(unscaledA.Decode(packets[index], &unscaledRangeA) == expectedA);
+        const auto expectedB = referenceB.Decode(packets[index], &rangeB);
+        Require(Decode(api, stateB.data(), packets[index], 960) == expectedB);
+        Require(static_cast<opus_uint32>(Get(api, stateB.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeB);
+    }
+    Require(Get(api, stateA.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    Require(Get(api, stateB.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    Require(api.ctl(stateA.data(), OPUS_SET_GAIN_REQUEST, -1536) == 0);
+    Require(opus_decoder_ctl(referenceA.decoder.get(), OPUS_SET_GAIN(-1536)) == OPUS_OK);
+    Require(Get(api, stateA.data(), OPUS_GET_GAIN_REQUEST) == -1536);
+    Require(Get(api, stateB.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    bool gainChanged = false;
+    for (std::size_t index = 4; index < 8; ++index) {
+        const auto expectedA = referenceA.Decode(packets[index], &rangeA);
+        const auto actualA = Decode(api, stateA.data(), packets[index], 960);
+        Require(actualA == expectedA);
+        Require(static_cast<opus_uint32>(Get(api, stateA.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeA);
+        gainChanged = gainChanged || actualA != unscaledA.Decode(packets[index], &unscaledRangeA);
+
+        const auto expectedB = referenceB.Decode(packets[index], &rangeB);
+        Require(Decode(api, stateB.data(), packets[index], 960) == expectedB);
+        Require(static_cast<opus_uint32>(Get(api, stateB.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeB);
+        Require(Get(api, stateB.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    }
+    Require(gainChanged);
+    Require(api.ctl(stateA.data(), OPUS_RESET_STATE) == 0);
+    Require(Get(api, stateA.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    Require(Get(api, stateB.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    Reference freshA(48000);
+    for (std::size_t index = 8; index < packets.size(); ++index) {
+        const auto expectedA = freshA.Decode(packets[index], &rangeA);
+        Require(Decode(api, stateA.data(), packets[index], 960) == expectedA);
+        Require(static_cast<opus_uint32>(Get(api, stateA.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeA);
+
+        const auto expectedB = referenceB.Decode(packets[index], &rangeB);
+        Require(Decode(api, stateB.data(), packets[index], 960) == expectedB);
+        Require(static_cast<opus_uint32>(Get(api, stateB.data(), OPUS_GET_FINAL_RANGE_REQUEST)) == rangeB);
+        Require(Get(api, stateB.data(), OPUS_GET_GAIN_REQUEST) == 0);
+    }
+    Require(api.destroy(stateA.data()) == 0);
+    Require(api.destroy(stateB.data()) == 0);
+    Require(api.terminate(&context) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -180,4 +240,5 @@ int main() {
         RequireRequests(*api);
         RequireDecoding(*api, packets);
     }
+    RequireInterleavedStreams(opus, packets);
 }
