@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_OPENXR_HPP
 
 #include <vulkan/vulkan.h>
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 
 #include <cstdint>
 #include <string>
@@ -35,7 +36,5 @@ void EndSession(VkDevice device);
 void Shutdown();
 
 }
-
-extern "C" bool AgcDriverOpenXrSessionActive_nid_no_patch();
 
 #endif

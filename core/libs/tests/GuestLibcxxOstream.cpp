@@ -403,6 +403,109 @@ void TestWrite() {
     Require(buffer.xsputnCalls == 5 && stream.ios.base.state == FailBit);
 }
 
+struct Source : Buffer {
+    std::string text;
+    std::size_t next{};
+    std::size_t chunk{};
+    int underflowCalls{};
+    int uflowCalls{};
+    bool underflowThrows{};
+};
+
+int APS5_VABI Underflow(Source* source) {
+    ++source->underflowCalls;
+    if (source->underflowThrows) ThrowGuest();
+    if (source->next == source->text.size()) return Eof;
+    if (source->chunk == 0) return static_cast<unsigned char>(source->text[source->next]);
+    const auto size = std::min(source->chunk, source->text.size() - source->next);
+    source->getStart = source->getCurrent = source->text.data() + source->next;
+    source->getEnd = source->getStart + size;
+    source->next += size;
+    return static_cast<unsigned char>(*source->getCurrent);
+}
+
+int APS5_VABI Uflow(Source* source) {
+    ++source->uflowCalls;
+    return static_cast<unsigned char>(source->text[source->next++]);
+}
+
+const void* const sourceVtable[14]{
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    reinterpret_cast<const void*>(&Underflow), reinterpret_cast<const void*>(&Uflow), nullptr, nullptr, nullptr,
+};
+
+void InitSource(Source& source, const std::string& text, std::size_t chunk) {
+    source.vtable = sourceVtable;
+    source.text = text;
+    source.chunk = chunk;
+}
+
+void* InsertSource(void* stream, void* source) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(stream, source);
+}
+
+void TestInsertBuffer() {
+    for (const std::size_t chunk : {0u, 1u, 3u, 100u}) {
+        Buffer buffer;
+        InitBuffer(buffer);
+        WideStream stream;
+        InitStream(stream, &buffer);
+        stream.ios.base.flags = UnitBuffered;
+        Source source;
+        InitSource(source, {'a', '\0', static_cast<char>(0xff), 'd', 'e'}, chunk);
+        Require(InsertSource(&stream, &source) == &stream);
+        Require(stream.ios.base.state == 0 && buffer.putCurrent == buffer.area + 5 && buffer.syncCalls == 1);
+        Require(std::memcmp(buffer.area, source.text.data(), 5) == 0);
+        Require(source.next == 5 && source.getCurrent == source.getEnd && source.uflowCalls == (chunk == 0 ? 5 : 0));
+        InsertSource(&stream, &source);
+        Require(stream.ios.base.state == FailBit && buffer.putCurrent == buffer.area + 5);
+        const auto calls = source.underflowCalls;
+        InsertSource(&stream, &source);
+        Require(source.underflowCalls == calls);
+    }
+
+    Buffer buffer;
+    InitBuffer(buffer);
+    buffer.putEnd = buffer.area + 2;
+    buffer.overflowResult = Eof;
+    WideStream stream;
+    InitStream(stream, &buffer);
+    Source source;
+    InitSource(source, "abcd", 4);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == 0 && buffer.overflowCalls == 1 && buffer.overflowValue == 'c');
+    Require(source.getCurrent == source.text.data() + 2);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit && buffer.overflowCalls == 2 && source.getCurrent == source.text.data() + 2);
+
+    stream.ios.base.state = 0;
+    InsertSource(&stream, nullptr);
+    Require(stream.ios.base.state == BadBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireFailure([&] { InsertSource(&stream, nullptr); });
+    Require(stream.ios.base.state == BadBit);
+
+    source.getCurrent = source.getEnd;
+    source.underflowThrows = true;
+    stream.ios.base.state = 0;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == (FailBit | BadBit));
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit | BadBit;
+    RequireGuestError([&] { InsertSource(&stream, &source); });
+    Require(stream.ios.base.state == (FailBit | BadBit));
+
+    source.vtable = nullptr;
+    stream.ios.base.state = 0;
+    RequireInvalid([&] { InsertSource(&stream, &source); });
+    RequireInvalid([&] { InsertSource(nullptr, &source); });
+}
+
 void TestFlush() {
     Buffer buffer;
     InitBuffer(buffer);
@@ -609,6 +712,7 @@ int main() {
     TestSentry();
     TestPut();
     TestWrite();
+    TestInsertBuffer();
     TestFlush();
     TestDestructors();
     TestGuestVtables();
