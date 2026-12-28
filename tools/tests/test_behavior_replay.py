@@ -216,6 +216,25 @@ class BehaviorTests(unittest.TestCase):
             self.assertIn("--atol", errors.getvalue())
             self.assertFalse(output.exists())
 
+    def test_generate_preserves_existing_edits(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "calls.jsonl"
+            target = Path(directory) / "case.cpp"
+            capture.write_text(json.dumps(dict(function="sceAudioOutInit", args=[], result=0)), encoding="utf-8")
+            command = [sys.executable, subject.__file__, capture, "--generate", target]
+            first = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            edited = target.read_bytes() + b"\n"
+            target.write_bytes(edited)
+            second = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertEqual(second.returncode, 2)
+            self.assertNotIn(b"Traceback", second.stderr)
+            self.assertEqual(target.read_bytes(), edited)
+
+
     def test_generator(self):
         handle = {"$handle": 6789}
         rows = [dict(function="sceAudioOutOpen", args=[1, 0, 0, 256, 48000, 1], result=handle),
