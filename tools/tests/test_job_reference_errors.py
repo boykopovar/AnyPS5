@@ -196,6 +196,33 @@ class DependencyStagingTests(unittest.TestCase):
             runner.stage_libraries(destination, root / "build", None, ["libc.prx"])
             self.assertEqual({path.name: path.read_bytes() for path in destination.iterdir()}, images)
 
+    def test_cycles_and_case_variants_stage_each_provider_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            providers = root / "build/core/libs/libs"
+            providers.mkdir(parents=True)
+            toolchain = root / "toolchain"
+            toolchain.mkdir()
+            images = {"A.prx": b"A", "B.prx": b"B", "Shared.dll": b"shared"}
+            for name in ("A.prx", "B.prx"):
+                (providers / name).write_bytes(images[name])
+            (toolchain / "Shared.dll").write_bytes(images["Shared.dll"])
+            graph = {"A.prx": ["B.prx", "Shared.dll"], "B.prx": ["a.PRX", "SHARED.DLL"], "Shared.dll": []}
+            scanned = []
+
+            def imports(path):
+                scanned.append(path.name)
+                return graph[path.name]
+
+            destination = root / "staged"
+            destination.mkdir()
+            with mock.patch.object(runner, "read_host_imports", side_effect=imports):
+                runner.stage_libraries(destination, root / "build", toolchain, ["A.prx"])
+            staged = {path.name: path.read_bytes() for path in destination.iterdir()}
+            self.assertEqual(staged, images)
+            self.assertCountEqual(scanned, graph)
+            self.assertTrue(all(scanned.count(name) == 1 for name in graph))
+
 
 @unittest.skipUnless(sys.platform in ("win32", "linux"), "reference CLI supports Windows and Linux")
 class ReferenceErrorTests(unittest.TestCase):
