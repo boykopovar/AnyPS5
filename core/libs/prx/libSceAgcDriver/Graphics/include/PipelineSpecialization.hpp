@@ -15,7 +15,7 @@ namespace AgcDriver::Graphics {
 class PipelineSpecialization {
 public:
     static void Validate(const ShaderRecompiler::RecompileResult& shader) {
-        const auto& words = shader.spirv;
+        const auto words = shader.spirv.Words();
         Require(words.size() >= 5 && words[0] == spv::MagicNumber && words[3] != 0, "invalid specialization module header");
         std::set<std::uint32_t> unsignedTypes;
         std::map<std::uint32_t, std::uint32_t> constants;
@@ -52,10 +52,11 @@ public:
         }
     }
 
-    PipelineSpecialization(const ShaderRecompiler::RecompileResult& shader, VkDeviceAddress atomicLockTable, std::uint32_t layerBase, std::uint32_t layerCount) : PipelineSpecialization(shader, atomicLockTable) {
+    PipelineSpecialization(const ShaderRecompiler::RecompileResult& shader, VkDeviceAddress atomicLockTable, VkDeviceAddress sampleCounter, std::uint32_t layerBase, std::uint32_t layerCount) : PipelineSpecialization(shader, atomicLockTable) {
         for (auto& constant : values) {
             if (constant.id == ShaderRecompiler::PipelineSpecialization::MeshLayerBase) constant.value = layerBase;
             if (constant.id == ShaderRecompiler::PipelineSpecialization::MeshLayerCount) constant.value = layerCount;
+            if (ShaderRecompiler::PipelineSpecialization::IsSampleCounter(constant.id)) constant.value = static_cast<std::uint32_t>(sampleCounter >> (32u * (constant.id - ShaderRecompiler::PipelineSpecialization::SampleCounterBase)));
         }
     }
 

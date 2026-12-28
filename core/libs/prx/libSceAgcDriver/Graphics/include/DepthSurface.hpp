@@ -37,12 +37,28 @@ bool DepthPlanesStale();
 std::uint64_t NextRecordOrder();
 std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
+bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
+std::uint64_t StalePlanesSerial();
+struct DepthResultsQuery {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    const Texture* sampled = nullptr;
+    bool over = false;
+};
+void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries);
+std::uint64_t DepthProducerSerial();
+void HostWrittenDepthGuardsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over);
 struct DepthPlaneStoreStatistics {
     std::uint64_t stores = 0;
     std::uint64_t units = 0;
     std::uint64_t bytes = 0;
 };
 DepthPlaneStoreStatistics DepthPlaneStoreCounts();
+struct HostDepthPlanes {
+    std::size_t read = 0;
+    std::size_t left = 0;
+};
+HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t address, std::span<const std::byte> bytes)>& visit);
 std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered);
 bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std::uint32_t samples);
@@ -199,13 +215,17 @@ std::size_t DiscardFilledDepthPlanes(std::uint64_t address, std::size_t bytes, s
 void NoteDepthRenderControl(const DepthRenderControl& draw);
 bool DepthRenderControlDrains(const DepthRenderControl& draw);
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile);
-std::uint64_t HtileMetadataBytes(VkExtent2D extent);
+std::uint64_t HtileMetadataBytes(VkExtent2D extent, bool pipeAligned = true);
+std::uint64_t DepthHtileBytes(const DepthTarget& target);
 bool HtileFillCovers(std::uint64_t htile, VkExtent2D extent, std::uint64_t address, std::size_t bytes);
+bool HtileFillCovers(const DepthTarget& target, std::uint64_t address, std::size_t bytes);
 std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
 std::optional<VkExtent2D> ActiveDepthExtent(VkDevice device, std::uint64_t address);
 std::shared_ptr<Texture> DepthSurfaceFirstSample(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, VkComponentMapping components);
 std::size_t DepthPlaneCopyCount();
 VkDeviceSize DepthPlaneCopyBytes();
+VkDeviceSize DepthPlaneCopyBudget(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported = nullptr, bool integratedGpu = false);
+VkDeviceSize DepthPlaneCopyBudget(const Context& context);
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
 struct DepthBiasConstant {
     float value;

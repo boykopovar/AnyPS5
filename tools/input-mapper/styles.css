@@ -104,6 +104,7 @@ input::placeholder { color: #b6b9c4; }
 .configuration-editor { margin-block: 20px; }
 .configuration-editor summary { cursor: pointer; padding-block: 8px; }
 #controller-remaps, #axis-remaps, #input-setting-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; }
+#controller-remaps, #axis-remaps { align-items: start; }
 #controller-remaps label, #axis-remaps label, #input-setting-values label { display: grid; gap: 4px; min-width: 0; margin: 0; direction: inherit; }
 #controller-remaps select, #axis-remaps select, #input-setting-values input, #input-setting-values select { width: 100%; }
 .tag { font-size: 11px; color: #b6bcc9; white-space: nowrap; }
