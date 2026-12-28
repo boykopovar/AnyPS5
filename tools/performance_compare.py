@@ -99,7 +99,7 @@ def validate(summary):
             raise ValueError(f"{field} must be an object")
         for name, value in phases.items():
             number(value, f"{field}.{name}")
-    for field in ("graphics_track", "owned_draw_counts"):
+    for field in ("graphics_track", "owned_draw_counts", "owned_storage_counts"):
         counters = summary.get(field, {})
         if not isinstance(counters, dict) or any(not isinstance(name, str) for name in counters):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
@@ -205,10 +205,15 @@ def phase_per_present(summary, name):
     return total / summary["presents"] if total is not None else None
 
 
+def unbound_counts(summary):
+    counts = {"draw": summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0),
+              "storage": summary.get("owned_storage_counts", {}).get("OwnedStorage.unbound", 0)}
+    return {kind: count for kind, count in counts.items() if count}
+
+
 def has_event_loss(summary):
     threads = summary.get("trace_dropped_threads", {}).values()
-    unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-    explained = unbound or any(thread.get("totals_full", False) for thread in threads)
+    explained = unbound_counts(summary) or any(thread.get("totals_full", False) for thread in threads)
     return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
 
 
@@ -255,9 +260,8 @@ def compare(baseline, candidate):
         totals_full = any(thread.get("totals_full", False) for thread in threads.values())
         if totals_full:
             notes.append(f"{label}: phase totals are incomplete because a thread's totals table overflowed.")
-        unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-        if unbound:
-            notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
+        for kind, count in unbound_counts(summary).items():
+            notes.append(f"{label}: {count} unbound {kind} counts could not be attributed.")
         if has_event_loss(summary):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
