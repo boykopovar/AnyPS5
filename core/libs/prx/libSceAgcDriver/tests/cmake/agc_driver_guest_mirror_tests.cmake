@@ -23,7 +23,9 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_guest_mirror_held_import PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ARM_BLOCKS=1;APS5_ASSERT_GPU_LOCK=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
         add_test(NAME agc_driver_guest_mirror_held_import_no_settles COMMAND agc_driver_guest_mirror_tests --held-import)
         set_tests_properties(agc_driver_guest_mirror_held_import_no_settles PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ARM_BLOCKS=1;APS5_ASSERT_GPU_LOCK=1;APS5_NO_DEFERRED_SETTLES=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
-        set_tests_properties(agc_driver_guest_mirror_held_import agc_driver_guest_mirror_held_import_no_settles PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME agc_driver_guest_mirror_made_after_build COMMAND agc_driver_guest_mirror_tests --made-after-build)
+        set_tests_properties(agc_driver_guest_mirror_made_after_build PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ARM_BLOCKS=1;APS5_ASSERT_GPU_LOCK=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+        set_tests_properties(agc_driver_guest_mirror_made_after_build agc_driver_guest_mirror_held_import agc_driver_guest_mirror_held_import_no_settles PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(agc_driver_guest_mirror_unarmed PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_ARM_BLOCKS=unset:")

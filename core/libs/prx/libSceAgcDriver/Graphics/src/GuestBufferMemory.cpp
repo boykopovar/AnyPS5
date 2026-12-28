@@ -9375,6 +9375,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             for (auto* mirror : space->mirrors) mirror->lastDispatch = stamp;
         }
     }
+    mirrorAddressable = addressable;
     auto* mirrorRecorder = Recorder::Active();
     if (mirrorRecorder != nullptr && mirrorRecorder->Device() == context.device && GuestMirror::Enabled()) {
         guestMirror = GuestMirror::Existing(context.device);
@@ -9388,7 +9389,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             if (region.pending && guestMirrorCandidate(region, addressable) && guestMirror->Contains(region.begin, region.end)) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "mirrored buffer region");
         }
         guestMirror->AllowRemapped(*mirrorRecorder);
-        mirrorAddressable = addressable;
+        writesRefusedIn = guestMirror.get();
         mirrorClears = guestMirror->Clears();
         refuseMirrorWrites(*guestMirror, *mirrorRecorder, addressable);
         guestMirror->Service(*mirrorRecorder);
@@ -11835,13 +11836,16 @@ bool GuestBufferMemory::ServeMirrorRegions(Recorder& recorder) const {
 }
 
 bool GuestBufferMemory::SettleMirrorRegions(Recorder& recorder) const {
-    if (guestMirror == nullptr) {
-        GuestMirror::ServiceActive(recorder);
-        return false;
-    }
-    if (const auto clears = guestMirror->Clears(); clears != mirrorClears) {
-        refuseMirrorWrites(*guestMirror, recorder, mirrorAddressable);
+    const auto mirror = guestMirror != nullptr ? guestMirror : GuestMirror::Existing(context.device);
+    if (mirror == nullptr) return false;
+    if (const auto clears = mirror->Clears(); writesRefusedIn != mirror.get() || clears != mirrorClears) {
+        refuseMirrorWrites(*mirror, recorder, mirrorAddressable);
+        writesRefusedIn = mirror.get();
         mirrorClears = clears;
+    }
+    if (guestMirror == nullptr) {
+        mirror->Service(recorder);
+        return false;
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> served;
     for (const auto& region : regions) {

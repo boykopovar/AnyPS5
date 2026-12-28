@@ -783,6 +783,7 @@ private:
     Context context;
     std::shared_ptr<GuestMirror> guestMirror;
     bool mirrorAddressable = false;
+    mutable const GuestMirror* writesRefusedIn = nullptr;
     mutable std::uint64_t mirrorClears = 0;
     bool stagingAllowed = false;
     bool passStaging = false;

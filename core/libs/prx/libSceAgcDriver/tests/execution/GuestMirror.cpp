@@ -1154,6 +1154,29 @@ void ReadBothWays(AgcDriver::VulkanDevice& device, const GuestHeap& heap, std::u
 }
 
 #ifdef _WIN32
+void MirrorMadeAfterBuildTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const GuestHeap& written, const OutputBlock& output) {
+    const auto existing = [&] { return GuestMirror::Existing(device.graphicsContext().device); };
+    const auto target = written.At(3);
+    heap.Fill(0, 0xd1000000u);
+    auto file = ReadFileInto(heap, 0);
+    bool madeByBuild = false;
+    GuestMirror::SetBeforeRecordForTests([&] {
+        madeByBuild = existing() != nullptr;
+        file.reset();
+        static_cast<void>(GuestMirror::For(device.graphicsContext()));
+    });
+    StoreAddress(device, heap.At(0), target);
+    Require(!madeByBuild && existing() != nullptr, "guest mirror: the mirror was not made between a build and its commands");
+    if (!existing()->Contains(written.Address(), written.Address() + HeapBytes)) {
+        std::puts("skipped the store built before the mirror: the writable heap lies outside the mirror's window");
+        return;
+    }
+    RequireRefused(Mirror(device), target, "a block stored by a build older than the mirror");
+    CopyView(device, target, output);
+    RequireRead(output, 0xd1000000u, "a V# read of a block stored by a build older than the mirror");
+    std::cout << "a build older than the mirror refuses the blocks it stores into\n";
+}
+
 void FileReadFirstMirrorTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
     const auto existing = [&] { return GuestMirror::Existing(device.graphicsContext().device); };
     heap.Fill(0, 0xd0000000u);
@@ -1504,6 +1527,13 @@ int main(int argc, char** argv) {
             std::puts("guest mirror discarded first batch tests passed");
             return 0;
         }
+#ifdef _WIN32
+        if (argc > 1 && std::string_view(argv[1]) == "--made-after-build") {
+            MirrorMadeAfterBuildTests(*device, heap, written, output);
+            std::puts("guest mirror made after a build tests passed");
+            return 0;
+        }
+#endif
         if (argc > 1 && std::string_view(argv[1]) == "--late-arming") {
 #ifdef _WIN32
             FileReadFirstMirrorTests(*device, heap, output);
