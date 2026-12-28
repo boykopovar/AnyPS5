@@ -112,6 +112,7 @@ struct Submission {
     };
     std::vector<IndirectSegment> indirectSegments;
     std::map<std::uint32_t, std::shared_ptr<IVideoOutput>> outputs;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::shared_ptr<IRenderingWait>> submittedWaits;
     const std::uint32_t* root = nullptr;
     std::size_t rootWords = 0;
     std::uint64_t rootCopiedAt = 0;

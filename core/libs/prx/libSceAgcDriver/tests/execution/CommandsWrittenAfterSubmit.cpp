@@ -427,6 +427,8 @@ void RunStoreOfSubmissionBefore(const GuestBlock& memory, bool parses) {
     std::printf("%s: correct\n", name.c_str());
 }
 
+constexpr std::uint32_t UnregisteredSinceSubmit = 12;
+
 struct Tickets {
     std::mutex mutex;
     std::condition_variable changed;
@@ -495,7 +497,10 @@ public:
         std::lock_guard lock(tickets->mutex);
         return std::make_shared<TicketWait>(tickets, index, tickets->issued.at(index));
     }
-    std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override { return std::make_shared<ReachedFlipsWait>(tickets, index); }
+    std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override {
+        if (index == UnregisteredSinceSubmit) throw std::runtime_error("wait buffer is not registered");
+        return std::make_shared<ReachedFlipsWait>(tickets, index);
+    }
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info) override {
         std::lock_guard lock(tickets->mutex);
         return std::make_shared<TicketFlip>(tickets, info.index, ++tickets->issued.at(info.index));
@@ -866,7 +871,7 @@ int RunTruncatedWait(std::string& failure) {
 int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 25> programs;
+    static std::array<StoreProgram, 26> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -896,7 +901,7 @@ int RunAll(std::string& failure) {
     }
     const auto output = std::make_shared<TicketOutput>();
     AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
-    const std::array<WaitCase, 7> renderingWaits{{
+    const std::array<WaitCase, 8> renderingWaits{{
         {"a rendering wait rewritten commands kept", 0, true, true, true, {0}},
         {"a rendering wait a dispatch wrote", 0, false, true, true, {1}},
         {"a rendering wait a dispatch wrote into unread commands", 0, false, false, true, {2}},
@@ -904,8 +909,9 @@ int RunAll(std::string& failure) {
         {"a first rendering wait a dispatch wrote for a buffer a later submission flips", 2, false, true, true, {0}},
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
         {"a first rendering wait a dispatch wrote into unread commands for a buffer a later submission flips", 3, false, false, true, {0}},
+        {"a rendering wait rewritten commands kept for a buffer unregistered since the submit", UnregisteredSinceSubmit, true, true, false, {0}},
     }};
-    const std::array<std::function<void()>, 33> waits{
+    const std::array<std::function<void()>, 34> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
@@ -928,6 +934,7 @@ int RunAll(std::string& failure) {
         [&] { RunWaitBeforeFlipOfOtherQueue(memory, output); },
         [&] { RunWaitBehindWrittenFlip(programs[cases.size() + 17], memory, output); },
         [&] { RunRenderingWait(programs[cases.size() + 15], memory, output, renderingWaits[6]); },
+        [&] { RunRenderingWait(programs[cases.size() + 21], memory, output, renderingWaits[7]); },
         [&] { RunWaitBehindHeldFlip(programs[cases.size() + 18], memory, output); },
         [&] { RunWaitBeforeEopFlip(programs[cases.size() + 16], memory, output); },
         [&] { RunWaitBeforeOwnEopFlip(programs[cases.size() + 19], memory, output); },
