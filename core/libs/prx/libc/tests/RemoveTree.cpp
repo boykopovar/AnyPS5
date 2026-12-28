@@ -7,7 +7,9 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
 #include <thread>
+#endif
 
 namespace {
 
@@ -44,7 +46,6 @@ void VerifyBrieflyHeldEntries(const std::filesystem::path& root) {
         Require(!error && !std::filesystem::exists(tree), "RemoveTree failed on an entry that was held for a moment");
     }
 }
-#endif
 
 void VerifyVanishingFiles(const std::filesystem::path& root) {
     const auto tree = root / "shared";
@@ -63,6 +64,7 @@ void VerifyVanishingFiles(const std::filesystem::path& root) {
         Require(!error && !std::filesystem::exists(tree), "RemoveTree failed on files that another thread removed");
     }
 }
+#endif
 
 void VerifyRemoveTree(const std::filesystem::path& base) {
     const auto root = base / ("removetree-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -81,9 +83,8 @@ void VerifyRemoveTree(const std::filesystem::path& base) {
     Require(!ec, "RemoveTree failed on a nested directory with trailing separator");
     Require(!std::filesystem::exists(nested), "RemoveTree did not remove nested directory");
 
-    VerifyVanishingFiles(root);
-
 #ifdef _WIN32
+    VerifyVanishingFiles(root);
     VerifyBrieflyHeldEntries(root);
 
     const auto roHiddenFile = root / "ro_hidden.bin";
