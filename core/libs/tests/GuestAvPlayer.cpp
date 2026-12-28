@@ -1546,6 +1546,7 @@ struct FaultingMovie {
     std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
     std::atomic_bool fail = false;
     std::atomic_bool holdRead = false;
+    std::uint64_t holdFrom = 0;
     bool failHeldChunk = false;
     std::atomic_bool reading = false;
     std::atomic_bool empty = false;
@@ -1554,7 +1555,7 @@ struct FaultingMovie {
 
 std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
     auto& source = *static_cast<FaultingMovie*>(object);
-    if (source.holdRead && (!source.failHeldChunk || position >= 128 * 1024)) {
+    if (source.holdRead && position >= source.holdFrom) {
         source.reading = true;
         if (!WaitFor([&] { return !source.holdRead; }) || source.failHeldChunk) {
             ++source.failedReads;
@@ -2914,20 +2915,71 @@ void TestBufferedAudioEof() {
         return last;
     };
 
-    {
+    enum class PendingRead { Restart, Resume, Fail, Jump, JumpBeforePacket };
+    for (const auto mode : {PendingRead::Restart, PendingRead::Resume, PendingRead::Fail, PendingRead::Jump, PendingRead::JumpBeforePacket}) {
         RestartOnStop test;
-        test.movie.failHeldChunk = true;
+        test.restart = mode == PendingRead::Restart;
+        const bool beforePacket = mode == PendingRead::JumpBeforePacket;
+        test.movie.holdFrom = beforePacket ? 0 : 128 * 1024;
+        test.movie.failHeldChunk = mode != PendingRead::Resume;
         SeparateMovieChunks(test.movie, 4013);
         auto* player = open(test.events, true, &test.movie, &test);
         leaveFinalFrame(player, false);
         test.movie.holdRead = true;
         Check(sceAvPlayerSetLooping(player, true) == 0, "restart loop enable failed");
         AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
-        Check(WaitFor([&] { return test.movie.reading && AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1; }), "read did not block after prefetch");
+        Check(WaitFor([&] {
+            const auto queued = AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player);
+            return test.movie.reading && (beforePacket ? queued == 1 : queued > 1);
+        }), "read did not block at the requested loop boundary");
         Check(sceAvPlayerSetLooping(player, false) == 0, "restart loop cancellation failed");
         AvPlayerFrameInfo sound{};
+        if (mode == PendingRead::Jump || beforePacket) {
+            Check(sceAvPlayerJumpToTime(player, 0) == 0, "jump while read pending failed");
+            Check(sceAvPlayerSetLooping(player, true) == 0, "loop enable during jump failed");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return test.events.Seen(EventWarning, JumpComplete); }), "pending jump never completed");
+            Check(test.movie.failedReads == 1 && sceAvPlayerIsActive(player), "cancelled read interrupted the jump");
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "audio missing after jump");
+            auto previous = sound.timestamp;
+            Check(WaitFor([&] {
+                if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+                const bool wrapped = sound.timestamp < previous;
+                previous = sound.timestamp;
+                return wrapped;
+            }), "loop setting lost during jump");
+            Check(sceAvPlayerIsActive(player) && !test.events.Seen(EventStop) && test.events.Count(EventWarning, LoopingBack) == 1, "jump did not resume looping");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
+        if (mode == PendingRead::Fail) {
+            std::uint64_t last = 0;
+            Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &last), "missing original frame before read failure");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return test.movie.failedReads != 0; }), "prefetched read did not fail");
+            Check(sceAvPlayerIsActive(player), "cancelled read stopped the current pass");
+            Check(sceAvPlayerSetLooping(player, true) == 0, "failed pass was not re-enabled");
+            Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }), "re-enabled loop lost the read error");
+            std::uint64_t queued = 0;
+            Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == last, "original audio drained on error");
+            Check(sceAvPlayerPause(player) == OperationFailed && !test.events.Seen(EventStop), "read error became natural EOF");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
         const auto last = pullFinal(player, sound);
         const bool active = sceAvPlayerIsActive(player);
+        if (mode == PendingRead::Resume) {
+            Check(active && sceAvPlayerSetLooping(player, true) == 0, "pending loop was not re-enabled");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "pending loop never resumed");
+            Check(sound.timestamp < last && test.events.Count(EventWarning, LoopingBack) == 1, "resumed loop did not rewind once");
+            Check(!test.events.Seen(EventStop) && test.movie.failedReads == 0, "resumed loop stopped or timed out");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
         test.movie.holdRead = false;
         Check(WaitFor([&] { return test.events.Count(EventPlay) == 2; }), "restart play missing");
         Check(test.result == 0 && test.movie.failedReads == 1, "restart missed the old read failure");

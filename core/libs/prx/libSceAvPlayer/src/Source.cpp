@@ -443,9 +443,13 @@ public:
         {
             std::lock_guard lock(mutex);
             requestedLooping = enabled;
-            if (enabled && finishedLocked()) return;
+            if (enabled && (reposition || finishedLocked())) return;
             looping = enabled;
             if (enabled && demuxState == DemuxState::End) demuxState = DemuxState::Loop;
+            if (enabled && started && demuxState == DemuxState::DeferredError) {
+                demuxState = DemuxState::Error;
+                events.OnError();
+            }
         }
         condition.NotifyAll();
     }
@@ -548,14 +552,14 @@ public:
 
     bool Finished() override {
         std::lock_guard lock(mutex);
-        return !demuxBusy && finishedLocked();
+        return finishedLocked();
     }
 
 private:
-    enum class DemuxState { Reading, Loop, End, Error };
+    enum class DemuxState { Reading, Loop, End, DeferredError, Error };
 
     bool demuxEnded() const {
-        return demuxState == DemuxState::End || demuxState == DemuxState::Error;
+        return demuxState == DemuxState::End || demuxState == DemuxState::DeferredError || demuxState == DemuxState::Error;
     }
 
     bool cancelledLoop(std::uint64_t epoch) const {
@@ -567,7 +571,7 @@ private:
     }
 
     bool finishedLocked() const {
-        if (!started || reposition) return false;
+        if (!started || reposition || demuxBusy) return false;
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
             if (!drained(*decoder)) return false;
@@ -1041,7 +1045,14 @@ private:
                 if (failed) APS5_LOG_ERR("Could not read a packet: %d", result);
                 std::lock_guard lock(mutex);
                 const bool cancelled = awaitingPacket ? !looping : cancelledLoop(demuxEpoch);
-                if (failed && !cancelled && (!awaitingPacket || !endQueued)) events.OnError();
+                if (failed && cancelled && format->pb) format->pb->error = 0;
+                if (failed && (!awaitingPacket || !endQueued)) {
+                    if (cancelled) {
+                        finish(DemuxState::DeferredError);
+                        continue;
+                    }
+                    events.OnError();
+                }
                 if (!failed && looping && !awaitingPacket) demuxState = DemuxState::Loop;
                 else finish(failed || awaitingPacket ? DemuxState::Error : DemuxState::End);
                 continue;
