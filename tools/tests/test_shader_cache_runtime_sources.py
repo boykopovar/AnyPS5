@@ -299,6 +299,14 @@ class ShardTests(unittest.TestCase):
                 sharded = [test.id() for index in range(count) for test in iter_test_cases(shard_suite(index, count))]
                 self.assertEqual(sorted(sharded), discovered)
 
+    def test_registered_shard_count_gives_each_case_its_own_shard(self):
+        discovered = list(iter_test_cases(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+        registered = re.findall(r'^    def test_', Path(__file__).read_text(encoding='utf-8'), re.M)
+        self.assertEqual(len(registered), len(discovered))
+        for index in range(len(registered)):
+            with self.subTest(index=index):
+                self.assertEqual(len(list(iter_test_cases(shard_suite(index, len(registered))))), 1)
+
     def test_invalid_shard_is_rejected(self):
         for index, count in ((0, 0), (-1, 2), (2, 2)):
             with self.subTest(index=index, count=count), self.assertRaises(ValueError):

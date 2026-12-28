@@ -76,6 +76,10 @@ inline HostImportStart HostImportBufferStart(const HostImport& import) {
     return {import.base - import.lead, import.address - import.lead};
 }
 
+inline VkDeviceAddress HostImportDeviceAddress(const HostImport& import, std::uint64_t address) {
+    return HostImportBufferStart(import).device + HostImportOffset(import, address);
+}
+
 enum class ImportWatch : std::uint8_t { Watch, Unwatch };
 enum class SnapshotService : std::uint8_t { Served, Outside, Partial, Changed };
 
@@ -173,6 +177,7 @@ void SetHostImportBudget(std::uint64_t bytes);
 std::uint64_t HostImportBudgetFor(const VkPhysicalDeviceMemoryProperties& memory, const VkPhysicalDeviceMemoryBudgetPropertiesEXT* reported, std::uint64_t configured, std::uint64_t liveBytes);
 bool HostImportsInHeapUsage(VkDriverId driver);
 VkPhysicalDeviceMemoryBudgetPropertiesEXT UsageWithoutHostImports(const VkPhysicalDeviceMemoryProperties& memory, VkPhysicalDeviceMemoryBudgetPropertiesEXT reported, std::uint64_t liveBytes, bool importsInUsage);
+std::uint64_t GrownHostImportBudget(std::uint64_t configured, std::uint64_t granted, std::uint64_t usage, std::uint64_t liveBytes);
 std::uint64_t HostImportBudgetWith(std::uint64_t configured, bool set, std::uint64_t reported, bool allocationFailed, std::uint64_t ceiling);
 void SetAddressCopyLimit(std::uint64_t bytes);
 void SetHostImportDeferredSettles(bool enabled);
@@ -345,6 +350,9 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryRetakes = 0;
     std::uint64_t releasesWithoutRoom = 0;
     std::uint64_t rebuiltGrowthRelease = 0;
+    std::uint64_t updated = 0;
+    std::uint64_t updateKeptRanges = 0;
+    std::uint64_t updateRanges = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -539,7 +547,7 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites(const Recorder& recorder) const;
+    void MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed = false) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -571,7 +579,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, bool copyBacksOwed = false) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.

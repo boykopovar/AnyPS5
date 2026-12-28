@@ -38,6 +38,13 @@ AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, co
     return result;
 }
 
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum) {
+    for (int i = 0; i < bufferNum; ++i) {
+        if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
+    }
+    return cfg.groups[setIndex].occupied ? VIDEO_OUT_ERROR_INVALID_VALUE : 0;
+}
+
 namespace {
 
 AgcDriver::DisplayBuffer DescribeBufferMemory(const VideoOutBuffer& buffer, BufferAttributeGroup group) {
@@ -52,9 +59,8 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
     if (!group.ps4) {
-        for (int i = 0; i < bufferNum; i++) {
-            if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
-        }
+        const int refused = CheckBufferSlots_nid_no_patch(cfg, setIndex, bufferIndexStart, bufferNum);
+        if (refused != 0) return refused;
     }
     if (setIndex < 0) {
         for (int index = 0; index < VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX && setIndex < 0; ++index)
@@ -62,8 +68,6 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         if (setIndex < 0) {
             throw std::runtime_error(function + ": VIDEO_OUT_ERROR_NO_EMPTY_SLOT");
         }
-    } else if (cfg.groups[setIndex].occupied) {
-        throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_INDEX");
     }
     for (int i = 0; i < bufferNum; i++) {
         if (cfg.buffers[bufferIndexStart + i].Occupied()) {
@@ -134,9 +138,7 @@ uintptr_t VideoOutBufferLabelAddress_nid_postfix(int handle) {
 }
 
 void APS5_VABI sceVideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribute, uint64_t pixelFormat, uint32_t tilingMode, uint32_t width, uint32_t height, uint64_t option, uint32_t dccControl, uint64_t dccCbRegisterClearColor) {
-    if (attribute == nullptr) {
-        throw std::runtime_error("sceVideoOutSetBufferAttribute2: null attribute");
-    }
+    if (attribute == nullptr) GuestFault_nid_no_patch(__func__);
     VideoOutBufferAttribute2 value{};
     std::memset(&value, 0, sizeof(value));
     value.tiling_mode = tilingMode;
@@ -148,39 +150,25 @@ void APS5_VABI sceVideoOutSetBufferAttribute2(VideoOutBufferAttribute2* attribut
     value.pixel_format = pixelFormat;
     value.dcc_cb_register_clear_color = dccCbRegisterClearColor;
     value.dcc_control = dccControl;
-    if (!GuestPtr<VideoOutBufferAttribute2>(attribute).CopyOut(value)) {
-        throw std::runtime_error("sceVideoOutSetBufferAttribute2: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestPtr<VideoOutBufferAttribute2>(attribute).CopyOut(value)) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI sceVideoOutAddBufferAttributeOption(VideoOutBufferAttribute2* attribute, uint64_t option) {
-    if (attribute == nullptr) {
-        throw std::runtime_error("sceVideoOutAddBufferAttributeOption: null attribute");
-    }
+    if (attribute == nullptr) GuestFault_nid_no_patch(__func__);
     const auto optionAddress = reinterpret_cast<const std::byte*>(attribute) + offsetof(VideoOutBufferAttribute2, option);
     std::uint64_t value = 0;
-    if (!GuestBytes(optionAddress).CopyIn(&value, sizeof(value))) {
-        throw std::runtime_error("sceVideoOutAddBufferAttributeOption: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestBytes(optionAddress).CopyIn(&value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     value |= option;
-    if (!GuestBytes(optionAddress).CopyOut(&value, sizeof(value))) {
-        throw std::runtime_error("sceVideoOutAddBufferAttributeOption: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestBytes(optionAddress).CopyOut(&value, sizeof(value))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI sceVideoOutRemoveBufferAttributeOption(VideoOutBufferAttribute2* attribute, uint64_t option) {
-    if (attribute == nullptr) {
-        throw std::runtime_error("sceVideoOutRemoveBufferAttributeOption: null attribute");
-    }
+    if (attribute == nullptr) GuestFault_nid_no_patch(__func__);
     const auto optionAddress = reinterpret_cast<const std::byte*>(attribute) + offsetof(VideoOutBufferAttribute2, option);
     std::uint64_t value = 0;
-    if (!GuestBytes(optionAddress).CopyIn(&value, sizeof(value))) {
-        throw std::runtime_error("sceVideoOutRemoveBufferAttributeOption: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestBytes(optionAddress).CopyIn(&value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     value &= ~option;
-    if (!GuestBytes(optionAddress).CopyOut(&value, sizeof(value))) {
-        throw std::runtime_error("sceVideoOutRemoveBufferAttributeOption: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestBytes(optionAddress).CopyOut(&value, sizeof(value))) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIndexStart, const VideoOutBuffers* buffers, int bufferNum, const VideoOutBufferAttribute2* attribute, int category, void* option) try {
@@ -224,9 +212,7 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
 }
 
 void APS5_VABI sceVideoOutSetBufferAttribute(VideoOutBufferAttribute* attribute, uint32_t pixelFormat, uint32_t tilingMode, uint32_t aspectRatio, uint32_t width, uint32_t height, uint32_t pitchInPixel) {
-    if (attribute == nullptr) {
-        throw std::runtime_error("sceVideoOutSetBufferAttribute: null attribute");
-    }
+    if (attribute == nullptr) GuestFault_nid_no_patch(__func__);
     VideoOutBufferAttribute value{};
     std::memset(&value, 0, sizeof(value));
     value.pixel_format = pixelFormat;
@@ -235,9 +221,7 @@ void APS5_VABI sceVideoOutSetBufferAttribute(VideoOutBufferAttribute* attribute,
     value.width = width;
     value.height = height;
     value.pitch_in_pixel = pitchInPixel;
-    if (!GuestPtr<VideoOutBufferAttribute>(attribute).CopyOut(value)) {
-        throw std::runtime_error("sceVideoOutSetBufferAttribute: VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestPtr<VideoOutBufferAttribute>(attribute).CopyOut(value)) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceVideoOutRegisterBuffers(int handle, int bufferIndexStart, void* const* addresses, int bufferNum, const VideoOutBufferAttribute* attribute) try {
@@ -369,17 +353,9 @@ int APS5_VABI sceVideoOutSubmitChangeBufferAttribute2(int handle, int setIndex, 
 }
 
 int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
-    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX || !VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
-    }
-    if (setIndex < 0) {
-        return VIDEO_OUT_ERROR_INVALID_VALUE;
-    }
-    if (setIndex >= VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_INDEX");
-    }
+    if (setIndex < 0 || setIndex >= VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_VALUE;
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     if (cfg->closing) {

@@ -49,6 +49,14 @@ bool isMeasuredRejectedInternalId(const std::uint32_t id) {
     return id == 0x8000ffffu || id == 0x80ffff00u;
 }
 
+bool isMeasuredInvalidLoadedQueryId(const std::uint32_t id) {
+    return id == 0x80000081u || id == 0x800000ffu || id == 0x80000100u || id == 0x80000200u || id == 0x80001000u;
+}
+
+bool isMeasuredUnloadedLoadedQueryId(const std::uint32_t id) {
+    return id == kMeasuredInternalUnloadedModuleId || id == 0x800000c2u || id == 0x800000c5u;
+}
+
 bool isPublicModuleId(const std::uint16_t id) {
     return id < kPublicModuleLookup.size() && kPublicModuleLookup[id];
 }
@@ -105,7 +113,7 @@ void writeLibcHandle(int* handle, int value) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
+    if (!copied) GuestFault_nid_no_patch("sceSysmoduleMapLibcForLibkernel");
 }
 
 int loadLibcForLibkernel(const char* path, int* handle, KernelModule (*loader)(const char*)) {
@@ -475,10 +483,10 @@ int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
     }
     const std::size_t slot = findModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        if (id == kMeasuredInternalUnloadedModuleId) {
+        if (isMeasuredUnloadedLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_UNLOADED;
         }
-        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu) {
+        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu || isMeasuredInvalidLoadedQueryId(id)) {
             return SCE_SYSMODULE_ERROR_INVALID_VALUE;
         }
         throw std::runtime_error(std::string("sceSysmoduleIsLoadedInternal: unknown id ") + std::to_string(id));
@@ -559,9 +567,7 @@ int APS5_VABI sceSysmoduleMapLibcForLibkernel(int* handle) {
         writable = guard.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle));
     }
     errno = savedErrno;
-    if (!writable) {
-        throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
-    }
+    if (!writable) GuestFault_nid_no_patch(__func__);
     bool preloaded;
     KernelModule (*loader)(const char*);
     const char* (*sandboxSource)();

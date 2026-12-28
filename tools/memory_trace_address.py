@@ -26,7 +26,7 @@ OPERATIONS = (
     "reserve within existing reservation",
     "reserve",
 )
-OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ") ")
+OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ")(?: |$)")
 
 
 @dataclass(frozen=True)

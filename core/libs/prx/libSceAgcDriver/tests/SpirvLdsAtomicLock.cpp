@@ -28,6 +28,11 @@ constexpr std::uint32_t DsOperands = 0x00000201u;
 constexpr std::uint32_t DsOperand32 = 0x00000401u;
 constexpr std::uint32_t FlatAtomicAddU32 = 0xdcc90000u;
 constexpr std::uint32_t FlatAtomicOperands = 0x0a7d0402u;
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+constexpr std::size_t UnreachableFallbackAdds = 0;
+#else
+constexpr std::size_t UnreachableFallbackAdds = 1;
+#endif
 
 struct LockFence {
     std::uint32_t scope = 0u;
@@ -438,7 +443,7 @@ void CheckNativeSharedInt64() {
     const auto oddLdsWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Hi, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddLdsWords, "native odd-sized LDS");
     const auto oddLds = Scan(oddLdsWords);
-    Require(oddLds.elects == 0 && oddLds.releases == 0 && oddLds.storeReleases == 0 && oddLds.exchanges >= 2 && oddLds.adds == 0, "native odd-sized LDS did not serialize the paired 32-bit atomic through 64-bit CAS");
+    Require(oddLds.elects == 0 && oddLds.releases == 0 && oddLds.storeReleases == 0 && oddLds.exchanges >= 2 && oddLds.adds == UnreachableFallbackAdds, "native odd-sized LDS did not serialize the paired 32-bit atomic through 64-bit CAS");
 
     const auto oddTrailingWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Trailing, DsOperand32}), false, true, 32u, 32u, false, 0x00010600u, 5u);
     VerifyExplicitLayout(oddTrailingWords, "native odd-sized LDS trailing dword");

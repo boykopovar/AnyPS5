@@ -29,6 +29,14 @@ if(BUILD_TESTING)
                 WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
         set_tests_properties(agc_boot_feature_switches_complete PROPERTIES TIMEOUT 60)
     endif()
+    add_test(NAME agc_boot_manifest_shader_cache COMMAND ${CMAKE_COMMAND}
+            -DFIXTURE=$<TARGET_FILE:agc_driver_branch_past_endpgm_tests>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/boot-manifest-tests
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/BootManifestShaderCache.cmake)
+    set_tests_properties(agc_boot_manifest_shader_cache PROPERTIES TIMEOUT 200 SKIP_REGULAR_EXPRESSION "boot manifest shader cache: skipped")
+    if(WIN32)
+        set_tests_properties(agc_boot_manifest_shader_cache PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     if(MINGW)
         target_link_libraries(agc_host_report_tests PRIVATE libc)
         set_tests_properties(agc_host_report PROPERTIES ENVIRONMENT_MODIFICATION
