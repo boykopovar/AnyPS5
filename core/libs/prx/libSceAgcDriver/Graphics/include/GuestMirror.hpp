@@ -73,7 +73,9 @@ public:
     bool PutOff(std::uint64_t block);
     bool TakeBack(std::uint64_t block);
     bool Waiting(std::uint64_t block) const { return waiting.contains(block); }
+    bool Released(std::uint64_t block) const { return released.contains(block); }
     std::vector<std::uint64_t> WaitingWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
+    std::vector<std::uint64_t> ReleasedWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
     std::size_t WaitingBlocks() const { return waiting.size(); }
     std::span<const std::uint32_t> Entries() const { return entries; }
     std::uint64_t Stamp(std::uint64_t block) const;
@@ -128,6 +130,7 @@ private:
     std::set<std::uint64_t> bound;
     std::set<std::uint64_t> retiring;
     std::set<std::uint64_t> waiting;
+    std::set<std::uint64_t> released;
     std::unordered_map<std::uint64_t, std::uint32_t> pins;
     std::deque<std::uint64_t> requests;
     std::size_t unbinding = 0;
@@ -136,14 +139,18 @@ private:
 
 class GuestMirrorWaits {
 public:
-    static constexpr std::uint64_t LongestWait = 256;
-    static constexpr std::uint64_t SettledAfter = 64;
+    static constexpr std::uint64_t FirstWait = 16;
+    static constexpr std::uint64_t LongestWait = 4096;
+    static constexpr std::uint64_t SettledAfter = 1024;
+    static constexpr std::uint64_t CheckedAfter = 8192;
+
+    enum class Wake : std::uint8_t { Now, CheckAgain, Missed };
 
     void PutOff(std::uint64_t block, std::uint64_t now);
     std::vector<std::uint64_t> Due(std::uint64_t now, std::size_t most);
-    void AwaitEnd(std::uint64_t block);
-    void Again(std::uint64_t block, std::uint64_t now);
-    void Rejoined(std::uint64_t block, std::uint64_t now);
+    void AwaitEnd(std::uint64_t block, std::uint64_t now);
+    Wake Free(std::uint64_t block, std::uint64_t now);
+    void Woken(std::uint64_t block, std::uint64_t now);
     void Ended(std::uint64_t firstBlock, std::uint64_t lastBlock);
     void Forget(std::uint64_t firstBlock, std::uint64_t lastBlock);
     std::size_t Size() const { return entries.size(); }
@@ -154,6 +161,8 @@ private:
         std::uint64_t from = 0;
         std::uint64_t settled = 0;
         bool waiting = false;
+        bool asleep = false;
+        bool suspected = false;
         std::optional<std::uint64_t> due;
     };
     using Entries = std::map<std::uint64_t, Entry>;
@@ -198,7 +207,8 @@ public:
         std::uint64_t firstUses = 0;
         std::uint64_t heldArms = 0;
         std::uint64_t postponedArms = 0;
-        std::uint64_t rejoined = 0;
+        std::uint64_t woken = 0;
+        std::uint64_t missedEnds = 0;
         std::uint64_t deferredViews = 0;
         std::uint64_t waitingBlocks = 0;
         std::uint64_t reused = 0;
@@ -218,6 +228,7 @@ public:
     static void SetBeforeRecordForTests(std::function<void()> action);
     static void RunBeforeRecordForTests();
     static void SetAfterArmForTests(std::function<void()> action);
+    static void SetClockForTests(std::optional<std::uint64_t> milliseconds);
     static bool Possible(const Context& context);
     static bool Armable(std::uint64_t address);
 
@@ -235,7 +246,9 @@ public:
     bool Contains(std::uint64_t begin, std::uint64_t end) const;
     bool ResidentNow(std::uint64_t begin, std::uint64_t end) const;
     bool AnyRefused(std::uint64_t begin, std::uint64_t end) const;
-    bool Defers(std::uint64_t begin, std::uint64_t end);
+    enum class Deferral : std::uint8_t { Refused, Waiting, Deferred };
+    Deferral Defers(std::uint64_t begin, std::uint64_t end);
+    bool Demand(std::uint64_t begin, std::uint64_t end);
     void Request(std::uint64_t begin, std::uint64_t end);
     void NoteMisses(std::span<const std::uint32_t> blocks, std::uint32_t total);
     void NoteGpuWrite(std::uint64_t begin, std::uint64_t end);
@@ -283,7 +296,7 @@ private:
     void putOff(std::uint64_t block, Arming arming, Recorder& recorder);
     void takeBack(std::uint64_t block);
     void takeEnds();
-    void rejoinWaiting();
+    void wakeWaiting();
     void uploadPages(Work& work, Recorder& recorder);
     void dropUnreadable(Recorder& recorder);
     void dropAliased(Recorder& recorder);
@@ -320,7 +333,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> tableRuns;
     GuestMirrorOldWork oldWork;
     std::uint64_t allowedGeneration = 0;
-    std::atomic<std::uint64_t> clears{0};
+    std::atomic<std::uint64_t> clears;
     std::mutex unrecordedMutex;
     Unrecorded unrecorded;
     std::atomic<bool> anyUnrecorded{false};
@@ -328,6 +341,7 @@ private:
     std::unordered_map<std::uint64_t, bool> refusedKeys;
     GuestMirrorWaits waits;
     std::uint64_t endsTaken = 0;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> endsRead;
     std::mutex observedMutex;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> observed;
     std::deque<Job> jobs;

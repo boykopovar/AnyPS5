@@ -437,6 +437,21 @@ public:
         return !translations(begin, end).empty();
     }
 
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> Views(std::uintptr_t begin, std::uintptr_t end) {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found{{begin, end}};
+        std::shared_lock lock(_lock);
+        for (std::size_t next = 0; next < found.size(); ++next) {
+            const auto [from, to] = found[next];
+            for (const auto& [left, right, partner] : translations(from, to)) {
+                const auto last = partner + (right - left);
+                if (std::ranges::any_of(found, [&](const auto& view) { return view.first <= partner && last <= view.second; })) continue;
+                if (found.size() == ViewCapacity) return {{1, std::numeric_limits<std::uintptr_t>::max()}};
+                found.emplace_back(partner, last);
+            }
+        }
+        return found;
+    }
+
     bool AliasRanges(std::uintptr_t begin, std::uintptr_t end, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
         *count = 0;
         if (!Available() || end <= begin || capacity == 0) return false;
@@ -642,6 +657,8 @@ private:
         }
         return plan;
     }
+
+    static constexpr std::size_t ViewCapacity = 4096;
 
     std::vector<Translation> translations(std::uintptr_t begin, std::uintptr_t end) const {
         std::vector<Translation> found;
@@ -1435,8 +1452,8 @@ public:
             const auto released = std::move(*it);
             it = _traps.erase(it);
             _dropped.fetch_add(1, std::memory_order_release);
-            if (GuestArena::ArmingEnds::Awaited()) ended.more.emplace_back(released.first, released.last);
             restore(released);
+            ended.Add(released.first, released.last);
         }
     }
 
@@ -1633,6 +1650,15 @@ private:
             traps.noteArmingEnd(begin, end);
             for (const auto& [first, last] : more) traps.noteArmingEnd(first, last);
         }
+        void Add(std::uintptr_t first, std::uintptr_t last) noexcept {
+            if (!GuestArena::ArmingEnds::Awaited()) return;
+            try {
+                more.emplace_back(first, last);
+            } catch (const std::bad_alloc&) {
+                begin = 1;
+                end = std::numeric_limits<std::uintptr_t>::max() - PageBytes;
+            }
+        }
         ArmingEnd(const ArmingEnd&) = delete;
         ArmingEnd& operator=(const ArmingEnd&) = delete;
 
@@ -1816,13 +1842,14 @@ private:
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
-                resolve(page, page + PageBytes);
+                ArmingEnd ended(*this, 0, 0);
+                resolve(page, page + PageBytes, ended);
                 finishRequest(slot);
             }
         }
     }
 
-    void resolve(std::uintptr_t begin, std::uintptr_t end) {
+    void resolve(std::uintptr_t begin, std::uintptr_t end, ArmingEnd& ended) {
         const auto self = CurrentThread();
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> taken;
         std::uint64_t batch = 0;
@@ -1848,8 +1875,6 @@ private:
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
         for (const auto& [first, last] : taken) resolver(first, last);
-        ArmingEnd ended(*this, 0, 0);
-        if (GuestArena::ArmingEnds::Awaited()) ended.more = taken;
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -1861,6 +1886,7 @@ private:
             }
         }
         for (const auto& trap : resolved) restore(trap);
+        for (const auto& [first, last] : taken) ended.Add(first, last);
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {
@@ -1884,7 +1910,8 @@ private:
         for (;;) {
             if (_trapping.load(std::memory_order_acquire)) {
                 waitForResolving(first, last);
-                resolve(first, last);
+                ArmingEnd ended(*this, 0, 0);
+                resolve(first, last, ended);
             }
             const std::lock_guard lock(_lock);
             if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
@@ -2114,12 +2141,8 @@ private:
         if (end <= begin || !GuestArena::ArmingEnds::Awaited()) return;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        GuestArena::ArmingEnds::Note(first, last);
         try {
-            std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
-            std::vector<std::vector<std::uintptr_t>> groups;
-            if (!armedRanges(first, last, ranges, groups)) return;
-            for (const auto& [from, to] : ranges) GuestArena::ArmingEnds::Note(from, to);
+            for (const auto& [from, to] : Watch::Get().Views(first, last)) GuestArena::ArmingEnds::Note(from, to);
         } catch (const std::bad_alloc&) {
             GuestArena::ArmingEnds::Note(1, std::numeric_limits<std::uintptr_t>::max());
         }
@@ -2233,6 +2256,28 @@ void endReadTrapPublication() noexcept {
 }
 
 const bool g_trapsOpened = (ReadTraps::Get(), true);
+
+class LinksEnd {
+public:
+    LinksEnd(std::uintptr_t begin, std::uintptr_t end) noexcept : awaited(end > begin && GuestArena::ArmingEnds::Awaited()) {
+        if (!awaited) return;
+        try {
+            views = Watch::Get().Views(begin & ~(PageBytes - 1), (end + PageBytes - 1) & ~(PageBytes - 1));
+        } catch (const std::bad_alloc&) {
+            awaited = false;
+        }
+    }
+    ~LinksEnd() {
+        if (!awaited) GuestArena::ArmingEnds::Note(1, std::numeric_limits<std::uintptr_t>::max());
+        for (const auto& [first, last] : views) GuestArena::ArmingEnds::Note(first, last);
+    }
+    LinksEnd(const LinksEnd&) = delete;
+    LinksEnd& operator=(const LinksEnd&) = delete;
+
+private:
+    bool awaited;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> views;
+};
 #elif defined(__APPLE__)
 class Watch {
 public:
@@ -3603,6 +3648,9 @@ const char* GuestWriteWatchUnavailableReason_nid_postfix() {
 void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes) {
 #ifdef APS5_GUEST_WRITE_WATCH
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+#if defined(APS5_LINUX_READ_TRAPS)
+    const LinksEnd ended(begin, begin + bytes);
+#endif
     Watch::Get().Register(begin, begin + bytes);
 #if defined(APS5_LINUX_READ_TRAPS)
     if (Watch::Get().Covers(begin, begin + bytes)) ReadTraps::Get().Registered(begin, begin + bytes);
@@ -3617,9 +3665,8 @@ bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t byte
 #ifdef APS5_GUEST_WRITE_WATCH
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
 #if defined(APS5_LINUX_READ_TRAPS)
+    const LinksEnd ended(begin, begin + bytes);
     ReadTraps::Get().Forget(begin, begin + bytes);
-#endif
-#if defined(APS5_LINUX_READ_TRAPS)
     const bool watched = Watch::Get().Unregister(begin, begin + bytes, keepAliases);
     ReadTraps::Get().ForgetWrites(begin, begin + bytes);
     return watched;

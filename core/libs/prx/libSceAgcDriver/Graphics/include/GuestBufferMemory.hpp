@@ -755,7 +755,7 @@ private:
     static bool sparseHeapCandidate(const Region& region);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
     bool guestMirrorCandidate(const Region& region, bool addressable) const;
-    bool guestMirrorDefers(const Region& region, bool addressable);
+    bool guestMirrorDefers(Region& region, bool addressable);
     bool guestMirrorReachable(bool addressable) const;
     void refuseMirrorWrites(GuestMirror& mirror, Recorder& recorder, bool addressable) const;
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
@@ -797,7 +797,6 @@ private:
     Context context;
     std::shared_ptr<GuestMirror> guestMirror;
     bool mirrorAddressable = false;
-    mutable const GuestMirror* writesRefusedIn = nullptr;
     mutable std::uint64_t mirrorClears = 0;
     bool stagingAllowed = false;
     bool passStaging = false;

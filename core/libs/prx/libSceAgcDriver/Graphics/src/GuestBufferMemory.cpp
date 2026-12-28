@@ -9489,11 +9489,13 @@ bool GuestBufferMemory::guestMirrorCandidate(const Region& region, bool addressa
     return !WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin));
 }
 
-bool GuestBufferMemory::guestMirrorDefers(const Region& region, bool addressable) {
+bool GuestBufferMemory::guestMirrorDefers(Region& region, bool addressable) {
     if (!GuestMirror::Enabled() || Recorder::Active() == nullptr || !guestMirrorCandidate(region, addressable)) return false;
     const auto mirror = GuestMirror::Existing(context.device);
     if (mirror == nullptr) return GuestMirror::Armable(region.begin) && GuestMirror::Possible(context);
-    return mirror->Defers(region.begin, region.end);
+    const auto deferral = mirror->Defers(region.begin, region.end);
+    region.mirrorCandidate = deferral == GuestMirror::Deferral::Waiting;
+    return deferral == GuestMirror::Deferral::Deferred;
 }
 
 bool GuestBufferMemory::guestMirrorReachable(bool addressable) const {
@@ -9575,7 +9577,6 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             if (region.pending && guestMirrorCandidate(region, addressable) && guestMirror->Contains(region.begin, region.end)) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "mirrored buffer region");
         }
         guestMirror->AllowRemapped(*mirrorRecorder);
-        writesRefusedIn = guestMirror.get();
         mirrorClears = guestMirror->Clears();
         refuseMirrorWrites(*guestMirror, *mirrorRecorder, addressable);
         guestMirror->Service(*mirrorRecorder);
@@ -12024,7 +12025,7 @@ bool GuestBufferMemory::ServeMirrorRegions(Recorder& recorder) const {
     if (guestMirror == nullptr) return true;
     for (const auto& region : regions) {
         if (region.guestMirror && !guestMirror->ServeReused(region.begin, region.end, recorder)) return false;
-        if (region.mirrorCandidate && !region.guestMirror && guestMirror->ResidentNow(region.begin, region.end)) return false;
+        if (region.mirrorCandidate && !region.guestMirror && guestMirror->Demand(region.begin, region.end)) return false;
     }
     return true;
 }
@@ -12032,9 +12033,8 @@ bool GuestBufferMemory::ServeMirrorRegions(Recorder& recorder) const {
 bool GuestBufferMemory::SettleMirrorRegions(Recorder& recorder) const {
     const auto mirror = guestMirror != nullptr ? guestMirror : GuestMirror::Existing(context.device);
     if (mirror == nullptr) return false;
-    if (const auto clears = mirror->Clears(); writesRefusedIn != mirror.get() || clears != mirrorClears) {
+    if (const auto clears = mirror->Clears(); clears != mirrorClears) {
         refuseMirrorWrites(*mirror, recorder, mirrorAddressable);
-        writesRefusedIn = mirror.get();
         mirrorClears = clears;
     }
     if (guestMirror == nullptr) {

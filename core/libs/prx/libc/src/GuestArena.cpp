@@ -1521,8 +1521,8 @@ ArmingOutlook GuestArenaArmingOutlook_nid_no_patch(std::uintptr_t address, std::
 #endif
 }
 
-void GuestArenaSetArmingEndSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept) {
-    ArmingEnds::SetSink(sink);
+ArmingEndSink GuestArenaSetArmingEndSink_nid_no_patch(ArmingEndSink sink) {
+    return ArmingEnds::SetSink(sink);
 }
 
 void GuestArenaAwaitArmingEnds_nid_no_patch(std::ptrdiff_t change) {

@@ -1400,12 +1400,22 @@ private:
     void noteArmingEnd(std::uintptr_t begin, std::uintptr_t end) noexcept {
         if (!ArmingEnds::Awaited()) return;
         ArmingEnds::Note(begin, end);
+        std::array<std::pair<std::uintptr_t, std::uintptr_t>, 4> runs{};
+        std::size_t next = 0;
         for (auto it = views.lower_bound(begin & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (it->second.resident || it->second.page == nullptr) continue;
             for (const auto alias : it->second.page->aliases) {
-                if (alias < begin || alias >= end) ArmingEnds::Note(alias, alias + pageBytes);
+                if (alias >= begin && alias < end) continue;
+                if (const auto run = std::ranges::find(runs, alias, &std::pair<std::uintptr_t, std::uintptr_t>::second); run != runs.end()) {
+                    run->second += pageBytes;
+                    continue;
+                }
+                auto& replaced = runs[next++ % runs.size()];
+                ArmingEnds::Note(replaced.first, replaced.second);
+                replaced = {alias, alias + pageBytes};
             }
         }
+        for (const auto& [first, last] : runs) ArmingEnds::Note(first, last);
     }
 
     bool armNotice(std::uintptr_t block) {
@@ -2642,6 +2652,7 @@ private:
             if (allocationEnd > end || query(allocationEnd).AllocationBase == memory.AllocationBase) throw std::runtime_error("guest release truncates a host allocation");
             if (memory.Type == MEM_MAPPED) {
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
+                noteArmingEnd(cursor, allocationEnd);
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
                     if (found->second.page != nullptr) {
                         noteStore(*found->second.page, allSubpages);

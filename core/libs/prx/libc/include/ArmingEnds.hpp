@@ -11,7 +11,7 @@ class ArmingEnds {
 public:
     using Sink = void (*)(std::uintptr_t begin, std::uintptr_t end) noexcept;
 
-    static void SetSink(Sink value) { sink.store(value, std::memory_order_release); }
+    static Sink SetSink(Sink value) { return sink.exchange(value, std::memory_order_acq_rel); }
     static void Await(std::ptrdiff_t change) { waiting.fetch_add(change); }
     static bool Awaited() noexcept { return waiting.load() > 0; }
 

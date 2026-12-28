@@ -1,5 +1,6 @@
 #include "prx/libc/include/WindowsMappings.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <initializer_list>
 #include <utility>
@@ -240,6 +241,53 @@ static void CheckSectionEndingLessThanAPageEarlyIsMapped() {
     CloseHandle(section);
 }
 
+static void CheckArmingEndsOfTwoViews() {
+    constexpr std::size_t bytes = 16 * 1024 * 1024;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    std::uintptr_t views[2]{};
+    for (auto& view : views) {
+        auto* reserved = mappings.Reserve(nullptr, bytes);
+        Require(reserved != nullptr);
+        mappings.Map(reserved, bytes, section, 0, PAGE_READWRITE);
+        view = reinterpret_cast<std::uintptr_t>(reserved);
+    }
+    static std::atomic<std::size_t> notes;
+    static std::atomic<std::uintptr_t> wanted;
+    static std::atomic<std::size_t> covered;
+    GuestArena::ArmingEnds::SetSink(+[](std::uintptr_t begin, std::uintptr_t end) noexcept {
+        notes.fetch_add(1);
+        const auto from = std::max(begin, wanted.load());
+        const auto to = std::min(end, wanted.load() + bytes);
+        if (from < to) covered.fetch_add(to - from);
+    });
+    GuestArena::ArmingEnds::Await(1);
+    const auto outlook = [&] { return mappings.Outlook(views[0], 65536); };
+    wanted.store(views[0]);
+    for (const bool store : {true, false}) {
+        Require(mappings.BeginHostWrite(views[1], bytes, store));
+        Require(outlook() == GuestArena::ArmingOutlook::AfterUse);
+        notes.store(0);
+        covered.store(0);
+        mappings.EndHostWrite(views[1], bytes, store);
+        Require(outlook() == GuestArena::ArmingOutlook::Now && covered.load() == bytes);
+        Require(notes.load() <= 4);
+    }
+    Require(mappings.BeginHostWrite(views[1], bytes, false));
+    covered.store(0);
+    mappings.Reset(reinterpret_cast<void*>(views[1]), bytes);
+    Require(outlook() == GuestArena::ArmingOutlook::Now);
+    Require(covered.load() == bytes);
+    mappings.EndHostWrite(views[1], bytes, false);
+    GuestArena::ArmingEnds::Await(-1);
+    GuestArena::ArmingEnds::SetSink(nullptr);
+    mappings.Reset(reinterpret_cast<void*>(views[0]), bytes);
+    for (const auto view : views) Require(VirtualFree(reinterpret_cast<void*>(view), 0, MEM_RELEASE));
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2) CheckMetadataMismatch(static_cast<unsigned>(argv[1][0] - '0'));
@@ -250,6 +298,7 @@ int main(int argc, char** argv) {
             CheckOpenHostWriteCollected();
             CheckSectionEndingAPageEarlyIsRejected();
             CheckSectionEndingLessThanAPageEarlyIsMapped();
+            CheckArmingEndsOfTwoViews();
         }
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "%s\n", failure.what());

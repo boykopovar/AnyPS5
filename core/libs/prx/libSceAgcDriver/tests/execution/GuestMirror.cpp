@@ -24,6 +24,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -44,6 +45,7 @@
 namespace {
 
 using AgcDriver::Graphics::GuestMirror;
+using AgcDriver::Graphics::GuestMirrorWaits;
 using AgcDriver::Graphics::Require;
 using State = AgcDriver::Graphics::GuestMirrorTable::State;
 using ShaderRecompiler::ShaderStage;
@@ -303,6 +305,12 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
 void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
     const auto result = Compile(device, code, userData);
     DispatchLocked(device, [&] { device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data())); });
+}
+
+void Pass(std::uint64_t milliseconds) {
+    static std::uint64_t now = 1000000;
+    now += milliseconds;
+    GuestMirror::SetClockForTests(now);
 }
 
 class Mirror {
@@ -1019,7 +1027,7 @@ int ReadsUntilResident(const Mirror& mirror, const LoneBlock& block, const std::
     for (int reads = 1; reads <= 3 * Attempts; ++reads) {
         read();
         mirror.Settle();
-        AgcDriver::Graphics::Recorder::CountPresent();
+        Pass(GuestMirrorWaits::FirstWait);
         Require(mirror.StateOf(block.Address()) != State::Refused, "guest mirror: a block under a new import was refused for good at read " + std::to_string(reads));
         if (mirror.StateOf(block.Address()) == State::Resident) return reads;
     }
@@ -1283,11 +1291,11 @@ void RequireSilentWait(AgcDriver::VulkanDevice& device, const GuestHeap& heap, s
         heap.Fill(block, seed + (round << 8u));
         ReadBothWays(device, heap, block, seed + (round << 8u), output, what);
         mirror.Settle();
-        AgcDriver::Graphics::Recorder::CountPresent();
+        Pass(GuestMirrorWaits::FirstWait);
         Require(mirror.StateOf(heap.At(block)) == State::Waiting, "guest mirror: " + what + " is " + StateName(mirror.StateOf(heap.At(block))) + ", not waiting");
     }
     const auto after = mirror.Counters();
-    Require(after.postponedArms == before.postponedArms && after.heldArms == before.heldArms && after.rejoined == before.rejoined, "guest mirror: " + what + " was tried again while its cause lasts");
+    Require(after.postponedArms == before.postponedArms && after.heldArms == before.heldArms && after.woken == before.woken, "guest mirror: " + what + " was tried again while its cause lasts");
     Require(after.deferredViews == before.deferredViews && after.missedViews == before.missedViews, "guest mirror: " + what + " delayed " + std::to_string(after.deferredViews - before.deferredViews) + " V# ranges and missed " + std::to_string(after.missedViews - before.missedViews));
     Require(after.shaderMisses == before.shaderMisses, "guest mirror: " + what + " reported " + std::to_string(after.shaderMisses - before.shaderMisses) + " shader misses");
     Require(after.orderedBinds == before.orderedBinds && after.threadBinds == before.threadBinds, "guest mirror: " + what + " was given device memory");
@@ -1305,10 +1313,11 @@ void PinnedBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, co
     const auto before = mirror.Counters();
     GuestArena::GuestArenaUnpinWritable_nid_postfix(stack, 4096u);
     const auto reads = ReadsUntilResidentAgain(mirror, heap.At(6), Attempts, [&] { reused.Run(); }, "a block whose stack is no longer pinned");
+    reused.Run();
+    Require(mirror.Counters().served > before.served, "guest mirror: a reused V# build was not rebuilt after its block joined");
     heap.Fill(6, 0xd6010000u);
     reused.Run();
     RequireRead(output, 0xd6010000u, "a reused V# read after its block joined");
-    Require(mirror.Counters().served > before.served, "guest mirror: a reused V# build was not rebuilt after its block joined");
     std::cout << "a block that holds a pinned stack costs no further tries, misses or delayed builds, and joins " << reads << " reused reads after the pin ends\n";
 }
 
@@ -1379,13 +1388,13 @@ void StreamedBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, 
             RequireRead(output, seed, "a V# read between two file reads");
             mirror.Settle();
         }
-        AgcDriver::Graphics::Recorder::CountPresent();
+        Pass(GuestMirrorWaits::FirstWait);
     }
     const auto fills = mirror.Counters().table.filled - before.table.filled;
     Require(fills != 0u && fills <= 8u, "guest mirror: a block " + std::to_string(Reads) + " file reads stream into was filled " + std::to_string(fills) + " times");
-    for (std::uint64_t present = 0; present < 2u * AgcDriver::Graphics::GuestMirrorWaits::LongestWait; ++present) AgcDriver::Graphics::Recorder::CountPresent();
+    Pass(2u * GuestMirrorWaits::LongestWait + GuestMirrorWaits::SettledAfter);
     const auto reads = ReadsUntilResidentAgain(mirror, heap.At(9), Attempts, [&] { CopyView(device, heap.At(9), output); }, "a block whose file reads stopped");
-    std::cout << "a block " << Reads << " file reads stream into, one per present, is filled " << fills << " times and joins " << reads << " V# reads after they stop\n";
+    std::cout << "a block " << Reads << " file reads stream into, one every 16 ms, is filled " << fills << " times and joins " << reads << " V# reads after they stop\n";
 }
 
 void ManyEndsTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
@@ -1396,6 +1405,219 @@ void ManyEndsTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const
     for (int other = 0; other < 3000; ++other) static_cast<void>(ReadFileInto(heap, 11));
     const auto reads = ReadsUntilResidentAgain(mirror, heap.At(10), Attempts, [&] { CopyView(device, heap.At(10), output); }, "a block whose file read ended before 3000 others");
     std::cout << "a block whose file read ended before 3000 others joins " << reads << " V# reads later\n";
+}
+
+class EndSink {
+public:
+    explicit EndSink(GuestArena::ArmingEndSink sink) : replaced(GuestArena::GuestArenaSetArmingEndSink_nid_no_patch(sink)) {}
+    ~EndSink() { GuestArena::GuestArenaSetArmingEndSink_nid_no_patch(replaced); }
+    EndSink(const EndSink&) = delete;
+    EndSink& operator=(const EndSink&) = delete;
+
+private:
+    GuestArena::ArmingEndSink replaced;
+};
+
+void MissedEndTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    auto file = ReadFileInto(heap, 12);
+    RequireSilentWait(device, heap, 12, 0xdb000000u, output, "a block whose end is not reported");
+    const auto before = mirror.Counters();
+    {
+        const EndSink silent(nullptr);
+        file.reset();
+    }
+    for (int read = 0; read < Attempts; ++read) ReadBothWays(device, heap, 12, 0xdb002800u, output, "a block whose end was not reported");
+    Require(mirror.StateOf(heap.At(12)) == State::Waiting, "guest mirror: a block was woken without a notice before its check is due");
+    Pass(GuestMirrorWaits::CheckedAfter);
+    const auto reads = ReadsUntilResidentAgain(mirror, heap.At(12), Attempts, [&] {
+        CopyView(device, heap.At(12), output);
+        Pass(GuestMirrorWaits::FirstWait);
+    }, "a block whose end was not reported");
+    Require(mirror.Counters().missedEnds == before.missedEnds + 1u, "guest mirror: a block woken without a notice was not counted once");
+    std::cout << "a block whose end is not reported is found by the later check, counted, and joins " << reads << " V# reads after the check is due\n";
+}
+
+void WakeOnDemandTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    constexpr std::uint64_t First = 13;
+    constexpr std::uint64_t Last = 20;
+    MakeResident(device, heap, 21, 0xdc000000u, output);
+    std::vector<std::unique_ptr<GuestArena::HostWrite>> files;
+    for (auto block = First; block <= Last; ++block) {
+        files.push_back(ReadFileInto(heap, block));
+        const auto seed = 0xdc000000u + static_cast<std::uint32_t>(block << 8u);
+        heap.Fill(block, seed);
+        for (int read = 0; read < 3; ++read) ReadBothWays(device, heap, block, seed, output, "one of many blocks file reads fill");
+        mirror.Settle();
+        Require(mirror.StateOf(heap.At(block)) == State::Waiting, "guest mirror: one of many blocks file reads fill is " + StateName(mirror.StateOf(heap.At(block))));
+    }
+    const auto before = mirror.Counters();
+    files.clear();
+    for (int read = 0; read < Attempts; ++read) {
+        CopyView(device, heap.At(21), output);
+        mirror.Settle();
+        Pass(GuestMirrorWaits::FirstWait);
+    }
+    const auto woken = mirror.Counters();
+    Require(woken.woken == before.woken + (Last - First + 1u) && woken.waitingBlocks == 0u, "guest mirror: " + std::to_string(woken.woken - before.woken) + " of 8 blocks were woken");
+    Require(woken.table.requested == before.table.requested && woken.evicted == before.evicted, "guest mirror: blocks nothing reads were requested when they were woken");
+    for (const bool byAddress : {false, true}) {
+        const auto block = byAddress ? Last : First;
+        static_cast<void>(ReadsUntilResidentAgain(mirror, heap.At(block), Attempts, [&] {
+            if (byAddress) LoadAddress(device, heap.At(block), output);
+            else CopyView(device, heap.At(block), output);
+        }, "a woken block that is read again"));
+    }
+    Require(mirror.StateOf(heap.At(First + 1u)) == State::Absent, "guest mirror: a woken block nothing reads is " + StateName(mirror.StateOf(heap.At(First + 1u))));
+    std::cout << "of 8 woken blocks only the 2 that are read again are requested\n";
+}
+
+void DiscardedWaitTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    auto file = ReadFileInto(heap, 22);
+    heap.Fill(22, 0xdd000000u);
+    LoadAddress(device, heap.At(22), output);
+    Require(mirror.StateOf(heap.At(22)) == State::Requested, "guest mirror: a block read by address once is " + StateName(mirror.StateOf(heap.At(22))));
+    DiscardBatch([&] { LoadAddress(device, heap.At(22), output); });
+    Require(mirror.StateOf(heap.At(22)) == State::Waiting, "guest mirror: a block put off in a discarded batch is " + StateName(mirror.StateOf(heap.At(22))));
+    const auto before = mirror.Counters();
+    for (int read = 0; read < 3; ++read) {
+        LoadAddress(device, heap.At(22), output);
+        RequireRead(output, 0xdd000000u, "an address read of a waiting block whose table entry was discarded");
+    }
+    Require(mirror.Counters().shaderMisses == before.shaderMisses, "guest mirror: the table entry of a waiting block was not recorded again after its batch was discarded");
+    std::cout << "a discarded batch's entry for a waiting block is recorded again\n";
+}
+
+void EndWhilePutOffTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    const auto before = mirror.Counters();
+    const auto rejoin = [&](const std::string& what) {
+        Pass(2u * GuestMirrorWaits::LongestWait + GuestMirrorWaits::SettledAfter);
+        static_cast<void>(ReadsUntilResidentAgain(mirror, heap.At(23), Attempts, [&] { CopyView(device, heap.At(23), output); }, what));
+    };
+    auto file = ReadFileInto(heap, 23);
+    heap.Fill(23, 0xde000000u);
+    GuestMirror::SetAfterArmForTests([&] { file.reset(); });
+    for (int read = 0; read < 3; ++read) CopyView(device, heap.At(23), output);
+    GuestMirror::SetAfterArmForTests(nullptr);
+    Require(file == nullptr, "guest mirror: no file read ended while its block was armed");
+    rejoin("a block whose file read ended while it was armed");
+    constexpr int Rounds = 64;
+    for (int round = 0; round < Rounds; ++round) {
+        auto racing = ReadFileInto(heap, 23);
+        std::atomic<bool> started{false};
+        std::thread end([&] {
+            started.store(true);
+            std::this_thread::sleep_for(std::chrono::microseconds(round * 40));
+            racing.reset();
+        });
+        while (!started.load()) std::this_thread::yield();
+        for (int read = 0; read < 2; ++read) {
+            CopyView(device, heap.At(23), output);
+            RequireRead(output, 0xde000000u, "a V# read of a block whose file read ends on another thread");
+        }
+        end.join();
+        rejoin("a block whose file read ended on another thread in round " + std::to_string(round));
+    }
+    const auto after = mirror.Counters();
+    Require(after.postponedArms > before.postponedArms + 1u, "guest mirror: no file read was open when its block was tried, so nothing was raced");
+    Require(after.missedEnds == before.missedEnds, "guest mirror: " + std::to_string(after.missedEnds - before.missedEnds) + " ends on another thread were missed");
+    std::cout << Rounds << " file reads end on another thread while their block is put off, and no end is missed\n";
+}
+
+#ifdef _WIN32
+void KeptBuildTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    const auto source = heap.At(27);
+    ArmingHold hold(static_cast<std::uintptr_t>(source - ViewOffset));
+    heap.Fill(27, 0xe0000000u);
+    for (int read = 0; read < 3; ++read) {
+        CopyView(device, source, output);
+        mirror.Settle();
+    }
+    Require(mirror.StateOf(source) == State::Waiting, "guest mirror: a held block is " + StateName(mirror.StateOf(source)) + ", not waiting");
+    AgcDriver::Graphics::GuestBufferMemory build(device.graphicsContext());
+    build.AddReadable(source, Threads * sizeof(std::uint32_t));
+    const auto kept = [&] {
+        bool current = false;
+        DispatchLocked(device, [&] {
+            auto* const recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "guest mirror: no recorder is active");
+            if (build.ServicedMirror() == nullptr) build.Upload(false);
+            GuestMirror::ServiceActive(*recorder);
+            current = build.ServeMirrorRegions(*recorder);
+        });
+        mirror.Settle();
+        return current;
+    };
+    for (int use = 0; use < 4; ++use) Require(kept(), "guest mirror: a build made while its block waits was given up before the block joined");
+    hold.Release();
+    Pass(GuestMirrorWaits::LongestWait);
+    int uses = 0;
+    while (uses < Attempts && kept()) ++uses;
+    Require(uses < Attempts && mirror.StateOf(source) == State::Resident, "guest mirror: a build made while its block waited was kept for " + std::to_string(uses) + " uses after the wait ended, and its block is " + StateName(mirror.StateOf(source)));
+    std::cout << "a kept build made while its block waited asks for the block and is given up once it joins, after " << uses << " uses\n";
+}
+
+void WaitingRemapTests(AgcDriver::VulkanDevice& device, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    written.Remap(false);
+    RequireInside(mirror, written.Address(), HeapBytes, "the writable heap");
+    const auto target = written.At(24);
+    ArmingHold hold(static_cast<std::uintptr_t>(target - ViewOffset));
+    written.Fill(24, 0xdf000000u);
+    const auto wait = [&](const std::string& what) {
+        for (int read = 0; read < 3; ++read) {
+            CopyView(device, target, output);
+            RequireRead(output, 0xdf000000u, "a V# read of " + what);
+            mirror.Settle();
+            Pass(GuestMirrorWaits::LongestWait);
+        }
+        Require(mirror.StateOf(target) == State::Waiting && mirror.Counters().waitingBlocks == 1u, "guest mirror: " + what + " is " + StateName(mirror.StateOf(target)) + ", not waiting");
+    };
+    wait("a held block");
+    const auto before = mirror.Counters();
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(target - ViewOffset), static_cast<std::size_t>(Block));
+    wait("a held block whose mapping changed");
+    Require(mirror.Counters().heldArms > before.heldArms, "guest mirror: a waiting block whose mapping changed was not tried again");
+    mirror.Get()->NoteGpuWrite(target, target + sizeof(std::uint32_t));
+    CopyView(device, target, output);
+    RequireRefused(mirror, target, "a waiting block the GPU stores into");
+    Require(mirror.Counters().waitingBlocks == 0u, "guest mirror: a refused block still waits");
+    hold.Release();
+    for (int read = 0; read < 3; ++read) {
+        CopyView(device, target, output);
+        RequireRead(output, 0xdf000000u, "a V# read of a block that was refused while it waited");
+    }
+    RequireRefused(mirror, target, "a refused block whose hold ended");
+    written.Remap(true);
+    std::cout << "a waiting block is tried again when its mapping changes and stops waiting when the GPU stores into it\n";
+}
+#endif
+
+void ClosedMirrorTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    static std::atomic<std::uint64_t> reported{0};
+    auto file = ReadFileInto(heap, 25);
+    std::uint64_t clears = 0;
+    {
+        const Mirror mirror(device);
+        for (int read = 0; read < 3; ++read) CopyView(device, heap.At(25), output);
+        Require(mirror.StateOf(heap.At(25)) == State::Waiting, "guest mirror: a block a file read fills is " + StateName(mirror.StateOf(heap.At(25))));
+        clears = mirror.Get()->Clears();
+    }
+    {
+        const EndSink counting(+[](std::uintptr_t, std::uintptr_t) noexcept { reported.fetch_add(1); });
+        static_cast<void>(ReadFileInto(heap, 26));
+        Require(reported.exchange(0) != 0u, "guest mirror: the end of a file read is not reported while a block waits");
+        DropMirror(device);
+        file.reset();
+        Require(reported.load() == 0u, "guest mirror: a mirror that is gone still waits for the end of a file read");
+    }
+    MakeResident(device, heap, 25, 0xd9100000u, output);
+    Require(Mirror(device).Get()->Clears() != clears, "guest mirror: a new mirror cannot be told from the one before it");
+    std::cout << "a mirror that is gone waits for nothing, and a new one is told from it\n";
 }
 
 #ifdef _WIN32
@@ -1608,7 +1830,7 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         const bool lateArming = argc > 1 && std::string_view(argv[1]) == "--late-arming";
-        AgcDriver::Graphics::SetHeapMirrorBudget((lateArming ? 4u * Slots : Slots) * Block);
+        AgcDriver::Graphics::SetHeapMirrorBudget((lateArming ? 16u * Slots : Slots) * Block);
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex());
         auto device = OpenVulkanTestDevice();
         setup.unlock();
@@ -1630,6 +1852,7 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         ArmBlocks();
+        Pass(0);
         const OutputBlock output;
 #ifdef _WIN32
         if (argc > 1 && std::string_view(argv[1]) == "--held-import") {
@@ -1673,11 +1896,18 @@ int main(int argc, char** argv) {
             WritesWhileArmingTests(*device, heap, output);
             StreamedBlockTests(*device, heap, output);
             ManyEndsTests(*device, heap, output);
+            MissedEndTests(*device, heap, output);
+            WakeOnDemandTests(*device, heap, output);
+            DiscardedWaitTests(*device, heap, output);
+            EndWhilePutOffTests(*device, heap, output);
 #ifdef _WIN32
+            WaitingRemapTests(*device, written, output);
+            KeptBuildTests(*device, heap, output);
             PinnedBlockTests(*device, heap, output);
             HeldBeforeFillTests(*device, heap, output);
             SharedHoldTests(*device, heap, output);
 #endif
+            ClosedMirrorTests(*device, heap, output);
             std::puts("guest mirror late arming tests passed");
             return 0;
         }
