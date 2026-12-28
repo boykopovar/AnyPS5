@@ -161,6 +161,20 @@ struct PhysicalMemoryPool {
         if (lock.mutex() != &_mutex || !lock.owns_lock()) throw std::logic_error("DirectMemory pool: the caller does not hold the pool lock");
     }
 
+    bool FindTypeRun(uint64_t offset, uint64_t low, uint64_t high, int64_t* start, int64_t* end, int* memoryType) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        BlockMap::const_iterator next = _blocks.upper_bound(offset);
+        if (next == _blocks.begin() || std::prev(next)->second.end <= offset) return false;
+        BlockMap::const_iterator first = std::prev(next);
+        uint64_t runEnd = first->second.end;
+        for (; next != _blocks.end() && runEnd < high && next->first == runEnd && next->second.type == first->second.type; ++next) runEnd = next->second.end;
+        while (first != _blocks.begin() && first->first > low && std::prev(first)->second.end == first->first && std::prev(first)->second.type == first->second.type) --first;
+        *start = static_cast<int64_t>(first->first);
+        *end = static_cast<int64_t>(runEnd);
+        *memoryType = first->second.type;
+        return true;
+    }
+
     bool Find(uint64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType) {
         if (!start || !end || !memoryType || offset >= kPoolBytes) return false;
         std::lock_guard<std::mutex> lock(_mutex);
@@ -417,6 +431,10 @@ void DirectMemoryWakeReleaseClaims() {
 
 bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType) {
     return PhysicalMemoryPool::Instance().Find(static_cast<uint64_t>(offset), findNext, start, end, memoryType);
+}
+
+bool DirectMemoryFindTypeRun(uint64_t offset, uint64_t low, uint64_t high, int64_t* start, int64_t* end, int* memoryType) {
+    return PhysicalMemoryPool::Instance().FindTypeRun(offset, low, high, start, end, memoryType);
 }
 
 void DirectMemoryRetype(int64_t start, size_t len, int memoryType) {

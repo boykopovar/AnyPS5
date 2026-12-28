@@ -76,6 +76,10 @@ inline HostImportStart HostImportBufferStart(const HostImport& import) {
     return {import.base - import.lead, import.address - import.lead};
 }
 
+inline VkDeviceAddress HostImportDeviceAddress(const HostImport& import, std::uint64_t address) {
+    return HostImportBufferStart(import).device + HostImportOffset(import, address);
+}
+
 enum class ImportWatch : std::uint8_t { Watch, Unwatch };
 enum class SnapshotService : std::uint8_t { Served, Outside, Partial, Changed };
 
@@ -388,6 +392,15 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
+struct AddressTableRegion {
+    ShaderRecompiler::BdaAbi::Range range;
+    bool overlay = false;
+};
+struct AddressTableInputs {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<ShaderRecompiler::BdaAbi::Range> regions;
+};
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
@@ -541,7 +554,7 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites(const Recorder& recorder) const;
+    void MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed = false) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -573,7 +586,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}, bool copyBacksOwed = false) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.

@@ -16,8 +16,10 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -133,9 +136,17 @@ struct GuestDeadlineWatch {
     GuestDeadlineWatch* next = nullptr;
 };
 
+struct EndedPause {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::uint64_t pausedBefore = 0;
+};
+
 struct GuestClockPause {
     std::mutex mutex;
     unsigned depth = 0;
+    std::array<EndedPause, 64> ended{};
+    std::size_t endedCount = 0;
     GuestDeadlineWatch* deadlines = nullptr;
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<bool> paused{false};
@@ -262,6 +273,23 @@ static std::uint64_t PausedRawMonotonicNanos() {
     }
 }
 
+template <class TOuter, class TInner>
+static auto ReadTogether(TOuter outer, TInner inner) {
+    constexpr std::uint64_t closeReadNanos = 2000;
+    constexpr int readAttempts = 16;
+    std::pair<std::uint64_t, decltype(inner())> closest{};
+    auto closestNanos = std::numeric_limits<std::uint64_t>::max();
+    for (int attempt = 0; attempt < readAttempts && closestNanos > closeReadNanos; ++attempt) {
+        const std::uint64_t before = outer();
+        const auto value = inner();
+        const std::uint64_t taken = outer() - before;
+        if (taken >= closestNanos) continue;
+        closestNanos = taken;
+        closest = {before, value};
+    }
+    return closest;
+}
+
 static std::uint64_t OrderedTsc() {
     _mm_lfence();
     const auto ticks = GuestCpu::ReadTsc();
@@ -282,12 +310,15 @@ static std::uint64_t PausedTsc() {
     }
 }
 
-static std::uint64_t GetMonotonicNanos() {
-    if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
+static std::uint64_t ScaledMonotonicNanos(std::uint64_t raw) {
+    if (TimeScale() == 1.0) return raw;
     const auto origin = ClockOrigin();
-    const auto raw = PausedRawMonotonicNanos();
     if (raw < origin) return origin - static_cast<std::uint64_t>(static_cast<double>(origin - raw) * TimeScale());
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
+}
+
+static std::uint64_t GetMonotonicNanos() {
+    return ScaledMonotonicNanos(PausedRawMonotonicNanos());
 }
 
 extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
@@ -343,8 +374,11 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     if (pause.depth == 0 || --pause.depth != 0) return;
+    const auto pausedBefore = pause.pausedNanos.load();
+    const auto now = RawMonotonicNanos();
+    pause.ended[pause.endedCount++ % pause.ended.size()] = {pause.pausedAt.load() + pausedBefore, now, pausedBefore};
     pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(RawMonotonicNanos() - pause.pausedAt.load());
+    pause.pausedNanos.store(now - pause.pausedAt.load());
     pause.pausedTicks.store(OrderedTsc() - pause.pausedAtTicks.load());
     pause.paused.store(false);
     pause.sequence.fetch_add(1);
@@ -353,6 +387,27 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
 
 extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
     return PausedRawMonotonicNanos();
+}
+
+extern "C" std::uint64_t KernelGuestClockNanosAt_nid_no_patch(std::int64_t steadyNanos) {
+    const auto [rawNow, steadyNow] = ReadTogether(RawMonotonicNanos, [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    });
+    const auto at = rawNow - static_cast<std::uint64_t>(std::max<std::int64_t>(steadyNow - steadyNanos, 0));
+    if (!PauseEnabled()) return at;
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    auto paused = pause.pausedNanos.load();
+    if (pause.depth != 0 && at >= pause.pausedAt.load() + paused) return pause.pausedAt.load();
+    for (std::size_t newest = 0; newest < std::min(pause.endedCount, pause.ended.size()); ++newest) {
+        const auto& ended = pause.ended[(pause.endedCount - 1 - newest) % pause.ended.size()];
+        if (at >= ended.end) break;
+        paused = ended.pausedBefore;
+        if (at < ended.begin) continue;
+        paused += at - ended.begin;
+        break;
+    }
+    return at - paused;
 }
 
 extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {
@@ -700,6 +755,17 @@ std::uint64_t APS5_VABI sceKernelGetProcessTimeCounter() {
 
 std::uint64_t APS5_VABI sceKernelGetProcessTimeCounterFrequency() {
     return sceKernelGetTscFrequency();
+}
+
+void KernelGuestInstantAt_nid_no_patch(std::uint64_t guestClockNanos, KernelGuestInstant* instant) {
+    const auto start = GetStartNanos();
+    const auto scaled = ScaledMonotonicNanos(guestClockNanos);
+    const auto elapsed = scaled > start ? scaled - start : 0;
+    instant->processTime = elapsed / 1000ULL;
+    instant->processTimeCounter = TicksFromNanos(elapsed, sceKernelGetTscFrequency());
+    const auto frequency = HostTscFrequency_nid_no_patch();
+    const auto [now, ticks] = ReadTogether(PausedRawMonotonicNanos, [] { return sceKernelReadTsc(); });
+    instant->tsc = now >= guestClockNanos ? ticks - TicksFromNanos(now - guestClockNanos, frequency) : ticks + TicksFromNanos(guestClockNanos - now, frequency);
 }
 
 static std::string DescribeCallSite(const void* caller) {
@@ -1377,6 +1443,66 @@ static std::int64_t HostDaylightAmount(std::int64_t utcTime) {
     return SonyHostDaylightAmount_nid_no_patch(utcTime);
 }
 
+static std::int64_t LatestDaylightAmount(std::int64_t utcTime) {
+    const std::int64_t amount = HostDaylightAmount(utcTime);
+#ifdef _WIN32
+    return amount;
+#else
+    if (amount != 0) return amount;
+    constexpr std::int64_t monthSeconds = 2629746;
+    constexpr std::int64_t earliest = -2208988800LL;
+    constexpr std::int64_t latest = 2147483647LL;
+    for (std::int64_t time = std::min(utcTime, latest); time > earliest; time -= monthSeconds) {
+        const HostZone zone = HostZoneAt(time);
+        if (zone.daylight != 0) return zone.daylight;
+    }
+    return 0;
+#endif
+}
+
+static std::string HostZoneIdentity() {
+    const char* const variable = std::getenv("TZ");
+    std::string identity = variable == nullptr ? "-" : std::string("=") + variable;
+#ifdef _WIN32
+    if (variable != nullptr && variable[0] != 0) return identity;
+    TIME_ZONE_INFORMATION system{};
+    if (GetTimeZoneInformation(&system) != TIME_ZONE_ID_INVALID) identity.append(reinterpret_cast<const char*>(&system), sizeof(system));
+#else
+    if (variable != nullptr && variable[0] != ':') return identity;
+    struct stat file{};
+    const int savedErrno = errno;
+    if (::stat("/etc/localtime", &file) == 0) {
+        for (const auto value : {static_cast<std::int64_t>(file.st_dev), static_cast<std::int64_t>(file.st_ino), static_cast<std::int64_t>(file.st_mtime)})
+            identity += ' ' + std::to_string(value);
+    }
+    errno = savedErrno;
+#endif
+    return identity;
+}
+
+static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone) {
+    if (zone.daylight != 0) return zone.daylight;
+    struct Memo {
+        std::string identity;
+        std::int64_t standardEast;
+        std::int64_t day;
+        std::int64_t amount;
+    };
+    static std::mutex& memoMutex = *new std::mutex();
+    static std::optional<Memo>& memo = *new std::optional<Memo>();
+    constexpr std::int64_t daySeconds = 86400;
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * daySeconds;
+    const std::int64_t day = std::clamp(utcTime, -limit, limit) / daySeconds;
+    const std::string identity = HostZoneIdentity();
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->identity == identity) {
+        return memo->amount;
+    }
+    const std::int64_t amount = LatestDaylightAmount(day * daySeconds);
+    if (HostZoneIdentity() != identity) return amount;
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{identity, zone.standardEast, day, amount};
+    return amount;
+}
+
 static KernelTimesec ZoneState(std::int64_t time, const HostZone& zone) {
     return {time, static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
 }
@@ -1423,7 +1549,7 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
         if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
-        const int32_t daylight = static_cast<int32_t>(zone.daylight);
+        const int32_t daylight = static_cast<int32_t>(DaylightAmountAt(utc_time, zone));
         if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
