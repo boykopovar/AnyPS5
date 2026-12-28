@@ -1649,6 +1649,7 @@ public:
             unitDrawn[unit] = std::max(unitDrawn[unit], source.unitDrawn[unit]);
         }
         depthMark = std::max(depthMark, source.depthMark);
+        depthWrittenAt = std::max(depthWrittenAt, source.depthWrittenAt);
         source.ClearStale();
         if (raised) noteDepthProducer();
     }
