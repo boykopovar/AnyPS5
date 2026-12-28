@@ -32,6 +32,14 @@ function reportFor(item, index) {
   };
 }
 
+function errorText(error) {
+  return error && typeof error.message === "string" ? error.message : String(error);
+}
+
+function archiveCloseText(error, locale) {
+  return translate(locale, "archiveCloseFailed", { message: errorText(error) });
+}
+
 export async function downloadLibraries(target, locale = "en") {
   if (target !== "linux" && target !== "windows") throw new Error(translate(locale, "invalidLibraryTarget"));
   report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries" });
@@ -85,6 +93,8 @@ export async function downloadLibraries(target, locale = "en") {
 async function convertInput(item, index, native, libraries, data, destination, directory, writer, locale) {
   const current = archive ?? new Archive(item.files ?? item.file, locale);
   archive = null;
+  let result;
+  let failure;
   try {
     const itemReport = reportFor(item, index);
     if (inputs.length > 1) await current.inspect(itemReport);
@@ -107,12 +117,18 @@ async function convertInput(item, index, native, libraries, data, destination, d
       ? { prefix: `${outputFolder}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
       : { receipt, expandedLibraryBytes: libraries.expandedBytes };
     await packageArchive(current, converted, input.outputName, libraries.file, destination, itemReport, directory, options, locale);
-    return { outputName: input.outputName, outputFolder };
+    result = { outputName: input.outputName, outputFolder };
   } catch (error) {
-    throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
-  } finally {
-    await current.close();
+    failure = error;
   }
+  let closeFailure;
+  try { await current.close(); }
+  catch (error) { closeFailure = error; }
+  if (failure || closeFailure) {
+    const message = [failure && errorText(failure), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean).join("\n");
+    throw new Error(translate(locale, "errorPrefixed", { name: item.name, message }));
+  }
+  return result;
 }
 
 self.onmessage = async ({ data }) => {
@@ -137,19 +153,29 @@ self.onmessage = async ({ data }) => {
         const item = inputs[index];
         const current = new Archive(item.files ?? item.file, locale);
         let keepOpen = false;
+        let failure;
         try {
           const summary = await current.inspect(reportFor(item, index));
           summaries.push(summary);
-          if (inputs.length === 1) {
-            archive = current;
-            keepOpen = true;
-          }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
-        } finally {
-          if (!keepOpen) await current.close();
+          failure = error;
+        }
+        if (!failure && inputs.length === 1) {
+          archive = current;
+          keepOpen = true;
+        }
+        let closeFailure;
+        if (!keepOpen) {
+          try { await current.close(); }
+          catch (error) { closeFailure = error; }
+        }
+        if (failure || closeFailure) {
+          const parts = [failure && errorText(failure), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean);
+          const message = parts.join("\n");
+          throw new Error(inputs.length > 1 || closeFailure
+            ? translate(locale, "errorPrefixed", { name: item.name, message })
+            : message);
         }
       }
       self.postMessage({ type: "inspection-complete", count: inputs.length });
