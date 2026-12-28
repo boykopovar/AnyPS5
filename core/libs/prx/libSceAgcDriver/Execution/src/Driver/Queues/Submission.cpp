@@ -958,7 +958,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
             ordered.push_back(std::move(item));
         }
     }
-    if (runningWorkers.load(std::memory_order_seq_cst) != 0) {
+    if (completed < accepted && runningWorkers.load(std::memory_order_seq_cst) != 0) {
         refusal = "a queue worker passed its wait while the boundary was held";
         return false;
     }

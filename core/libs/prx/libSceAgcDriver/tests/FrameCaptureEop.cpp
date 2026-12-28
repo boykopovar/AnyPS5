@@ -459,6 +459,24 @@ void testSettledHoldsAdmissions() {
     check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
 }
 
+void testCompletedWorkStartsAtOnce() {
+    using namespace AgcDriver::DriverDetail;
+    auto& driver = Driver::Get();
+    auto* const block = allocate();
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0u};
+    AgcDriverWaitIdle_nid_postfix();
+    for (int round = 0; round < 2000; ++round) {
+        submitWords(nop, block);
+        check(driver.WaitSettledFor(std::chrono::seconds(5)), "the driver did not settle behind a NOP");
+        std::vector<ParkedSubmission> parked;
+        std::vector<std::uint64_t> finished;
+        std::string reason;
+        const bool resumable = driver.ParkedSubmissions(parked, finished, reason);
+        driver.ReleaseSettled();
+        check(resumable && parked.empty() && finished.empty(), "a capture could not start in round " + std::to_string(round) + " although every submission had completed: " + reason);
+    }
+}
+
 void testParkedResumesRefuseUnsavedState() {
     using namespace AgcDriver::DriverDetail;
     auto& driver = Driver::Get();
@@ -1151,6 +1169,7 @@ int main(int argc, char** argv) {
         testEopFramesCountOnce();
         testFlipsCountPerThread();
         testSettledHoldsAdmissions();
+        testCompletedWorkStartsAtOnce();
         testParkedResumesRefuseUnsavedState();
         testQueuedCommandsReadAgain();
     } catch (const std::exception& error) {

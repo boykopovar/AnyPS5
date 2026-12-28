@@ -152,6 +152,20 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_replay_busy_start PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+        foreach(depth IN ITEMS depth depth_unobserved_stencil depth16_cleared depth16_seeded depth_disk_low)
+            set(free 0)
+            if(depth STREQUAL "depth_disk_low")
+                set(free 1125899906842624000)
+            endif()
+            add_test(NAME agc_driver_frame_replay_${depth}_before_busy_start COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> ${depth}_before_capture)
+            set_tests_properties(agc_driver_frame_replay_${depth}_before_busy_start PROPERTIES
+                    ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-${depth}-before-busy-start;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_BUSY_START_MS=5000;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=${free}"
+                    TIMEOUT 30 SKIP_RETURN_CODE 77)
+            if(WIN32)
+                set_tests_properties(agc_driver_frame_replay_${depth}_before_busy_start PROPERTIES ENVIRONMENT_MODIFICATION
+                        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            endif()
+        endforeach()
         add_test(NAME agc_driver_frame_replay_unfinished_exit COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> unfinished_exit)
         set_tests_properties(agc_driver_frame_replay_unfinished_exit PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-unfinished-exit-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=2;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
