@@ -1021,7 +1021,7 @@ bool ImeCapturesPad_nid_postfix() {
 void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
     if (const ImeHostPadSink sink = g_padSink.load()) {
 #ifdef libSceIme_EXPORTS
-        DisarmModalPad();
+        DisarmModalPad(pad);
 #endif
         sink(pad);
     }

@@ -332,6 +332,24 @@ int main() {
         Require(chosen == (button == PadCircle ? 1u : 0u));
         ModalDialogReset_nid_postfix();
     }
+    for (const auto right : {ImeHostPad{PadRight, 128, 128, 0}, ImeHostPad{0, 240, 128, 0}}) {
+        ModalDialogRequest request;
+        request.buttons = {u"One", u"Two", u"Three"};
+        Require(ModalDialogOpen_nid_postfix(request));
+        ModalDialogView modal;
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        Open(param);
+        ImePublishPad_nid_postfix(right);
+        Require(sceImeDialogAbort() == 0);
+        Close();
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        ModalDialogPublishPad_nid_postfix({});
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[2].selected);
+        ModalDialogReset_nid_postfix();
+    }
     ModalDialogSetPresenter_nid_postfix(false);
 
     Open(param);
