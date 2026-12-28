@@ -1054,6 +1054,7 @@ void noteStalePlane(std::uint64_t begin, std::uint64_t end);
 bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b);
 void retireStencil(DepthSurface& surface);
 bool stencilMirrorable(const DepthTarget& target);
+GuestTextureResource mirrorResource(const DepthTarget& target);
 bool readsPlaneLayout(const DepthSurface& surface, const GuestTextureResource& resource, std::uint32_t layer, VkImageAspectFlagBits aspect);
 std::uint64_t nextPlaneSerial();
 void noteDepthProducer();
@@ -1988,6 +1989,23 @@ public:
         return false;
     }
 
+    void StoreForeignStencil(bool cleared) {
+        if (StorageTexture::EightBitWrites() == stencilWritesSeen) return;
+        const bool clearing = cleared || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+        if (stencilStale && !clearing) return;
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
+        if (storage == nullptr || storage == stencilMirror.storage || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+        Syncing guard{syncing};
+        if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
+        if (!clearing) {
+            unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            return;
+        }
+        GuestMemory::CollectWrites(target.stencilAddress, bytes);
+        NoteStencilStored(GuestMemory::TrackerGeneration());
+    }
+
     void TakeStencilStorage(bool cleared) {
         if (target.samples != 1 || target.stencilAddress == 0) return;
         const auto writes = StorageTexture::EightBitWrites();
@@ -2016,6 +2034,13 @@ public:
         auto storage = StorageTexture::FindPending(target.address, bytes);
         if (storage == nullptr) storage = StorageTexture::FindLive(target.address, bytes);
         if (storage == nullptr || !storageFits(target, storage->Descriptor())) return;
+        if (!readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            StorePendingImages(mirrorResource(target));
+            if (StorageTexture::FindPending(target.address, bytes) != storage) {
+                unloadedPlanes |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                return;
+            }
+        }
         storage->Refresh();
         if (fallbackDepthFormat(target.format, hostFormat)) {
             copyPlaneConverted(depthPlane, storage, true, RecorderFor(context) == nullptr, nullptr);
@@ -4067,7 +4092,6 @@ PlaneOwners& stencilOwners() {
 }
 
 bool mirrorable(const DepthTarget& target);
-GuestTextureResource mirrorResource(const DepthTarget& target);
 GuestTextureResource stencilResource(const DepthTarget& target);
 std::uint32_t planeSliceXor(const GuestTextureResource& resource, std::uint32_t slice);
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect);
@@ -5997,6 +6021,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
     const bool stencilRebound = stencilOwner == stencilOwners().end() || stencilOwner->second.surface != surface;
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
+    const bool stencilResized = stencilRebound && stencilOwner != stencilOwners().end() && (stencilOwner->second.surface->target.extent.width != target.extent.width || stencilOwner->second.surface->target.extent.height != target.extent.height);
     takePlanes(*surface, created, clearAspects);
     if (cleared || htileCleared != 0u) surface->expanded = false;
     retiled = retiled && !surface->AnyStale();
@@ -6008,8 +6033,12 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (!created) surface->NoteHtileClear(htileCleared);
     settleUntouchedPages(*surface);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, created && retiled);
-    if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
-    surface->TakeStencilStorage(created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
+    const bool stencilCleared = created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+    if (surface->StencilMirrorable()) {
+        if (!stencilResized) surface->StoreForeignStencil(stencilCleared);
+        surface->SyncStencilFromMemory(stencilResource(target));
+    }
+    surface->TakeStencilStorage(stencilCleared);
     surface->ApplyFastClear();
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {

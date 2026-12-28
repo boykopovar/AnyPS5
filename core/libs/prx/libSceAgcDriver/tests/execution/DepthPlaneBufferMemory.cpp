@@ -21,11 +21,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -315,6 +317,123 @@ void AccessSharedPlane(AgcDriver::VulkanDevice& device, const Surface& any, std:
     if (!array) Require(holds(stored(sliceXor), 2u), "texels stored through " + name + " replaced the last draw in the memory");
 }
 
+void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool bound) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    auto* copy = static_cast<std::byte*>(AllocateWatched(depthBytes));
+    std::vector<std::uint8_t> planeValues(whole);
+    for (std::uint32_t texel = 0; texel < whole; ++texel) planeValues[texel] = (texel * 0x9e3779b1u) >> 31u != 0u ? 3u : 1u;
+    const auto fill = [&] {
+        std::transform(planeValues.begin(), planeValues.end(), depths, [](std::uint8_t value) { return static_cast<float>(value) / 4.0f; });
+        std::ranges::copy(planeValues, stencils);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    fill();
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(depths), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    const auto base = stencil ? target.stencil : target.depth;
+    const auto* equation = AgcDriver::Graphics::FindTextureSwizzleEquation(any.swizzle, stencil ? 1u : 4u);
+    Require(equation != nullptr, "a depth plane has no swizzle equation");
+    const auto name = std::string(stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(slice) + (bound ? " drawn before" : " drawn for the first time") + " after a store through a plain texture";
+    const auto draw = [&](std::uint8_t value, VkCompareOp compare) {
+        const bool writes = compare != VK_COMPARE_OP_EQUAL;
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil && writes, .depthCompare = compare, .stencilTest = stencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, compare, 0xffu, writes ? 0xffu : 0u, value};
+        options.minDepth = options.maxDepth = static_cast<float>(value) / 4.0f;
+        return Draw(device, shaders, target, options, extent, pixels);
+    };
+    const auto run = [&](std::span<const std::uint32_t> code, std::uint64_t texture) { return RunRow(device, code, texture, extent.width, extent.height, any.swizzle, stencil ? 5u : 22u, 0u); };
+    if (bound) {
+        Require(draw(3u, VK_COMPARE_OP_ALWAYS) == whole, "the first draw did not cover the " + name);
+        fill();
+        const auto raised = static_cast<std::uint64_t>(std::ranges::count(planeValues, std::uint8_t{1}));
+        const auto passed = draw(2u, VK_COMPARE_OP_GREATER);
+        Require(passed == raised, "the draw before the store raised " + std::to_string(passed) + " of " + std::to_string(raised) + " lower texels of the " + name);
+        std::ranges::replace(planeValues, std::uint8_t{1}, std::uint8_t{2});
+    }
+    static_cast<void>(run(stencil ? std::span<const std::uint32_t>(StoreStencilCode) : std::span<const std::uint32_t>(StoreDepthCode), base));
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(base, stencil ? Block : depthBytes) != nullptr, "the stored texels are not pending in an image for the " + name);
+    const auto passed = draw(4u, VK_COMPARE_OP_EQUAL);
+    std::array<bool, LoadThreads> drawn{};
+    for (std::size_t texel = 0; texel < drawn.size(); ++texel) drawn[texel] = pixels[texel * 4u] != std::byte{0};
+    Draw(device, Compile(device, reinterpret_cast<const void*>(base)), any, {.depthTest = false});
+    std::memcpy(copy, reinterpret_cast<const void*>(base), stencil ? Block : depthBytes);
+    std::size_t changed = 0;
+    for (std::uint32_t texel = 0; texel < whole; ++texel) changed += (stencil ? static_cast<float>(std::to_integer<std::uint32_t>(copy[texel])) : reinterpret_cast<const float*>(copy)[texel] * 4.0f) != static_cast<float>(planeValues[texel]) ? 1u : 0u;
+    Require(changed == LoadThreads, std::to_string(changed) + " of " + std::to_string(whole) + " texels in memory changed for " + std::to_string(LoadThreads) + " stored ones in the " + name);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto stored = stencil ? 4u : std::bit_cast<std::uint32_t>(1.0f);
+    const auto kept = run(LoadCode, address(copy));
+    const auto row = run(LoadCode, address(copy) | AgcDriver::Graphics::SwizzleSliceXor(*equation, slice));
+    const auto moved = std::count_if(kept.begin(), kept.end(), [&](std::uint32_t texel) { return texel != stored; });
+    std::size_t misplaced = 0;
+    for (std::size_t texel = 0; texel < drawn.size(); ++texel) misplaced += drawn[texel] != (row[texel] == stored) ? 1u : 0u;
+    Require(moved == 0 && misplaced == 0u && passed == LoadThreads, std::to_string(moved) + " of " + std::to_string(LoadThreads) + " stored texels left their place in memory, " + std::to_string(passed) + " samples hold them and " + std::to_string(misplaced) + " of the first samples differ from memory in the " + name);
+    Require(static_cast<std::size_t>(std::ranges::count(row, stored)) == 0u, "the stored row does not tell the layouts apart for the " + name);
+}
+
+void ClearAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool bound) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* depths = AllocateWatched(4u * Block);
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    std::fill_n(stencils, Block, std::uint8_t{3});
+    Htile.fill(0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(depths), address(stencils), address(Htile.data()), true, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    const auto name = "stencil plane of slice " + std::to_string(slice) + (bound ? " drawn before" : " drawn for the first time") + " after a store through a plain texture and an HTILE clear";
+    const auto draw = [&](std::uint8_t value, bool writes) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = false, .stencilTest = true};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, writes ? 0xffu : 0u, value};
+        return Draw(device, shaders, target, options, extent, pixels);
+    };
+    if (bound) Require(draw(3u, true) == whole, "the draw before the store did not cover the " + name);
+    static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(target.stencil, Block) != nullptr, "the stored texels are not pending in an image for the " + name);
+    Htile.fill(0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto cleared = draw(0u, false);
+    Require(cleared == whole, std::to_string(cleared) + " of " + std::to_string(whole) + " samples hold the clear in the " + name);
+    const auto stored = std::count(stencils, stencils + Block, std::uint8_t{4});
+    Require(stored == LoadThreads, std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored texels reached memory for the " + name);
+    Draw(device, Compile(device, stencils), any, {.depthTest = false});
+    const auto held = static_cast<std::size_t>(std::count(stencils, stencils + Block, std::uint8_t{0}));
+    Require(held == Block, std::to_string(held) + " of " + std::to_string(Block) + " texels in memory hold the clear once a shader reads the " + name);
+}
+
+void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr VkExtent2D narrower{255, 256};
+    constexpr std::size_t covered = narrower.width * narrower.height;
+    alignas(256) static std::array<std::byte, extent.width * extent.height * 4u> pixels{};
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    std::fill_n(stencils, Block, std::uint8_t{3});
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface wide{address(AllocateWatched(4u * Block)), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    auto narrow = wide;
+    narrow.depth = address(AllocateWatched(4u * Block));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto draw = [&](const Surface& target, VkExtent2D size, std::uint8_t value, bool writes) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = false, .stencilTest = true};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, writes ? 0xffu : 0u, value};
+        return Draw(device, shaders, target, options, size, pixels);
+    };
+    static_cast<void>(RunRow(device, StoreStencilCode, wide.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
+    Require(draw(narrow, narrower, 11u, true) == covered, "the draw of another size did not cover its stencil plane");
+    static_cast<void>(draw(wide, extent, 200u, false));
+    const auto samples = draw(narrow, narrower, 11u, false);
+    Draw(device, Compile(device, stencils), any, {.depthTest = false});
+    const auto held = static_cast<std::size_t>(std::count(stencils, stencils + Block, std::uint8_t{11}));
+    const bool imported = std::getenv("APS5_NO_HOST_IMPORT") == nullptr;
+    Require(samples == covered && (imported || held == covered), std::to_string(samples) + " samples and " + std::to_string(held) + " bytes in memory of " + std::to_string(covered) + " hold a draw of another size into the stencil plane of slice " + std::to_string(slice) + " between a plain store and a bind");
+}
+
 void DrawBeforeRewatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil) {
     constexpr std::size_t texels = static_cast<std::size_t>(Width) * Height;
     auto* depth = static_cast<float*>(AllocateWatched(Block));
@@ -446,12 +565,17 @@ int main() {
                 DrawPatternedPlane(*device, shaders, depth, slice, sliceXor, sharesHtile);
             }
             TestClearedStencil(*device, shaders, depth, slice);
+            for (const bool bound : {false, true}) {
+                ClearAfterPlainStore(*device, shaders, depth, slice, bound);
+            }
             for (const bool stencil : {false, true}) {
                 for (const bool array : {false, true}) AccessSharedPlane(*device, depth, slice, stencil, array);
+                for (const bool bound : {false, true}) DrawAfterPlainStore(*device, shaders, depth, slice, stencil, bound);
             }
         }
 
         for (const bool stencil : {false, true}) DrawBeforeRewatch(*device, shaders, depth, stencil);
+        for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");
