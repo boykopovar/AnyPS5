@@ -315,7 +315,9 @@ function releaseFailureDownloadUrls() {
 function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
-  const message = [messageText(errorState.message), ...errorState.appended.map(messageText)].join("\n");
+  const message = [messageText(errorState.message), ...errorState.appended.map(entry =>
+    entry?.key ? translate(locale, entry.key, entry.values) : messageText(entry)
+  )].join("\n");
   const { context, progress } = errorState;
   const phase = progress ? progressPhase(progress) : context.phase;
   const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
@@ -917,7 +919,7 @@ $("convert").onclick = async () => {
         catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (errorState?.worker === currentWorker && !$("error").hidden) {
-            errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
+            errorState.appended.push({ key: "discardFolderFailed", values: { name, message } });
             errorState.renderedLocale = null;
             renderError();
           } else {

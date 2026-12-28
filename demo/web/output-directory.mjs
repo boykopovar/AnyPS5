@@ -59,11 +59,11 @@ export async function abortAndDiscardOutput(transaction, sink, locale = "en") {
   const failures = [];
   if (sink) {
     try { await sink.abort(); }
-    catch (error) { failures.push(translate(locale, "discardFileFailed", { message: error instanceof Error ? error.message : String(error) })); }
+    catch (error) { failures.push({ key: "discardFileFailed", values: { message: error instanceof Error ? error.message : String(error) } }); }
   }
   if (transaction) {
     try { await transaction.discard(); }
-    catch (error) { failures.push(translate(locale, "discardFolderFailed", { name: transaction.name, message: error instanceof Error ? error.message : String(error) })); }
+    catch (error) { failures.push({ key: "discardFolderFailed", values: { name: transaction.name, message: error instanceof Error ? error.message : String(error) } }); }
   }
   return failures;
 }
