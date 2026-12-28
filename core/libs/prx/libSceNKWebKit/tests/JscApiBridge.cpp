@@ -56,7 +56,6 @@ using WtfString = NKWebKit::WtfAbi::String;
 Builder NewBuilder() {
     Builder builder{WtfString()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     return builder;
 }
 
@@ -138,7 +137,7 @@ void TestStringBuilderResize() {
     auto wide = NewBuilder();
     const char16_t wideText[] = {0x3b1, 0x3b2, 0x3b3};
     _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&wide, wideText, 3);
-    Require(!wide.is8Bit && wide.buffer && !wide.string.impl && wide.buffer->refCount == 2);
+    Require(wide.buffer && !(wide.buffer->hashAndFlags & 4) && !wide.string.impl && wide.buffer->refCount == 2);
     wide.buffer->refCount += 2;
     WtfString heldWide(wide.buffer);
     auto* heldWideImpl = heldWide.impl;
@@ -158,15 +157,32 @@ void TestStringBuilderResize() {
 
     auto overflowed = NewBuilder();
     Append8(overflowed, "abc");
-    overflowed.overflowed = true;
+    overflowed.length = 0xFFFFFFFF;
     ResizeBuilder(overflowed, 1);
-    Require(overflowed.length == 3);
     Require(!ResizeThrows(&overflowed, 9));
-    overflowed.overflowed = false;
-    Require(Contents(overflowed) == u"abc");
+    Require(overflowed.length == 0xFFFFFFFF && Units(overflowed.buffer, 3) == u"abc");
     FreeBuffer(overflowed);
 
     Require(ResizeThrows(nullptr, 0));
+}
+
+void TestLegacyStringBuilderResize() {
+    NKWebKit::WtfAbi::LegacyStringBuilder legacy{WtfString()};
+    legacy.shouldCrashOnOverflow = true;
+    legacy.is8Bit = true;
+    auto& builder = reinterpret_cast<Builder&>(legacy);
+    _ZN3WTF13StringBuilder15reserveCapacityEj(&builder, 4);
+    Append8(builder, "abcd");
+    _ZNK3WTF13StringBuilder11reifyStringEv(&builder);
+    WtfString held = legacy.string;
+    ResizeBuilder(builder, 2);
+    Require(!legacy.string.impl && legacy.buffer && legacy.buffer != held.impl && legacy.characters == legacy.buffer->data);
+    Require(legacy.length == 2 && legacy.is8Bit && legacy.shouldCrashOnOverflow && Units(legacy.buffer, 2) == u"ab");
+    Require(ResizeThrows(&builder, 3) && legacy.length == 2);
+    legacy.overflowed = true;
+    Require(!ResizeThrows(&builder, 1) && !ResizeThrows(&builder, 9));
+    Require(legacy.overflowed && legacy.length == 2);
+    NKWebKit::WtfAbi::Release(legacy.buffer);
 }
 
 bool StringValueEquals(JSContextRef ctx, JSValueRef value, const char* expected) {
@@ -252,6 +268,7 @@ int main() {
     Require(ctx != nullptr);
     TestMakeString(ctx);
     TestHasPropertyForKey(ctx);
+    TestLegacyStringBuilderResize();
     TestStringBuilderResize();
     JSGlobalContextRelease(ctx);
     return 0;

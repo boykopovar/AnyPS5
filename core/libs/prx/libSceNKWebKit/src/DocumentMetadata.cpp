@@ -188,11 +188,11 @@ void ProcessMetaElement(const Element& meta) {
     const LoadedPage* page = LoadedPageOf(document);
     if (page && !page->isHttpEquivEnabled) return;
     const StringImpl* header = AttributeValue(meta, NodeName::http_equivAttr);
-    if (WtfAbi::EqualsLettersIgnoringAsciiCase(header, "content-language")) {
+    if (WtfAbi::EqualsIgnoringAsciiCase(header, "content-language")) {
         content->refCount += 2;
         document.contentLanguage = String(content);
     }
-    const bool isPolicy = WtfAbi::EqualsLettersIgnoringAsciiCase(header, "content-security-policy");
+    const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(header, "content-security-policy");
     if (isPolicy && IsDescendantOf(meta, HeadOf(document))) UnsupportedStateOf(document).hasContentSecurityPolicy = true;
 }
 

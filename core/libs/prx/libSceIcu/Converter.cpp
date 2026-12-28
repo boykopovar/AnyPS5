@@ -1,8 +1,16 @@
 #include "prx/libSceIcu/Converter.hpp"
 #include "prx/libc/include/General.hpp"
-#include "ucnv_bld.h"
+#include "prx/libc/include/GuestArena.hpp"
+#include "ucnv_imp.h"
 #include "unicode/ucnv.h"
+#include <cerrno>
 #include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+
+static_assert(sizeof(UConverter) == 288 && alignof(UConverter) == 8);
 
 namespace {
 
@@ -68,6 +76,42 @@ bool Converts(const char* target, std::int32_t capacity, const char* source, std
 }
 
 extern "C" {
+
+Icu::Converter* APS5_VABI ucnv_createConverter_nid_postfix(Icu::Converter* storage, const char* name,
+                                                           std::int32_t* error) {
+    if (!error) APS5_INVALID_ARG_EX;
+    struct RestoreErrno {
+        int value = errno;
+        ~RestoreErrno() { errno = value; }
+    } restore;
+    std::int32_t initial;
+    if (!GuestCopyIn_nid_no_patch(&initial, error, sizeof(initial))) GuestFault_nid_no_patch(__func__);
+    if (initial > 0) return nullptr;
+    RequireName(name);
+    std::string copied;
+    const auto rc = CopyGuestString_nid_no_patch(name, std::numeric_limits<std::size_t>::max(), copied);
+    if (rc == 12) {
+        const std::int32_t failed = U_MEMORY_ALLOCATION_ERROR;
+        if (!GuestCopyOut_nid_no_patch(error, &failed, sizeof(failed))) GuestFault_nid_no_patch(__func__);
+        return nullptr;
+    }
+    if (rc != 0) GuestFault_nid_no_patch(__func__);
+    std::optional<GuestArena::HostWrite> guard;
+    if (storage) {
+        if (reinterpret_cast<std::uintptr_t>(storage) % alignof(UConverter)) APS5_INVALID_ARG_EX;
+        guard.emplace(storage, sizeof(UConverter));
+        if (!guard->Open() || !GuestWritable_nid_no_patch(storage, sizeof(UConverter)))
+            GuestFault_nid_no_patch(__func__);
+    }
+    auto status = static_cast<UErrorCode>(initial);
+    std::unique_ptr<UConverter, decltype(&ucnv_close)> result(
+        ucnv_createConverter(Native(storage), copied.c_str(), &status), ucnv_close);
+    const auto finalStatus = static_cast<std::int32_t>(status);
+    if (finalStatus != initial && !GuestCopyOut_nid_no_patch(error, &finalStatus, sizeof(finalStatus)))
+        GuestFault_nid_no_patch(__func__);
+    RequireData(true, &finalStatus);
+    return Guest(result.release());
+}
 
 Icu::Converter* APS5_VABI ucnv_open_nid_postfix(const char* name, std::int32_t* error) {
     return Guest(Open(name, error));

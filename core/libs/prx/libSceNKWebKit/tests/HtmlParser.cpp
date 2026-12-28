@@ -1,5 +1,7 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -147,6 +149,11 @@ constexpr ParserCase Cases[] = {
     {u"<!DOCTYPEhtml>x"sv, "noquirks <!html - -> html(head body('x'))"},
     {u"<!DOCTYPE html SYSTEM \"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd\">x"sv, "quirks <!html - http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd> html(head body('x'))"},
     {u"<!DOCTYPE HTML PUBLIC \"html\">x"sv, "quirks <!html html -> html(head body('x'))"},
+    {u"<!DOCTYPE html PUBLIC \"-/\017W3C//DTD HTML 3\0162//EN\">x"sv, "quirks <!html -/\\u000fW3C//DTD HTML 3\\u000e2//EN -> html(head body('x'))"},
+    {u"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1\0160 Transitional//EN\" \"x\">x"sv, "limited <!html -//W3C//DTD XHTML 1\\u000e0 Transitional//EN x> html(head body('x'))"},
+    {u"<!DOCTYPE html PUBLIC \"-/W3C\017DTD HTML 4.0 Transitional/EN\">x"sv, "quirks <!html -/W3C\\u000fDTD HTML 4.0 Transitional/EN -> html(head body('x'))"},
+    {u"<!DOCTYPE html SYSTEM \"http:/\017www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd\">x"sv, "quirks <!html - http:/\\u000fwww.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd> html(head body('x'))"},
+    {u"<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3\u01622//EN\">x"sv, "noquirks <!html -//W3C//DTD HTML 3\\u01622//EN -> html(head body('x'))"},
     {u"<script>if (a<b) { x(\"</div>\"); }</script>y"sv, "quirks html(head(script('if (a<b) { x(\"</div>\"); }')) body('y'))"},
     {u"<script><!--<script></script>--></script>x"sv, "quirks html(head(script('<!--<script></script>-->')) body('x'))"},
     {u"<script><!--x</script>y"sv, "quirks html(head(script('<!--x')) body('y'))"},
@@ -258,6 +265,9 @@ constexpr ParserCase Cases[] = {
     {u"<math><annotation-xml encoding=x><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=x]) b('1')))"},
     {u"<math><annotation-xml encoding=\"TEXT/HTML\"><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=TEXT/HTML](b('1')))))"},
     {u"<math><annotation-xml encoding=application/xhtml+xml><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=application/xhtml+xml](b('1')))))"},
+    {u"<math><annotation-xml encoding='text&#15;html'><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=text\\u000fhtml](b('1')))))"},
+    {u"<math><annotation-xml encoding='application&#15;xhtml&#11;xml'><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=application\\u000fxhtml\\u000bxml](b('1')))))"},
+    {u"<math><annotation-xml encoding='text&#303;html'><b>1"sv, "quirks html(head body(math math(math annotation-xml[encoding=text\\u012fhtml]) b('1')))"},
     {u"<math><annotation-xml><b>1"sv, "quirks html(head body(math math(math annotation-xml) b('1')))"},
     {u"<!DOCTYPE html PUBLIC>x"sv, "quirks <!html - -> html(head body('x'))"},
     {u"<!DOCTYPE html PUBLIC 'a'>x"sv, "noquirks <!html a -> html(head body('x'))"},
@@ -548,7 +558,9 @@ constexpr std::u16string_view ScriptsThatRun[] = {
     u"<script type='' language=javascript>a</script>",
     u"<script language=''>a</script>",
     u"<script language=JavaScript1.3>a</script>",
+    u"<script language=javascript1&#14;6>a</script>",
     u"<script for=' Window ' event='onload()'>a</script>",
+    u"<script for=window event='onload&#8;)'>a</script>",
     u"<script event=onclick>a</script>",
     u"<svg><script>a</script></svg>",
     u"<svg><script href=a></script></svg>",
@@ -577,6 +589,35 @@ void TestScripts() {
         Require(ParseWhole(input, false).find("script") != std::string::npos);
     }
     RequireNotImplemented([] { ParseWhole(u"<script src='' onerror=a></script>", true); }, "WebCore::ScriptElement::dispatchErrorEvent");
+    ProgramSdkVersion::Set(0x05500000u);
+    ParseWhole(u"<script language=javascript1&#14;6>a</script>", true);
+    RequireNotImplemented([] { ParseWhole(u"<script language=JavaScript1.6>a</script>", true); }, "WebCore::ScriptElement::prepareScript");
+    ProgramSdkVersion::Set(0x06000000u);
+    RequireNotImplemented([] { ParseWhole(u"<script language=javascript1&#14;6>a</script>", true); }, "WebCore::ScriptElement::prepareScript");
+}
+
+void TestCdataEndings() {
+    const struct {
+        std::u16string_view input;
+        std::string_view before616;
+        std::string_view since616;
+    } cases[] = {
+        {u"<svg><![CDATA[a]]>b", "'ab'", "'ab'"},
+        {u"<svg><![CDATA[a]]]>b", "'a]]]>b'", "'a]b'"},
+        {u"<svg><![CDATA[a]]]]>b", "'a]]b'", "'a]]b'"},
+        {u"<svg><![CDATA[]]]]]>b]]>c", "']]]]]>bc'", "']]]b]]>c'"},
+        {u"<svg><![CDATA[a]]]b]]>c", "'a]]]bc'", "'a]]]bc'"},
+        {u"<svg><![CDATA[a]]]", "'a]]]'", "'a]]]'"},
+    };
+    for (const std::uint32_t sdkVersion : {0u, 0x05500000u, 0x06000000u, 0x08600000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const auto& test : cases) {
+            const std::string_view text = sdkVersion == 0x09000000u ? test.since616 : test.before616;
+            for (const std::size_t pieceLength : {test.input.size() + 1, std::size_t{1}, std::size_t{3}})
+                Require(ParseInPieces(test.input, pieceLength) == "quirks html(head body(svg svg(" + std::string(text) + ")))");
+        }
+    }
+    ProgramSdkVersion::Set(0x06000000u);
 }
 
 int SiblingCount(const Dom::Node& parent) {
@@ -750,8 +791,7 @@ void TestParserOnThreads() {
             localName->refCount += 2;
             nameFromThread = WtfAbi::String(localName);
             fromThread = ParseWhole(Input);
-            static thread_local ThreadExitMemory memory;
-            static_cast<void>(memory);
+            static_cast<void>(HostThreadLocal<ThreadExitMemory, ThreadExitMemory>());
             document = Html::ParseDocument(Input, false);
         }).join();
         Require(nameFromThread.impl->refCount == 2);
@@ -767,11 +807,13 @@ void TestParserOnThreads() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0);
     try {
         TestTrees();
         TestInputEndingEarly();
         TestScriptingFlag();
         TestScripts();
+        TestCdataEndings();
         TestLimits();
         TestReferenceAtTheEndOfAPiece();
         TestNodeLifetime();

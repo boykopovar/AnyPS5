@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -22,6 +23,9 @@ using Dom::NodeName;
 
 constexpr std::size_t kNotFound = std::u16string_view::npos;
 constexpr std::u16string_view kSvgAttributesWithAddress[] = {u"clip-path", u"cursor", u"fill", u"filter", u"marker-end", u"marker-mid", u"marker-start", u"mask", u"stroke"};
+constexpr ElementName kShadowHosts[] = {ElementName::HTML_article, ElementName::HTML_aside, ElementName::HTML_blockquote, ElementName::HTML_body, ElementName::HTML_div, ElementName::HTML_footer,
+    ElementName::HTML_h1, ElementName::HTML_h2, ElementName::HTML_h3, ElementName::HTML_h4, ElementName::HTML_h5, ElementName::HTML_h6, ElementName::HTML_header, ElementName::HTML_main,
+    ElementName::HTML_nav, ElementName::HTML_p, ElementName::HTML_section, ElementName::HTML_span};
 constexpr std::u16string_view kAnimationValues[] = {u"by", u"from", u"to", u"values"};
 
 bool IsSpace(char16_t character) {
@@ -147,7 +151,7 @@ private:
             return;
         case ElementName::HTML_audio:
         case ElementName::HTML_video:
-            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source)) stopAt(element);
+            if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source) || showsFailedLoad(element)) stopAt(element);
             return;
         case ElementName::HTML_track:
             if (loadsWithoutMedia(element)) stopAt(element);
@@ -224,6 +228,10 @@ private:
         return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
     }
 
+    static bool showsFailedLoad(const Element& media) {
+        return Dom::AttributeValue(media, NodeName::srcAttr) && ProgramWebKitVersion() == WebKitVersion::V613;
+    }
+
     static bool loadsWithoutMedia(const Element& track) {
         const auto* kind = Dom::AttributeValue(track, NodeName::kindAttr);
         if (!kind || !Dom::AttributeValue(track, NodeName::defaultAttr) || !has(track, NodeName::srcAttr)) return false;
@@ -233,8 +241,12 @@ private:
         return parent && (Dom::HasElementName(*parent, ElementName::HTML_audio) || Dom::HasElementName(*parent, ElementName::HTML_video));
     }
 
+    static bool mayHostShadowRoot(const Element* element) {
+        return element && (std::ranges::find(kShadowHosts, Dom::ElementNameOf(*element)) != std::end(kShadowHosts) || Dom::UnitsOf(element->tagName->m_localName).find(u'-') != kNotFound);
+    }
+
     static bool makesShadowRoot(const Element& element) {
-        if (ProgramWebKitVersion() != WebKitVersion::V616) return false;
+        if (ProgramWebKitVersion() != WebKitVersion::V616 || !mayHostShadowRoot(Dom::ParentElement(element))) return false;
         return std::ranges::any_of(Dom::AttributesOf(element), [](const auto& attribute) {
             const auto mode = Lowered(Dom::UnitsOf(attribute.value));
             return Dom::UnitsOf(attribute.name->m_localName) == u"shadowrootmode" && (mode == u"open" || mode == u"closed");
@@ -281,12 +293,17 @@ private:
         return false;
     }
 
+    static bool isPreloadOfScript(const Element& link) {
+        const auto destination = valueOf(link, NodeName::asAttr);
+        return destination != u"font" && destination != u"image" && destination != u"style" && destination != u"track" && Lowered(destination) != u"fetch";
+    }
+
     void checkLink(const Element& element) const {
         const auto relation = Lowered(valueOf(element, NodeName::relAttr));
         const bool hasAddress = has(element, NodeName::hrefAttr);
         const bool isPreload = relation == u"preload" && (hasAddress || has(element, NodeName::imagesrcsetAttr));
         const bool isPrefetch = relation == u"prefetch" && hasAddress;
-        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616;
+        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616 && isPreloadOfScript(element);
         if (isPreload || isPrefetch || isModulePreload || (hasAddress && isStyleSheet(element, relation))) stopAt(element);
     }
 
@@ -303,8 +320,9 @@ private:
     }
 
     void checkStyleElement(const Element& element) const {
-        const auto type = Lowered(valueOf(element, NodeName::typeAttr));
-        if (type.empty() || type == u"text/css") CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");
+        const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
+        const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
+        if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");
     }
 
     void checkInput(const Element& element) {

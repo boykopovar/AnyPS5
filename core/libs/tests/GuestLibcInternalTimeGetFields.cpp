@@ -198,13 +198,13 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
         std::memset(heapCharGet, 0, sizeof(*heapCharGet));
         const std::size_t freesBefore = g_freeCount;
         g_lastFreed = nullptr;
-        libSceLibcInternalInventory_183_nid_no_patch(heapCharGet);
+        _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch(heapCharGet);
         Require(g_freeCount == freesBefore + 1 && g_lastFreed == heapCharGet, "char time_get D0 frees object");
 
         GuestLocale::Facet charFacet{};
         charFacet.references = 3;
         const std::size_t freesBeforeD1 = g_freeCount;
-        libSceLibcInternalInventory_184_nid_no_patch(&charFacet);
+        _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(&charFacet);
         Require(charFacet.vtable == nullptr && charFacet.references == 3 && charFacet.reserved == 0 && g_freeCount == freesBeforeD1, "char time_get D1 leaves the facet and frees nothing");
 
         WideTimeGetStorage wideStorage{};
@@ -213,7 +213,7 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
         _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(&wideStorage.base, 4);
         const void* const wideVtable = wideStorage.base.vtable;
         const char16_t* const wideDays = wideStorage.days;
-        libSceLibcInternalInventory_192_nid_no_patch(&wideStorage.base);
+        _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(&wideStorage.base);
         Require(wideStorage.base.vtable == wideVtable && wideStorage.base.references == 4 && wideStorage.days == wideDays && wideStorage.untouchedSuffix == expectedSuffix
                 && g_freeCount == freesBeforeD1,
             "wide time_get D1 leaves the facet and frees nothing");
@@ -286,9 +286,9 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
     Require(FaultsAsGuest([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC1ERKSt8_Locinfom_nid_postfix(&tmpWide.base, nullptr, 0); }), "wide time_get C1Locinfo null locinfo faults");
     Require(FaultsAsGuest([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ERKSt8_Locinfom_nid_postfix(&tmpWide.base, nullptr, 0); }), "wide time_get C2Locinfo null locinfo faults");
     Require(FaultsAsGuest([] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(nullptr); }), "wide time_get D0 null faults");
-    Require(FaultsAsGuest([] { libSceLibcInternalInventory_183_nid_no_patch(nullptr); }), "char time_get D0 null faults");
-    Require(FaultsAsGuest([] { libSceLibcInternalInventory_184_nid_no_patch(nullptr); }), "char time_get D1 null faults");
-    Require(FaultsAsGuest([] { libSceLibcInternalInventory_192_nid_no_patch(nullptr); }), "wide time_get D1 null faults");
+    Require(FaultsAsGuest([] { _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_no_patch(nullptr); }), "char time_get D0 null faults");
+    Require(FaultsAsGuest([] { _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev_nid_no_patch(nullptr); }), "char time_get D1 null faults");
+    Require(FaultsAsGuest([] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch(nullptr); }), "wide time_get D1 null faults");
     GuestLocale::Facet* nullCat = nullptr;
     Require(FaultsAsGuest([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&nullCat, nullptr); }), "wide time_get _Getcat null locale faults");
     const GuestLocale::Implementation* noImplementation = nullptr;

@@ -30,6 +30,7 @@
 
 #include "prx/libSceNKWebKit/include/GraphemeClusterExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -144,10 +145,8 @@ bool IsInclusiveAncestor(const Dom::Node& ancestor, const Dom::Node* node) {
     return node != nullptr;
 }
 
-std::string LowercaseLatin1(std::u16string_view text) {
-    std::string result;
-    for (const char16_t unit : text) result += unit >= u'A' && unit <= u'Z' ? static_cast<char>(unit | 0x20) : unit < 0x80 ? static_cast<char>(unit) : '\x7f';
-    return result;
+WtfAbi::StringView ViewOf(const std::u16string& text) {
+    return {text.data(), static_cast<unsigned>(text.size()), false};
 }
 
 void SetAttributes(Dom::Element& element, const Token& token) {
@@ -259,23 +258,23 @@ void ConstructionSite::SetDefaultCompatibilityMode() {
 }
 
 void ConstructionSite::setCompatibilityModeFromDoctype(const Token& token) {
-    const std::string publicId = LowercaseLatin1(token.Doctype().publicIdentifier);
-    const std::string systemId = LowercaseLatin1(token.Doctype().systemIdentifier);
+    const WtfAbi::StringView publicId = ViewOf(token.Doctype().publicIdentifier);
+    const WtfAbi::StringView systemId = ViewOf(token.Doctype().systemIdentifier);
     const bool isNamedHtml = WtfAbi::EqualsLiteral(token.Name().impl, "html");
-    if (isNamedHtml && publicId.empty() && systemId.empty()) {
+    if (isNamedHtml && !publicId.length && !systemId.length) {
         Dom::SetCompatibilityMode(document, Dom::CompatibilityMode::NoQuirks);
         return;
     }
-    const auto hasPrefix = [&](std::string_view prefix) { return publicId.starts_with(prefix); };
+    const auto hasPrefix = [&](std::string_view prefix) { return WtfAbi::StartsWithLettersIgnoringASCIICase(publicId, prefix); };
     const bool isHtml401 = hasPrefix("-//w3c//dtd html 4.01 frameset//") || hasPrefix("-//w3c//dtd html 4.01 transitional//");
     const bool isXhtml1 = hasPrefix("-//w3c//dtd xhtml 1.0 frameset//") || hasPrefix("-//w3c//dtd xhtml 1.0 transitional//");
     const bool isQuirky = !isNamedHtml
         || std::any_of(std::begin(QuirksPublicIdPrefixes), std::end(QuirksPublicIdPrefixes), hasPrefix)
-        || publicId == "-//w3o//dtd w3 html strict 3.0//en//"
-        || publicId == "-/w3c/dtd html 4.0 transitional/en"
-        || publicId == "html"
-        || systemId == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
-        || (systemId.empty() && isHtml401);
+        || WtfAbi::EqualLettersIgnoringASCIICase(publicId, "-//w3o//dtd w3 html strict 3.0//en//")
+        || WtfAbi::EqualLettersIgnoringASCIICase(publicId, "-/w3c/dtd html 4.0 transitional/en")
+        || WtfAbi::EqualLettersIgnoringASCIICase(publicId, "html")
+        || WtfAbi::EqualLettersIgnoringASCIICase(systemId, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
+        || (!systemId.length && isHtml401);
     if (isQuirky) Dom::SetCompatibilityMode(document, Dom::CompatibilityMode::Quirks);
     else if (isXhtml1 || isHtml401) Dom::SetCompatibilityMode(document, Dom::CompatibilityMode::LimitedQuirks);
     else Dom::SetCompatibilityMode(document, Dom::CompatibilityMode::NoQuirks);
