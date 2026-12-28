@@ -8,6 +8,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -48,6 +58,21 @@ void ThrowingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
         descriptorHookFired = true;
         throw std::runtime_error("descriptor write hook");
     }
+}
+
+void* secondPage = nullptr;
+std::uintptr_t straddlingDescriptor = 0;
+bool straddlingProtected = false;
+
+void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address != straddlingDescriptor || bytes != sizeof(Representation) || straddlingProtected) return;
+    straddlingProtected = true;
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(secondPage, 4096, PAGE_READONLY, &oldProtect);
+#else
+    mprotect(secondPage, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
+#endif
 }
 
 void TestReadOnlyDescriptor() {
@@ -140,6 +165,55 @@ void TestPublicationFailure() {
     _ZdlPv_nid_postfix(characters);
 }
 
+void TestPartialPublication() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* const characters = static_cast<Character*>(_Znwm_nid_postfix(24 * sizeof(Character)));
+    for (std::size_t index = 0; index < 24; ++index) characters[index] = static_cast<Character>(0x200 + index);
+    const LongString before{25, 20, characters};
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, &before, sizeof(before));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    secondPage = bytes + pageSize;
+    straddlingDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    straddlingProtected = false;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectingDescriptorWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 23, 30, 20, 0, 0, 4);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(rejected);
+    std::array<unsigned char, sizeof(Representation)> after{};
+    std::memcpy(after.data(), descriptor, after.size());
+    Require(after == expected);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false) != nullptr);
+    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x200 + index));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+    _ZdlPv_nid_postfix(characters);
+}
+
 }
 
 int main() {
@@ -147,5 +221,6 @@ int main() {
     TestReadOnlyDescriptor();
     TestGrowth();
     TestPublicationFailure();
+    TestPartialPublication();
     return 0;
 }

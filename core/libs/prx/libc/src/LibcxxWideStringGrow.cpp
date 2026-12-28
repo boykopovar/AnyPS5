@@ -38,6 +38,21 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (!GuestCopyIn_nid_no_patch(&storage, self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unreadable string");
     const StringStorage previous = storage;
+    const auto settled = [&] {
+        StringStorage current{};
+        return GuestCopyIn_nid_no_patch(&current, self, sizeof(current)) &&
+               std::memcmp(&current, &previous, sizeof(previous)) == 0;
+    };
+    const auto restorePrevious = [&] {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (settled()) return;
+            try {
+                if (GuestCopyOut_nid_no_patch(self, &previous, sizeof(previous))) return;
+            } catch (const std::exception&) {
+                return;
+            }
+        }
+    };
 
     const bool heapBacked = (storage.allocationAndFlag & LongFlag) != 0;
     const auto oldAllocation = storage.allocationAndFlag & ~LongFlag;
@@ -89,19 +104,20 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
 
     storage.allocationAndFlag = allocation | LongFlag;
     storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
-    if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
-        throw std::invalid_argument("libc++ wide string growth: unwritable string");
+    try {
+        if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
+            throw std::invalid_argument("libc++ wide string growth: unwritable string");
+    } catch (...) {
+        restorePrevious();
+        if (!settled()) data.release();
+        throw;
+    }
     if (heapBacked) {
         try {
             _ZdlPv_nid_postfix(oldData);
         } catch (...) {
-            bool restored = false;
-            try {
-                restored = GuestCopyOut_nid_no_patch(self, &previous, sizeof(previous));
-            } catch (...) {
-                restored = false;
-            }
-            if (!restored) data.release();
+            restorePrevious();
+            if (!settled()) data.release();
             throw;
         }
     }
