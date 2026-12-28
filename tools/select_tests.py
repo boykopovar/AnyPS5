@@ -222,7 +222,7 @@ def relative(path, root):
 
 def paths(arguments):
     for argument in arguments:
-        value = argument.partition("=")[2] if argument.startswith("-D") else argument
+        value = argument.partition("=")[2] if argument.startswith(("-D", "--")) else argument
         if os.path.isabs(value):
             yield value
 
