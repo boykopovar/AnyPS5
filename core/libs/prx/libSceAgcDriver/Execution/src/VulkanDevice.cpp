@@ -7715,8 +7715,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (record.pushStages != 0) {
         context.Resolved(&Graphics::DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, Graphics::ComputePushConstantBytes, record.pushBytes->data());
     }
-    static const bool reportingDispatch = LibcRunReportEnabled_nid_no_patch();
-    if (reportingDispatch) recorder.NoteGuestWork(commands);
+    recorder.NoteGuestWork(commands);
     const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
     AgcDriver::FaultToken faultToken = 0;
     static const bool dispatchFaultTokens = std::getenv("APS5_GPU_CHECKPOINTS") != nullptr;
