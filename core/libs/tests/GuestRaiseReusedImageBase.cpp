@@ -21,13 +21,13 @@
 namespace {
 
 constexpr int SigUsr1 = 30;
-using Spin = void (*)(volatile int*, const volatile int*);
+using Spin = void (*)(std::atomic<int>*, const std::atomic<int>*);
 
 struct Run {
     Spin spin;
     int delivered;
-    volatile int entered = 0;
-    volatile int stop = 0;
+    std::atomic<int> entered = 0;
+    std::atomic<int> stop = 0;
 };
 
 std::atomic<int> deliveries{0};

@@ -402,6 +402,12 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
     static constexpr DWORD64 Reserved = ~DWORD64{0};
+    struct Entry {
+        DWORD64 base = 0;
+        DWORD64 size = 0;
+        CodeKind kind = CodeKind::Unknown;
+    };
+    std::array<std::atomic<std::uint32_t>, Capacity> versions{};
     std::array<std::atomic<DWORD64>, Capacity> bases{};
     std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
@@ -419,12 +425,29 @@ DWORD64 ImageBase(DWORD64 rip) {
     return reinterpret_cast<DWORD64>(info.AllocationBase);
 }
 
+ImageKinds::Entry ReadImageSlot(std::size_t slot) {
+    const auto& images = Images();
+    const auto version = images.versions[slot].load(std::memory_order_acquire);
+    const ImageKinds::Entry entry{images.bases[slot].load(std::memory_order_acquire), images.sizes[slot].load(std::memory_order_acquire),
+        static_cast<CodeKind>(images.kinds[slot].load(std::memory_order_acquire))};
+    if (entry.base == ImageKinds::Reserved || images.versions[slot].load(std::memory_order_acquire) != version) return {};
+    return entry;
+}
+
+void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
+    auto& images = Images();
+    images.versions[slot].fetch_add(1, std::memory_order_acq_rel);
+    images.kinds[slot].store(static_cast<std::uint8_t>(entry.kind), std::memory_order_release);
+    images.sizes[slot].store(entry.size, std::memory_order_release);
+    images.bases[slot].store(entry.base, std::memory_order_release);
+}
+
 CodeKind CachedKind(DWORD64 base) {
     if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        if (images.bases[index].load(std::memory_order_acquire) == base) return static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire));
+        if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
 }
@@ -467,9 +490,7 @@ CodeKind ClassifyImage(DWORD64 base) {
     for (std::size_t slot = 0; slot < ImageKinds::Capacity; ++slot) {
         DWORD64 expected = 0;
         if (!images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
-        images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
-        images.sizes[slot].store(size, std::memory_order_release);
-        images.bases[slot].store(base, std::memory_order_release);
+        PublishImageSlot(slot, {base, size, kind});
         auto count = images.count.load(std::memory_order_acquire);
         while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1, std::memory_order_acq_rel)) {}
         break;
@@ -572,9 +593,9 @@ bool InGuestImage(DWORD64 address) {
     const auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        const auto base = images.bases[index].load(std::memory_order_acquire);
-        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
-        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
+        const auto entry = ReadImageSlot(index);
+        if (entry.base == 0 || address < entry.base || entry.kind != CodeKind::Guest) continue;
+        if (address - entry.base < entry.size) return true;
     }
     return false;
 }
@@ -2005,19 +2026,30 @@ int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
 #ifdef _WIN32
 extern "C" void RefreshRaiseImages_nid_no_patch() {
     auto& images = Images();
-    for (std::size_t slot = 0; slot < ImageKinds::Capacity; ++slot) {
-        DWORD64 base = images.bases[slot].load(std::memory_order_acquire);
-        if (base == 0 || base == ImageKinds::Reserved || base == ExecutableBase()) continue;
+    for (std::size_t slot = 0; slot < ImageKinds::Capacity;) {
+        const auto version = images.versions[slot].load(std::memory_order_acquire);
+        const auto known = ReadImageSlot(slot);
+        DWORD64 base = known.base;
+        if (base == 0 || base == ExecutableBase()) {
+            ++slot;
+            continue;
+        }
         HMODULE module = nullptr;
         const bool loaded = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(base), &module) != 0 &&
             reinterpret_cast<DWORD64>(module) == base;
         const auto kind = loaded ? LoadedImageKind(base) : CodeKind::Unknown;
         const auto size = loaded ? LoadedImageSize(base) : 0;
-        if (loaded && static_cast<CodeKind>(images.kinds[slot].load(std::memory_order_acquire)) == kind && images.sizes[slot].load(std::memory_order_acquire) == size) continue;
+        if (loaded && known.kind == kind && known.size == size) {
+            ++slot;
+            continue;
+        }
         if (!images.bases[slot].compare_exchange_strong(base, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
-        images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
-        images.sizes[slot].store(size, std::memory_order_release);
-        images.bases[slot].store(loaded ? base : 0, std::memory_order_release);
+        if (images.versions[slot].load(std::memory_order_acquire) != version) {
+            images.bases[slot].store(base, std::memory_order_release);
+            continue;
+        }
+        PublishImageSlot(slot, loaded ? ImageKinds::Entry{base, size, kind} : ImageKinds::Entry{});
+        ++slot;
     }
 }
 #endif
