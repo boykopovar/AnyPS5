@@ -370,6 +370,10 @@ def main(argv=None):
             raise ValueError("input and relinker must be files: " + ", ".join(invalid))
         if args.skip_sce_module and args.sce_module_path:
             raise ValueError("--skip-sce-module conflicts with --sce-module-path")
+        if args.skip_sce_module and args.module_dir:
+            raise ValueError("--skip-sce-module conflicts with --module-dir")
+        if args.skip_sce_module and args.executable:
+            raise ValueError("--skip-sce-module conflicts with --executable")
         if args.timeout_seconds <= 0:
             raise ValueError("timeout-seconds must be positive")
         if args.timeout_seconds > threading.TIMEOUT_MAX:
