@@ -26,6 +26,16 @@ int main() {
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(first) == 0x400, "Server::Config takes the larger first value");
     const std::uint64_t second[] = {0x500, 0x100};
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(second) == 0x600, "Server::Config takes the larger second value");
+    std::uint64_t above32Bits[] = {0xffffff80, 0};
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(above32Bits) == 0x100000080,
+            "Server::Config preserves a first estimate above 32 bits");
+    Require(above32Bits[0] == 0xffffff80 && above32Bits[1] == 0,
+            "Server::Config changed the first input counts");
+    std::uint64_t reversedAbove32Bits[] = {0, 0xffffff80};
+    Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(reversedAbove32Bits) == 0x100000080,
+            "Server::Config preserves a second estimate above 32 bits");
+    Require(reversedAbove32Bits[0] == 0 && reversedAbove32Bits[1] == 0xffffff80,
+            "Server::Config changed the reversed input counts");
 
     alignas(8) unsigned char object[0x40];
     std::memset(object, 0x5a, sizeof(object));
