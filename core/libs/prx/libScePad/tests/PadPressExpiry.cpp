@@ -177,6 +177,36 @@ PadData ExpectTouch(const char* name, std::uint32_t buttons, unsigned count, uns
     return data;
 }
 
+void CheckContactIds() {
+    constexpr PadTouchPoint first{true, 400, 500, 0};
+    constexpr PadTouchPoint next{true, 1500, 300, 0};
+    Begin();
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, first));
+    const auto before = ExpectTouch("first stroke", 0, 1, 400, 500);
+    Publish(0);
+    PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+    const auto after = ExpectTouch("second stroke", 0, 1, 1500, 300);
+    PadData samples[3]{};
+    if (Pad::Read(samples, 3) != 3 || samples[1].touch_data_touch_num != 0 || before.touch_data_touch0_id == after.touch_data_touch0_id ||
+        samples[0].touch_data_touch0_id != before.touch_data_touch0_id || samples[2].touch_data_touch0_id != after.touch_data_touch0_id) {
+        ++failures;
+        std::fprintf(stderr, "stroke ids: state and buffered reads must agree on distinct strokes\n");
+    }
+
+    const auto held = ExpectTouch("resting finger", 0, 1, 1500, 300);
+    for (int i = 0; i < 128; ++i) {
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next, first));
+        const auto pair = ExpectTouch("second finger down", 0, 2, 1500, 300);
+        if (pair.touch_data_touch0_id != held.touch_data_touch0_id || pair.touch_data_touch1_id == pair.touch_data_touch0_id) {
+            ++failures;
+            std::fprintf(stderr, "contact ids: held finger changed id or shared it with tap %d\n", i);
+            break;
+        }
+        PadPublishInputForPort_nid_postfix(0, Touching(false, false, 0, next));
+        ExpectTouch("second finger up", 0, 1, 1500, 300);
+    }
+}
+
 void CheckTouchpad() {
     constexpr PadTouchPoint finger{true, 400, 500, 0};
     constexpr PadTouchPoint other{true, 1500, 300, 0};
@@ -273,5 +303,6 @@ int main() {
     CheckInteractions();
     CheckBoundaries();
     CheckTouchpad();
+    CheckContactIds();
     return failures == 0 ? 0 : 1;
 }
