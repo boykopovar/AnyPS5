@@ -757,7 +757,7 @@ void TestNeedsThatDifferByVersion() {
         {"<a-b><template shadowrootmode=open></template></a-b>", webKit616, "the attribute shadowrootmode"},
         {"<link rel=ModulePreload href=x>", webKit616, "the element link"},
         {"<link rel=modulepreload as=IMAGE href=x>", webKit616, "the element link"},
-        {"<link rel=modulepreload as=image href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
+        {"<link rel=modulepreload as=font href=x><link rel=modulepreload as=image href=x><link rel=modulepreload as=style href=x><link rel=modulepreload as=track href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
         {"<p style='background: url(#a)'>", webKit610, "the style text url("},
         {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
@@ -778,6 +778,18 @@ void TestNeedsThatDifferByVersion() {
             scene.Turn();
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
         }
+    }
+    const ProgramOf program(webKit616);
+    for (const std::string host : {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"}) {
+        Scene scene(host.c_str());
+        const auto html = "<" + host + "><template shadowrootmode=open></template>";
+        ExpectEvents(Stopped([&] { scene.Load(html.c_str()); }), "WKPageLoadHTMLString: a document with the attribute shadowrootmode not implemented", __LINE__);
+    }
+    for (const std::string parent : {"a", "address", "b", "button", "figure", "form", "li", "td", "template", "ul"}) {
+        Scene scene(parent.c_str());
+        scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
     }
 }
 
