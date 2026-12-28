@@ -576,7 +576,9 @@ void StoreBesideNeighbor(GuestSurface& surface, AgcDriver::VulkanDevice& device)
     Require(sharedStored, "overlapping pending images: the store of an older neighbor replaced newer results");
 }
 
-void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, bool overlapped) {
+void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Context& context, bool overlapped, bool beforeSnapshot, std::size_t tail) {
+    const auto setHook = beforeSnapshot ? &StorageTexture::SetStorePreparedHookForTest : &StorageTexture::SetStoreSnapshotHookForTest;
+    const auto* when = beforeSnapshot ? "before" : "behind";
     auto resource = StorageSurface(surface.Address(), 60);
     resource.tileMode = TextureTileMode::kLinear;
     const auto imageBytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
@@ -593,21 +595,23 @@ void StoreBesideGuestWrite(GuestSurface& surface, const AgcDriver::Graphics::Con
     FillGuest(surface, 0, Texels(SurfaceBytes, 3));
     if (overlapped) older->MarkWholeWritten();
     image->MarkWholeWritten();
-    hookBegin.store(surface.Address() + imageBytes, std::memory_order_relaxed);
+    const auto written = imageBytes - tail;
+    const auto kept = tail != 0 ? written & ~std::size_t{0xfff} : imageBytes;
+    hookBegin.store(surface.Address() + written, std::memory_order_relaxed);
     hookEnd.store(surface.Address() + pageEnd, std::memory_order_relaxed);
     hookCalls.store(0, std::memory_order_relaxed);
-    StorageTexture::SetStoreSnapshotHookForTest(&GuestWritesDuringRoundTrip);
+    setHook(&GuestWritesDuringRoundTrip);
     image->WriteBack();
-    StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+    setHook(nullptr);
     Require(hookCalls.load(std::memory_order_relaxed) != 0, "overlapping pending images: the store beside a guest write did not reach its snapshot");
     std::vector<std::byte> stored(pageEnd);
     AgcDriver::GuestMemory::Read(surface.Address(), stored);
     std::size_t missing = 0;
-    for (std::size_t at = 0; at < imageBytes; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
-    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(imageBytes), GuestPattern);
-    std::printf("overlapping pending images, a guest write to 0x%zx bytes after a 0x%zx-byte image%s behind its snapshot: %zu image bytes are missing and %zu written bytes were lost\n", pageEnd - imageBytes, imageBytes, overlapped ? " over an older one" : "", missing, lost);
-    Require(missing == 0, "overlapping pending images: a guest write after the image and its snapshot kept the image's results out of guest memory");
-    Require(lost == 0, "overlapping pending images: the store overwrote a guest write after the image and its snapshot");
+    for (std::size_t at = 0; at < kept; ++at) missing += stored[at] != texels[at] ? 1u : 0u;
+    const auto lost = CountNot(std::span<const std::byte>(stored).subspan(written), GuestPattern);
+    std::printf("overlapping pending images, a guest write to 0x%zx bytes from 0x%zx of a 0x%zx-byte image%s %s its snapshot: %zu image bytes are missing and %zu written bytes were lost\n", pageEnd - written, written, imageBytes, overlapped ? " over an older one" : "", when, missing, lost);
+    Require(missing == 0, "overlapping pending images: a guest write beside the image during its store kept the image's results out of guest memory");
+    Require(lost == 0, "overlapping pending images: the store overwrote a guest write beside the image");
 }
 
 void StoreDrawnRectangle(GuestSurface& surface, const AgcDriver::Graphics::Context& context) {
@@ -681,10 +685,14 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
             StoreMixedUnits(surface, *device, together);
             device->WaitIdle();
         }
-        for (const bool overlapped : {false, true}) {
-            StoreBesideGuestWrite(surface, device->graphicsContext(), overlapped);
-            device->WaitIdle();
+        for (const bool beforeSnapshot : {false, true}) {
+            for (const bool overlapped : {false, true}) {
+                StoreBesideGuestWrite(surface, device->graphicsContext(), overlapped, beforeSnapshot, 0);
+                device->WaitIdle();
+            }
         }
+        StoreBesideGuestWrite(surface, device->graphicsContext(), false, true, 64);
+        device->WaitIdle();
         StoreDrawnRectangle(surface, device->graphicsContext());
         device->WaitIdle();
     }
