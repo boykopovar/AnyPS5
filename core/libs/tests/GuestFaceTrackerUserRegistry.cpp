@@ -110,7 +110,13 @@ int main() {
     Require(entries == entriesBeforeDuplicate);
     Require(features == featuresBeforeDuplicate);
 
+    Require(sceFaceTrackerRegisterUser(11, feature.data(), 16, context.data()) == 0);
+    Require(entries[0] == 1 && ReadI32(entries.data() + 8) == 11);
+    Require(entries[kUserEntryStride] == 1 && ReadI32(entries.data() + kUserEntryStride + 8) == 9);
+    Require(std::memcmp(features.data() + kFeatureStride, second.data(), second.size()) == 0);
+
     Require(sceFaceTrackerUnregisterUser(7, context.data()) == kErrNotFound);
+    Require(sceFaceTrackerUnregisterUser(11, context.data()) == 0);
     Require(sceFaceTrackerRegisterUser(7, feature.data(), 16, context.data()) == 0);
 
     void* featureOut = nullptr;
