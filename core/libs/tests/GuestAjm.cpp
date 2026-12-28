@@ -1941,6 +1941,13 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     Require(std::equal(delayed.begin(), delayed.end(), whole.begin() + 2 * AAC_FRAME_SAMPLES * 2));
 
     std::vector<std::int16_t> small(1000 * 2);
+    const std::uint32_t fresh = CreateAac(context, M4AAC_STEREO | M4AAC_NONDELAY, 1, 0);
+    const auto firstNoRoom = RunAacFrames(context, fresh, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
+    Require(firstNoRoom.result == 0x10 && firstNoRoom.inputConsumed == 0 && firstNoRoom.outputWritten == 0 && firstNoRoom.totalDecodedSamples == 0);
+    std::vector<std::int16_t> retried(whole.size());
+    const auto retry = RunAacFrames(context, fresh, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(retry.result == 0 && retry.numFrames == AAC_FRAMES && retried == whole);
+    Require(sceAjmInstanceDestroy(context, fresh) == 0);
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
     Require(noRoom.result == 0x10 && noRoom.inputConsumed == 0 && noRoom.outputWritten == 0);
     const auto partial = RunAacFrames(context, adts, 0, AAC_STEREO, offsets[1] - 1, whole.data(), whole.size() * sizeof(std::int16_t));
