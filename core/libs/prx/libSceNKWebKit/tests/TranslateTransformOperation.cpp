@@ -19,6 +19,7 @@
 
 namespace {
 
+using NKWebKit::WtfAbi::LegacyTextStream;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::TextStream;
@@ -353,7 +354,6 @@ void TestCloneAndEquality() {
 TextStream NewStream() {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = 0;
     stream.multiLineMode = false;
@@ -376,7 +376,15 @@ std::string DumpToString(const WebCore::TranslateTransformOperation* self) {
     TextStream stream = NewStream();
     DumpOp(self, stream);
     Require(stream.formattingFlags == 0);
-    return Release(stream);
+    LegacyTextStream legacy{{String()}};
+    legacy.text.shouldCrashOnOverflow = true;
+    legacy.text.is8Bit = true;
+    auto& legacyStream = reinterpret_cast<TextStream&>(legacy);
+    DumpOp(self, legacyStream);
+    Require(legacy.formattingFlags == 0 && legacy.indent == 0 && !legacy.multiLineMode);
+    auto text = Release(stream);
+    Require(Release(legacyStream) == text);
+    return text;
 }
 
 void TestDump() {

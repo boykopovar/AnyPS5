@@ -384,9 +384,13 @@ static void CheckSupplementaryWideCharacters() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(fgetwsHook);
     fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
-    Require(fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
+    Require(Faults([&] { fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream); }) && *__error_nid_postfix() == 0);
     Require(fgetwsHostWrites > 0);
-    clearerr_nid_postfix(&stream);
+    rewind_nid_postfix(&stream);
+    fgetwsHostWrites = 0;
+    Require(Faults([&] { fgetws_nid_postfix(nullptr, 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(fgetwsHostWrites == 0);
+    rewind_nid_postfix(&stream);
 #ifdef _WIN32
     SYSTEM_INFO sysInfo{};
     GetSystemInfo(&sysInfo);
@@ -404,9 +408,9 @@ static void CheckSupplementaryWideCharacters() {
 #endif
     fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
-    Require(fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
-    Require(fgetwsHostWrites > 0);
-    clearerr_nid_postfix(&stream);
+    Require(Faults([&] { fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(fgetwsHostWrites > 0 && static_cast<const char16_t*>(roPage)[0] == 0);
+    rewind_nid_postfix(&stream);
     Require(getwc_nid_postfix(&stream) == u'A');
     stream.Close();
 
@@ -417,7 +421,8 @@ static void CheckSupplementaryWideCharacters() {
     fgetwsHostWrites = 0;
     errno = 71;
     *__error_nid_postfix() = 71;
-    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites > 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
+    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites == 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
+    Require(fgetws_nid_postfix(nullptr, 8, &units) == nullptr && fgetwsHostWrites == 0 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
     units.Close();
 #ifdef _WIN32
     Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
@@ -1139,7 +1144,7 @@ int main(int argc, char** argv) {
     CheckSetvbufInvalidMode();
     CheckSetvbufSizeLimits();
     CheckDescriptorAccessModes();
-    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
+    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 3);
     CheckFlushWhileReading();
     CheckSeekDropsPushback();
     CheckReopenForgetsPushback();
@@ -1280,8 +1285,11 @@ int main(int argc, char** argv) {
     Require(fgetws_nid_postfix(wideBuf, 0, &wideIo) == nullptr && *__error_nid_postfix() == 0);
     Require(fgetws_nid_postfix(wideBuf, -1, &wideIo) == nullptr && *__error_nid_postfix() == 0);
     Require(!ferror_nid_postfix(&wideIo));
-    Require(fgetws_nid_postfix(nullptr, 16, &wideIo) == nullptr && *__error_nid_postfix() == 22);
-    Require(ferror_nid_postfix(&wideIo));
+    Require(fgetws_nid_postfix(nullptr, 16, &wideIo) == nullptr && *__error_nid_postfix() == 0);
+    Require(!ferror_nid_postfix(&wideIo) && feof_nid_postfix(&wideIo));
+    clearerr_nid_postfix(&wideIo);
+    std::rewind(wideIo.GetHandle());
+    Require(Faults([&] { fgetws_nid_postfix(nullptr, 16, &wideIo); }) && *__error_nid_postfix() == 0);
     clearerr_nid_postfix(&wideIo);
 
     Require(Faults([&] { fgetws_nid_postfix(wideBuf, 16, nullptr); }));

@@ -171,6 +171,38 @@ class Tests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stderr, b"")
 
+    def test_prototype_definition_result_changes_are_compared(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value, control in ((baseline, "1", "before"), (candidate, "0", "after")):
+            cache.write_text("//Have correct prototype for puts\n"
+                             f"PUTS_PROTOTYPE:INTERNAL={value}\n"
+                             f"//Control\nSTRING_CONTROL:STRING={control}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "removed": [], "changed": [{
+                "name": "PUTS_PROTOTYPE",
+                "before": {"value": "1", "help": "Have correct prototype for puts"},
+                "after": {"value": "0", "help": "Have correct prototype for puts"},
+            }],
+        })
+
+    def test_nul_cache_input_is_rejected_in_either_operand(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        valid = b"//Test FIRST\nFIRST:INTERNAL=1\n"
+        invalid = valid + b"//Test SECOND\nSECOND:INTERNAL=a\0b\n"
+        for path in (baseline, candidate):
+            with self.subTest(path=path):
+                baseline.write_bytes(valid)
+                candidate.write_bytes(valid)
+                path.write_bytes(invalid)
+                result = self.run_tool(baseline, candidate)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{path}:4", result.stderr)
+                self.assertIn("NUL byte", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

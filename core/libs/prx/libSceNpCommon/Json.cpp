@@ -5,6 +5,7 @@
 #include <strings.h>
 #include <type_traits>
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 
 namespace {
@@ -1047,8 +1048,11 @@ namespace {
 int InitServerError(NpJsonParseContext* context, NpServerErrorJsonResult* result, const NpJsonRuleSet* rules,
     NpJsonCallback callback) {
     if (result == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    result->found = 0;
-    result->code = NP_SERVER_ERROR_NO_CODE;
+    NpServerErrorJsonResult local{};
+    if (!GuestCopyIn_nid_no_patch(&local, result, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    local.found = 0;
+    local.code = NP_SERVER_ERROR_NO_CODE;
+    if (!GuestCopyOut_nid_no_patch(result, &local, sizeof(local))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return sceNpJsonParseInit(context, rules, callback, result);
 }
 

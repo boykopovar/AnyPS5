@@ -1,0 +1,9 @@
+# libSceNKWebKit
+
+## change [WTF StringBuilder]
+
+- [WTF StringBuilder](../../../core/libs/prx/libSceNKWebKit/src/StringBuilder.cpp) (libSceNKWebKit) - throws where WebKit crashes: an overflow of a builder that crashes on overflow, `toString` after an overflow, an append to an overflowed builder without a buffer through the formatted appends, and null characters with a nonzero length. It also throws where [`appendQuotedJSONString`](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text/StringBuilderJSON.cpp#L135-L146) would read a 16-bit string as an 8-bit one: a builder that holds only an empty 16-bit string. A capacity above the tree's `StringImpl` limit records an overflow, as a failed allocation does. Growing or shrinking a buffer with one reference copies it instead of calling `fastRealloc`, so its address always changes.
+
+## change [WTF::JSONImpl::Value::writeJSON]
+
+- [WTF::JSONImpl::Value::writeJSON](../../../core/libs/prx/libSceNKWebKit/src/WtfJson.cpp) (libSceNKWebKit) - the guest layout and console output are unverified, and `Value`'s Object case throws, where upstream reaches `ASSERT_NOT_REACHED`. Adapted from [JSONValues.cpp](https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/JSONValues.cpp#L666-L691) of the WebKit revision the console exports match: null, booleans, integers, finite doubles and strings serialize through the 24-byte `WTF::StringBuilder`, and non-finite numbers as `null`. Strings are quoted and escaped as [escapeString](https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/JSONValues.cpp#L528-L566) does: the short escapes, `\uXXXX` with upper-case hex for `<`, `>`, controls and code units from 127, surrogates one by one. Doubles use the shortest form, as `appendNumber(double)` does. Closes when: compared with the console.

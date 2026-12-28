@@ -170,7 +170,7 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     if (!header.data) throw std::invalid_argument("invalid WebCore::ISOWebVTTCue string");
     const bool is8Bit = (header.hashAndFlags & 4) != 0;
     constexpr std::uint64_t BuilderCapacityLimit = 0x40000000u;
-    const std::uint64_t builderUsed = static_cast<std::uint64_t>(static_cast<unsigned>(builder.length)) + 2;
+    const std::uint64_t builderUsed = static_cast<std::uint64_t>(builder.length) + 2;
     if (builderUsed > BuilderCapacityLimit || (escaped && static_cast<std::uint64_t>(header.length) > (BuilderCapacityLimit - builderUsed) / 6))
         throw std::length_error("WTF::StringBuilder overflowed");
     const std::uint64_t projected = escaped
@@ -217,7 +217,6 @@ NKWebKit::MediaAbi::MediaTime ReadTime(const WebVTTCue* self, std::size_t offset
 struct JSONBuilder {
     StringBuilder builder{};
 
-    JSONBuilder() { builder.is8Bit = true; }
     ~JSONBuilder() { Clear(builder); }
 };
 
