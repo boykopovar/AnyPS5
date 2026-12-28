@@ -439,7 +439,8 @@ public:
 
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> Views(std::uintptr_t begin, std::uintptr_t end) {
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found{{begin, end}};
-        std::shared_lock lock(_lock);
+        const std::shared_lock lock(_lock, std::try_to_lock);
+        if (!lock.owns_lock()) return {{1, std::numeric_limits<std::uintptr_t>::max()}};
         for (std::size_t next = 0; next < found.size(); ++next) {
             const auto [from, to] = found[next];
             for (const auto& [left, right, partner] : translations(from, to)) {

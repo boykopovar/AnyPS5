@@ -9492,7 +9492,7 @@ bool GuestBufferMemory::guestMirrorCandidate(const Region& region, bool addressa
 bool GuestBufferMemory::guestMirrorDefers(Region& region, bool addressable) {
     if (!GuestMirror::Enabled() || Recorder::Active() == nullptr || !guestMirrorCandidate(region, addressable)) return false;
     const auto mirror = GuestMirror::Existing(context.device);
-    if (mirror == nullptr) return GuestMirror::Armable(region.begin) && GuestMirror::Possible(context);
+    if (mirror == nullptr) return GuestMirror::Possible(context) && GuestMirror::Armable(region.begin);
     const auto deferral = mirror->Defers(region.begin, region.end);
     region.mirrorCandidate = deferral == GuestMirror::Deferral::Waiting;
     return deferral == GuestMirror::Deferral::Deferred;

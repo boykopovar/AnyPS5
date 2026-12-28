@@ -210,10 +210,11 @@ void waitingTableTests() {
     for (const auto& released : table.TakeRetired(5)) table.Unbound(released.block);
     Require(table.StateOf(3) == State::Waiting && !table.Request(3) && table.FreeSlots() == 4, "a waiting block was requested or kept its slot");
     Require(table.PutOff(9) && table.WaitingWithin(3, 8) == std::vector<std::uint64_t>{3} && table.WaitingBlocks() == 2, "the waiting blocks of a range are not those inside it");
-    Require(table.TakeBack(3) && !table.TakeBack(3) && table.DeviceEntry(3) == GuestMirrorTable::NotResident && table.Released(3) && table.Request(3) && !table.Released(3), "a block that stopped waiting could not be requested");
-    Require(table.TakeBack(9) && table.Released(9) && table.PutOff(9) && !table.Released(9) && table.TakeBack(9), "a block put off again still counts as released");
+    Require(table.TakeBack(3) && !table.TakeBack(3) && table.DeviceEntry(3) == GuestMirrorTable::NotResident && table.Request(3), "a block that stopped waiting could not be requested");
+    Require(table.Joinable(3, 8) && !table.Joinable(3, 9) && !table.Joinable(9, 12), "a range that holds a waiting block counts as one that can join");
+    Require(table.TakeBack(9) && table.Joinable(3, 12) && !table.Joinable(12, 16) && !table.Joinable(4, 3), "a range that waits no more, or one past the table, is told wrong");
     static_cast<void>(table.Refuse(8, 10));
-    Require(!table.Released(9), "a refused block still counts as released");
+    Require(!table.Joinable(3, 8) && !table.Joinable(10, 12) && table.Joinable(3, 7) && table.Joinable(11, 12), "a range that holds a refused block counts as one that can join");
     std::cout << "waiting: a block put off holds no slot, reports no miss and is not requested until it is taken back\n";
 }
 
@@ -230,10 +231,44 @@ void waitTests() {
     waits.Ended(5, 7);
     Require(waits.Due(100, 8) == Blocks{7} && waits.Free(7, 100) == GuestMirrorWaits::Wake::Now, "the end of its cause did not wake a waiting block");
     waits.AwaitEnd(7, 200);
-    const auto check = 200 + GuestMirrorWaits::CheckedAfter;
+    const auto check = 200 + GuestMirrorWaits::CheckDelay(7, GuestMirrorWaits::CheckedAfter);
+    Require(waits.Due(check - 1u, 8).empty(), "a block without a notice was checked early");
     Require(waits.Due(check, 8) == Blocks{7} && waits.Free(7, check) == GuestMirrorWaits::Wake::CheckAgain, "a block without a notice was not checked, or not checked twice");
     Require(waits.Due(check + GuestMirrorWaits::FirstWait, 8) == Blocks{7} && waits.Free(7, check + GuestMirrorWaits::FirstWait) == GuestMirrorWaits::Wake::Missed, "a block found free twice without a notice was not told apart");
     waits.Woken(7, 100000);
+    GuestMirrorWaits lasting;
+    lasting.PutOff(7, 0);
+    std::uint64_t at = 0;
+    std::vector<std::uint64_t> intervals;
+    for (int fruitless = 0; fruitless < 6; ++fruitless) {
+        Require(lasting.Due(at, 8) == Blocks{7}, "a block whose cause lasts was not checked when its check is due");
+        lasting.AwaitEnd(7, at);
+        const auto from = at;
+        while (lasting.Due(at, 8).empty()) ++at;
+        intervals.push_back(at - from);
+    }
+    for (std::size_t index = 0; index < intervals.size(); ++index) {
+        const auto interval = std::min(GuestMirrorWaits::CheckedAfter << index, GuestMirrorWaits::LongestCheck);
+        Require(intervals[index] == GuestMirrorWaits::CheckDelay(7, interval), "check " + std::to_string(index) + " of a block whose cause lasts came after " + std::to_string(intervals[index]) + " ms");
+    }
+    lasting.PutOff(7, at + 1000000u);
+    lasting.AwaitEnd(7, at + 1000000u);
+    Require(lasting.Due(at + 1000000u + GuestMirrorWaits::CheckDelay(7, GuestMirrorWaits::CheckedAfter), 8) == Blocks{7}, "a block put off for a new cause kept the check interval of the last one");
+    constexpr std::uint64_t Sleepers = 3000;
+    constexpr std::uint64_t Step = 32;
+    GuestMirrorWaits many;
+    for (std::uint64_t block = 0; block < Sleepers; ++block) many.PutOff(block, 0);
+    Require(many.Due(0, Sleepers).size() == Sleepers && many.Due(0, Sleepers).size() == Sleepers, "a block that is due was dropped before it was handled");
+    for (std::uint64_t block = 0; block < Sleepers; ++block) many.AwaitEnd(block, 0);
+    std::uint64_t checked = 0;
+    std::size_t most = 0;
+    for (std::uint64_t time = Step; time < 2u * GuestMirrorWaits::CheckedAfter; time += Step) {
+        const auto due = many.Due(time, Sleepers);
+        most = std::max(most, due.size());
+        checked += due.size();
+        for (const auto block : due) many.AwaitEnd(block, time);
+    }
+    Require(checked == Sleepers && most <= 32, std::to_string(checked) + " checks of " + std::to_string(Sleepers) + " blocks put to sleep together, and up to " + std::to_string(most) + " in " + std::to_string(Step) + " ms");
     std::uint64_t now = 100000;
     std::uint64_t tries = 0;
     for (; now < 100000 + 65536; ++now) {
@@ -264,10 +299,12 @@ void waitTests() {
     Require(waits.Due(10, 6000).empty() && waits.Size() == 6000, "6000 waiting blocks did not all keep their wait");
     const auto later = 10 + GuestMirrorWaits::FirstWait;
     Require(waits.Due(later, 256).size() == 256, "more or fewer blocks than asked for were due at once");
-    std::uint64_t woken = 256;
-    for (auto due = waits.Due(later, 256); !due.empty(); due = waits.Due(later, 256)) woken += due.size();
+    std::uint64_t woken = 0;
+    for (auto due = waits.Due(later, 256); !due.empty(); due = waits.Due(later, 256)) {
+        woken += due.size();
+        for (const auto block : due) waits.Woken(block, later);
+    }
     Require(woken == 6000, "only " + std::to_string(woken) + " of 6000 waiting blocks were due");
-    for (std::uint64_t block = 0; block < 6000; ++block) waits.Woken(block, later);
     Require(waits.Due(later + 2 * GuestMirrorWaits::SettledAfter, 1).empty() && waits.Size() == 0, "blocks that settled are still remembered");
     std::cout << "waits: a block waits for the end of its cause, keeps its delay until it settles, and is then forgotten\n";
 }

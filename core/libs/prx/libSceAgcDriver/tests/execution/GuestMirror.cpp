@@ -1418,6 +1418,8 @@ private:
     GuestArena::ArmingEndSink replaced;
 };
 
+constexpr std::uint64_t CheckedBy = GuestMirrorWaits::LongestCheck + GuestMirrorWaits::LongestCheck / 2u;
+
 void MissedEndTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
     const Mirror mirror(device);
     auto file = ReadFileInto(heap, 12);
@@ -1429,7 +1431,7 @@ void MissedEndTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, cons
     }
     for (int read = 0; read < Attempts; ++read) ReadBothWays(device, heap, 12, 0xdb002800u, output, "a block whose end was not reported");
     Require(mirror.StateOf(heap.At(12)) == State::Waiting, "guest mirror: a block was woken without a notice before its check is due");
-    Pass(GuestMirrorWaits::CheckedAfter);
+    Pass(CheckedBy);
     const auto reads = ReadsUntilResidentAgain(mirror, heap.At(12), Attempts, [&] {
         CopyView(device, heap.At(12), output);
         Pass(GuestMirrorWaits::FirstWait);
@@ -1494,8 +1496,11 @@ void EndWhilePutOffTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     const Mirror mirror(device);
     const auto before = mirror.Counters();
     const auto rejoin = [&](const std::string& what) {
-        Pass(2u * GuestMirrorWaits::LongestWait + GuestMirrorWaits::SettledAfter);
-        static_cast<void>(ReadsUntilResidentAgain(mirror, heap.At(23), Attempts, [&] { CopyView(device, heap.At(23), output); }, what));
+        Pass(CheckedBy);
+        static_cast<void>(ReadsUntilResidentAgain(mirror, heap.At(23), Attempts, [&] {
+            CopyView(device, heap.At(23), output);
+            Pass(GuestMirrorWaits::FirstWait);
+        }, what));
     };
     auto file = ReadFileInto(heap, 23);
     heap.Fill(23, 0xde000000u);
@@ -1528,18 +1533,22 @@ void EndWhilePutOffTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
 }
 
 #ifdef _WIN32
-void KeptBuildTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+void KeptBuildTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output, std::uint64_t first, std::uint64_t count) {
     const Mirror mirror(device);
-    const auto source = heap.At(27);
+    const auto source = heap.At(first);
     ArmingHold hold(static_cast<std::uintptr_t>(source - ViewOffset));
-    heap.Fill(27, 0xe0000000u);
+    heap.Fill(first, 0xe0000000u);
+    const auto othersAre = [&](State state, const std::string& when) {
+        for (auto block = first + 1u; block < first + count; ++block) Require(mirror.StateOf(heap.At(block)) == state, "guest mirror: block " + std::to_string(block) + " of a kept build is " + StateName(mirror.StateOf(heap.At(block))) + " " + when);
+    };
     for (int read = 0; read < 3; ++read) {
         CopyView(device, source, output);
         mirror.Settle();
     }
     Require(mirror.StateOf(source) == State::Waiting, "guest mirror: a held block is " + StateName(mirror.StateOf(source)) + ", not waiting");
     AgcDriver::Graphics::GuestBufferMemory build(device.graphicsContext());
-    build.AddReadable(source, Threads * sizeof(std::uint32_t));
+    build.AddReadable(source, (count - 1u) * Block + Threads * sizeof(std::uint32_t));
+    othersAre(State::Absent, "before it is made");
     const auto kept = [&] {
         bool current = false;
         DispatchLocked(device, [&] {
@@ -1553,12 +1562,34 @@ void KeptBuildTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, cons
         return current;
     };
     for (int use = 0; use < 4; ++use) Require(kept(), "guest mirror: a build made while its block waits was given up before the block joined");
+    othersAre(State::Absent, "while the range cannot join");
     hold.Release();
     Pass(GuestMirrorWaits::LongestWait);
     int uses = 0;
     while (uses < Attempts && kept()) ++uses;
     Require(uses < Attempts && mirror.StateOf(source) == State::Resident, "guest mirror: a build made while its block waited was kept for " + std::to_string(uses) + " uses after the wait ended, and its block is " + StateName(mirror.StateOf(source)));
-    std::cout << "a kept build made while its block waited asks for the block and is given up once it joins, after " << uses << " uses\n";
+    othersAre(State::Resident, "after the wait ended");
+    std::cout << "a kept build over " << count << " blocks made while its first block waited asks for all of them and is given up once they join, after " << uses << " uses\n";
+}
+
+void PartlyWaitingRangeTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap) {
+    const Mirror mirror(device);
+    constexpr std::uint64_t First = 28;
+    constexpr std::uint64_t Last = 31;
+    const auto source = heap.At(First);
+    const ArmingHold hold(static_cast<std::uintptr_t>(source - ViewOffset));
+    AgcDriver::Graphics::GuestBufferMemory one(device.graphicsContext());
+    AgcDriver::Graphics::GuestBufferMemory whole(device.graphicsContext());
+    DispatchLocked(device, [&] {
+        const AgcDriver::Graphics::GuestMirrorUse use;
+        one.AddReadable(source, Threads * sizeof(std::uint32_t));
+        whole.AddReadable(source, (Last - First) * Block + Threads * sizeof(std::uint32_t));
+        one.Upload(false);
+        Require(mirror.StateOf(source) == State::Waiting, "guest mirror: a held block is " + StateName(mirror.StateOf(source)) + " after a build tried to use it");
+        whole.Upload(false);
+        for (auto block = First + 1u; block <= Last; ++block) Require(mirror.StateOf(heap.At(block)) == State::Absent, "guest mirror: block " + std::to_string(block) + " of a range that cannot be served is " + StateName(mirror.StateOf(heap.At(block))));
+    });
+    std::cout << "a range whose first block waits asks for none of its other blocks\n";
 }
 
 void WaitingRemapTests(AgcDriver::VulkanDevice& device, GuestHeap& written, const OutputBlock& output) {
@@ -1902,7 +1933,9 @@ int main(int argc, char** argv) {
             EndWhilePutOffTests(*device, heap, output);
 #ifdef _WIN32
             WaitingRemapTests(*device, written, output);
-            KeptBuildTests(*device, heap, output);
+            KeptBuildTests(*device, heap, output, 27, 1);
+            PartlyWaitingRangeTests(*device, heap);
+            KeptBuildTests(*device, heap, output, 28, 4);
             PinnedBlockTests(*device, heap, output);
             HeldBeforeFillTests(*device, heap, output);
             SharedHoldTests(*device, heap, output);

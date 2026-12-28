@@ -96,6 +96,7 @@ struct ArmingEndLog {
     std::mutex mutex;
     std::array<std::pair<std::uintptr_t, std::uintptr_t>, EndsKept> ends{};
     std::atomic<std::uint64_t> noted{0};
+    std::atomic<std::uint64_t> lost{0};
 };
 
 ArmingEndLog& armingEnds() {
@@ -105,7 +106,11 @@ ArmingEndLog& armingEnds() {
 
 void noteArmingEnd(std::uintptr_t begin, std::uintptr_t end) noexcept {
     auto& log = armingEnds();
-    const std::lock_guard lock(log.mutex);
+    const std::unique_lock lock(log.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        log.lost.fetch_add(1, std::memory_order_release);
+        return;
+    }
     const auto at = log.noted.load(std::memory_order_relaxed);
     log.ends[at % EndsKept] = {begin, end};
     log.noted.store(at + 1u, std::memory_order_release);
@@ -189,24 +194,24 @@ std::uint32_t GuestMirrorTable::DeviceEntry(std::uint64_t block) const {
 }
 
 bool GuestMirrorTable::PutOff(std::uint64_t block) {
-    if (block >= blocks || !waiting.insert(block).second) return false;
-    released.erase(block);
-    return true;
+    return block < blocks && waiting.insert(block).second;
 }
 
 bool GuestMirrorTable::TakeBack(std::uint64_t block) {
-    auto taken = waiting.extract(block);
-    if (taken.empty()) return false;
-    released.insert(std::move(taken));
-    return true;
+    return waiting.erase(block) != 0;
 }
 
 std::vector<std::uint64_t> GuestMirrorTable::WaitingWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
     return {waiting.lower_bound(firstBlock), waiting.upper_bound(lastBlock)};
 }
 
-std::vector<std::uint64_t> GuestMirrorTable::ReleasedWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
-    return {released.lower_bound(firstBlock), released.upper_bound(lastBlock)};
+bool GuestMirrorTable::Joinable(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
+    if (firstBlock > lastBlock || lastBlock >= blocks) return false;
+    if (const auto next = waiting.lower_bound(firstBlock); next != waiting.end() && *next <= lastBlock) return false;
+    for (auto block = firstBlock; block <= lastBlock; ++block) {
+        if (Refused(block)) return false;
+    }
+    return true;
 }
 
 bool GuestMirrorTable::ResidentRange(std::uint64_t begin, std::uint64_t end) const {
@@ -221,7 +226,6 @@ bool GuestMirrorTable::Request(std::uint64_t block) {
     if (block >= blocks || Refused(block) || Waiting(block) || find(block) != nullptr) return false;
     infos[block] = Info{State::Requested};
     requests.push_back(block);
-    released.erase(block);
     ++counts.requested;
     return true;
 }
@@ -437,7 +441,6 @@ std::vector<std::uint64_t> GuestMirrorTable::Refuse(std::uint64_t firstBlock, st
     if (firstBlock >= blocks || lastBlock < firstBlock) return held;
     lastBlock = std::min(lastBlock, blocks - 1u);
     setRefused(firstBlock, lastBlock);
-    released.erase(released.lower_bound(firstBlock), released.upper_bound(lastBlock));
     if (lastBlock - firstBlock < infos.size()) {
         for (auto block = firstBlock; block <= lastBlock; ++block) {
             if (find(block) != nullptr) held.push_back(block);
@@ -466,9 +469,9 @@ std::optional<std::uint64_t> GuestMirrorTable::Oldest(std::uint64_t before) cons
 
 void GuestMirrorWaits::setDue(std::uint64_t block, Entry& entry, std::optional<std::uint64_t> at) {
     if (entry.due == at) return;
+    if (at.has_value()) queue.emplace(*at, block);
     if (entry.due.has_value()) queue.erase({*entry.due, block});
     entry.due = at;
-    if (at.has_value()) queue.emplace(*at, block);
 }
 
 void GuestMirrorWaits::PutOff(std::uint64_t block, std::uint64_t now) {
@@ -479,38 +482,47 @@ void GuestMirrorWaits::PutOff(std::uint64_t block, std::uint64_t now) {
     entry.settled = entry.from + entry.wait + SettledAfter;
     entry.waiting = true;
     entry.asleep = false;
+    entry.check = CheckedAfter;
     setDue(block, entry, entry.from);
 }
 
 std::vector<std::uint64_t> GuestMirrorWaits::Due(std::uint64_t now, std::size_t most) {
     std::vector<std::uint64_t> taken;
-    while (!queue.empty() && queue.begin()->first <= now && taken.size() < most) {
-        const auto block = queue.begin()->second;
-        const auto found = entries.find(block);
-        if (!found->second.waiting) {
-            queue.erase(queue.begin());
+    for (auto next = queue.begin(); next != queue.end() && next->first <= now && taken.size() < most;) {
+        const auto found = entries.find(next->second);
+        if (found->second.waiting) {
+            taken.push_back(next->second);
+            ++next;
+        } else {
+            next = queue.erase(next);
             entries.erase(found);
-            continue;
         }
-        setDue(block, found->second, std::nullopt);
-        taken.push_back(block);
     }
     return taken;
+}
+
+std::uint64_t GuestMirrorWaits::CheckDelay(std::uint64_t block, std::uint64_t interval) {
+    constexpr std::uint64_t Spread = 0x9e3779b1u;
+    return interval + (((block * Spread & 0xffffffffu) * (interval / 2u)) >> 32u);
 }
 
 void GuestMirrorWaits::AwaitEnd(std::uint64_t block, std::uint64_t now) {
     const auto found = entries.find(block);
     if (found == entries.end() || !found->second.waiting) return;
-    found->second.asleep = true;
-    found->second.suspected = false;
-    setDue(block, found->second, now + CheckedAfter);
+    auto& entry = found->second;
+    const auto check = entry.asleep ? std::min(entry.check * 2u, LongestCheck) : entry.check;
+    setDue(block, entry, now + CheckDelay(block, check));
+    entry.check = check;
+    entry.asleep = true;
+    entry.suspected = false;
 }
 
 GuestMirrorWaits::Wake GuestMirrorWaits::Free(std::uint64_t block, std::uint64_t now) {
     const auto found = entries.find(block);
     if (found == entries.end() || !found->second.asleep) return Wake::Now;
-    if (std::exchange(found->second.suspected, true)) return Wake::Missed;
+    if (found->second.suspected) return Wake::Missed;
     setDue(block, found->second, now + FirstWait);
+    found->second.suspected = true;
     return Wake::CheckAgain;
 }
 
@@ -527,8 +539,8 @@ void GuestMirrorWaits::Woken(std::uint64_t block, std::uint64_t now) {
 void GuestMirrorWaits::Ended(std::uint64_t firstBlock, std::uint64_t lastBlock) {
     for (auto it = entries.lower_bound(firstBlock); it != entries.end() && it->first <= lastBlock; ++it) {
         if (!it->second.asleep) continue;
-        it->second.asleep = false;
         setDue(it->first, it->second, it->second.from);
+        it->second.asleep = false;
     }
 }
 
@@ -927,7 +939,10 @@ bool GuestMirror::Demand(std::uint64_t begin, std::uint64_t end) {
     std::lock_guard lock(mutex);
     if (state.ResidentRange(begin, end)) return true;
     if (closed || !Contains(begin, end) || end - begin > state.Slots() * Block / 4u) return false;
-    for (const auto block : state.ReleasedWithin((begin - base) / Block, (end - 1u - base) / Block)) static_cast<void>(state.Request(block));
+    const auto first = (begin - base) / Block;
+    const auto last = (end - 1u - base) / Block;
+    if (!state.Joinable(first, last)) return false;
+    for (auto block = first; block <= last; ++block) static_cast<void>(state.Request(block));
     return false;
 }
 
@@ -1090,27 +1105,31 @@ void GuestMirror::putOff(std::uint64_t block, Arming arming, Recorder& recorder)
 }
 
 void GuestMirror::takeBack(std::uint64_t block) {
+    if (!state.Waiting(block)) return;
     tableChanges.emplace_back(block, GuestMirrorTable::NotResident);
     if (state.TakeBack(block)) GuestArena::GuestArenaAwaitArmingEnds_nid_no_patch(-1);
 }
 
 void GuestMirror::takeEnds() {
     auto& log = armingEnds();
-    if (log.noted.load(std::memory_order_acquire) == endsTaken) return;
+    const auto lost = log.lost.load(std::memory_order_acquire);
+    if (lost == endsLost && log.noted.load(std::memory_order_acquire) == endsTaken) return;
     endsRead.clear();
     endsRead.reserve(EndsKept);
+    std::uint64_t noted = 0;
     {
         const std::lock_guard lock(log.mutex);
-        const auto noted = log.noted.load(std::memory_order_relaxed);
-        if (noted - endsTaken > EndsKept) endsRead.emplace_back(static_cast<std::uintptr_t>(base), static_cast<std::uintptr_t>(base + bytes));
+        noted = log.noted.load(std::memory_order_relaxed);
+        if (lost != endsLost || noted - endsTaken > EndsKept) endsRead.emplace_back(static_cast<std::uintptr_t>(base), static_cast<std::uintptr_t>(base + bytes));
         else for (auto at = endsTaken; at < noted; ++at) endsRead.push_back(log.ends[at % EndsKept]);
-        endsTaken = noted;
     }
     for (const auto& [begin, end] : endsRead) {
         const auto from = std::max<std::uint64_t>(begin, base);
         const auto to = std::min<std::uint64_t>(end, base + bytes);
         if (from < to) waits.Ended((from - base) / Block, (to - 1u - base) / Block);
     }
+    endsTaken = noted;
+    endsLost = lost;
 }
 
 void GuestMirror::wakeWaiting() {
@@ -1127,8 +1146,8 @@ void GuestMirror::wakeWaiting() {
         const auto wake = waits.Free(block, now);
         if (wake == GuestMirrorWaits::Wake::CheckAgain) continue;
         if (wake == GuestMirrorWaits::Wake::Missed && statistics.missedEnds++ == 0) std::fprintf(stderr, "[gpu] guest mirror: a waiting block was found free without a notice that its wait ended; it is used again\n");
-        waits.Woken(block, now);
         takeBack(block);
+        waits.Woken(block, now);
         ++statistics.woken;
     }
 }
@@ -1573,14 +1592,8 @@ bool GuestMirror::Serve(std::uint64_t begin, std::uint64_t end, Recorder& record
         }
         return any;
     };
-    const auto unavailable = [&] {
-        for (auto block = first; block <= last; ++block) {
-            if (state.Refused(block) || state.Waiting(block)) return true;
-        }
-        return false;
-    };
+    if (!state.ResidentRange(begin, end) && !state.Joinable(first, last)) return false;
     if (missing()) {
-        if (unavailable()) return false;
         if (timeline == VK_NULL_HANDLE && timelineTried) {
             ++statistics.missedViews;
             return false;

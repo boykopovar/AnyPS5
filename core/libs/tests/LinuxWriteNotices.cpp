@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,9 +26,15 @@
 using namespace GuestWriteWatch;
 
 static thread_local bool failAllocations = false;
+static thread_local bool raiseOnAllocations = false;
 
 void* operator new(std::size_t bytes) {
     if (failAllocations) throw std::bad_alloc();
+    if (raiseOnAllocations) {
+        raiseOnAllocations = false;
+        ::raise(SIGUSR1);
+        raiseOnAllocations = true;
+    }
     if (auto* memory = std::malloc(bytes == 0 ? 1 : bytes)) return memory;
     throw std::bad_alloc();
 }
@@ -492,6 +499,39 @@ void CheckTrapEnds() {
     GuestArena::ArmingEnds::SetSink(nullptr);
 }
 
+constexpr std::size_t RaisedPages = 64;
+std::atomic<std::uintptr_t> raisedAt{0};
+std::atomic<std::size_t> raisedReads{0};
+std::atomic<std::size_t> raisedWrong{0};
+
+void CheckRaisedInWatchLock() {
+    Region region(4);
+    Region registered(1);
+    GuestWriteWatchUnregister_nid_postfix(registered.Pointer(0), Block);
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t begin, std::uintptr_t end) { std::memset(reinterpret_cast<void*>(begin), 0x55, end - begin); }), "cannot set the read trap resolver");
+    for (std::size_t page = 0; page < RaisedPages; ++page) Require(GuestWriteWatchTrapReads_nid_postfix(region.base + page * Page, Page), "a page was not trapped");
+    raisedAt.store(region.base);
+    struct sigaction record{};
+    record.sa_handler = [](int) {
+        for (int read = 0; read < 4; ++read) {
+            const auto page = raisedReads.load();
+            if (page == RaisedPages) return;
+            if (*reinterpret_cast<const volatile std::uint8_t*>(raisedAt.load() + page * Page) != 0x55) raisedWrong.fetch_add(1);
+            raisedReads.store(page + 1);
+        }
+    };
+    Require(sigaction(SIGUSR1, &record, nullptr) == 0, "cannot install the raise handler");
+    GuestArena::ArmingEnds::SetSink(&NoteEnding);
+    GuestArena::ArmingEnds::Await(1);
+    raiseOnAllocations = true;
+    GuestWriteWatchRegister_nid_postfix(registered.Pointer(0), Block);
+    raiseOnAllocations = false;
+    Require(raisedReads.load() >= 4 && raisedReads.load() < RaisedPages, "no read of a trapped page was raised by every allocation of a registration");
+    Require(raisedWrong.load() == 0, "a raised read of a trapped page did not see the resolver's store");
+    GuestArena::ArmingEnds::Await(-1);
+    GuestArena::ArmingEnds::SetSink(nullptr);
+}
+
 void CheckRearm() {
     constexpr unsigned Stores = 20000;
     Region region(1);
@@ -516,7 +556,7 @@ void CheckRearm() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected store, kernel, mapping, hold, read-trap, protection, aliases, map-limit, retry, threads, rearm, arming-ends, lost-views or trap-ends");
+        Require(argc == 2, "expected store, kernel, mapping, hold, read-trap, protection, aliases, map-limit, retry, threads, rearm, arming-ends, lost-views, trap-ends or raised-in-watch-lock");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -537,6 +577,7 @@ int main(int argc, char** argv) {
         else if (mode == "arming-ends") CheckArmingEnds();
         else if (mode == "lost-views") CheckLostViews();
         else if (mode == "trap-ends") CheckTrapEnds();
+        else if (mode == "raised-in-watch-lock") CheckRaisedInWatchLock();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {

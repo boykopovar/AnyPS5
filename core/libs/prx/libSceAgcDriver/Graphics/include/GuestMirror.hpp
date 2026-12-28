@@ -73,9 +73,8 @@ public:
     bool PutOff(std::uint64_t block);
     bool TakeBack(std::uint64_t block);
     bool Waiting(std::uint64_t block) const { return waiting.contains(block); }
-    bool Released(std::uint64_t block) const { return released.contains(block); }
     std::vector<std::uint64_t> WaitingWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
-    std::vector<std::uint64_t> ReleasedWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
+    bool Joinable(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
     std::size_t WaitingBlocks() const { return waiting.size(); }
     std::span<const std::uint32_t> Entries() const { return entries; }
     std::uint64_t Stamp(std::uint64_t block) const;
@@ -130,7 +129,6 @@ private:
     std::set<std::uint64_t> bound;
     std::set<std::uint64_t> retiring;
     std::set<std::uint64_t> waiting;
-    std::set<std::uint64_t> released;
     std::unordered_map<std::uint64_t, std::uint32_t> pins;
     std::deque<std::uint64_t> requests;
     std::size_t unbinding = 0;
@@ -143,9 +141,11 @@ public:
     static constexpr std::uint64_t LongestWait = 4096;
     static constexpr std::uint64_t SettledAfter = 1024;
     static constexpr std::uint64_t CheckedAfter = 8192;
+    static constexpr std::uint64_t LongestCheck = 65536;
 
     enum class Wake : std::uint8_t { Now, CheckAgain, Missed };
 
+    static std::uint64_t CheckDelay(std::uint64_t block, std::uint64_t interval);
     void PutOff(std::uint64_t block, std::uint64_t now);
     std::vector<std::uint64_t> Due(std::uint64_t now, std::size_t most);
     void AwaitEnd(std::uint64_t block, std::uint64_t now);
@@ -160,6 +160,7 @@ private:
         std::uint64_t wait = 0;
         std::uint64_t from = 0;
         std::uint64_t settled = 0;
+        std::uint64_t check = CheckedAfter;
         bool waiting = false;
         bool asleep = false;
         bool suspected = false;
@@ -341,6 +342,7 @@ private:
     std::unordered_map<std::uint64_t, bool> refusedKeys;
     GuestMirrorWaits waits;
     std::uint64_t endsTaken = 0;
+    std::uint64_t endsLost = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> endsRead;
     std::mutex observedMutex;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> observed;
