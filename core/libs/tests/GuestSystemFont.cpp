@@ -1,7 +1,9 @@
 #include "prx/libSceFontFt/include/Api.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "tests/LongHostDirectory.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -337,6 +339,56 @@ static void CheckGlyphImages(FontHandle font, FontRenderer renderer) {
     Require(sceFontDeleteGlyph(nullptr, &glyph) == SCE_FONT_OK && glyph == nullptr);
 }
 
+static void CheckGlyphOwnerReuse(FontLibrary library, FontRenderer renderer, FontHandle otherFont) {
+    alignas(16) FontHandleOpaque storage{};
+    FontHandle font = &storage;
+    const auto open = [&](const std::vector<unsigned char>& data) {
+        Require(sceFontOpenFontMemory(library, data.data(), static_cast<std::uint32_t>(data.size()), nullptr, &font) == SCE_FONT_OK && font == &storage);
+        Require(sceFontSetScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
+        FontGenerateGlyphDetail detail{};
+        detail.id = 0x0FD3;
+        detail.glyph_form = 1;
+        detail.metrics_form = 1;
+        FontGlyph glyph = nullptr;
+        Require(sceFontGenerateCharGlyph(font, 'A', &detail, &glyph) == SCE_FONT_OK && glyph);
+        return glyph;
+    };
+    const auto check = [&](FontGlyph glyph, int expected, float advance = 0.0f) {
+        for (const auto render : {sceFontGlyphRenderImage, sceFontGlyphRenderImageHorizontal}) {
+            const auto image = RenderInto([&](FontRenderSurface* surface, FontGlyphMetrics* metrics, FontRenderOutput* result) {
+                std::memset(metrics, 0xA5, sizeof(*metrics));
+                std::memset(result, 0xA5, sizeof(*result));
+                return render(glyph, nullptr, renderer, surface, 10.0f, 20.0f, metrics, result);
+            });
+            if (expected != SCE_FONT_OK) {
+                Require(Cleared(image, expected));
+                for (const auto pixel : image.pixels) Require(pixel == 0);
+            } else {
+                Require(image.rc == SCE_FONT_OK && image.metrics.Horizontal.advance == advance);
+            }
+        }
+    };
+
+    FontGlyph other = nullptr;
+    Require(sceFontGenerateCharGlyph(otherFont, 'A', nullptr, &other) == SCE_FONT_OK && other);
+    const auto wide = SquareGlyphFont('A', 700);
+    const auto narrow = SquareGlyphFont('A', 300);
+    FontGlyph original = open(wide);
+    check(original, SCE_FONT_OK, 70.0f);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+    check(original, SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    FontGlyph replacement = open(narrow);
+    check(replacement, SCE_FONT_OK, 30.0f);
+    check(original, SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    const auto* outline = sceFontGlyphRefersOutline(original);
+    Require(outline && outline->points_cnt == 4 && outline->points_ptr[2].x == 60.0f);
+    Require(sceFontDeleteGlyph(nullptr, &original) == SCE_FONT_OK && !original);
+    Require(sceFontDeleteGlyph(nullptr, &replacement) == SCE_FONT_OK && !replacement);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+    check(other, SCE_FONT_OK, 90.0f);
+    Require(sceFontDeleteGlyph(nullptr, &other) == SCE_FONT_OK && !other);
+}
+
 struct ParsedText {
     const char* text;
     std::size_t at;
@@ -527,6 +579,7 @@ int main() {
     Require(sceFontGetKerning(mixed, 'A', 0x4E00, &kerning) == SCE_FONT_OK && kerning.offsetX == 0.0f);
     FontRenderer renderer = nullptr;
     Require(sceFontCreateRenderer(&memory, sceFontSelectRendererFt(0), &renderer) == SCE_FONT_OK);
+    CheckGlyphOwnerReuse(library, renderer, memoryFont);
     CheckFrameDpi(memoryFont, renderer);
     CheckGlyphImages(memoryFont, renderer);
     Require(sceFontBindRenderer(mixed, renderer) == SCE_FONT_OK);
@@ -578,6 +631,22 @@ int main() {
     Require(SetAdvanceOf(library, 0x1A082543u, 0xAC00) == 40.0f);
     Require(SetAdvanceOf(library, 0x18072444u, 0xAC00) == 65.0f);
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
+
+    {
+        LongHostDirectory longFonts(root);
+        WriteFile(longFonts.File("game.ttf"), SquareGlyphFont('A', 720));
+        WriteFile(longFonts.File("SST-Bold.otf"), SquareGlyphFont('A', 740));
+        const std::u8string rootText = root.u8string();
+        AddPathAlias_nid_no_patch("/long-font-test", reinterpret_cast<const char*>(rootText.c_str()));
+        FontHandle longFile = nullptr;
+        Require(sceFontOpenFontFile(library, longFonts.GuestFile("/long-font-test", "game.ttf").c_str(), 1, nullptr, &longFile) == SCE_FONT_OK);
+        Require(sceFontSetScalePixel(longFile, 100.0f, 100.0f) == SCE_FONT_OK);
+        Require(AdvanceOf(longFile, 'A') == 72.0f);
+        Require(sceFontCloseFont(longFile) == SCE_FONT_OK);
+        RemovePathAlias_nid_no_patch("/long-font-test");
+        SetFontDirectory(longFonts.Path());
+        Require(SetAdvanceOf(library, EuropeanBold, 'A') == 74.0f);
+    }
 
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
 #ifdef _WIN32

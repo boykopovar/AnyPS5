@@ -58,6 +58,11 @@ struct BindlessPrepared {
     std::shared_ptr<void> state;
 };
 
+struct BindlessBacking {
+    const void* allocation = nullptr;
+    std::size_t bytes = 0;
+};
+
 struct BindlessResolution {
     DeviceImageValue value;
     std::shared_ptr<void> owner;
@@ -70,6 +75,15 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    std::array<BindlessBacking, 2> backings{};
+    std::shared_ptr<void> state;
+};
+
+struct BindlessProducerQuery {
+    const BindlessResolution* resolution = nullptr;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool pending = false;
 };
 
 class BindlessResolver {
@@ -78,6 +92,13 @@ public:
     virtual BindlessPrepared Prepare(const DeviceImageKeys::Key& key) = 0;
     virtual BindlessResolution Commit(const BindlessPrepared& prepared) = 0;
     virtual bool Current(const BindlessResolution& resolution) = 0;
+    virtual std::shared_ptr<void> CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+        static_cast<void>(resolution);
+        static_cast<void>(allocation);
+        return nullptr;
+    }
+    virtual void ScanProducers(std::span<BindlessProducerQuery> queries) { static_cast<void>(queries); }
+    virtual std::optional<std::uint64_t> ProducerSerial() { return std::nullopt; }
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
@@ -89,6 +110,7 @@ public:
     virtual ~BindlessMemory() = default;
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool CollectForPresent(std::uint64_t address, std::size_t bytes) { return Collect(address, bytes) != 0u; }
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
@@ -99,12 +121,21 @@ public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
 
+    static constexpr std::uint64_t LowFreeFloor = 2ull << 30u;
+    static constexpr std::uint64_t HighFreeFloor = 3584ull << 20u;
+
+    struct DeviceRoom {
+        std::uint64_t free = 0;
+        std::uint64_t budget = 0;
+    };
+
     struct Options {
         bool lazy = false;
         bool worker = true;
         std::uint32_t commitChunk = 256u;
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
+        std::function<DeviceRoom()> deviceRoomSource;
         std::uint64_t idleSubmits = 64u;
         std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
@@ -238,12 +269,14 @@ private:
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
+        bool retryProducer = false;
+        bool producerPending = false;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
     };
-    struct OwnerRef {
+    struct BackingRef {
         std::uint64_t bytes = 0;
         std::uint32_t references = 0;
     };
@@ -265,7 +298,9 @@ private:
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
-    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
+    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
+    void scanProducers(std::span<const DeviceImageKeys::Key> keys);
+    bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
@@ -275,10 +310,12 @@ private:
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
-    static void discard(const BindlessResolution& resolution, Recorder& recorder);
+    void holdBackings(const BindlessResolution& resolution, Recorder& recorder);
+    void discard(const BindlessResolution& resolution, Recorder& recorder, bool outstanding);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, std::uint64_t floorBytes = 0);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
+    void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -311,10 +348,11 @@ private:
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
-    std::map<const void*, OwnerRef> owners;
+    std::map<const void*, BackingRef> backings;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
+    std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
@@ -330,6 +368,13 @@ private:
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
+    std::uint64_t fallbackBytes = 0;
+    bool roomShort = false;
+    std::uint64_t roomShortStarts = 0;
+    std::uint64_t failedAllocationEvictions = 0;
+    std::uint64_t dropScanIdle = 0;
+    std::uint64_t dropScanFrame = 0;
+    std::uint64_t dropScanBytes = 0;
     std::uint64_t lastRings = 0;
     std::uint64_t lastDropped = 0;
     std::uint64_t lastRecords = 0;

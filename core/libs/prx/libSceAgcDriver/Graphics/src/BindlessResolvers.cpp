@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -9,9 +11,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
@@ -19,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -43,6 +49,18 @@ struct Prepared {
     bool opaqueWhite = false;
     std::array<std::uint32_t, Abi::SamplerWords> sampler{};
 };
+
+bool LeaseHoldsRegistered(const GuestAllocations::Lease& lease, std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    for (auto at = address; at < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), true);
+        if (range == nullptr || range->address >= end) return true;
+        const auto held = std::lower_bound(lease.begin(), lease.end(), range->address, [](const auto& piece, std::uint64_t value) { return piece->address < value; });
+        if (held == lease.end() || *held != range) return false;
+        at = range->address + range->bytes;
+    }
+    return true;
+}
 
 std::string Hex(std::uint64_t value) {
     char text[24];
@@ -94,6 +112,9 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
     std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
         throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
+    if (bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    if (!LeaseHoldsRegistered(lease, address, bytes)) return false;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;
@@ -101,6 +122,10 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
 
 std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::CollectWrites(address, bytes);
+}
+
+bool GuestBindlessMemory::CollectForPresent(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::CollectWritesUncached(address, bytes) != 0u;
 }
 
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
@@ -126,6 +151,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     ShaderRecompiler::DescriptorValue descriptor;
     descriptor.dwordCount = Abi::DescriptorWords;
     std::copy_n(key.begin(), Abi::DescriptorWords, descriptor.dwords.begin());
+    if (ShaderRecompiler::GcnGuestShaders()) descriptor.dwords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(descriptor.dwords.data(), 8u));
     if (!found->image.r128) {
         ShaderRecompiler::SrtImageViewIdentity identity;
         ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
@@ -176,6 +202,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (const auto entry = BorderColorTableIndex(state->sampler); entry.has_value()) throw BindlessKeyRefusal("AGC graphics: a sampler that reads border color table entry " + std::to_string(*entry) + " through the bindless heap is not implemented, because its key holds neither the table base nor the entry's color");
+        if (state->samplerClass == Heap::DirectSamplerClass) state->sampler[0] = ShaderRecompiler::BorderKeepingSamplerWord(state->sampler[0]);
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
@@ -248,6 +275,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
     }
+    resolution.backings[0] = {texture->AllocationIdentity(), static_cast<std::size_t>(texture->RetainedBytes())};
+    if (const auto& source = texture->SharedStorageSource(); source != nullptr) {
+        resolution.backings[1] = {source.get(), static_cast<std::size_t>(source->BudgetBytes())};
+    }
     resolution.owner = std::move(texture);
     return resolution;
 }
@@ -257,6 +288,59 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
+}
+
+void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> queries) {
+    if (queries.empty()) return;
+    std::vector<StorageTexture::PendingQuery> pending;
+    std::vector<DepthResultsQuery> depth;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    pending.reserve(queries.size());
+    depth.reserve(queries.size());
+    ranges.reserve(queries.size());
+    for (const auto& query : queries) {
+        const auto* texture = static_cast<const Texture*>(query.resolution->owner.get());
+        pending.push_back({query.begin, query.end, texture != nullptr ? texture->StorageSource() : nullptr, nullptr, false});
+        depth.push_back({query.begin, query.end, texture, false});
+        ranges.emplace_back(query.begin, query.end);
+    }
+    static_cast<void>(StorageTexture::ScanPending(pending));
+    std::vector<std::size_t> sourced;
+    std::vector<std::shared_ptr<StorageTexture>> sources;
+    std::vector<StorageTexture::PendingQuery> foreign;
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        if (queries[index].resolution->owner != nullptr || !pending[index].overlaps || pending[index].found == nullptr) continue;
+        auto source = StorageTexture::FindPending(queries[index].begin, queries[index].end - queries[index].begin);
+        if (source == nullptr) continue;
+        const auto state = std::static_pointer_cast<Prepared>(queries[index].resolution->state);
+        if (state == nullptr || state->resource.baseAddress != queries[index].begin || state->guestBytes != queries[index].end - queries[index].begin || !PendingSourceServesSample(context, *source, state->resource, state->guestBytes, state->depthCompare)) continue;
+        sourced.push_back(index);
+        foreign.push_back({queries[index].begin, queries[index].end, source.get(), nullptr, false});
+        sources.push_back(std::move(source));
+    }
+    if (!foreign.empty()) {
+        static_cast<void>(StorageTexture::ScanPending(foreign));
+        for (std::size_t index = 0; index < sourced.size(); ++index) pending[sourced[index]].overlaps = foreign[index].overlaps;
+    }
+    DepthSurfacesPendingResultsOverlap(depth);
+    const auto guards = std::make_unique<bool[]>(queries.size());
+    const auto samples = std::make_unique<bool[]>(queries.size());
+    HostWrittenDepthGuardsOverlap(ranges, std::span<bool>(guards.get(), queries.size()));
+    MultisampleTargetsHoldSamples(ranges, std::span<bool>(samples.get(), queries.size()));
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        queries[index].pending = pending[index].overlaps || depth[index].over || guards[index] || samples[index];
+    }
+}
+
+std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
+    return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
+}
+
+std::shared_ptr<void> DriverBindlessResolver::CachedBacking(const BindlessResolution& resolution, const void* allocation) {
+    const auto* texture = static_cast<const Texture*>(resolution.owner.get());
+    if (texture == nullptr) return nullptr;
+    const auto& source = texture->SharedStorageSource();
+    return source != nullptr && source.get() == allocation && source->Cached() ? source : nullptr;
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {

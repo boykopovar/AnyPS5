@@ -409,6 +409,24 @@ static std::string RedirectedRequest(std::int64_t postRedirects) {
     return target.Request();
 }
 
+static void TestFileTimePastInt32() {
+    Server server("HTTP/1.0 200 OK\r\nLast-Modified: Tue, 19 Jan 2038 03:14:08 GMT\r\nContent-Length: 0\r\n\r\n");
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    std::int64_t fileTime = 0;
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME, &fileTime) == CURLE_OK && fileTime == -1);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, std::int64_t{CURL_HTTP_VERSION_1_0}) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_FILETIME, std::int64_t{1}) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK);
+    curl_off_t wideTime = 0;
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME_T, &wideTime) == CURLE_OK && wideTime == 2147483648LL);
+    Require(curl_easy_getinfo_nid_postfix(easy, CURLINFO_FILETIME, &fileTime) == CURLE_OK && fileTime == wideTime);
+    curl_easy_cleanup_nid_postfix(easy);
+}
+
 static void TestMaskOptionsPastInt32(const std::string& url) {
     constexpr std::int64_t allBits = 0xffffffff;
     constexpr std::int64_t past32Bits = std::int64_t{1} << 32;
@@ -1073,6 +1091,7 @@ int main() {
     auto url = FileUrl(path);
     TestHstsThroughDuplicates(url);
     TestLongOptionsPastInt32(url, bytes);
+    TestFileTimePastInt32();
     TestMaskOptionsPastInt32(url);
     for (const std::string prefix : {"/anyps5-curl-files-", "/anyps5-curl-\u0444\u00e9\u65e5\U0001f36a-"}) {
         TestGuestFileOptions(prefix);

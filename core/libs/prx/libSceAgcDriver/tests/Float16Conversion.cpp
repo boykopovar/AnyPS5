@@ -86,9 +86,16 @@ void verifyNative() {
 }
 
 void verifyEmulated() {
-    const std::array<std::uint32_t, 3> withoutRte{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityFloat16};
-    const auto usage = scan(recompile(withoutRte));
-    require(usage.floatConverts == 0 && !usage.float16Capability && !usage.roundingModeRte16, "a device without RoundingModeRTE for 16-bit floats got native f16 conversion");
+    constexpr std::array<std::uint32_t, 3> required{spv::CapabilityFloat16, spv::CapabilityRoundingModeRTE, spv::CapabilityDenormPreserve};
+    for (const auto missing : required) {
+        std::vector<std::uint32_t> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform};
+        for (const auto capability : required) {
+            if (capability != missing) capabilities.push_back(capability);
+        }
+        const auto usage = scan(recompile(capabilities));
+        require(usage.floatConverts == 0 && !usage.float16Capability && !usage.roundingModeRte16 && !usage.denormPreserve16,
+                "an incomplete native f16 capability set got native conversion or 16-bit execution modes");
+    }
 }
 
 }
