@@ -178,6 +178,46 @@ void VerifyJudgement() {
     Require(AgcDriver::JudgeNativeUnaryF32({chained}, NativeUnaryF32::Functions).native == (NativeUnaryF32::Functions & ~NativeUnaryF32::Exp2), "native unary f32: a chain with a function that is wrong alone turned its other function off");
 }
 
+void VerifyChoice() {
+    constexpr std::uint32_t number = 0x00000001u;
+    constexpr std::uint32_t nan = 0x7f800001u;
+    constexpr auto keptNans = [](std::uint32_t functions) { return functions << NativeUnaryF32::KeptNanShift; };
+    constexpr std::uint32_t rcp = NativeUnaryF32::Rcp;
+    constexpr std::uint32_t rootChain = rcp | NativeUnaryF32::Sqrt;
+    enum class Driver { MergesTwoReciprocals, MergesReciprocalOfRoot };
+    for (const auto driver : {Driver::MergesTwoReciprocals, Driver::MergesReciprocalOfRoot}) {
+        AgcDriver::NativeUnaryF32Samples samples{};
+        const auto add = [&](std::uint32_t input, std::uint32_t functions, std::uint32_t first) {
+            samples.inputs.push_back(input);
+            samples.functions.push_back(functions);
+            samples.blamedFirst.push_back(first);
+            samples.emulated.push_back(0u);
+        };
+        for (const auto input : {number, nan}) {
+            for (const auto function : {rcp, NativeUnaryF32::Rsq, NativeUnaryF32::Sqrt, NativeUnaryF32::Exp2, NativeUnaryF32::Log2}) add(input, function, function);
+        }
+        const auto chain = samples.inputs.size();
+        const bool reciprocals = driver == Driver::MergesTwoReciprocals;
+        add(number, reciprocals ? rcp : rootChain, reciprocals ? rcp : NativeUnaryF32::Sqrt);
+        std::vector<AgcDriver::NativeUnaryF32Samples> runs{samples};
+        std::uint32_t calls = 0;
+        const auto chosen = AgcDriver::ChooseNativeUnaryF32(runs, [&](std::uint32_t native) {
+            Require(++calls < 16u, "native unary f32: the choice did not end");
+            auto& run = runs.front();
+            run.native = run.emulated;
+            for (std::size_t index = 0; index < chain; ++index) {
+                const auto function = run.functions[index];
+                if (reciprocals && function == rcp && run.inputs[index] == nan && (native & keptNans(rcp)) != 0u) run.native[index] = 1u;
+            }
+            const bool merges = reciprocals ? (native & (rcp | keptNans(rcp))) == (rcp | keptNans(rcp)) : (native & rootChain) == rootChain;
+            if (merges) run.native[chain] = 1u;
+        });
+        const auto wrong = reciprocals ? keptNans(rcp) : NativeUnaryF32::Sqrt | keptNans(NativeUnaryF32::Sqrt) | (NativeUnaryF32::Sqrt << NativeUnaryF32::QuietNanShift);
+        const auto quiet = reciprocals ? rcp << NativeUnaryF32::QuietNanShift : 0u;
+        Require(chosen.native == (NativeUnaryF32::All & ~(wrong | quiet)), std::string("native unary f32: a driver that merges ") + (reciprocals ? "two reciprocals once their NaN selection is gone" : "a reciprocal with the root it reads") + " was left with the flags " + std::to_string(chosen.native));
+    }
+}
+
 void VerifyDevice(AgcDriver::VulkanDevice& device) {
     const auto target = device.Target();
     const auto probe = AgcDriver::ProbeNativeUnaryF32(device, target);
@@ -210,6 +250,7 @@ int main(int argc, char** argv) {
     try {
         VerifyForms();
         VerifyJudgement();
+        VerifyChoice();
         if (argc == 2 && std::string_view(argv[1]) == "--offline") {
             std::puts("f32 rcp, rsq, sqrt, exp2 and log2 drop their special values and NaN results only where the probe allows it");
             return 0;

@@ -4,6 +4,7 @@
 #include "Recompiler.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ struct NativeUnaryF32ProbeResult {
 NativeUnaryF32ProbeResult JudgeNativeUnaryF32(const std::vector<NativeUnaryF32Samples>& runs, std::uint32_t native);
 std::vector<NativeUnaryF32Samples> SampleEmulatedUnaryF32(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target);
 void SampleNativeUnaryF32(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, std::uint32_t native, std::vector<NativeUnaryF32Samples>& runs);
+NativeUnaryF32ProbeResult ChooseNativeUnaryF32(std::vector<NativeUnaryF32Samples>& runs, const std::function<void(std::uint32_t)>& sample);
 NativeUnaryF32ProbeResult ProbeNativeUnaryF32(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target);
 std::string DescribeNativeUnaryF32(std::uint32_t native);
 

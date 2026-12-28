@@ -24,7 +24,7 @@ constexpr std::uint32_t Rows = 2u * (256u * Significands.size() + Neighbours * T
 constexpr std::uint32_t LaneThreads = 64;
 static_assert(Rows % LaneThreads == 0u);
 
-enum Vop1 : std::uint32_t { Exp2 = 0x25u, Log2 = 0x27u, Rcp = 0x2au, Rsq = 0x2eu, Sqrt = 0x33u };
+enum Vop1 : std::uint32_t { Move = 0x01u, Exp2 = 0x25u, Log2 = 0x27u, Rcp = 0x2au, Rsq = 0x2eu, Sqrt = 0x33u };
 
 struct Step {
     std::uint32_t blamedFirst;
@@ -32,23 +32,28 @@ struct Step {
     std::uint32_t instruction;
 };
 
-constexpr std::uint32_t Results = 16;
+constexpr std::uint32_t Results = 24;
+constexpr std::uint32_t Bounded = 16;
+constexpr std::uint32_t BoundedBits = 0x3fffffffu;
 constexpr std::uint32_t Half = 0xf0u;
 constexpr std::uint32_t LaneInput = 0x104u;
 constexpr std::uint32_t UniformInput = 9u;
 constexpr std::uint32_t LaneMagnitude = 0x105u;
 constexpr std::uint32_t UniformMagnitude = 10u;
+constexpr std::uint32_t LaneBounded = 0x106u;
+constexpr std::uint32_t UniformBounded = 11u;
 
 constexpr std::uint32_t Destination(std::uint32_t result) { return 10u + result; }
 constexpr std::uint32_t Source(std::uint32_t result) { return 0x100u + Destination(result); }
 constexpr std::uint32_t Unary(Vop1 opcode, std::uint32_t result, std::uint32_t source) { return 0x7e000000u | (Destination(result) << 17u) | (opcode << 9u) | source; }
 constexpr std::uint32_t Multiply(std::uint32_t result, std::uint32_t source, std::uint32_t other) { return 0x10000000u | (Destination(result) << 17u) | (Destination(other) << 9u) | source; }
 
-constexpr std::size_t StepCount = Results + 3u;
+constexpr std::size_t StepCount = Results + 13u;
 
 constexpr std::array<Step, StepCount> Steps(bool uniform) {
     const std::uint32_t input = uniform ? UniformInput : LaneInput;
     const std::uint32_t magnitude = uniform ? UniformMagnitude : LaneMagnitude;
+    const std::uint32_t bounded = uniform ? UniformBounded : LaneBounded;
     return {{
         {NativeUnaryF32::Rcp, 0u, Unary(Rcp, 0, input)},
         {NativeUnaryF32::Rsq, 0u, Unary(Rsq, 1, input)},
@@ -66,13 +71,31 @@ constexpr std::array<Step, StepCount> Steps(bool uniform) {
         {NativeUnaryF32::Sqrt, NativeUnaryF32::Rcp, Multiply(13, input, 2)},
         {NativeUnaryF32::Rsq, 0u, Multiply(14, input, 1)},
         {NativeUnaryF32::Rcp, NativeUnaryF32::Sqrt, Unary(Sqrt, 15, Source(0))},
+        {NativeUnaryF32::Sqrt, 0u, Unary(Move, Bounded, bounded)},
+        {NativeUnaryF32::Sqrt, NativeUnaryF32::Rcp, Unary(Sqrt, 17, Source(Bounded))},
+        {NativeUnaryF32::Rcp, 0u, Unary(Rcp, 18, Source(Bounded))},
+        {NativeUnaryF32::Rsq, NativeUnaryF32::Rcp, Unary(Rsq, 19, Source(Bounded))},
+        {NativeUnaryF32::Rcp, NativeUnaryF32::Sqrt, Unary(Rcp, 20, Source(Bounded))},
+        {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Unary(Log2, 21, Source(Bounded))},
+        {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Unary(Log2, 22, Source(Bounded))},
+        {NativeUnaryF32::Rsq, 0u, Unary(Rsq, 23, Source(Bounded))},
         {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Unary(Exp2, 11, Source(11))},
         {NativeUnaryF32::Sqrt, NativeUnaryF32::Rcp, Unary(Rcp, 12, Source(12))},
         {NativeUnaryF32::Sqrt, NativeUnaryF32::Rcp, Unary(Rcp, 13, Source(13))},
+        {NativeUnaryF32::Sqrt, NativeUnaryF32::Rcp, Unary(Rcp, 17, Source(17))},
+        {NativeUnaryF32::Rcp, 0u, Unary(Rcp, 18, Source(18))},
+        {NativeUnaryF32::Rsq, NativeUnaryF32::Rcp, Unary(Rcp, 19, Source(19))},
+        {NativeUnaryF32::Rcp, NativeUnaryF32::Sqrt, Unary(Sqrt, 20, Source(20))},
+        {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Unary(Exp2, 21, Source(21))},
+        {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Multiply(22, Half, 22)},
+        {NativeUnaryF32::Log2, NativeUnaryF32::Exp2, Unary(Exp2, 22, Source(22))},
+        {NativeUnaryF32::Rsq, 0u, Multiply(23, Source(Bounded), 23)},
+        {NativeUnaryF32::Sqrt, 0u, Unary(Sqrt, Bounded, Source(Bounded))},
+        {NativeUnaryF32::Sqrt, 0u, Multiply(Bounded, Source(Bounded), Bounded)},
     }};
 }
 
-constexpr std::size_t StepsBegin = 11;
+constexpr std::size_t StepsBegin = 13;
 constexpr std::size_t StoresBegin = StepsBegin + StepCount;
 constexpr std::size_t CodeWords = StoresBegin + Results / 2u + 1u;
 
@@ -80,6 +103,7 @@ constexpr std::array<std::uint32_t, CodeWords> Assemble(bool uniform) {
     std::array<std::uint32_t, CodeWords> code{
         0xd7460001u, 0x04010008u | ((uniform ? 0x80u : 0x86u) << 9u), 0x34040282u, 0x160602ffu, Results * 4u,
         0xe0301000u, 0x80000402u, 0xbf8c3f70u, 0x7e120504u, uniform ? 0x870a09ffu : 0x360a08ffu, 0x7fffffffu,
+        uniform ? 0x870b09ffu : 0x360c08ffu, BoundedBits,
     };
     const auto steps = Steps(uniform);
     for (std::size_t index = 0; index < steps.size(); ++index) code[StepsBegin + index] = steps[index].instruction;
@@ -147,7 +171,7 @@ std::vector<NativeUnaryF32Samples> SampleEmulatedUnaryF32(VulkanDevice& device, 
             NativeUnaryF32Samples samples{ieeeMode, uniform, {}, {}, {}, Run(device, target, uniform, ieeeMode, 0u), {}};
             for (const auto input : Input) {
                 for (std::uint32_t result = 0; result < Results; ++result) {
-                    samples.inputs.push_back(input);
+                    samples.inputs.push_back(result < Bounded ? input : input & BoundedBits);
                     const auto step = Steps(uniform)[result];
                     samples.functions.push_back(step.blamedFirst | step.outer);
                     samples.blamedFirst.push_back(step.blamedFirst);
@@ -187,17 +211,32 @@ NativeUnaryF32ProbeResult JudgeNativeUnaryF32(const std::vector<NativeUnaryF32Sa
     return result;
 }
 
+NativeUnaryF32ProbeResult ChooseNativeUnaryF32(std::vector<NativeUnaryF32Samples>& runs, const std::function<void(std::uint32_t)>& sample) {
+    const auto judged = [&](std::uint32_t native) {
+        sample(native);
+        return JudgeNativeUnaryF32(runs, native);
+    };
+    const auto confirm = [&](std::uint32_t native) {
+        while (native != 0u) {
+            const auto chosen = judged(native);
+            if (chosen.mismatches == 0u) return native;
+            native = chosen.native != native ? chosen.native : 0u;
+        }
+        return 0u;
+    };
+    auto result = judged(NativeUnaryF32::All);
+    if (result.mismatches == 0u) return result;
+    result.native = confirm(result.native);
+    const auto selectedNans = judged(NativeUnaryF32::Functions).native & ~result.native;
+    if (selectedNans == 0u) return result;
+    const auto wider = confirm(result.native | selectedNans);
+    if ((wider & result.native) == result.native) result.native = wider;
+    return result;
+}
+
 NativeUnaryF32ProbeResult ProbeNativeUnaryF32(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
     auto runs = SampleEmulatedUnaryF32(device, target);
-    SampleNativeUnaryF32(device, target, NativeUnaryF32::All, runs);
-    auto result = JudgeNativeUnaryF32(runs, NativeUnaryF32::All);
-    for (bool confirmed = result.mismatches == 0u; !confirmed && result.native != 0u;) {
-        SampleNativeUnaryF32(device, target, result.native, runs);
-        const auto chosen = JudgeNativeUnaryF32(runs, result.native);
-        confirmed = chosen.mismatches == 0u;
-        result.native = confirmed || chosen.native != result.native ? chosen.native : 0u;
-    }
-    return result;
+    return ChooseNativeUnaryF32(runs, [&](std::uint32_t native) { SampleNativeUnaryF32(device, target, native, runs); });
 }
 
 std::string DescribeNativeUnaryF32(std::uint32_t native) {
