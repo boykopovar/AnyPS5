@@ -145,10 +145,10 @@ void pushedTransformTests(ShaderRecompiler::ShaderStage stage) {
     bool refused = false;
     try {
         static_cast<void>(Recompile(crowded));
-    } catch (const std::runtime_error&) {
-        refused = true;
+    } catch (const std::runtime_error& error) {
+        refused = std::string(error.what()).find("a remapped raster shader's push data must end before the depth remap words") != std::string::npos;
     }
-    require(refused, "a remapped vertex shader with push data over the depth remap words was accepted");
+    require(refused, "a remapped vertex shader with push data extending past the depth remap words did not report the expected error");
 }
 
 void clipDistanceCapacityTests(ShaderRecompiler::ShaderStage stage) {
