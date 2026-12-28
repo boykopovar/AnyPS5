@@ -164,8 +164,8 @@ int EnterFrame(GuestStreamRec* stream, std::uint64_t count, const char* function
         if (count > record.size) return InvalidStreamOperation;
         Put(stream, record, function);
         std::uint8_t* allocated = QAlloc(memory, static_cast<std::int64_t>(count), error, function);
-        if (error) return error;
         Put(FieldAt<std::uint8_t*>(stream, offsetof(GuestStreamRec, base)), allocated, function);
+        if (error) return error;
         std::uint64_t readBytes;
         try {
             readBytes = record.read(stream, record.pos, allocated, count);
