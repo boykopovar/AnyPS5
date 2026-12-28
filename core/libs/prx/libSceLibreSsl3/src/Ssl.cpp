@@ -272,6 +272,20 @@ int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint
     return ReplaceAlpnList(&ssl->alpnClientProtoList, &ssl->alpnClientProtoListLength, protos, protosLength, __func__);
 }
 
+int APS5_VABI SSL_CTX_set_alpn_protos_nid_disambig1_nid_postfix(LibreSsl3SslCtx* context, const std::uint8_t* protos, std::uint32_t protosLength) {
+    if (!context)
+        GuestFault_nid_no_patch(__func__);
+    if (!protos)
+        protosLength = 0;
+    if (protosLength > 0 && !ValidGuestAlpnList(protos, protosLength, __func__))
+        return 1;
+    if (ParentContext(context, __func__)) {
+        auto* const internal = ReadField(reinterpret_cast<const LibreSslCtx*>(context), &LibreSslCtx::internal, __func__);
+        return ReplaceAlpnList(&internal->alpnClientProtoList, &internal->alpnClientProtoListLen, protos, protosLength, __func__);
+    }
+    return ReplaceAlpnList(&context->alpnClientProtoList, &context->alpnClientProtoListLength, protos, protosLength, __func__);
+}
+
 int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl)
         throw std::invalid_argument("SSL_is_quic requires an SSL");
@@ -306,10 +320,6 @@ int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session) {
     return RetainGuest(session, __func__);
 }
 
-void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
-    if (session) NotImplemented_nid_no_patch("SSL_SESSION_free of a libSceLibreSsl3 session");
-}
-
 int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session) {
     if (session) NotImplemented_nid_no_patch("SSL_set_session with a libSceLibreSsl3 session");
     if (!ssl) APS5_INVALID_ARG_EX;
@@ -323,8 +333,10 @@ LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreS
         if (ParentSession(ssl, __func__) == nullptr) return nullptr;
         NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl session");
     }
-    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
-    NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl3 session");
+    auto* const session = static_cast<LibreSsl3SslSession*>(ReadField(ssl, &LibreSsl3Ssl::session, __func__));
+    if (!session) return nullptr;
+    SSL_SESSION_up_ref_nid_postfix(session);
+    return session;
 }
 
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
@@ -334,8 +346,12 @@ LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(cons
         if (session == nullptr || ReadField(session, &LibreSslSession::peer, __func__) == nullptr) return nullptr;
         NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl session");
     }
-    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
-    NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
+    const auto* const session = static_cast<const LibreSsl3SslSession*>(ReadField(ssl, &LibreSsl3Ssl::session, __func__));
+    if (!session) return nullptr;
+    auto* const certificate = static_cast<LibreSsl3X509*>(ReadField(session, &LibreSsl3SslSession::peerCert, __func__));
+    if (!certificate) return nullptr;
+    X509_up_ref_nid_postfix(certificate);
+    return certificate;
 }
 
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {

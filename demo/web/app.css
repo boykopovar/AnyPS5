@@ -67,3 +67,4 @@ progress{height:8px;border-radius:6px}
 .converter:has(#done:not([hidden])) :is(.settings,.advanced,.options,.action-row){display:none}
 
 #locale{width:auto;max-width:100%;padding-block:6px;min-height:36px}
+#theme{min-width:36px;min-height:36px}

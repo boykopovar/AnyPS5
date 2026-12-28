@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -115,7 +116,17 @@ int main() {
     Require(sceHttp2GetAutoRedirect(request, nullptr) == InvalidValue);
     Require(sceHttp2GetAutoRedirect(0, nullptr) == InvalidId);
     Require(sceHttp2GetAuthEnabled(0, nullptr) == InvalidId);
-    Require(Throws([&] { sceHttp2GetAuthEnabled(request, nullptr); }));
+    {
+        bool namedFault = false;
+        try {
+            sceHttp2GetAuthEnabled(request, nullptr);
+        } catch (const std::exception& error) {
+            const std::string message = error.what();
+            namedFault = message.find("sceHttp2GetAuthEnabled") != std::string::npos &&
+                message.find("the console module faults on") != std::string::npos;
+        }
+        Require(namedFault);
+    }
 
     Require(sceHttp2AuthCacheFlush(context) == 0);
     Require(sceHttp2AuthCacheFlush(tmpl) == InvalidId);

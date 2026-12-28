@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -22,6 +24,7 @@ static constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
 static constexpr int SCE_KERNEL_ERROR_EAGAIN = 0x80020023;
 static constexpr int FIRST_STORED_RWLOCK_TYPE = 1;
 static constexpr int LAST_STORED_RWLOCK_TYPE = 2;
+static constexpr int DEFAULT_RWLOCK_TYPE = 1;
 static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
 static constexpr int POSIX_EAGAIN = 35;
@@ -141,8 +144,99 @@ static bool TryAcquireWriteLocked(PthreadRwlockPrivate* lock) {
     return false;
 }
 
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+
+struct RwlockWaiterExit {
+    PthreadRwlockPrivate* lock;
+    bool (*adjustWaiting)(PthreadRwlockPrivate*, int);
+};
+
+static void LeaveWait(PthreadRwlockPrivate* lock, bool (*adjustWaiting)(PthreadRwlockPrivate*, int)) {
+    adjustWaiting(lock, -1);
+    ClearWaiterBitIfEmpty(lock);
+}
+
+static void WakeReadersWithoutWriters(PthreadRwlockPrivate* lock) {
+    if (WaitingWriters(lock) == 0 && WaitingReaders(lock) != 0) lock->_changed.NotifyAll();
+}
+
+static void ReleaseRwlockWaiterOnThreadExit(void* raw) {
+    const auto* context = static_cast<RwlockWaiterExit*>(raw);
+    std::lock_guard state(context->lock->_state);
+    LeaveWait(context->lock, context->adjustWaiting);
+    WakeReadersWithoutWriters(context->lock);
+}
+
+static bool WaitToAcquire(PthreadRwlockPrivate* lock, std::unique_lock<WaitStateLock>& state, bool (*tryAcquire)(PthreadRwlockPrivate*), bool (*adjustWaiting)(PthreadRwlockPrivate*, int), std::optional<std::uint64_t> deadlineNanos) {
+    SetWaiterBit(lock);
+    RwlockWaiterExit exitContext{lock, adjustWaiting};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(ReleaseRwlockWaiterOnThreadExit, &exitContext);
+    bool acquired = true;
+    if (deadlineNanos) acquired = lock->_changed.WaitUntil(state, *deadlineNanos, [&] { return tryAcquire(lock); });
+    else lock->_changed.Wait(state, [&] { return tryAcquire(lock); });
+    exitCleanup.Unregister();
+    LeaveWait(lock, adjustWaiting);
+    return acquired;
+}
+
 bool RwlockOperations::LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle) {
     return GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle));
+}
+
+int RwlockOperations::ReadLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos) {
+    auto* lock = RequireRwlock(rwlock, "scePthreadRwlockTimedrdlock");
+    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
+    if (OwnsWrite(lock)) {
+        TimedWait::SleepUntil(deadlineNanos);
+        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+    WaitStateLock stateLock{lock->_state};
+    std::unique_lock state(stateLock);
+    if (TryAcquireReadLocked(lock)) return SCE_OK;
+    if (AtReaderLimit(lock)) return SCE_KERNEL_ERROR_EAGAIN;
+    if (!AdjustWaitingReaders(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    const bool acquired = WaitToAcquire(lock, state, TryAcquireReadLocked, AdjustWaitingReaders, deadlineNanos);
+    return acquired ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+}
+
+int RwlockOperations::WriteLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos) {
+    auto* lock = RequireRwlock(rwlock, "scePthreadRwlockTimedwrlock");
+    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireWriteFast(lock)) return SCE_OK;
+    if (OwnsWrite(lock)) {
+        TimedWait::SleepUntil(deadlineNanos);
+        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+    WaitStateLock stateLock{lock->_state};
+    std::unique_lock state(stateLock);
+    if (TryAcquireWriteLocked(lock)) return SCE_OK;
+    if (!AdjustWaitingWriters(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    const bool acquired = WaitToAcquire(lock, state, TryAcquireWriteLocked, AdjustWaitingWriters, deadlineNanos);
+    if (acquired) return SCE_OK;
+    WakeReadersWithoutWriters(lock);
+    return SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
 extern "C" {
@@ -190,14 +284,12 @@ int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
     if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
-    std::unique_lock state(lock->_state);
+    WaitStateLock stateLock{lock->_state};
+    std::unique_lock state(stateLock);
     if (TryAcquireReadLocked(lock)) return SCE_OK;
     if (AtReaderLimit(lock)) return SCE_KERNEL_ERROR_EAGAIN;
     if (!AdjustWaitingReaders(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
-    SetWaiterBit(lock);
-    lock->_changed.Wait(state, [&] { return TryAcquireReadLocked(lock); });
-    AdjustWaitingReaders(lock, -1);
-    ClearWaiterBitIfEmpty(lock);
+    WaitToAcquire(lock, state, TryAcquireReadLocked, AdjustWaitingReaders, std::nullopt);
     return SCE_OK;
 }
 
@@ -212,23 +304,7 @@ int APS5_VABI scePthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 }
 
 int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
-    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
-    if (OwnsWrite(lock)) {
-        TimedWait::SleepUntil(deadline);
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
-    }
-    std::unique_lock state(lock->_state);
-    if (TryAcquireReadLocked(lock)) return SCE_OK;
-    if (AtReaderLimit(lock)) return SCE_KERNEL_ERROR_EAGAIN;
-    if (!AdjustWaitingReaders(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
-    SetWaiterBit(lock);
-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return TryAcquireReadLocked(lock); });
-    AdjustWaitingReaders(lock, -1);
-    ClearWaiterBitIfEmpty(lock);
-    return acquired ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+    return RwlockOperations::ReadLockUntil(rwlock, TimedWait::DeadlineNanos(usec));
 }
 
 int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
@@ -236,13 +312,11 @@ int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
     if (TryAcquireWriteFast(lock)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
-    std::unique_lock state(lock->_state);
+    WaitStateLock stateLock{lock->_state};
+    std::unique_lock state(stateLock);
     if (TryAcquireWriteLocked(lock)) return SCE_OK;
     if (!AdjustWaitingWriters(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
-    SetWaiterBit(lock);
-    lock->_changed.Wait(state, [&] { return TryAcquireWriteLocked(lock); });
-    AdjustWaitingWriters(lock, -1);
-    ClearWaiterBitIfEmpty(lock);
+    WaitToAcquire(lock, state, TryAcquireWriteLocked, AdjustWaitingWriters, std::nullopt);
     return SCE_OK;
 }
 
@@ -256,24 +330,7 @@ int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 }
 
 int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (TryAcquireWriteFast(lock)) return SCE_OK;
-    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
-    if (OwnsWrite(lock)) {
-        TimedWait::SleepUntil(deadline);
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
-    }
-    std::unique_lock state(lock->_state);
-    if (TryAcquireWriteLocked(lock)) return SCE_OK;
-    if (!AdjustWaitingWriters(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
-    SetWaiterBit(lock);
-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return TryAcquireWriteLocked(lock); });
-    AdjustWaitingWriters(lock, -1);
-    ClearWaiterBitIfEmpty(lock);
-    if (acquired) return SCE_OK;
-    if (WaitingWriters(lock) == 0 && WaitingReaders(lock) != 0) lock->_changed.NotifyAll();
-    return SCE_KERNEL_ERROR_ETIMEDOUT;
+    return RwlockOperations::WriteLockUntil(rwlock, TimedWait::DeadlineNanos(usec));
 }
 
 int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
@@ -331,7 +388,7 @@ int APS5_VABI scePthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
 
 int APS5_VABI scePthreadRwlockattrInit(PthreadRwlockattr* attr) {
     if (!attr) throw std::runtime_error("scePthreadRwlockattrInit: null attr");
-    auto* p = new (std::nothrow) PthreadRwlockattrPrivate{0};
+    auto* p = new (std::nothrow) PthreadRwlockattrPrivate{DEFAULT_RWLOCK_TYPE};
     if (!p) return SCE_KERNEL_ERROR_ENOMEM;
     if (!GuestCopyOut_nid_no_patch(attr, &p, sizeof(p))) {
         delete p;

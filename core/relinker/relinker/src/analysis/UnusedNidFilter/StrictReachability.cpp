@@ -236,7 +236,10 @@ private:
                     auto target = next + static_cast<VirtualAddress>(static_cast<std::int64_t>(displacement));
                     if (info.AddressSize32) target = static_cast<std::uint32_t>(target);
                     if (info.SegmentPrefix == 0 || !info.HasMemoryOperand) {
-                        if (hasImport(target)) region.Imports.push_back(target);
+                        if (hasImport(target)) {
+                            region.Imports.push_back(target);
+                            result.DirectImportSlots.insert(target);
+                        }
                         if (!info.IsTwoByteOpcode && info.Opcode == 0x8D) {
                             addAddressTaken(target);
                             tableBases.push_back(target);

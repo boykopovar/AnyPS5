@@ -516,15 +516,17 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
         StringImpl* ptr;
         ~NextStringGuard() noexcept { if (ptr) allocator->deallocate(ptr); }
     } nextGuard{allocator, next};
+    const bool isLastReference = originalImpl.refCount == 2;
     const std::uint32_t updatedRefCount = originalImpl.refCount > 2 ? originalImpl.refCount - 2 : 0;
-    if (!CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), updatedRefCount))
+    if (!isLastReference && !CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), updatedRefCount))
         throw std::invalid_argument("JSC::Yarr::replace: unwritable source string");
     const StringReference updatedRef{next};
     if (!CopyOut(string, updatedRef)) {
-        (void)CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), originalImpl.refCount);
+        if (!isLastReference) (void)CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), originalImpl.refCount);
         throw std::invalid_argument("JSC::Yarr::replace: unwritable string reference");
     }
     nextGuard.ptr = nullptr;
+    if (isLastReference) static_cast<void>(Jsc::WtfAbi::String(stringRef.impl));
 }
 
 }
@@ -595,6 +597,16 @@ void APS5_VABI JscRegularExpressionConstruct_nid_no_patch(RegularExpression* sel
 
 int APS5_VABI JscRegularExpressionMatch_nid_no_patch(const RegularExpression* self, const StringReference* string, int startFrom, int* matchLength) {
     return _ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi(self, string, startFrom, matchLength);
+}
+
+bool APS5_VABI JscRegularExpressionValidate_nid_no_patch(RegularExpressionPrivate* d) {
+    if (!d) return true;
+    RegularExpressionPrivate state{};
+    if (!CopyIn(d, state) || !Writable(d, sizeof(*d)) || state.refCount == 0) return false;
+    auto& registry = Registry();
+    std::lock_guard lock(registry.lock);
+    const auto found = registry.entries.find(d);
+    return found != registry.entries.end() && found->second == state.regExpByteCode;
 }
 
 void APS5_VABI JscRegularExpressionRelease_nid_no_patch(RegularExpressionPrivate* d) {

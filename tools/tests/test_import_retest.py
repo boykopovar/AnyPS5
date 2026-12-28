@@ -1,4 +1,7 @@
 import gzip
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,6 +36,51 @@ class TrackerTests(unittest.TestCase):
             with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 2"):
                 tracker.tracker_rows("|valid|Data| |\n" + malformed)
 
+    def test_escaped_link_label_delimiter_stays_inside_the_data_cell(self):
+        rows = tracker.tracker_rows(
+            "| `symbol` | Data | [two\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |\n"
+            "|neighbor|Data||"
+        )
+        report = tracker.import_retest(rows, {}, "a" * 40, None)
+        serialized = json.loads(json.dumps(report))
+        self.assertEqual(serialized["counts"], {"manual-data": 2})
+        self.assertEqual(serialized["imports"][0]["links"], [7])
+        self.assertEqual(serialized["imports"][1]["line"], 2)
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("`symbol` | 1 | manual-data", output)
+        for malformed in (
+            "| symbol | Data | [two| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+            "| symbol | Data | [two\\\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+        ):
+            with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 1"):
+                tracker.tracker_rows(malformed)
+
+    def test_commented_candidate_links_are_excluded_and_live_lines_are_preserved(self):
+        text = (
+            "<!-- retired https://github.com/boykopovar/AnyPS5/pull/6 --> "
+            "| live | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "<!-- retired table\n"
+            "| old | Data | https://github.com/boykopovar/AnyPS5/pull/8 |\n"
+            "-->\n"
+            "| current | Data | <https://github.com/boykopovar/AnyPS5/pull/9> |"
+        )
+        rows = tracker.tracker_rows(text)
+        self.assertEqual(rows["live"]["links"], [7])
+        self.assertEqual(rows["current"], {"line": 5, "kind": "Data", "links": [9]})
+        pulls = tracker.pull_snapshot([
+            dict(number=n, state="OPEN", mergeable="MERGEABLE", body="") for n in (6, 7, 8, 9)
+        ])
+        report = tracker.import_retest(rows, pulls, "a" * 40, None)
+        self.assertEqual(set(report["pulls"]), {7, 9})
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("#7 OPEN MERGEABLE", output)
+        self.assertNotIn("#6", output)
+        self.assertNotIn("#8", output)
+
+    def test_unterminated_html_comment_is_rejected_with_its_source_line(self):
+        with self.assertRaisesRegex(ValueError, "unterminated HTML comment at line 2"):
+            tracker.tracker_rows("heading\n<!-- unfinished\n| hidden | Data | |")
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "
@@ -63,6 +111,34 @@ class TrackerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tracker.pull_snapshot(items)
 
+    def test_non_utf8_tracker_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Jos\u00e9" / "tracker-\u00e9.md"
+            try:
+                path.parent.mkdir()
+            except UnicodeEncodeError:
+                path = Path(folder) / "tracker.md"
+            path.write_bytes(b"\xff\xfe| `a` | Data | |\n")
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
+            self.assertIn("utf-8", str(caught.exception))
+            env = dict(os.environ, PYTHONIOENCODING="utf-8")
+            result = subprocess.run([sys.executable, str(Path(tracker.__file__)), str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, env=env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(path), result.stderr)
+            self.assertIn("utf-8", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_oversized_input_error_names_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tracker.md"
+            path.write_bytes(gzip.compress(b"x" * 4194305))
+            with self.assertRaises(ValueError) as caught:
+                tracker.read_input(path)
+            self.assertIn(str(path), str(caught.exception))
+
     def test_size_and_truncation(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "tracker"
@@ -74,6 +150,76 @@ class TrackerTests(unittest.TestCase):
             path.write_bytes(gzip.compress(b"x" * 4194305))
             with self.assertRaises(ValueError):
                 tracker.read_input(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as directory:
+            tracker_file = Path(directory) / "tracker.md"
+            tracker_file.write_text("| `a` | Data | |\n", encoding="utf-8")
+            repository = Path(tracker.__file__).resolve().parents[1]
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, tracker.__file__, str(tracker_file), *options],
+                                                cwd=repository, stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = tracker.sys.stdout
+        try:
+            tracker.sys.stdout = None
+            tracker.write_stdout("output")
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = tracker.sys.stdout
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", side_effect=OSError(24, "too many open files")):
+                tracker.write_stdout("output")
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        import os
+
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = tracker.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            tracker.sys.stdout = broken
+            with patch.object(tracker.os, "open", return_value=devnull), \
+                    patch.object(tracker.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                tracker.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(tracker.sys.stdout, broken)
+            tracker.sys.stdout.flush()
+        finally:
+            tracker.sys.stdout = original
 
 
 if __name__ == "__main__":

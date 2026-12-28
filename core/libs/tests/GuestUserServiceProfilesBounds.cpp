@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -14,6 +15,16 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 bool MemoryMatches(const char* buffer, std::size_t offset, std::size_t count, char expected) {
@@ -81,9 +92,9 @@ void TestInvalidUserIdRejection() {
         Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(invalidId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, &color); }));
         Require(color == -1);
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
 
         char name[32]{};
         Require(sceUserServiceGetUserName(invalidId, name, sizeof(name)) == USER_SERVICE_ERROR_NOT_INITIALIZED);
@@ -114,7 +125,7 @@ void TestInvalidUserIdRejection() {
         int32_t privacy = 0x5A5A;
         Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, &privacy) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
         Require(privacy == 0x5A5A);
-        Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+        Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
         uint64_t accountId = 0xDEADBEEF;
         Require(sceUserServiceGetNpAccountId(invalidId, &accountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);

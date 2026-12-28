@@ -59,6 +59,17 @@ void Require(bool condition, const char* message) {
     }
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 struct StateCall {
     int calls;
     int userId;
@@ -536,6 +547,11 @@ void APS5_VABI ReleaseTicket(void* pointer, void* context) {
     record->calls += 1;
 }
 
+void APS5_VABI ReleaseTicketAndSetErrno(void* pointer, void* context) {
+    ReleaseTicket(pointer, context);
+    errno = 99;
+}
+
 struct TicketStorage {
     const void* const* vtable;
     NpAllocatorEx* allocator;
@@ -553,9 +569,11 @@ void CheckTicketTeardown() {
     ticket.allocator = &allocator;
     ticket.data = data;
     ticket.size = sizeof(data);
+    errno = 71;
     _ZN3sce2np8NpTicket5ClearEv(&ticket);
     Require(record.calls == 1 && record.pointer == data, "NpTicket::Clear must release the stored data");
     Require(ticket.data == nullptr && ticket.size == 0, "NpTicket::Clear must clear the data and size");
+    Require(errno == 71, "NpTicket::Clear must preserve errno");
     ticket.data = data;
     ticket.size = sizeof(data);
     _ZN3sce2np8NpTicketD1Ev(&ticket);
@@ -565,6 +583,14 @@ void CheckTicketTeardown() {
     ticket.size = 0;
     _ZN3sce2np8NpTicket5ClearEv(&ticket);
     Require(record.calls == 2, "NpTicket::Clear must not release an empty ticket");
+    ticket.data = data;
+    ticket.size = sizeof(data);
+    allocator.allocator.release = ReleaseTicketAndSetErrno;
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(&ticket);
+    Require(record.calls == 3 && record.pointer == data, "NpTicket::Clear must release through a callback that sets errno");
+    Require(ticket.data == nullptr && ticket.size == 0, "NpTicket::Clear must clear the data and size after a callback that sets errno");
+    Require(errno == 71, "NpTicket::Clear must preserve errno when the release callback changes it");
 }
 
 struct SentinelBuffer {
@@ -1369,6 +1395,19 @@ void CheckUnknownFieldComparisons() {
         left.second = value;
         Require(libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(&left) == value, "-OrDVMqLIG4 returns the 64 bits at +8");
     }
+
+    const auto* const unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(Faults([&] { libSceNpManagerUnknown_Gv4cB8leZaU_nid_no_patch(unmapped, 0); }, "Gv4cB8leZaU"), "Gv4cB8leZaU faults on an unreadable object");
+    Require(Faults([&] { libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch(unmapped, &right); }, "j6YmS_minus_P2zAA"), "j6YmS-P2zAA faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch(&left, unmapped); }, "j6YmS_minus_P2zAA"), "j6YmS-P2zAA faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch(unmapped, &right); }, "b1nDsAsD4Fo"), "b1nDsAsD4Fo faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch(&plain, unmapped); }, "b1nDsAsD4Fo"), "b1nDsAsD4Fo faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch(unmapped, &right); }, "BQA2KNZr2H0"), "BQA2KNZr2H0 faults on an unreadable first object");
+    Require(Faults([&] { libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch(&plain, unmapped); }, "BQA2KNZr2H0"), "BQA2KNZr2H0 faults on an unreadable second object");
+    Require(Faults([&] { libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(unmapped); }, "minus_OrDVMqLIG4"), "-OrDVMqLIG4 faults on an unreadable object");
+    Require(Faults([&] { libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(nullptr); }, "minus_OrDVMqLIG4"), "-OrDVMqLIG4 faults on a null object");
+    Require(errno == 71, "an unreadable object leaves errno");
 }
 
 NpTitleId TitleIdFrom(const char* text) {
@@ -1640,8 +1679,13 @@ int main() {
     std::uint64_t accountIdA = 0x5a5a5a5a5a5a5a5aull;
     Require(sceNpGetAccountIdA(-1, &accountIdA) == InvalidArgument, "sceNpGetAccountIdA must reject an invalid user id");
     Require(sceNpGetAccountIdA(0x10000, nullptr) == InvalidArgument, "sceNpGetAccountIdA must reject a null output");
-    Require(sceNpGetAccountIdA(0x10000, &accountIdA) == SignedOut, "sceNpGetAccountIdA must report the user as signed out");
-    Require(accountIdA == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must leave the account id untouched");
+    Require(accountIdA == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must leave the account id untouched for an invalid argument");
+    for (const int userId : {InitialUserId, 0x10000}) {
+        std::uint64_t accountIds[2]{0x5a5a5a5a5a5a5a5aull, 0x5a5a5a5a5a5a5a5aull};
+        Require(sceNpGetAccountIdA(userId, accountIds) == SignedOut, "sceNpGetAccountIdA must report the user as signed out");
+        Require(accountIds[0] == 0 && accountIds[1] == 0x5a5a5a5a5a5a5a5aull, "sceNpGetAccountIdA must clear the 8-byte account id of a signed-out user and nothing behind it");
+    }
+    Require(sceNpGetAccountIdA(InitialUserId, reinterpret_cast<std::uint64_t*>(0x10)) == SignedOut, "sceNpGetAccountIdA must report the user as signed out for an unmapped output");
     int userId = 0x5a5a;
     Require(sceNpGetUserIdByAccountId(0, &userId) == InvalidArgument, "sceNpGetUserIdByAccountId must reject account id 0");
     Require(sceNpGetUserIdByAccountId(0x1234, nullptr) == InvalidArgument, "sceNpGetUserIdByAccountId must reject a null output");

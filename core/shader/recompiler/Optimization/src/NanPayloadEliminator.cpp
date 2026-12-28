@@ -20,7 +20,7 @@ constexpr std::uint32_t LowestNanMagnitudeF32 = 0x7f800001u;
 constexpr std::uint32_t HighestNanMagnitudeF32 = 0x7fffffffu;
 constexpr std::uint32_t LowestNanMagnitudeF16 = 0x7c01u;
 constexpr std::uint32_t HighestNanMagnitudeF16 = 0x7fffu;
-constexpr int ConditionDepth = 16;
+constexpr std::size_t ConditionDepth = 16u;
 constexpr int AlwaysNanDepth = 24;
 
 enum class Difference : std::uint8_t {
@@ -341,6 +341,7 @@ std::uint8_t propagatesNanMask(const IrValue& user, std::size_t operand, NanKind
             case IrOpcode::FPSin:
             case IrOpcode::FPCos:
             case IrOpcode::FPRecip32:
+            case IrOpcode::FPRecipIFlag32:
             case IrOpcode::FPRecipSqrt32:
                 return nanBit(NanKind::F32);
             case IrOpcode::BitwiseAnd32:
@@ -420,8 +421,10 @@ bool keepsNanPayloadDifferenceF32(IrOpcode opcode) {
         case IrOpcode::Identity: case IrOpcode::Phi: case IrOpcode::BitCastU32F32: case IrOpcode::BitCastF32U32:
         case IrOpcode::FPAbs32: case IrOpcode::FPNeg32: case IrOpcode::FPAdd32: case IrOpcode::FPSub32: case IrOpcode::FPMul32:
         case IrOpcode::FPFma32: case IrOpcode::FPMad32:
+        case IrOpcode::FPMin32: case IrOpcode::FPMax32: case IrOpcode::FPMinTri32: case IrOpcode::FPMaxTri32: case IrOpcode::FPMedTri32:
         case IrOpcode::FPFract32: case IrOpcode::FPFloor32: case IrOpcode::FPCeil32: case IrOpcode::FPTrunc32: case IrOpcode::FPRoundEven32:
-        case IrOpcode::FPSqrt: case IrOpcode::FPExp2:
+        case IrOpcode::FPRecip32: case IrOpcode::FPRecipIFlag32: case IrOpcode::FPRecipSqrt32:
+        case IrOpcode::FPSqrt: case IrOpcode::FPSin: case IrOpcode::FPCos: case IrOpcode::FPExp2: case IrOpcode::FPLog2:
         case IrOpcode::CompositeConstructU32x2: case IrOpcode::CompositeConstructU32x3: case IrOpcode::CompositeConstructU32x4: case IrOpcode::CompositeConstructF32x2:
             return true;
         default:
@@ -509,7 +512,7 @@ template<typename Member>
 class PayloadAnalysis {
 public:
     explicit PayloadAnalysis(std::size_t valueBound)
-        : alwaysNan32(valueBound, AlwaysUnknown), alwaysNan16(valueBound, AlwaysUnknown), stamps(valueBound * 3u, 0u), tieIndex(valueBound * 3u, NoTies), conditionIndex(valueBound, NoTies),
+        : alwaysNan32(valueBound, AlwaysUnknown), alwaysNan16(valueBound, AlwaysUnknown), stamps(valueBound * 3u, 0u), tieIndex(valueBound * 3u, NoTies), conditionIndex(valueBound, NoTies), conditionResultIndex(valueBound, NoTies),
           states(valueBound, Difference::Equal), causes(valueBound, NanCause{}), sourceFlags(valueBound, 0u), seenFlags(valueBound, 0u), probeStates(valueBound, Difference::Equal), probeCauses(valueBound, NanCause{}) {}
 
     [[nodiscard]] bool AlwaysNan32(const IrValue* value, int depth = 0) {
@@ -597,12 +600,38 @@ public:
         return tieSets.back();
     }
 
-    [[nodiscard]] std::vector<IrValue*> Removable(const std::vector<Candidate>& candidates, bool& exhausted) {
+    [[nodiscard]] std::vector<IrValue*> Removable(const IrProgram& program, const std::vector<Candidate>& candidates, bool& exhausted) {
         std::size_t remaining = 0;
         for (const Candidate& candidate : candidates) {
             if (sourceFlags.at(candidate.value->Id()) == 0u) ++remaining;
             sourceFlags.at(candidate.value->Id()) = candidate.flag;
         }
+        const auto isFloatSampleAddress = [&](const IrValue& address, std::size_t operand) {
+            if (!address.HasUses()) return false;
+            for (const IrUse& addrUse : address.OperandUses()) {
+                const IrValue* img = addrUse.user;
+                const IrOpcode iop = img->Opcode();
+                if (iop != IrOpcode::ImageSampleRaw && iop != IrOpcode::ImageGatherRaw && iop != IrOpcode::ImageQueryLod) return false;
+                const auto& mem = program.Resources().memoryInfo.at(img->Flags<MemoryFlags>().index);
+                if ((mem.imageSampleFlags & (RdnaImageSampleFlagA16 | RdnaImageSampleFlagG16)) != 0u) return false;
+                if ((mem.imageSampleFlags & RdnaImageSampleFlagOffset) != 0u && operand == 0u) return false;
+            }
+            return true;
+        };
+        const auto isLaneTransfer = [](const IrValue& user, std::size_t operand) {
+            switch (user.Opcode()) {
+                case IrOpcode::ReadFirstLane:
+                case IrOpcode::ReadLane:
+                case IrOpcode::DppMoveU32:
+                    return operand == 0u;
+                case IrOpcode::DppUpdateU32:
+                    return operand == 0u || operand == 1u;
+                case IrOpcode::Permlane16U32:
+                    return operand == 0u || operand == 4u;
+                default:
+                    return false;
+            }
+        };
         std::size_t steps = 0;
         bool firstRound = true;
         std::vector<std::uint32_t> touched;
@@ -633,7 +662,14 @@ public:
                         return {};
                     }
                     const IrValue* user = use.user;
-                    if (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode())) {
+                    if (user->Opcode() == IrOpcode::MakeImageAddress) {
+                        const auto argSt = stateOf(user->Argument(use.operand));
+                        if (argSt == Difference::NanPayloadF32 && isFloatSampleAddress(*user, use.operand)) continue;
+                        if (argSt != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
+                        continue;
+                    }
+                    const bool laneOp = isLaneTransfer(*user, use.operand);
+                    if (!laneOp && (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode()))) {
                         if (stateOf(user->Argument(use.operand)) != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
                         continue;
                     }
@@ -642,7 +678,7 @@ public:
                         if (user->Opcode() == IrOpcode::CompositeConstructF32x2) pending.push_back(user);
                         continue;
                     }
-                    auto [state, cause] = sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user);
+                    auto [state, cause] = laneOp ? std::pair<Difference, NanCause>{stateOf(user->Argument(use.operand)), {}} : (sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user));
                     const Difference merged = join(old, state);
                     bool changed = merged != old;
                     NanCause nextCause = merged == state ? cause : NanCause{};
@@ -679,7 +715,14 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::uint64_t ConditionSteps() const { return conditionSteps; }
+
 private:
+    struct ConditionResult {
+        std::uint64_t query = 0;
+        std::optional<bool> known;
+    };
+
     static constexpr std::uint8_t AlwaysUnknown = 0u;
     static constexpr std::uint8_t AlwaysFalse = 1u;
     static constexpr std::uint8_t AlwaysTrue = 2u;
@@ -691,25 +734,37 @@ private:
     static constexpr std::uint8_t EveryDifference = PayloadF32 | PayloadF16Low | PayloadF16High | AnyBits;
 
     template<typename Member>
-    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied, int depth = 0) const {
+    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied) {
+        ++conditionQuery;
+        return conditionWhenNan(condition, tied, 0u);
+    }
+
+    template<typename Member>
+    [[nodiscard]] std::optional<bool> conditionWhenNan(const IrValue* condition, const Member& tied, std::size_t depth) {
         condition = condition->Resolve();
         if (depth > ConditionDepth) return std::nullopt;
+        ++conditionSteps;
         const IrOpcode opcode = condition->Opcode();
         if (opcode == IrOpcode::LogicalNot && condition->ArgumentCount() == 1u) {
             const auto inner = conditionWhenNan(condition->Argument(0), tied, depth + 1);
             return inner.has_value() ? std::optional<bool>(!*inner) : std::nullopt;
         }
         if ((opcode == IrOpcode::LogicalAnd || opcode == IrOpcode::LogicalOr) && condition->ArgumentCount() == 2u) {
+            std::uint32_t& first = conditionResultIndex.at(condition->Id());
+            if (first == NoTies) {
+                first = static_cast<std::uint32_t>(conditionResults.size());
+                conditionResults.resize(conditionResults.size() + ConditionDepth + 1u);
+            }
+            const std::size_t slot = first + depth;
+            if (conditionResults[slot].query == conditionQuery) return conditionResults[slot].known;
             const auto left = conditionWhenNan(condition->Argument(0), tied, depth + 1);
             const auto right = conditionWhenNan(condition->Argument(1), tied, depth + 1);
-            if (opcode == IrOpcode::LogicalAnd) {
-                if ((left.has_value() && !*left) || (right.has_value() && !*right)) return false;
-                if (left.has_value() && right.has_value()) return true;
-                return std::nullopt;
-            }
-            if ((left.has_value() && *left) || (right.has_value() && *right)) return true;
-            if (left.has_value() && right.has_value()) return false;
-            return std::nullopt;
+            const bool deciding = opcode == IrOpcode::LogicalOr;
+            std::optional<bool> known;
+            if (left == deciding || right == deciding) known = deciding;
+            else if (left.has_value() && right.has_value()) known = !deciding;
+            conditionResults[slot] = {conditionQuery, known};
+            return known;
         }
         if (opcode == IrOpcode::FPIsNan32 && condition->ArgumentCount() == 1u) {
             return contains(tied, condition->Argument(0), NanKind::F32) ? std::optional<bool>(true) : std::nullopt;
@@ -758,16 +813,17 @@ private:
     [[nodiscard]] TieSet ties(NanCause start) {
         nextGeneration();
         const StampTieMembers member{&stamps, generation};
-        TieSet result;
-        std::vector<NanCause> pending;
-        std::vector<const IrValue*> selects;
+        for (MemberList& list : tieMembers) list.clear();
+        std::vector<NanCause>& pending = tiePending;
+        std::vector<const IrValue*>& selects = tieSelects;
+        pending.clear();
         std::size_t total = 0;
         const auto add = [&](const IrValue* value, NanKind kind) {
             value = value->Resolve();
             const std::size_t slot = stampSlot(value, kind);
             if (stamps.at(slot) == generation || total >= TieLimit) return;
             stamps.at(slot) = generation;
-            result[static_cast<std::size_t>(kind)].push_back(value);
+            tieMembers[static_cast<std::size_t>(kind)].push_back(value);
             pending.push_back({value, kind});
             ++total;
         };
@@ -851,8 +907,8 @@ private:
                 }
             }
         }
-        for (MemberList& list : result) std::sort(list.begin(), list.end(), std::less<const IrValue*>{});
-        return result;
+        for (MemberList& list : tieMembers) std::sort(list.begin(), list.end(), std::less<const IrValue*>{});
+        return tieMembers;
     }
 
     template<typename Member>
@@ -989,7 +1045,8 @@ private:
             }
             return {result, result == Difference::Equal || result == Difference::NanPayloadF16Both || !resultSingle ? NanCause{} : resultCause};
         }
-        if (opcode == IrOpcode::Identity || opcode == IrOpcode::Phi) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
+        if (opcode == IrOpcode::Phi) return {worst, {}};
+        if (opcode == IrOpcode::Identity) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
         if (isLogical(opcode)) {
             if (single.value != nullptr && conditionWhenNan(&user, SortedTieMembers{&TiesOf(single)}).has_value()) return {Difference::Equal, {}};
             return {Difference::Arbitrary, single};
@@ -1147,6 +1204,9 @@ private:
                 if (*mask == 0x8000u || *mask == 0x80000000u || *mask == 0x80008000u) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
             }
             return {Difference::Arbitrary, single};
+        }
+        if (worst == Difference::NanPayloadF32 && (opcode == IrOpcode::CompositeExtractU32x2 || opcode == IrOpcode::CompositeExtractU32x3 || opcode == IrOpcode::CompositeExtractU32x4)) {
+            return {Difference::NanPayloadF32, {}};
         }
         if (worst == Difference::NanPayloadF32 && keepsNanPayloadDifferenceF32(opcode)) return {Difference::NanPayloadF32, single};
         return {Difference::Arbitrary, single};
@@ -1342,7 +1402,14 @@ private:
     std::uint32_t generation = 0;
     std::vector<std::uint32_t> tieIndex;
     std::deque<TieSet> tieSets;
+    TieSet tieMembers;
+    std::vector<NanCause> tiePending;
+    std::vector<const IrValue*> tieSelects;
     std::vector<std::uint32_t> conditionIndex;
+    std::vector<std::uint32_t> conditionResultIndex;
+    std::vector<ConditionResult> conditionResults;
+    std::uint64_t conditionQuery = 0;
+    std::uint64_t conditionSteps = 0;
     std::deque<MemberList> conditionLists;
     std::vector<Difference> states;
     std::vector<NanCause> causes;
@@ -1405,7 +1472,8 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
             }
         }
         bool exhausted = false;
-        removable = analysis.Removable(candidates, exhausted);
+        removable = analysis.Removable(program, candidates, exhausted);
+        stats.conditionSteps = analysis.ConditionSteps();
         if (exhausted) ++stats.budgetExhausted;
     } catch (const std::out_of_range&) {
         ++stats.budgetExhausted;
