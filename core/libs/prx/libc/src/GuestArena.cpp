@@ -990,8 +990,8 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
-    if (resolveGuardedReadTraps && code == EXCEPTION_ACCESS_VIOLATION &&
-        (GuestArenaHandleRead_nid_postfix(address) || GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false))) {
+    if (code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || (resolveGuardedReadTraps && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false)))) {
         return true;
     }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
@@ -1024,6 +1024,16 @@ bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address) {
 
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address) {
     return WindowsMappings::Get().HandleRead(address);
+}
+
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, MEMORY_BASIC_INFORMATION* memory) {
+    if (!Arena::Get().Contains(reinterpret_cast<const void*>(address), 1)) return false;
+    *memory = WindowsMappings::Get().QuerySettled(address);
+    return true;
+}
+
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    return Arena::Get().Contains(reinterpret_cast<const void*>(source), bytes) && WindowsMappings::Get().ReadSettled(source, destination, bytes);
 }
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {

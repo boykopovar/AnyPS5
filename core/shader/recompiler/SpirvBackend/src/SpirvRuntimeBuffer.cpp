@@ -1656,6 +1656,7 @@ void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instr
         const auto resource = descriptor(context, instruction, active);
         if (memory.formatted) {
             EmitIfCondition(state, resource.valid, [&] { static_cast<void>(formattedDispatch(context, instruction, resource, components, true, storeData(context, instruction))); });
+            if (memory.gpuDescriptor) EmitBdaStoreBarrier(state);
             return;
         }
         const auto values = storeValues(state, storeData(context, instruction), components);
@@ -1669,6 +1670,7 @@ void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instr
         const auto pair = coherentPair(context, instruction, resource, components);
         if (!pair) {
             writeComponents();
+            if (memory.gpuDescriptor) EmitBdaStoreBarrier(state);
             return;
         }
         EmitIfCondition(state, pair->usable, [&] {

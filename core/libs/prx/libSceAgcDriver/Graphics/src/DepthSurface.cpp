@@ -1052,6 +1052,7 @@ bool StencilShadowCopyWorks(const Context& context, VkFormat format, std::uint32
 class DepthSurface;
 std::pair<std::uint64_t, std::uint64_t> staleStencilRange(const DepthSurface& surface);
 void noteStalePlane(std::uint64_t begin, std::uint64_t end);
+bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b);
 void retireStencil(DepthSurface& surface);
 bool stencilMirrorable(const DepthTarget& target);
 bool readsPlaneLayout(const DepthSurface& surface, const GuestTextureResource& resource, std::uint32_t layer, VkImageAspectFlagBits aspect);
@@ -1636,6 +1637,22 @@ public:
         if (guestSnapshot != source.guestSnapshot) DropMirror();
         guestSnapshot = source.guestSnapshot;
         unitGeneration = source.unitGeneration;
+    }
+
+    void TakeStaleUnitsFrom(DepthSurface& source) {
+        if (!source.AnyStale()) return;
+        SizeUnits(source.planeBytes);
+        const bool raised = staleCount != staleUnits.size();
+        const auto reused = source.ChangedBackingUnits();
+        for (std::size_t unit = 0; unit < staleUnits.size(); ++unit) {
+            if (unit >= source.staleUnits.size() || !source.staleUnits[unit] || (unit < reused.size() && reused[unit])) continue;
+            if (!staleUnits[unit]) ++staleCount;
+            staleUnits[unit] = true;
+            unitDrawn[unit] = std::max(unitDrawn[unit], source.unitDrawn[unit]);
+        }
+        depthMark = std::max(depthMark, source.depthMark);
+        source.ClearStale();
+        if (raised) noteDepthProducer();
     }
 
     void CopyAspectFrom(const DepthSurface& source, VkImageAspectFlagBits aspect) {
@@ -4139,6 +4156,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
             surface.stencilGeneration = owner->stencilGeneration;
         }
     }
+    if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT && sameDepthPlaneLayout(surface.target, owner->target)) surface.TakeStaleUnitsFrom(*owner);
     if (compatible && aspect == VK_IMAGE_ASPECT_STENCIL_BIT && surface.StencilMirrorable() && owner->stencilStale) {
         surface.MarkStencilStale();
         retireStencil(*owner);
@@ -5416,6 +5434,13 @@ GuestTextureResource mirrorResource(const DepthTarget& target) {
     return resource;
 }
 
+bool sameDepthPlaneLayout(const DepthTarget& a, const DepthTarget& b) {
+    if (!mirrorable(a) || !mirrorable(b)) return false;
+    const auto first = mirrorResource(a);
+    const auto second = mirrorResource(b);
+    return first.tileMode == second.tileMode && first.gcnPitch == second.gcnPitch && first.pipeBankXor == second.pipeBankXor;
+}
+
 std::pair<std::uint64_t, std::uint64_t> stalePlaneRange(const DepthSurface& surface) {
     return {surface.target.address, surface.target.address + surface.MirrorBytes()};
 }
@@ -6016,6 +6041,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const auto clearAspects = htileCleared | (cleared ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
     takePlanes(*surface, created, clearAspects);
     if (cleared || htileCleared != 0u) surface->expanded = false;
+    retiled = retiled && !surface->AnyStale();
     if (created && !inherits && target.htileAddress == 0) surface->TakeStorage();
     if (cleared && (!created || inherits)) {
         if (target.samples != 1u && (!created || !surface->samplingActive)) surface->sampling.Refuse("native multisample depth fast-clear transition is not implemented");

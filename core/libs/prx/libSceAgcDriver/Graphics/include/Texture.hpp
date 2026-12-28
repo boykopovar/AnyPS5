@@ -352,6 +352,7 @@ public:
     std::uint64_t Writes() const { return writes; }
     bool HoldsResultsOf(const std::shared_ptr<StorageTexture>& other) const;
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
+    static bool FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);
     static bool WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr);
@@ -744,13 +745,15 @@ private:
     // units asked for in pieces too often are all stored at once for a while (the hysteresis:
     // APS5_BLOCK_WRITEBACK_PIECES within APS5_BLOCK_WRITEBACK_FRAMES presents, defaults 4 and 8;
     // APS5_BLOCK_WRITEBACK_EACH=1 stores the touched units only).
-    void writeBack(std::uint64_t address, std::size_t bytes);
-    void writeBackLayers(const std::vector<bool>& layers);
+    static bool flushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool gpuAccess);
+    void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
+    void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
-    void storeLayers(const std::vector<bool>& layers);
+    void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
+    bool changedByPartialStoreOnly(std::uint32_t layer) const;
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
     bool stampedKeptByCpu(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
@@ -894,6 +897,7 @@ private:
         std::vector<std::pair<std::uint64_t, std::uint32_t>> keptBlocks;
         std::vector<bool> skippedLayer;
         bool skippedAny = false;
+        bool leftPending = false;
         std::size_t skipped = 0;
         std::uint64_t firstStored = 0;
         std::uint64_t lastStored = 0;
@@ -902,7 +906,7 @@ private:
         bool unsavedOutsideWatch = false;
         std::string unsavedCause;
     };
-    StoreDecision decideStores(const std::vector<bool>& layers, bool composing, const std::function<void()>& beforeCompare) const;
+    StoreDecision decideStores(const std::vector<bool>& layers, bool composing, const std::function<void()>& beforeCompare, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {}) const;
     static std::optional<CreationHandOver> composedCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, const std::shared_ptr<StorageTexture>& detached);
     void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
     bool hasTiledReadbackEdges() const;
@@ -1054,6 +1058,7 @@ private:
     std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
     PendingUnitFlags layerPending;
+    PendingUnitFlags blocksResolved;
     std::vector<bool> layerBehind;
     bool blockUnits = false;
     // Write-back hysteresis (block units, see writeBack): partial stores in the current window of
