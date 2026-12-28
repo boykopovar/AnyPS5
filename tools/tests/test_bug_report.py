@@ -171,6 +171,16 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games\nANYPS5_FULLSCREEN=1\n")
 
+    def test_utf16_settings_file_is_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                settings.write_bytes(bom + "# /home/ana/games on serverfestivo\r\nANYPS5_FULLSCREEN=1\r\n".encode(encoding))
+                out = self.root / f"{encoding}.zip"
+                bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+                with zipfile.ZipFile(out) as bundle:
+                    self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games on <host>\nANYPS5_FULLSCREEN=1\n")
+
     def test_missing_settings_file_is_left_out(self):
         names = bug_report.make_bundle(self.report, self.root / "bundle.zip", settings_file=self.root / "absent.ini", **self.identity)
         self.assertNotIn("anyps5-settings.ini", names)
@@ -391,7 +401,7 @@ class MainTests(unittest.TestCase):
     def run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bug_report.main(argv)
+            code = bug_report.main(["--settings-file", "", *argv])
         return code, out.getvalue(), err.getvalue()
 
     def test_preview_lists_the_settings_file(self):

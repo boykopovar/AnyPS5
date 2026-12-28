@@ -160,6 +160,20 @@ def host_text():
     )
 
 
+def text_encoding(content):
+    if content.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return "utf-32"
+    if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    return "utf-8-sig"
+
+
+def read_text(path):
+    content = Path(path).read_bytes()
+    with TextIOWrapper(BytesIO(content), encoding=text_encoding(content), errors="replace") as stream:
+        return stream.read()
+
+
 def bundle_members(report, *, home, user, host, log=None, input_config=None, settings_file=None, environ=None):
     try:
         data = json.loads(Path(report).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
@@ -174,13 +188,7 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, set
         members["anyps5-input-profile.ini"] = redact(profile.read_text(encoding="utf-8", errors="replace"), **identity)
     if log is not None and Path(log).is_file():
         with Path(log).open("rb") as raw:
-            bom = raw.peek(4)[:4]
-            if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
-                encoding = "utf-32"
-            elif bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
-                encoding = "utf-16"
-            else:
-                encoding = "utf-8-sig"
+            encoding = text_encoding(raw.peek(4))
             source = raw
             if encoding != "utf-8-sig":
                 content = raw.read()
@@ -192,7 +200,7 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, set
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)
     if settings_file is not None and Path(settings_file).is_file():
-        members["anyps5-settings.ini"] = redact(Path(settings_file).read_text(encoding="utf-8", errors="replace"), **identity)
+        members["anyps5-settings.ini"] = redact(read_text(settings_file), **identity)
     if environ is not None:
         members["anyps5-settings.txt"] = settings_text(environ, identity)
     members["host.txt"] = redact(host_text(), **identity)
