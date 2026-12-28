@@ -331,6 +331,39 @@ std::vector<std::uint64_t> GuestMirrorTable::ResidentOutside(std::span<const std
     return outside;
 }
 
+std::vector<std::uint64_t> GuestMirrorTable::ResidentWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
+    return {resident.lower_bound(firstBlock), resident.upper_bound(lastBlock)};
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestMirrorTable::RefusedRuns(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    if (firstBlock >= blocks || lastBlock < firstBlock) return runs;
+    lastBlock = std::min(lastBlock, blocks - 1u);
+    for (auto block = firstBlock; block <= lastBlock;) {
+        const auto left = refused[static_cast<std::size_t>(block / 64u)] >> (block % 64u);
+        if (left == 0u) {
+            block = (block / 64u + 1u) * 64u;
+            continue;
+        }
+        const auto first = block + static_cast<std::uint64_t>(std::countr_zero(left));
+        if (first > lastBlock) break;
+        const auto last = std::min(lastBlock, first + static_cast<std::uint64_t>(std::countr_one(left >> (first - block))) - 1u);
+        if (!runs.empty() && runs.back().second + 1u == first) runs.back().second = last;
+        else runs.emplace_back(first, last);
+        block = last + 1u;
+    }
+    return runs;
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestMirrorTable::Allow(std::uint64_t firstBlock, std::uint64_t lastBlock) {
+    auto runs = RefusedRuns(firstBlock, lastBlock);
+    for (const auto& [first, last] : runs) {
+        counts.allowed += last - first + 1u;
+        for (auto block = first; block <= last; ++block) refused[static_cast<std::size_t>(block / 64u)] &= ~(std::uint64_t{1} << (block % 64u));
+    }
+    return runs;
+}
+
 void GuestMirrorTable::setRefused(std::uint64_t firstBlock, std::uint64_t lastBlock) {
     for (auto block = firstBlock; block <= lastBlock;) {
         const auto word = static_cast<std::size_t>(block / 64u);
@@ -590,7 +623,7 @@ void GuestMirror::ServiceActive(Recorder& recorder) {
     if (auto mirror = Existing(recorder.Device()); mirror != nullptr) mirror->Service(recorder);
 }
 
-GuestMirror::GuestMirror(const Context& context, std::uint64_t base, std::uint64_t bytes, std::uint32_t slots) : context(context), base(base), bytes(bytes), state(base, bytes, slots) {
+GuestMirror::GuestMirror(const Context& context, std::uint64_t base, std::uint64_t bytes, std::uint32_t slots) : context(context), base(base), bytes(bytes), state(base, bytes, slots), allowedGeneration(GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
@@ -773,8 +806,53 @@ void GuestMirror::refuseRuns(std::span<const std::pair<std::uint64_t, std::uint6
         const auto last = (to - 1u - base) / Block;
         if (state.AllRefused(first, last)) continue;
         for (const auto block : state.Refuse(first, last)) retire(block, recorder);
-        tableRefusals.emplace_back(first, last);
+        tableRuns.emplace_back(first, last);
     }
+}
+
+void GuestMirror::refuseNoted(Recorder& recorder) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    {
+        std::lock_guard lock(observedMutex);
+        writes.swap(observed);
+    }
+    if (subscription != nullptr) {
+        for (const auto& write : subscription->TakeProducerWrites()) writes.emplace_back(write.begin, write.end);
+    }
+    refuseRuns(writes, recorder);
+}
+
+void GuestMirror::AllowRemapped(Recorder& recorder) {
+    GuestMemory::AssertGpuLockHeld("guest mirror remapped memory");
+    std::lock_guard lock(mutex);
+    if (closed || GuestAllocations::GuestAllocationsGeneration_nid_postfix() == allowedGeneration) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
+    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(allowedGeneration, spans, allowedGeneration, &retiring)) spans.assign(1, {base, base + bytes});
+    refuseNoted(recorder);
+    const auto completed = recorder.CompletedThrough();
+    std::erase_if(allowed, [&](const Allowed& run) { return run.serial <= completed; });
+    bool any = false;
+    for (const auto& [begin, end] : spans) {
+        const auto from = std::max(begin, base);
+        const auto to = std::min(end, base + bytes);
+        if (from >= to) continue;
+        const auto first = (from - base) / Block;
+        const auto last = (to - 1u - base) / Block;
+        retries.erase(retries.lower_bound(first), retries.upper_bound(last));
+        for (const auto& run : state.Allow(first, last)) {
+            tableRuns.push_back(run);
+            allowed.push_back({run.first, run.second, recorder.OpenSerial()});
+            any = true;
+        }
+    }
+    if (!any) return;
+    refusedKeys.clear();
+    clears.fetch_add(1, std::memory_order_release);
+}
+
+bool GuestMirror::awaitsOldWork(std::uint64_t block, const Recorder& recorder) const {
+    return std::ranges::any_of(allowed, [&](const Allowed& run) { return block >= run.firstBlock && block <= run.lastBlock && run.serial > recorder.CompletedThrough(); });
 }
 
 void GuestMirror::Refuse(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder) {
@@ -836,7 +914,7 @@ void GuestMirror::noteUnrecorded(const Unrecorded& lost) {
     unrecorded.clearTable = unrecorded.clearTable || lost.clearTable;
     for (const auto& [block, pages] : lost.pages) unrecorded.pages[block] |= pages;
     unrecorded.entries.insert(unrecorded.entries.end(), lost.entries.begin(), lost.entries.end());
-    unrecorded.refusals.insert(unrecorded.refusals.end(), lost.refusals.begin(), lost.refusals.end());
+    unrecorded.runs.insert(unrecorded.runs.end(), lost.runs.begin(), lost.runs.end());
 }
 
 void GuestMirror::redoUnrecorded(Work& work) {
@@ -850,17 +928,12 @@ void GuestMirror::redoUnrecorded(Work& work) {
     timelineAwaited = 0;
     for (const auto& [block, pages] : lost.pages) work.pages[block] |= pages;
     for (const auto block : lost.entries) tableChanges.emplace_back(block, state.Entry(block));
-    tableRefusals.insert(tableRefusals.end(), lost.refusals.begin(), lost.refusals.end());
+    tableRuns.insert(tableRuns.end(), lost.runs.begin(), lost.runs.end());
     if (!lost.clearTable) return;
     work.clearTable = true;
-    for (std::uint64_t block = 0; block < state.Blocks(); ++block) {
-        if (state.Refused(block)) {
-            if (!tableRefusals.empty() && tableRefusals.back().second + 1u == block) tableRefusals.back().second = block;
-            else tableRefusals.emplace_back(block, block);
-        } else if (state.Entry(block) != GuestMirrorTable::NotResident) {
-            tableChanges.emplace_back(block, state.Entry(block));
-        }
-    }
+    const auto refused = state.RefusedRuns(0, state.Blocks() - 1u);
+    tableRuns.insert(tableRuns.end(), refused.begin(), refused.end());
+    for (const auto block : state.ResidentWithin(0, state.Blocks() - 1u)) tableChanges.emplace_back(block, state.Entry(block));
 }
 
 void GuestMirror::uploadPages(Work& work, Recorder& recorder) {
@@ -983,6 +1056,7 @@ void GuestMirror::schedule(Recorder& recorder) {
             continue;
         }
         const auto begin = base + block * Block;
+        if (awaitsOldWork(block, recorder)) continue;
         if (ArmingHeld(begin)) {
             ++statistics.heldArms;
             continue;
@@ -1038,6 +1112,7 @@ void GuestMirror::fillBound(Work& work, Recorder& recorder) {
             retire(block, recorder);
             continue;
         }
+        if (awaitsOldWork(block, recorder)) continue;
         if (Recorder::SnapshotWriteOverlaps(begin, static_cast<std::size_t>(Block))) {
             const std::array run{std::pair{begin, end}};
             refuseRuns(run, recorder);
@@ -1079,11 +1154,33 @@ void GuestMirror::fillBound(Work& work, Recorder& recorder) {
 }
 
 void GuestMirror::record(Work& work, Recorder& recorder) {
-    if (!work.clearTable && work.copies.empty() && tableChanges.empty() && tableRefusals.empty() && timelineAwaited == timelineValue) return;
+    if (!work.clearTable && work.copies.empty() && tableChanges.empty() && tableRuns.empty() && timelineAwaited == timelineValue) return;
     std::shared_ptr<Buffer> staging;
     if (!work.staged.empty()) {
         staging = ResidentStaging(context, work.staged.size());
         std::memcpy(staging->Bytes().data(), work.staged.data(), work.staged.size());
+    }
+    std::sort(tableRuns.begin(), tableRuns.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    for (const auto& run : tableRuns) {
+        if (!runs.empty() && run.first <= runs.back().second + 1u) runs.back().second = std::max(runs.back().second, run.second);
+        else runs.push_back(run);
+    }
+    struct Fill {
+        std::uint64_t firstBlock = 0;
+        std::uint64_t lastBlock = 0;
+        std::uint32_t value = 0;
+    };
+    std::vector<Fill> fills;
+    for (const auto& [first, last] : runs) {
+        auto next = first;
+        for (const auto& [refusedFirst, refusedLast] : state.RefusedRuns(first, last)) {
+            if (next < refusedFirst) fills.push_back({next, refusedFirst - 1u, GuestMirrorTable::NotResident});
+            fills.push_back({refusedFirst, refusedLast, ShaderRecompiler::BdaAbi::MirrorRefused});
+            next = refusedLast + 1u;
+        }
+        if (next <= last) fills.push_back({next, last, GuestMirrorTable::NotResident});
+        for (const auto block : state.ResidentWithin(first, last)) tableChanges.emplace_back(block, state.Entry(block));
     }
     std::sort(tableChanges.begin(), tableChanges.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
     std::vector<std::pair<std::uint64_t, std::uint32_t>> latest;
@@ -1092,13 +1189,7 @@ void GuestMirror::record(Work& work, Recorder& recorder) {
         else latest.push_back(change);
     }
     for (auto& change : latest) change.second = state.Refused(change.first) ? ShaderRecompiler::BdaAbi::MirrorRefused : state.Entry(change.first);
-    std::sort(tableRefusals.begin(), tableRefusals.end());
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> refusals;
-    for (const auto& run : tableRefusals) {
-        if (!refusals.empty() && run.first <= refusals.back().second + 1u) refusals.back().second = std::max(refusals.back().second, run.second);
-        else refusals.push_back(run);
-    }
-    Unrecorded batch{work.pages, {}, refusals, work.clearTable};
+    Unrecorded batch{work.pages, {}, runs, work.clearTable};
     for (const auto& change : latest) batch.entries.push_back(change.first);
     recorder.OnDiscard([mirror = weak_from_this(), batch = std::move(batch)] {
         if (const auto held = mirror.lock(); held != nullptr) held->noteUnrecorded(batch);
@@ -1109,9 +1200,14 @@ void GuestMirror::record(Work& work, Recorder& recorder) {
         timelineAwaited = timelineValue;
     }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-    if (work.clearTable) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, table->Handle(), 0, VK_WHOLE_SIZE, 0);
+    const auto order = [&] { RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT); };
+    if (work.clearTable) {
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, table->Handle(), 0, VK_WHOLE_SIZE, 0);
+        if (!fills.empty() || !latest.empty()) order();
+    }
     if (staging != nullptr) CopyBuffer(context, commands, staging->Handle(), buffer, work.copies);
-    for (const auto& [first, last] : refusals) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, table->Handle(), first * sizeof(std::uint32_t), (last - first + 1u) * sizeof(std::uint32_t), ShaderRecompiler::BdaAbi::MirrorRefused);
+    for (const auto& [first, last, value] : fills) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, table->Handle(), first * sizeof(std::uint32_t), (last - first + 1u) * sizeof(std::uint32_t), value);
+    if (!fills.empty() && !latest.empty()) order();
     const auto update = context.Function<PFN_vkCmdUpdateBuffer>("vkCmdUpdateBuffer");
     std::vector<std::uint32_t> run;
     for (std::size_t index = 0; index < latest.size();) {
@@ -1128,7 +1224,7 @@ void GuestMirror::record(Work& work, Recorder& recorder) {
     recorder.MarkCovered(MirrorReads);
     if (staging != nullptr) recorder.Keep(std::move(staging));
     tableChanges.clear();
-    tableRefusals.clear();
+    tableRuns.clear();
 }
 
 void GuestMirror::recordAll(Work& work, Recorder& recorder, bool service) {
@@ -1151,21 +1247,11 @@ void GuestMirror::Service(Recorder& recorder) {
         if (closed) return;
         hitStamp = recorder.OpenSerial();
     }
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
-    {
-        std::lock_guard lock(observedMutex);
-        writes.swap(observed);
-    }
     std::lock_guard lock(mutex);
     ++services;
     Work work;
     work.clearTable = !std::exchange(tableCleared, true);
-    refuseRuns(writes, recorder);
-    if (subscription != nullptr) {
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> produced;
-        for (const auto& write : subscription->TakeProducerWrites()) produced.emplace_back(write.begin, write.end);
-        refuseRuns(produced, recorder);
-    }
+    refuseNoted(recorder);
     redoUnrecorded(work);
     dropUnreadable(recorder);
     dropAliased(recorder);
@@ -1400,10 +1486,10 @@ void GuestMirror::report() {
     if (now - reportedAt < 10u) return;
     reportedAt = now;
     const auto counts = state.Totals();
-    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu arms held, %llu arms put off, %llu views served, %llu views missed, %llu shader misses\n",
+    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu allowed again, %llu arms held, %llu arms put off, %llu views served, %llu views missed, %llu shader misses\n",
         state.ResidentBlocks(), state.Slots(), static_cast<unsigned long long>(counts.requested), static_cast<unsigned long long>(counts.filled), statistics.fillBytes / 1048576.0,
         static_cast<unsigned long long>(statistics.pageUploads), statistics.pageBytes / 1048576.0, static_cast<unsigned long long>(counts.retired), static_cast<unsigned long long>(statistics.evicted),
-        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(statistics.heldArms), static_cast<unsigned long long>(statistics.postponedArms), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
+        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(counts.allowed), static_cast<unsigned long long>(statistics.heldArms), static_cast<unsigned long long>(statistics.postponedArms), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
 }
 
 }

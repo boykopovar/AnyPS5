@@ -128,6 +128,27 @@ void refusalTests() {
     std::cout << "refusal: blocks the GPU writes leave the table and are never requested again\n";
 }
 
+void allowTests() {
+    GuestMirrorTable table(Base, 256 * Block, 8);
+    using Runs = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    static_cast<void>(table.Refuse(3, 3));
+    static_cast<void>(table.Refuse(60, 130));
+    static_cast<void>(table.Refuse(255, 255));
+    Require(table.RefusedRuns(0, 255) == Runs({{3, 3}, {60, 130}, {255, 255}}), "the refused runs are not the refused ranges");
+    Require(table.RefusedRuns(61, 64) == Runs({{61, 64}}) && table.RefusedRuns(4, 59).empty() && table.RefusedRuns(256, 300).empty(), "refused runs were not clipped to the range asked for");
+    Require(table.Allow(0, 2).empty() && table.Totals().allowed == 0, "a range that holds no refused block was changed");
+    Require(table.Allow(64, 127) == Runs({{64, 127}}) && table.Totals().allowed == 64, "allowing part of a refused range did not return that part");
+    Require(table.RefusedRuns(0, 500) == Runs({{3, 3}, {60, 63}, {128, 130}, {255, 255}}), "allowing part of a refused range changed its neighbours");
+    Require(table.StateOf(64) == State::Absent && table.Request(64) && !table.Request(63) && !table.Request(128), "exactly the allowed blocks could not be requested");
+    makeResident(table, 70, 1);
+    makeResident(table, 72, 1);
+    Require(table.ResidentWithin(70, 72) == std::vector<std::uint64_t>({70, 72}) && table.ResidentWithin(71, 71).empty(), "the resident blocks of a range are not those inside it");
+    static_cast<void>(table.Refuse(70, 70));
+    static_cast<void>(table.Allow(70, 70));
+    Require(table.StateOf(70) == State::Resident, "a resident block refused and allowed before it was retired lost its state");
+    std::cout << "allowed: exactly the refused blocks of a range can be requested again\n";
+}
+
 void pinTests() {
     GuestMirrorTable table(Base, 16 * Block, 4);
     for (std::uint64_t block = 0; block < 3; ++block) makeResident(table, block, block + 1);
@@ -186,6 +207,7 @@ int main() {
         budgetTests();
         evictionThenResidencyTests();
         refusalTests();
+        allowTests();
         pinTests();
         failedBindTests();
         coverageTests();

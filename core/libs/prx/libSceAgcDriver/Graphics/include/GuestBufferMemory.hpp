@@ -782,6 +782,8 @@ private:
     std::vector<MirrorPublishEntry> mirrorPublishes;
     Context context;
     std::shared_ptr<GuestMirror> guestMirror;
+    bool mirrorAddressable = false;
+    mutable std::uint64_t mirrorClears = 0;
     bool stagingAllowed = false;
     bool passStaging = false;
     bool addressStaging = true;

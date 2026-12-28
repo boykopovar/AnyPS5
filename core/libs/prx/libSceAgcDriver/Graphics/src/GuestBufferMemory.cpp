@@ -9387,6 +9387,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         for (const auto& region : regions) {
             if (region.pending && guestMirrorCandidate(region, addressable) && guestMirror->Contains(region.begin, region.end)) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "mirrored buffer region");
         }
+        guestMirror->AllowRemapped(*mirrorRecorder);
+        mirrorAddressable = addressable;
+        mirrorClears = guestMirror->Clears();
         refuseMirrorWrites(*guestMirror, *mirrorRecorder, addressable);
         guestMirror->Service(*mirrorRecorder);
     }
@@ -11835,6 +11838,10 @@ bool GuestBufferMemory::SettleMirrorRegions(Recorder& recorder) const {
     if (guestMirror == nullptr) {
         GuestMirror::ServiceActive(recorder);
         return false;
+    }
+    if (const auto clears = guestMirror->Clears(); clears != mirrorClears) {
+        refuseMirrorWrites(*guestMirror, recorder, mirrorAddressable);
+        mirrorClears = clears;
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> served;
     for (const auto& region : regions) {

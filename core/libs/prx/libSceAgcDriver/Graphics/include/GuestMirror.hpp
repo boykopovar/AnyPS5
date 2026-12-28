@@ -52,6 +52,7 @@ public:
         std::uint64_t filled = 0;
         std::uint64_t retired = 0;
         std::uint64_t refused = 0;
+        std::uint64_t allowed = 0;
         std::uint64_t unbound = 0;
     };
 
@@ -91,7 +92,10 @@ public:
     void Unpin(std::uint64_t block, std::uint64_t serial);
     bool Pinned(std::uint64_t block) const { return pins.contains(block); }
     std::vector<std::uint64_t> ResidentOutside(std::span<const std::pair<std::uint64_t, std::uint64_t>> covered) const;
+    std::vector<std::uint64_t> ResidentWithin(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
     std::vector<std::uint64_t> Refuse(std::uint64_t firstBlock, std::uint64_t lastBlock);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> RefusedRuns(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> Allow(std::uint64_t firstBlock, std::uint64_t lastBlock);
     std::optional<std::uint64_t> Oldest(std::uint64_t before) const;
     Counts Totals() const { return counts; }
 
@@ -182,6 +186,8 @@ public:
     void NoteMisses(std::span<const std::uint32_t> blocks, std::uint32_t total);
     void NoteGpuWrite(std::uint64_t begin, std::uint64_t end);
 
+    void AllowRemapped(Recorder& recorder);
+    std::uint64_t Clears() const { return clears.load(std::memory_order_acquire); }
     void Service(Recorder& recorder);
     bool Settle(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
     void Unpin(std::span<const std::uint64_t> blocks);
@@ -206,7 +212,7 @@ private:
     struct Unrecorded {
         std::map<std::uint64_t, std::uint32_t> pages;
         std::vector<std::uint64_t> entries;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> refusals;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
         bool clearTable = false;
     };
     void noteUnrecorded(const Unrecorded& lost);
@@ -215,8 +221,14 @@ private:
     void binder();
     bool submit(const Job& job);
     void retire(std::uint64_t block, Recorder& recorder);
+    void refuseNoted(Recorder& recorder);
     void refuseRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
     enum class Arming : std::uint8_t { Armed, Held, Postponed, Refused };
+    struct Allowed {
+        std::uint64_t firstBlock = 0;
+        std::uint64_t lastBlock = 0;
+        std::uint64_t serial = 0;
+    };
     struct Retry {
         std::uint64_t at = 0;
         std::uint64_t wait = 0;
@@ -225,6 +237,7 @@ private:
     Arming armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end);
     void postpone(std::uint64_t block);
     bool awaitsRetry(std::uint64_t block) const;
+    bool awaitsOldWork(std::uint64_t block, const Recorder& recorder) const;
     void uploadPages(Work& work, Recorder& recorder);
     void dropUnreadable(Recorder& recorder);
     void dropAliased(Recorder& recorder);
@@ -258,13 +271,16 @@ private:
     std::shared_ptr<ResidentMemory> memory;
     std::vector<ResidentBlock> blocks;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> tableChanges;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> tableRefusals;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> tableRuns;
+    std::vector<Allowed> allowed;
+    std::uint64_t allowedGeneration = 0;
+    std::atomic<std::uint64_t> clears{0};
     std::mutex unrecordedMutex;
     Unrecorded unrecorded;
     std::atomic<bool> anyUnrecorded{false};
     std::uint64_t epoch = 1;
     std::unordered_map<std::uint64_t, bool> refusedKeys;
-    std::unordered_map<std::uint64_t, Retry> retries;
+    std::map<std::uint64_t, Retry> retries;
     std::uint64_t services = 0;
     std::mutex observedMutex;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> observed;

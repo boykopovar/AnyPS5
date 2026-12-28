@@ -56,6 +56,7 @@ constexpr std::uint64_t ViewOffset = 0x100;
 constexpr int Attempts = 8;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> CopyCode{0x34060082, 0xe0301000, 0x80000403, 0xbf8c3f70, 0xe0701000, 0x80010403, 0xbf810000};
+alignas(256) constexpr std::array<std::uint32_t, 7> StoreByAddressCode{0x34060082, 0xe0301000, 0x80000403, 0xbf8c3f70, 0xdc708000, 0x00040403, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 7> LoadCode{0x34020082, 0xdc308000, 0x03000001, 0xbf8c3f70, 0xe0701000, 0x80010301, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 6> StoreCode{0x34020082, 0x380402ff, 0x5a000000, 0xdc708000, 0x00000201, 0xbf810000};
 
@@ -173,6 +174,12 @@ public:
         registered = false;
     }
 
+    void Remap(bool writableNow) {
+        Unregister();
+        writable = writableNow;
+        Register();
+    }
+
     void Fill(std::uint64_t block, std::uint32_t seed) const {
         for (std::uint32_t thread = 0; thread < Threads; ++thread) Store(block * Block + ViewOffset + thread * sizeof(std::uint32_t), seed + thread);
     }
@@ -221,6 +228,13 @@ public:
     void MapWritten() {
         written = map();
         GuestAllocations::Mutation().Add(written, Bytes, true, true, true);
+    }
+
+    void UnmapWritten() {
+        auto* view = std::exchange(written, nullptr);
+        GuestAllocations::Mutation().Remove(view);
+        GuestArena::GuestArenaReset_nid_postfix(view, Bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(view, Bytes);
     }
 
     std::uint64_t Read() const { return reinterpret_cast<std::uintptr_t>(read) + ViewOffset; }
@@ -329,6 +343,19 @@ void CopyBetween(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uin
     std::copy(in.begin(), in.end(), userData.begin());
     std::copy(out.begin(), out.end(), userData.begin() + 4);
     Run(device, CopyCode, userData);
+}
+
+std::vector<std::uint32_t> StoreData(std::uint64_t source, std::uint64_t target) {
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto in = BufferDescriptor(source, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    std::copy(in.begin(), in.end(), userData.begin());
+    userData[4] = static_cast<std::uint32_t>(target);
+    userData[5] = static_cast<std::uint32_t>(target >> 32u);
+    return userData;
+}
+
+void StoreAddress(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint64_t target) {
+    Run(device, StoreByAddressCode, StoreData(source, target));
 }
 
 class RepeatedView {
@@ -1241,6 +1268,178 @@ void UnarmableBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     std::cout << "a block that cannot be armed is refused before it gets device memory, and its reads see every title write\n";
 }
 
+void RemappedReadsTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    for (const bool byAddress : {false, true}) {
+        const std::uint64_t block = byAddress ? 3u : 2u;
+        const std::string what = std::string("a block ") + (byAddress ? "an address-based store" : "a V# store") + " wrote before its memory was unmapped";
+        const auto target = written.At(block);
+        const auto seed = byAddress ? 0x21000000u : 0x20000000u;
+        heap.Fill(16, seed);
+        if (byAddress) StoreAddress(device, heap.At(16), target);
+        else CopyBetween(device, heap.At(16), target);
+        CopyView(device, target, output);
+        RequireRead(output, seed, "a V# read of " + what);
+        for (int read = 0; read < 3; ++read) CopyView(device, target, output);
+        RequireRefused(mirror, target, what);
+        const auto before = mirror.Counters();
+        written.Remap(false);
+        written.Fill(block, seed + 0x1000u);
+        if (byAddress) DiscardBatch([&] { LoadAddress(device, target, output); });
+        UntilResident(mirror, target, [&] {
+            LoadAddress(device, target, output);
+            RequireRead(output, seed + 0x1000u, "an address read of memory mapped again");
+        }, "an address read of " + what);
+        CopyView(device, target, output);
+        RequireRead(output, seed + 0x1000u, "a V# read of memory mapped again");
+        LoadAddress(device, target, output);
+        const auto after = mirror.Counters();
+        Require(after.table.allowed > before.table.allowed && after.served > before.served, "guest mirror: " + what + " is not served after its memory was mapped again");
+        written.Fill(block, seed + 0x2000u);
+        LoadAddress(device, target, output);
+        RequireRead(output, seed + 0x2000u, "an address read after a title write into memory mapped again");
+        Require(mirror.Counters().shaderMisses == after.shaderMisses, "guest mirror: an address read of a resident block mapped again missed the residency table");
+        written.Remap(true);
+    }
+    std::cout << "a block the GPU wrote joins the mirror after its memory is unmapped and mapped again\n";
+}
+
+void RemappedWriteOrderTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    for (std::uint32_t round = 0; round < 4; ++round) {
+        const bool byAddress = round % 2u == 0u;
+        const auto target = written.At(4u + round);
+        const auto seed = 0x22000000u + (round << 16u);
+        const auto store = [&](std::uint32_t value) {
+            heap.Fill(16, value);
+            if (byAddress) StoreAddress(device, heap.At(16), target);
+            else CopyBetween(device, heap.At(16), target);
+        };
+        store(seed);
+        CopyView(device, target, output);
+        RequireRead(output, seed, "a V# read of a stored block");
+        RequireRefused(mirror, target, "a stored block");
+        const auto before = mirror.Counters();
+        written.Remap(true);
+        written.Fill(4u + round, seed + 0x1000u);
+        store(seed + 0x2000u);
+        Require(mirror.Counters().table.allowed > before.table.allowed, "guest mirror: the build after the memory was mapped again cleared no refusal");
+        if (byAddress) RequireRefused(mirror, target, "a block stored by the build that clears its old refusal");
+        for (int read = 0; read < 3; ++read) {
+            CopyView(device, target, output);
+            RequireRead(output, seed + 0x2000u, "a V# read behind the store of the build that clears the old refusal");
+            mirror.Settle();
+            RequireRefused(mirror, target, "a block stored by the build that clears its old refusal");
+        }
+    }
+    std::cout << "a store in the first build after its memory is mapped again refuses its block again, and every read sees it\n";
+}
+
+void RemappedBeforeRecordTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    const auto target = written.At(11);
+    heap.Fill(16, 0x28000000u);
+    StoreAddress(device, heap.At(16), target);
+    RequireRefused(mirror, target, "a stored block");
+    const auto before = mirror.Counters();
+    GuestMirror::SetBeforeRecordForTests([&] {
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(target / Block * Block), static_cast<std::size_t>(Block));
+        mirror.Get()->AllowRemapped(*AgcDriver::Graphics::Recorder::Active());
+    });
+    heap.Fill(16, 0x28001000u);
+    StoreAddress(device, heap.At(16), target);
+    Require(mirror.Counters().table.allowed > before.table.allowed, "guest mirror: nothing was cleared between a build and its commands");
+    RequireRefused(mirror, target, "a block whose refusal is cleared between a build that stores into it and its commands");
+    CopyView(device, target, output);
+    RequireRead(output, 0x28001000u, "a V# read of a block whose refusal was cleared between a build and its commands");
+    std::cout << "a refusal cleared between a build and its commands refuses the blocks the build stores into again\n";
+}
+
+void RemappedInFlightTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, GuestHeap& written, const OutputBlock& output) {
+    const Mirror mirror(device);
+    for (const bool noted : {false, true}) {
+        const auto target = written.At(noted ? 10u : 9u);
+        heap.Fill(17, 0x27000000u);
+        heap.Fill(16, 0x23000000u);
+        StoreAddress(device, heap.At(16), target);
+        CopyView(device, target, output);
+        RequireRead(output, 0x23000000u, "a V# read of a stored block");
+        RequireRefused(mirror, target, "a stored block");
+        heap.Fill(16, 0x23001000u);
+        const auto store = Compile(device, StoreByAddressCode, StoreData(heap.At(16), target));
+        std::vector<std::uint32_t> userData(8, 0u);
+        const auto in = BufferDescriptor(target, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+        const auto out = BufferDescriptor(output.Address(), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+        std::copy(in.begin(), in.end(), userData.begin());
+        std::copy(out.begin(), out.end(), userData.begin() + 4);
+        const auto copy = Compile(device, CopyCode, userData);
+        const auto unrelated = BufferDescriptor(heap.At(17), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+        std::copy(unrelated.begin(), unrelated.end(), userData.begin());
+        const auto other = Compile(device, CopyCode, userData);
+        const auto before = mirror.Counters();
+        DispatchLocked(device, [&] {
+            device.Dispatch(store, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(StoreByAddressCode.data()));
+            if (noted) device.Dispatch(other, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(CopyCode.data()));
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(target / Block * Block), static_cast<std::size_t>(Block));
+            for (int read = 0; read < 2; ++read) device.Dispatch(copy, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(CopyCode.data()));
+            Require(mirror.Counters().table.allowed > before.table.allowed, "guest mirror: a mapping change over a stored block cleared no refusal");
+            Require(mirror.StateOf(target) != State::Resident, "guest mirror: a block was filled while the GPU still writes it by address");
+        });
+        RequireRead(output, 0x23001000u, "a V# read behind an address-based store that was in flight when the mapping changed");
+        UntilResident(mirror, target, [&] {
+            CopyView(device, target, output);
+            RequireRead(output, 0x23001000u, "a V# read after the store finished");
+        }, "a block whose store finished");
+    }
+    std::cout << "a block whose mapping changes while the GPU writes it by address is filled only after that work finishes\n";
+}
+
+#ifdef _WIN32
+void RemappedAliasTests(AgcDriver::VulkanDevice& device, const OutputBlock& output) {
+    const Mirror mirror(device);
+    {
+        SharedViews views;
+        if (!mirror.Get()->Contains(views.Read(), views.Read() + Block)) {
+            std::puts("skipped the block that had a second view: the views lie outside the mirror's window");
+            return;
+        }
+        views.Fill(0x24000000u);
+        views.MapWritten();
+        for (int read = 0; read < 3; ++read) CopyView(device, views.Read(), output);
+        RequireRead(output, 0x24000000u, "a V# read of a block with two views");
+        RequireRefused(mirror, views.Read(), "a block with two views");
+        views.UnmapWritten();
+        for (std::uint32_t read = 0; read < 3; ++read) {
+            views.Fill(0x24001000u + (read << 8u));
+            CopyView(device, views.Read(), output);
+            RequireRead(output, 0x24001000u + (read << 8u), "a V# read of a block whose second view is gone");
+        }
+        RequireRefused(mirror, views.Read(), "a block whose second view is gone");
+    }
+    std::cout << "a block that had a second view stays refused while its own mapping stays\n";
+}
+
+void RemappedUnarmableTests(AgcDriver::VulkanDevice& device, LoneBlock& block, const OutputBlock& output) {
+    const Mirror mirror(device);
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+    block.Fill(0x25000000u);
+    for (int read = 0; read < 3; ++read) CopyView(device, block.Address(), output);
+    RequireRead(output, 0x25000000u, "a V# read of a block that cannot be armed");
+    RequireRefused(mirror, block.Address(), "a block that cannot be armed");
+    ArmBlocks();
+    for (int read = 0; read < 3; ++read) CopyView(device, block.Address(), output);
+    RequireRefused(mirror, block.Address(), "a block that could not be armed when it was first read");
+    block.Unmap();
+    block.Map();
+    block.Fill(0x25001000u);
+    const auto reads = ReadsUntilResident(mirror, block, [&] {
+        CopyView(device, block.Address(), output);
+        RequireRead(output, 0x25001000u, "a V# read of an address used again");
+    });
+    std::cout << "an address whose old memory could not be armed joins the mirror " << reads << " reads after new memory is mapped there\n";
+}
+#endif
+
 }
 
 int main(int argc, char** argv) {
@@ -1312,6 +1511,28 @@ int main(int argc, char** argv) {
             FileReadTests(*device, heap, output);
             WritesWhileArmingTests(*device, heap, output);
             std::puts("guest mirror late arming tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--remapped") {
+#ifdef _WIN32
+            LoneBlock block;
+#endif
+            MakeResident(*device, heap, 0, 0x26000000u, output);
+            const auto window = Mirror(*device).Get();
+            if (window->Contains(written.Address(), written.Address() + HeapBytes)) {
+                RemappedReadsTests(*device, heap, written, output);
+                RemappedWriteOrderTests(*device, heap, written, output);
+                RemappedBeforeRecordTests(*device, heap, written, output);
+                RemappedInFlightTests(*device, heap, written, output);
+            } else {
+                std::puts("skipped the remapped written blocks: the writable heap lies outside the mirror's window");
+            }
+#ifdef _WIN32
+            RemappedAliasTests(*device, output);
+            if (window->Contains(block.Base(), block.Base() + Block)) RemappedUnarmableTests(*device, block, output);
+            else std::puts("skipped the remapped unarmable block: it lies outside the mirror's window");
+#endif
+            std::puts("guest mirror remapped memory tests passed");
             return 0;
         }
         if (bindFailure) {
