@@ -3200,6 +3200,44 @@ void ResolveTimeouts(int ssl) {
     Http2SetLookupHook_nid_no_patch(nullptr);
 }
 
+std::atomic<int> heldLookups{0};
+std::atomic<bool> releaseLookups{false};
+
+int HeldLookup(const char*) {
+    ++heldLookups;
+    while (!releaseLookups) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return EAI_AGAIN;
+}
+
+void PendingLookups(int ssl) {
+    std::fprintf(stderr, "HTTP2 pending lookup scenarios\n");
+    constexpr int Count = 12;
+    Http2SetLookupHook_nid_no_patch(HeldLookup);
+    Client client(ssl, Count);
+    Require(sceHttp2SetResolveRetry(client.tmpl, 0) == 0, "no resolve retry");
+    for (int sent = 0; sent < Count; ++sent) {
+        client.Create("https://127.0.0.1:1/");
+        Require(sceHttp2SetTimeOut(client.request, 20000) == 0, "20 ms overall timeout");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1068), "a send behind abandoned lookups reaches its deadline");
+        Require(sceHttp2DeleteRequest(client.request) == 0, "delete the timed out request");
+    }
+    std::array<int, Count> requests;
+    for (int& request : requests) {
+        client.Create("https://127.0.0.1:1/");
+        request = client.request;
+        Require(sceHttp2SendRequestAsync(request, nullptr, 0, nullptr, nullptr) == 0, "async send with a held lookup");
+    }
+    for (int waited = 0; heldLookups < 2 * Count && waited < 5000; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(heldLookups == 2 * Count, "no lookup waits for another one");
+    releaseLookups = true;
+    for (const int request : requests) {
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0, "held lookup completion");
+        Require(result.result == static_cast<int>(0x804101E2), "every held lookup returns the resolver timeout");
+    }
+    Http2SetLookupHook_nid_no_patch(nullptr);
+}
+
 void Capacity(int ssl) {
     Server server(Mode::StallBody);
     Client client(ssl, 1);
@@ -3870,6 +3908,8 @@ int main(int argc, char** argv) {
 #endif
     } else if (argc == 2 && std::string_view(argv[1]) == "--dns-override") {
         OverriddenHost(ssl);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--pending-lookups") {
+        PendingLookups(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1-gzip") {
         Http1Gzip(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--strip-gzip-headers") {

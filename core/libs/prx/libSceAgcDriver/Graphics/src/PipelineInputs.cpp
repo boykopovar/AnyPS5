@@ -27,9 +27,10 @@ namespace {
 struct TargetFlag {
     const char* name;
     bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -39,6 +40,7 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
@@ -1405,9 +1407,9 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
-        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
-        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
-        target.*flag.member = *recordedValue == 1u;
+        if (!recordedValue && !flag.offWhenAbsent) return std::string("incompatible: input missing: target ") + flag.name;
+        if (recordedValue.value_or(0u) > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue.value_or(0u) == 1u;
     }
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
         const auto recordedValue = value(storageReadFormatNames[index]);

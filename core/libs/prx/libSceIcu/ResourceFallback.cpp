@@ -506,7 +506,7 @@ private:
 void Put(void* sink, const char* key, GuestValue& value, std::int8_t noFallback, std::int32_t* status, PreservedErrno& preserved, const char* caller) {
     using Method = void (APS5_VABI*)(void*, const char*, void*, std::int8_t, std::int32_t*);
     const auto* slots = Read<const Slot*>(sink, caller);
-    const auto method = reinterpret_cast<Method>(Read<Slot>(slots + PutSlot, caller));
+    const auto method = reinterpret_cast<Method>(const_cast<void*>(Read<Slot>(slots + PutSlot, caller)));
     if (!method) GuestFault_nid_no_patch(caller);
     preserved.Release();
     method(sink, key, &value, noFallback, status);
