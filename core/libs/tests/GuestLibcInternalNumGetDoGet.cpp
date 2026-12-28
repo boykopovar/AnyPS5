@@ -1,3 +1,4 @@
+#include "prx/libSceLibcInternal/include/ErrExports.hpp"
 #include "prx/libSceLibcInternal/libSceLibcInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -14,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -1069,6 +1071,22 @@ void CheckGetcat() {
             "num_get::get(bool) rejects numeric minus one");
     }
     {
+        boolPunct.base.grouping = "\3";
+
+        for (const auto& [text, expected] : {std::pair{"0,00", false}, std::pair{"0,01", true}}) {
+            auto sb = MakeCharStreambuf(text, true);
+            AttachCharStreambuf(sb);
+            std::int32_t state = 0;
+            bool value = !expected;
+            Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+                facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+            Require(value == expected && state == (FailBit | EofBit),
+                "num_get::get(bool) keeps the converted value on bad grouping");
+        }
+
+        boolPunct.base.grouping = "";
+    }
+    {
         auto sb = MakeCharStreambuf("X", true);
         AttachCharStreambuf(sb);
         std::int32_t state = 0;
@@ -1586,6 +1604,93 @@ void CheckAdditionalEdgeCases() {
     }
 }
 
+constexpr auto CharDoGetBool = _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERb_nid_postfix;
+constexpr auto WideDoGetBool = _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERb_nid_postfix;
+constexpr auto CharGetifld = _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE8_GetifldEPcRS3_S6_NSt5_IosbIiE9_FmtflagsERKSt6locale_nid_postfix;
+constexpr auto WideGetifld = _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetifldEPcRS3_S6_NSt5_IosbIiE9_FmtflagsERKSt6locale_nid_postfix;
+constexpr auto CharGetffldx = _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE9_GetffldxEPcRS3_S6_RSt8ios_basePi_nid_postfix;
+constexpr auto WideGetffldx = _ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE9_GetffldxEPcRS3_S6_RSt8ios_basePi_nid_postfix;
+
+void CheckDoGetBool() {
+    auto* const classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
+    std::int32_t state = 0;
+    bool value = false;
+    RunCharGet(CharDoGetBool, "1", DecFlag, classic, state, value);
+    Require(value && state == EofBit, "do_get(bool) numeric one");
+    state = 0;
+    RunCharGet(CharDoGetBool, "7", DecFlag, classic, state, value);
+    Require(value && state == (FailBit | EofBit), "do_get(bool) numeric above one");
+    state = 0;
+    RunWideGet(WideDoGetBool, u"0", DecFlag, classic, state, value);
+    Require(!value && state == EofBit, "wide do_get(bool) numeric zero");
+
+    static const std::uint16_t falseName[] = {'n', 'i', 'c', 'h', 't', ' ', 'w', 'a', 'h', 'r', 0};
+    static const std::uint16_t trueName[] = {'j', 'a', 0};
+    CustomWideNumpunct punct{{{&g_customWideNumpunctVtable.facet, 1, 0}, "", u'.', u',', falseName, trueName}};
+    std::vector<GuestLocale::Facet*> facets(_ZNSt8numpunctIwE2idE_nid_postfix + 1);
+    facets[_ZNSt8numpunctIwE2idE_nid_postfix] = &punct.base.base;
+    GuestLocale::Implementation custom{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+    GuestLocale::Implementation* customPointer = &custom;
+    state = 0;
+    value = true;
+    RunWideGet(WideDoGetBool, u"nicht wahr", BoolAlphaFlag, &customPointer, state, value, false);
+    Require(!value && state == EofBit, "wide do_get(bool) long false name");
+    state = 0;
+    RunWideGet(WideDoGetBool, u"ja", BoolAlphaFlag, &customPointer, state, value);
+    Require(value && state == EofBit, "wide do_get(bool) true name");
+    state = 0;
+    value = true;
+    const auto rest = RunWideGet(WideDoGetBool, u"nein", BoolAlphaFlag, &customPointer, state, value);
+    Require(!value && state == FailBit && ViewOf<std::uint16_t>(rest).value == u'e', "wide do_get(bool) mismatch");
+    punct.base.grouping = "\3";
+    state = 0;
+    value = true;
+    RunWideGet(WideDoGetBool, u"0,00", DecFlag, &customPointer, state, value);
+    Require(!value && state == (FailBit | EofBit), "wide do_get(bool) keeps zero on bad grouping");
+}
+
+template<typename TStreambuf, typename TGet>
+int RunGetifld(TGet get, TStreambuf& sb, std::int32_t flags, char (&digits)[32]) {
+    auto first = BeginIterator(&sb.base);
+    auto last = EndIterator();
+    return get(nullptr, digits, &first, &last, flags, &_ZSt21_sceLibcClassicLocale_nid_postfix);
+}
+
+void CheckGetifld() {
+    char digits[32]{};
+    auto hex = MakeCharStreambuf("-0x1F", true);
+    AttachCharStreambuf(hex);
+    Require(RunGetifld(CharGetifld, hex, 0, digits) == 16 && std::strcmp(digits, "-1F") == 0, "_Getifld detects hex");
+    auto octal = MakeCharStreambuf("017", true);
+    AttachCharStreambuf(octal);
+    Require(RunGetifld(CharGetifld, octal, 0, digits) == 8 && std::strcmp(digits, "17") == 0, "_Getifld detects octal");
+    auto none = MakeCharStreambuf("x", true);
+    AttachCharStreambuf(none);
+    digits[0] = 'q';
+    Require(RunGetifld(CharGetifld, none, DecFlag, digits) == 10 && digits[0] == '\0', "_Getifld clears the field without digits");
+    auto wide = MakeWideStreambuf(u"42;", true);
+    AttachWideStreambuf(wide);
+    Require(RunGetifld(WideGetifld, wide, DecFlag, digits) == 10 && std::strcmp(digits, "42") == 0, "wide _Getifld decimal");
+}
+
+void CheckGetffldx() {
+    auto* const classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet facet{};
+    char buffer[800]{};
+    auto narrow = MakeCharStreambuf("0x1.8p2", true);
+    AttachCharStreambuf(narrow);
+    auto first = BeginIterator(&narrow.base);
+    auto last = EndIterator();
+    auto ios = MakeIos(HexFlag, classic);
+    std::int32_t hexExp = 1000000000;
+    Require(CharGetffldx(&facet, buffer, &first, &last, &ios, &hexExp) == 0 && hexExp == 0 && std::strcmp(buffer, "0x1.8p2") == 0, "_Getffldx hex field");
+    auto wide = MakeWideStreambuf(u"-0XAp-1", true);
+    AttachWideStreambuf(wide);
+    first = BeginIterator(&wide.base);
+    hexExp = 1000000000;
+    Require(WideGetffldx(&facet, buffer, &first, &last, &ios, &hexExp) == 0 && hexExp == 0 && std::strcmp(buffer, "-0xAp-1") == 0, "wide _Getffldx hex field");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1609,6 +1714,9 @@ int main(int argc, char** argv) {
     CheckPointerDoGet();
     CheckGetcat();
     CheckAdditionalEdgeCases();
+    CheckDoGetBool();
+    CheckGetifld();
+    CheckGetffldx();
     std::puts("libc internal num_get do_get checks passed");
     return 0;
 }

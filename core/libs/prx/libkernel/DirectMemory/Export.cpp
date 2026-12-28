@@ -435,6 +435,33 @@ int APS5_VABI sceKernelDirectMemoryQuery(int64_t offset, int flags, void* info, 
  return 0;
 }
 
+static bool DirectMemoryAllocated(std::uint64_t first, std::uint64_t last) {
+ while (first < last) {
+  int64_t blockStart = 0;
+  int64_t blockEnd = 0;
+  int blockType = 0;
+  if (!DirectMemoryFind(static_cast<int64_t>(first), false, &blockStart, &blockEnd, &blockType)) return false;
+  first = static_cast<std::uint64_t>(blockEnd);
+ }
+ return true;
+}
+
+int APS5_VABI sceKernelProtectDirectMemoryForPID(int64_t offset, size_t len, int prot, int pid) {
+ if (pid == 0) return SCE_KERNEL_ERROR_EINVAL;
+ if (pid != getpid_nid_postfix()) {
+  *__error_nid_postfix() = ESRCH;
+  return SCE_KERNEL_ERROR_ESRCH;
+ }
+ if (len == 0) return 0;
+ const auto first = static_cast<std::uint64_t>(offset);
+ if (offset < 0 || ((first | len) & (PS5_PAGE_SIZE - 1)) != 0 || first >= DIRECT_MEMORY_SIZE || len > DIRECT_MEMORY_SIZE - first ||
+     !DirectMemoryAllocated(first, first + len) || !LimitDirectMemoryProtection(offset, len, prot)) {
+  *__error_nid_postfix() = EINVAL;
+  return SCE_KERNEL_ERROR_EINVAL;
+ }
+ return 0;
+}
+
 int APS5_VABI sceKernelGetDirectMemoryType(int64_t offset, int* memory_type, int64_t* start, int64_t* end) {
  int64_t blockStart = 0;
  int64_t blockEnd = 0;
