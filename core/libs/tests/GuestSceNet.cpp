@@ -1391,6 +1391,25 @@ static void CheckResolverEpoll() {
     Require(sceNetResolverDestroy(resolver) == 0);
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
     Require(Failed(sceNetEpollControl(epoll, 1, resolver, &registration), 9));
+
+    Require(sceNetResolverCreate("old-resolver", 0, 0) == resolver);
+    auto pending = std::async(std::launch::async, [resolver, &address] {
+        return sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async);
+    });
+    while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetResolverDestroy(resolver) == 0);
+    const int replacement = sceNetResolverCreate("replacement", 0, 0);
+    Require(replacement == resolver);
+    registration.events = in;
+    Require(sceNetEpollControl(epoll, 1, replacement, &registration) == 0);
+    blockedResolverLookup = 0;
+    Require(pending.get() == 0);
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+    Require(sceNetResolverAbort(replacement, 1) == 0);
+    Require(Failed(sceNetResolverStartNtoa(replacement, "guest-sce-net.resolver-epoll", &address, 0, 0, 0), 4));
+    Require(sceNetResolverStartNtoa(replacement, "guest-sce-net.resolver-epoll", &address, 0, 0, async) == 0);
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == (in | descid));
+    Require(sceNetResolverDestroy(replacement) == 0);
     Require(sceNetEpollDestroy(epoll) == 0);
 }
 
@@ -2119,17 +2138,28 @@ static void CheckConnectWaitsPastSendTimeout() {
     const int sendTimeout = 100000;
     Require(timed >= 0 && sceNetSetsockopt(timed, 0xffff, 0x1105, &sendTimeout, sizeof(sendTimeout)) == 0);
     sockets.push_back(timed);
-    auto accepting = std::async(std::launch::async, [listener, count = sockets.size()] {
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1200, &on, sizeof(on)) == 0);
+    std::atomic<bool> connected{false};
+    auto accepting = std::async(std::launch::async, [listener, &connected] {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         std::vector<int> accepted;
-        while (accepted.size() < count) accepted.push_back(sceNetAccept(listener, nullptr, nullptr));
+        while (!connected.load()) {
+            const int descriptor = sceNetAccept(listener, nullptr, nullptr);
+            if (descriptor >= 0) {
+                accepted.push_back(descriptor);
+                continue;
+            }
+            Require(Failed(descriptor, 35));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         return accepted;
     });
-    Require(sceNetConnect(timed, address.data(), address.size()) == 0);
-    for (const int descriptor : accepting.get()) {
-        Require(descriptor >= 0);
-        sockets.push_back(descriptor);
-    }
+    const int result = sceNetConnect(timed, address.data(), address.size());
+    connected.store(true);
+    Require(result == 0);
+    const std::vector<int> accepted = accepting.get();
+    Require(!accepted.empty());
+    sockets.insert(sockets.end(), accepted.begin(), accepted.end());
     sockets.push_back(listener);
     for (const int descriptor : sockets) Require(sceNetSocketClose(descriptor) == 0);
 }

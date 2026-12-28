@@ -175,11 +175,11 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
 
 
     def assertRuntimeSourceGraph(self, fixture, enabled):
-        generated = fixture.generated / 'ShaderCacheVersion.cpp'
+        generated = {fixture.generated / 'ShaderCacheVersion.cpp', fixture.generated / 'RequestFieldTable.cpp'}
         selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
         self.assertEqual(set(fixture.compiled), selected)
-        self.assertNotIn(generated, fixture.sources())
-        self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
+        self.assertTrue(generated.isdisjoint(fixture.sources()))
+        self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - generated)
         self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
         self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
 

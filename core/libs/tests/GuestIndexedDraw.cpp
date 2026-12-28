@@ -50,7 +50,8 @@ int main() {
     for (const std::uint32_t count : {4u,0xffffffffu}) {
         draw[4]=count;
         AgcDriver::Pm4::Validate({draw,6},0);
-        Require(AgcDriver::Pm4::ResolveDraw({draw,6},queue).indexCount==3);
+        const auto limited=AgcDriver::Pm4::ResolveDraw({draw,6},queue);
+        Require(limited.indexCount==count&&limited.GuestIndexCount()==3);
     }
     draw[4]=3;
     draw[5]=2;
@@ -74,7 +75,7 @@ int main() {
         const std::array<std::uint32_t,5> clampedOffsetDraw{0xc0033500u,2,1,count,0};
         AgcDriver::Pm4::Validate(clampedOffsetDraw,0);
         const auto clamped=AgcDriver::Pm4::ResolveDraw(clampedOffsetDraw,queue);
-        Require(clamped.indexAddress==unclamped.indexAddress&&clamped.indexCount==2);
+        Require(clamped.indexAddress==unclamped.indexAddress&&clamped.indexCount==count&&clamped.GuestIndexCount()==2);
     }
     auto* saved=buffer.cursor_up;
     Reject([&]{sceAgcDcbDrawIndex(&buffer,3,nullptr,0);});
