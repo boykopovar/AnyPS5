@@ -93,7 +93,8 @@ void verifyEmulated() {
             if (capability != missing) capabilities.push_back(capability);
         }
         const auto usage = scan(recompile(capabilities));
-        require(usage.floatConverts == 0 && !usage.float16Capability, "an incomplete native f16 capability set got native conversion");
+        require(usage.floatConverts == 0 && !usage.float16Capability && !usage.roundingModeRte16 && !usage.denormPreserve16,
+                "an incomplete native f16 capability set got native conversion or 16-bit execution modes");
     }
 }
 
