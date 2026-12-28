@@ -2413,6 +2413,7 @@ std::size_t deferredPipelineWords() {
 
 void runDeferredBuilds() {
     deferredBuildWorker = true;
+    const CompileMemory::Batch batch;
     auto& builds = deferredBuilds();
     for (;;) {
         std::unique_ptr<DeferredPipelineBuild> job;

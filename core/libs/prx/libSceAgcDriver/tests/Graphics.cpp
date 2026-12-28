@@ -17714,6 +17714,133 @@ void pipelineDeferredBuildMemoryTests() {
     Require(mock.live == 0, "the deferred build leaked Vulkan objects");
 }
 
+void pipelineDeferredBuildBatchTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    struct Barrier {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::mutex createMutex;
+        int entered = 0;
+        bool release = false;
+
+        static Barrier& State() {
+            static Barrier instance;
+            return instance;
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+            auto& state = State();
+            {
+                std::unique_lock lock(state.mutex);
+                ++state.entered;
+                state.changed.notify_all();
+                state.changed.wait(lock, [&] { return state.release; });
+            }
+            std::lock_guard lock(state.createMutex);
+            return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateModule(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module) {
+            std::lock_guard lock(State().createMutex);
+            return mockCreateShaderModule(device, info, allocator, module);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyModule(VkDevice device, VkShaderModule module, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyShaderModule(device, module, allocator);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkPipelineLayout* layout) {
+            std::lock_guard lock(State().createMutex);
+            return mockCreatePipelineLayout(device, info, allocator, layout);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyPipelineLayout(device, layout, allocator);
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator) {
+            std::lock_guard lock(State().createMutex);
+            mockDestroyPipeline(device, pipeline, allocator);
+        }
+
+        static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass* renderPass) {
+            std::lock_guard lock(State().createMutex);
+            *renderPass = makeHandle<VkRenderPass>();
+            ++mock.live;
+            return VK_SUCCESS;
+        }
+
+        static VKAPI_ATTR void VKAPI_CALL DestroyRenderPass(VkDevice, VkRenderPass renderPass, const VkAllocationCallbacks*) {
+            std::lock_guard lock(State().createMutex);
+            if (renderPass != VK_NULL_HANDLE) --mock.live;
+        }
+    };
+    auto& barrier = Barrier::State();
+    barrier.entered = 0;
+    barrier.release = false;
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        const std::string_view proc(name);
+        if (proc == "vkCreateGraphicsPipelines") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::Create);
+        if (proc == "vkCreateShaderModule") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateModule);
+        if (proc == "vkDestroyShaderModule") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyModule);
+        if (proc == "vkCreatePipelineLayout") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateLayout);
+        if (proc == "vkDestroyPipelineLayout") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyLayout);
+        if (proc == "vkDestroyPipeline") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyPipeline);
+        if (proc == "vkCreateRenderPass") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::CreateRenderPass);
+        if (proc == "vkDestroyRenderPass") return reinterpret_cast<PFN_vkVoidFunction>(Barrier::DestroyRenderPass);
+        return mockProc(device, name);
+    };
+    context.graphicsPipelineLibrary = false;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 413;
+    fragment.variantId = 414;
+    const auto singleBytes = vertex.spirv.size() * sizeof(std::uint32_t);
+    const auto singleCost = CompileMemory::EstimateHostBytes(singleBytes);
+    std::atomic<std::uint64_t> headroom{CompileMemory::BuildBytes + singleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, std::chrono::seconds(30));
+    context.compileMemory = &memory;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State first{}, second{};
+    first.rasterizerDiscard = true;
+    second.rasterizerDiscard = true;
+    second.cullMode = VK_CULL_MODE_FRONT_BIT;
+    const auto start = [&](const State& state) {
+        return ResidentPipelineOrDeferredBuild(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr);
+    };
+    Require(start(first) == nullptr && start(second) == nullptr, "cold deferred pipelines were returned before their builds");
+    bool concurrent = false;
+    {
+        std::unique_lock lock(barrier.mutex);
+        concurrent = barrier.changed.wait_for(lock, std::chrono::seconds(5), [&] { return barrier.entered >= 2; });
+        barrier.release = true;
+        barrier.changed.notify_all();
+    }
+    Require(concurrent, "two deferred builds never ran at once");
+    Require(waitUntil([&] { return start(first) != nullptr && start(second) != nullptr; }), "concurrent deferred builds never became resident");
+    {
+        const CompileMemory::Background fits(memory, 0);
+        Require(fits.Admitted(), "a background build was held for more than one deferred build after a concurrent batch");
+    }
+    headroom.store(CompileMemory::BuildBytes + singleCost - 1);
+    {
+        const CompileMemory::Background refused(memory, 0);
+        Require(!refused.Admitted(), "a background build started without room for one deferred build after a concurrent batch");
+    }
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "concurrent deferred builds leaked Vulkan objects");
+}
+
 void pipelineLibraryRelinkStopTests() {
     using namespace AgcDriver::Graphics;
     using AgcDriver::CompileMemory;
@@ -20332,6 +20459,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-growth") {
             pipelineStoreGrowthTests(std::getenv("APS5_PIPELINE_STORE_ENTRIES") != nullptr);
             std::cout << "pipeline store bound follows the evicted pipelines that come back\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-batch") {
+            pipelineDeferredBuildBatchTests();
+            std::cout << "concurrent deferred builds count as one compile at use\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-memory") {
