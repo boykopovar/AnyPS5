@@ -32,12 +32,14 @@ constexpr std::uint32_t NoLocation = 0x280u;
 constexpr std::size_t Unit = 0x10000;
 constexpr std::size_t RecordOffset = 0x3000;
 constexpr std::size_t CountOffset = 0x3100;
+constexpr std::size_t MarkOffset = 0x3800;
 constexpr int CpuGpuReadWrite = 0x33;
 
 constexpr Words Triangle{3u, 1u, 0u, 0u};
 constexpr Words Empty{0u, 1u, 0u, 0u};
 constexpr Words OneRecord{1u, 0u, 0u, 0u};
 constexpr Words NoRecord{0u, 0u, 0u, 0u};
+constexpr Words Mark{0x6d61726bu, 0u, 0u, 0u};
 
 alignas(4096) std::array<std::byte, 65536> TargetPixels{};
 
@@ -112,6 +114,7 @@ struct Shaders {
     ShaderRecompiler::RecompileResult vertex;
     ShaderRecompiler::RecompileResult pixel;
     ShaderRecompiler::RecompileResult storing;
+    ShaderRecompiler::RecompileResult marking;
     std::uint32_t vertexPush = 0;
 };
 
@@ -133,7 +136,14 @@ ShaderRecompiler::RecompileResult CompilePixel(const ShaderRecompiler::SpirvTarg
     return ShaderRecompiler::Recompile(fragment);
 }
 
-Shaders Compile(AgcDriver::VulkanDevice& device, std::uint64_t stored, const Words& values) {
+std::vector<std::uint32_t> StoringUserData(std::uint64_t address, const Words& values) {
+    const auto buffer = BufferDescriptor(address, 0u, 16u, 0x31016facu);
+    std::vector<std::uint32_t> userData(buffer.begin(), buffer.end());
+    userData.insert(userData.end(), values.begin(), values.end());
+    return userData;
+}
+
+Shaders Compile(AgcDriver::VulkanDevice& device, std::uint64_t stored, const Words& values, std::uint64_t mark) {
     const auto target = device.Target();
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(reinterpret_cast<std::uintptr_t>(VertexStorage.data()), 16u, static_cast<std::uint32_t>(VertexStorage.size()), 0x01016facu);
@@ -150,10 +160,8 @@ Shaders Compile(AgcDriver::VulkanDevice& device, std::uint64_t stored, const Wor
     compiled.vertex = ShaderRecompiler::Recompile(vertex);
     compiled.vertexPush = static_cast<std::uint32_t>(compiled.vertex.pushConstants.size());
     compiled.pixel = CompilePixel(target, PixelCode, std::vector<std::uint32_t>(8, 0u), compiled.vertexPush);
-    const auto storedBuffer = BufferDescriptor(stored, 0u, 16u, 0x31016facu);
-    std::vector<std::uint32_t> storingUserData(storedBuffer.begin(), storedBuffer.end());
-    storingUserData.insert(storingUserData.end(), values.begin(), values.end());
-    compiled.storing = CompilePixel(target, StoringPixelCode, storingUserData, compiled.vertexPush);
+    compiled.storing = CompilePixel(target, StoringPixelCode, StoringUserData(stored, values), compiled.vertexPush);
+    compiled.marking = CompilePixel(target, StoringPixelCode, StoringUserData(mark, Mark), compiled.vertexPush);
     return compiled;
 }
 
@@ -231,7 +239,8 @@ std::string Run(AgcDriver::VulkanDevice& device, const Memory& memory, const Cas
     const auto& after = count ? OneRecord : Triangle;
     std::memcpy(reinterpret_cast<void*>(memory.Draws(RecordOffset)), (count ? Triangle : before).data(), sizeof(Words));
     std::memcpy(reinterpret_cast<void*>(memory.Draws(CountOffset)), (count ? before : NoRecord).data(), sizeof(Words));
-    const auto compiled = Compile(device, target, after);
+    std::memcpy(reinterpret_cast<void*>(memory.Draws(MarkOffset)), NoRecord.data(), sizeof(Words));
+    const auto compiled = Compile(device, target, after, memory.Draws(MarkOffset));
     const auto context = device.graphicsContext();
     const AgcDriver::Pm4::DrawParameters fullScreen{0, static_cast<std::uint32_t>(VertexStorage.size()), 0, 1, 0, false};
     device.WaitIdle();
@@ -247,10 +256,11 @@ std::string Run(AgcDriver::VulkanDevice& device, const Memory& memory, const Cas
             const auto* import = AgcDriver::Graphics::HostImportFor(context, target, sizeof(Words));
             Require(import != nullptr, "indirect records at another address in one pass: cannot import the stored words");
             recorder.RecordStore(import->buffer, AgcDriver::Graphics::HostImportOffset(*import, target), std::as_bytes(std::span(after)), target);
+            recorder.NoteLabel(target, std::as_bytes(std::span(after)), 0u, 0u);
             Require(recorder.QueuedStoreOverlaps(target, sizeof(Words)), "indirect records at another address in one pass: the store was not queued");
         }
         const auto passes = Snapshot();
-        AgcDriver::Graphics::Draw(context, TargetState(), IndirectDraw(memory, count), Stages(device, compiled, compiled.pixel));
+        AgcDriver::Graphics::Draw(context, TargetState(), IndirectDraw(memory, count), Stages(device, compiled, compiled.marking));
         const auto drawn = Snapshot();
         if (test.writer == Writer::Draw) {
             const auto raw = static_cast<std::size_t>(AgcDriver::Graphics::PassBreak::ReadAfterWrite);
@@ -263,6 +273,7 @@ std::string Run(AgcDriver::VulkanDevice& device, const Memory& memory, const Cas
     }
     const auto landed = Read(memory.Draws(offset));
     if (failure.empty() && landed != after) failure = "the store left " + std::to_string(landed[0]) + " in the first word, expected " + std::to_string(after[0]);
+    if (failure.empty() && Read(memory.Draws(MarkOffset)) != Mark) failure = "the indirect draw drew nothing, so it did not use the stored words";
     return failure;
 }
 
