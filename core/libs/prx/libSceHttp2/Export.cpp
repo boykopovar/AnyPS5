@@ -567,7 +567,7 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
             int result = 0;
             std::exception_ptr failure;
             try {
-                result = request->Send(body.empty() ? nullptr : body.data(), body.size());
+                result = request->SendOwned(std::move(body));
             } catch (...) {
                 failure = std::current_exception();
             }

@@ -3054,6 +3054,16 @@ static void TestDefaultMapLikePs5() {
     Require(masterFrame(8, 7, 2, 1.0f) == (std::vector<float>{0, half}));
     Require(masterFrame(8, 6, 6, 1.0f) == (std::vector<float>{0, 0, 0, 0, 0.5f, 0}));
     Require(masterFrame(8, 3, 6, 1.0f) == (std::vector<float>{0, 0, 0, 0.5f, 0, 0}));
+
+    for (const auto channels : {1u, 2u, 6u, 8u}) {
+        for (const auto outputs : {1u, 2u, 6u, 8u}) {
+            for (std::uint32_t channel = 0; channel < channels; channel++) {
+                const auto custom = MasterFrame(channels, channel, outputs, 1.0f, nullptr, true);
+                Require(custom.size() == outputs);
+                for (std::uint32_t dest = 0; dest < outputs; dest++) Require(custom[dest] == (dest == channel ? 0.5f : 0.0f));
+            }
+        }
+    }
 }
 
 struct Ps4MasteringMap {
