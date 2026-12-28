@@ -32,7 +32,7 @@ void RequireThrows(TAction&& action, std::string_view message = {}, std::source_
     try {
         action();
     } catch (const TError& error) {
-        thrown = message.empty() || message == error.what();
+        thrown = message.empty() || message == _ZNKSt13runtime_error4whatEv_nid_postfix(reinterpret_cast<const LibcException::ExceptionObject*>(&error));
     }
     Require(thrown, location);
 }
