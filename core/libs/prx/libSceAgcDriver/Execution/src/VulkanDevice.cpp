@@ -6135,6 +6135,9 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+#ifdef _WIN32
+    target.laneReadShuffle = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_LANE_READ_SHUFFLE") == nullptr;
+#endif
     target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
     target.inlineNanRepairs = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
     target.sharedInt64Atomics = state->sharedInt64Atomics;
@@ -6517,7 +6520,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
             if (state->queuedGraphicsKeys.erase(key) == 0) return false;
             graphicsLibrariesBuiltAhead.fetch_add(1, std::memory_order_relaxed);
         } else {
-            state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return state->prebuildingGraphicsKeys.count(key) == 0; });
+            if (state->prebuildingGraphicsKeys.contains(key)) {
+                std::optional<PipelineWaitClockPause> pause;
+                if (HostStall::guestBlocking) pause.emplace();
+                state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return !state->prebuildingGraphicsKeys.contains(key); });
+            }
             if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
             if (state->queuedGraphicsKeys.erase(key) != 0) graphicsLibrariesTakenOver.fetch_add(1, std::memory_order_relaxed);
         }

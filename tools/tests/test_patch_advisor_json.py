@@ -153,6 +153,38 @@ class PatchAdvisorJsonTests(unittest.TestCase):
                 self.assertIn(expected_error, data["error"])
                 self.assertNotIn("reason", data["entries"][0])
 
+    def test_timeout_json_keeps_bounded_partial_diagnostics_and_later_success(self):
+        timeout = subprocess.TimeoutExpired(
+            [], 7, output=b"progress before timeout \xe2\x82", stderr="begin " + "x" * 5000 + " stderr-tail")
+        verified = subprocess.CompletedProcess([], 0, VERIFIED, "")
+        self.write_index([self.entry, dict(self.entry, id="later")])
+        code, data = self.run_json(side_effect=[timeout, verified])
+        self.assertEqual((code, data["status"], data["recommended_entry"]), (0, "recommended", 2))
+        timed_out = data["entries"][0]
+        self.assertEqual((timed_out["status"], timed_out["reason"]), ("rejected", "verification_timeout"))
+        diagnostics = timed_out["verification"]
+        self.assertEqual(diagnostics["timeout_seconds"], 120)
+        self.assertTrue(diagnostics["stdout_tail"].endswith("\ufffd"))
+        self.assertFalse(diagnostics["stdout_truncated"])
+        self.assertLessEqual(len(diagnostics["stderr_tail"]), suggest_patches.TIMEOUT_OUTPUT_LIMIT)
+        self.assertTrue(diagnostics["stderr_tail"].startswith("[earlier output truncated]\n"))
+        self.assertTrue(diagnostics["stderr_tail"].endswith("stderr-tail"))
+        self.assertTrue(diagnostics["stderr_truncated"])
+        self.assertEqual(data["entries"][1]["status"], "verified")
+
+    def test_empty_timeout_json_has_empty_stream_tails(self):
+        self.write_index()
+        code, data = self.run_json(side_effect=subprocess.TimeoutExpired([], 7))
+        self.assertEqual((code, data["status"], data["entries"][0]["reason"]),
+                         (1, "rejected", "verification_timeout"))
+        self.assertEqual(data["entries"][0]["verification"], {
+            "timeout_seconds": 120,
+            "stdout_tail": "",
+            "stdout_truncated": False,
+            "stderr_tail": "",
+            "stderr_truncated": False,
+        })
+
     def test_json_conversion_options_preserve_repeated_arguments_and_spaces(self):
         self.additional_executable()
         self.catalog.rename(self.root / "patch catalog")

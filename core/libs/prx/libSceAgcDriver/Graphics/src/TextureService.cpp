@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <bit>
@@ -282,7 +283,7 @@ std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& trac
     std::vector<DeviceImageKeys::Key> keys;
     keys.reserve(tracked.registration.uses.size());
     const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
-    for (const auto& use : tracked.registration.uses) keys.push_back(Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler));
+    for (const auto& use : tracked.registration.uses) keys.push_back(Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler, ShaderRecompiler::GcnGuestShaders()));
     return keys;
 }
 

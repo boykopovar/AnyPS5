@@ -73,6 +73,23 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_total_hitch_excess_is_independent_of_top_limit(self):
+        frames = [(0, 0, 12000, 1), (1, 16000, 24000, 2), (2, 28000, 43000, 3)]
+        results = [trace_digest.hitch_runs(frames, 10, top) for top in (0, 1, 2)]
+        for result, top in zip(results, (0, 1, 2)):
+            with self.subTest(top=top):
+                self.assertEqual((result["over_budget"], result["runs"], result["total_excess_ms"]),
+                                 (2, 2, 7))
+                self.assertEqual(len(result["hitches"]), top)
+        self.assertEqual(results[1]["hitches"][0]["excess_ms"], 5)
+
+        batches = {"gaps": [], "negative_gaps": [], "matched": 0, "negative": 0,
+                   "cpu_only": 0, "gpu_only": 0, "ambiguous": 0, "gpu_finished_before_cpu": 0}
+        report = {"budget_ms": 10, "frames": 3, **results[0], "phases": [], "concurrency": [],
+                  "waits": [], "batches": batches}
+        self.assertIn("2 of 3 frames over budget in 2 runs, 7.000 ms total excess.",
+                      trace_digest.diagnostic_markdown(report))
+
     def test_fractional_timestamps_at_the_frame_budget(self):
         trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
                                     for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
