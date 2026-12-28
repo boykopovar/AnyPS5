@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -93,7 +94,12 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     const std::size_t newAllocationAndFlag = allocation | LongFlag;
     const std::uintptr_t newDataAddress = reinterpret_cast<std::uintptr_t>(data.get());
     const auto storeField = [&](std::size_t offset, std::size_t value) {
-        return GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(self) + offset, &value, sizeof(value));
+        auto* const field = reinterpret_cast<unsigned char*>(self) + offset;
+        const GuestArena::HostWrite access(field, sizeof(value));
+        if (!access.Open() || !GuestWritable_nid_no_patch(field, sizeof(value))) return false;
+        std::atomic_ref<std::size_t> slot(*reinterpret_cast<std::size_t*>(field));
+        slot.store(value, std::memory_order_release);
+        return true;
     };
     const auto flagIsPrevious = [&] {
         std::size_t currentFlag = 0;
