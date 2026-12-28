@@ -746,10 +746,16 @@ bool foldSelect(IrValue& inst) {
     bool folded = false;
     for (std::size_t arm = 1; arm <= 2; arm++) {
         auto& nested = resolveArg(inst, arm);
-        if (nested.Opcode() == inst.Opcode() && nested.ArgumentCount() == 3u && &resolveArg(nested, 0) == &condition) {
-            inst.ReplaceArgument(arm, &resolveArg(nested, arm));
-            folded = true;
+        if (nested.Opcode() != inst.Opcode() || nested.ArgumentCount() != 3u) continue;
+        auto& nestedCondition = resolveArg(nested, 0);
+        std::size_t nestedArm = arm;
+        if (&nestedCondition != &condition) {
+            if (nestedCondition.Opcode() != IrOpcode::LogicalNot || nestedCondition.ArgumentCount() != 1u ||
+                &resolveArg(nestedCondition, 0) != &condition) continue;
+            nestedArm = 3u - arm;
         }
+        inst.ReplaceArgument(arm, &resolveArg(nested, nestedArm));
+        folded = true;
     }
     auto& trueValue = resolveArg(inst, 1);
     auto& falseValue = resolveArg(inst, 2);
