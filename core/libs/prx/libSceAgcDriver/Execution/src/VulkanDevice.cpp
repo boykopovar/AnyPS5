@@ -3962,11 +3962,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
     auto outputsOnly = pipelineState;
     outputsOnly.colors.clear();
-    const auto outputs = Graphics::ValidateShaders(shaders, outputsOnly, context.subgroup, context.fragmentShaderBarycentric,
-        context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading,
-        context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer,
-        context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader,
-        context.shaderResourceMinLod, context.fmaFloat16);
+    const auto outputs = Graphics::ValidateShaders(shaders, outputsOnly, context);
     auto masked = pipelineState;
     for (std::size_t index = 0; index < masked.blends.size(); ++index) {
         if (!outputs.contains(static_cast<std::uint32_t>(index))) {
