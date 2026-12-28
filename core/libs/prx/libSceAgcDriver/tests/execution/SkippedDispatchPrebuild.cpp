@@ -36,6 +36,8 @@ constexpr std::size_t FloodKeys = 5000;
 
 alignas(256) std::array<std::uint32_t, 9> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 7> CounterWords{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000281u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 12> LoadedIncrementWords{0xf4080200u, 0xfa000000u, 0xf4080302u, 0xfa000000u, 0xbf8cc07fu, 0xf4200406u, 0x04000000u, 0xbf8cc07fu, 0x7e000210u, 0xe0c80000u, 0x80020000u, 0xbf810000u};
+constexpr std::size_t LoadOffsetWord = 6;
 alignas(256) std::array<std::array<std::uint32_t, ProgramWords>, FloodPrograms + 32> Programs{};
 
 alignas(256) std::array<std::uint32_t, 4> Arguments{};
@@ -43,6 +45,8 @@ alignas(256) std::array<std::uint32_t, 4> ArgumentsDescriptor{};
 alignas(256) std::array<std::uint32_t, 4> Counter{};
 alignas(256) std::array<std::uint32_t, 4> CounterDescriptor{};
 alignas(256) std::array<std::uint32_t, 4> OtherCounter{};
+alignas(256) std::array<std::uint32_t, 4> Increments{1u, 2u, 3u, 4u};
+alignas(256) std::array<std::uint32_t, 4> IncrementsDescriptor{};
 alignas(256) std::array<std::uint32_t, 4> WriteDescriptor{};
 alignas(256) volatile std::uint32_t Done = 0;
 
@@ -55,7 +59,7 @@ constexpr std::uint32_t CountedThreads = 24;
 constexpr std::chrono::milliseconds Settle{5000};
 std::uint32_t Serial = 0;
 
-enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered };
+enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered, LiftedFirst, LiftedSecond, LiftedThird };
 
 std::uint32_t Low(const volatile void* pointer) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -75,6 +79,13 @@ const std::uint32_t* CounterProgram(std::size_t slot, std::uint32_t increment = 
         std::copy(CounterWords.begin(), CounterWords.end(), words.begin());
         words[3] = 0x7e000280u + increment;
     }
+    return words.data();
+}
+
+const std::uint32_t* LoadedIncrementProgram(std::size_t slot, std::uint32_t index) {
+    auto& words = Programs[slot];
+    std::copy(LoadedIncrementWords.begin(), LoadedIncrementWords.end(), words.begin());
+    words[LoadOffsetWord] += index * sizeof(std::uint32_t);
     return words.data();
 }
 
@@ -125,6 +136,7 @@ void Submit(std::vector<std::uint32_t>& words, const std::string& what) {
 void Setup() {
     ArgumentsDescriptor = Descriptor(Arguments.data(), sizeof(Arguments));
     CounterDescriptor = Descriptor(Counter.data(), sizeof(Counter));
+    IncrementsDescriptor = Descriptor(Increments.data(), sizeof(Increments));
 }
 
 void WarmUp() {
@@ -162,11 +174,11 @@ void AwaitPrebuilds(const std::string& what) {
     Require(AgcDriverAwaitSkippedCaptures_nid_postfix(static_cast<std::uint32_t>(Settle.count())), what + ": the skipped dispatch prebuilds did not settle: " + Describe(Prebuilds()));
 }
 
-void SkipUntilPrebuilt(const std::uint32_t* code) {
+void SkipUntilPrebuilt(const std::uint32_t* code, std::initializer_list<std::uint32_t> extra = {}) {
     const auto before = Prebuilds();
     auto built = before;
     for (std::uint32_t attempt = 0; attempt < before.attemptsPerKey && built.submitted == before.submitted; ++attempt) {
-        RunIndirect(code, Empty, "an empty indirect dispatch");
+        RunIndirect(code, Empty, "an empty indirect dispatch", GroupCounts, extra);
         AwaitPrebuilds("the skip");
         built = Prebuilds();
     }
@@ -286,6 +298,24 @@ int RegisteredWithCachedPlan() {
     return 0;
 }
 
+int LiftedOffsets() {
+    WarmUp();
+    const std::initializer_list<std::uint32_t> userData{0u, 0u, Low(IncrementsDescriptor.data()), High(IncrementsDescriptor.data())};
+    RunIndirect(LoadedIncrementProgram(LiftedFirst, 0), Counted, "the counted dispatch of the first copy", GroupCounts, userData, Increments[0]);
+    const auto* code = LoadedIncrementProgram(LiftedSecond, 1);
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    SkipUntilPrebuilt(code, userData);
+    const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(skipped.created == before.created + 1 && skipped.ahead == before.ahead + 1, "the skipped dispatch of the second copy did not build its pipeline ahead");
+    RunIndirect(code, Counted, "the counted dispatch of the second copy", GroupCounts, userData, Increments[1]);
+    const auto counted = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(counted.created == skipped.created, "the counted dispatch of the second copy created " + std::to_string(counted.created - skipped.created) + " compute pipelines after its skipped dispatch prebuilt one");
+    RunIndirect(LoadedIncrementProgram(LiftedThird, 2), Counted, "the counted dispatch of the third copy", GroupCounts, userData, Increments[2]);
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == counted.created, "the third copy did not share the pipeline of the second, so its load offset was not lifted");
+    std::cout << "skipped dispatch prebuild test passed (lifted offsets): " << Describe(Prebuilds()) << '\n';
+    return 0;
+}
+
 int QueuedLabelRefusal() {
     using AgcDriver::Graphics::Recorder;
     using AgcDriver::GuestMemory::WaitRefusal;
@@ -347,7 +377,7 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         Setup();
-        const int status = mode == "--before-device" ? BeforeDevice() : mode == "--registered" ? RegisteredWithCachedPlan() : mode == "--first-use" ? FirstUse() : PrebuildBeforeUse(mode == "--off");
+        const int status = mode == "--before-device" ? BeforeDevice() : mode == "--registered" ? RegisteredWithCachedPlan() : mode == "--first-use" ? FirstUse() : mode == "--lifted-offsets" ? LiftedOffsets() : PrebuildBeforeUse(mode == "--off");
         AgcDriverShutdown_nid_postfix();
         return status;
     } catch (const std::exception& error) {
