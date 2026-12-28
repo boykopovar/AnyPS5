@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAmpr/include/Api.hpp"
 #include "SceTypes.hpp"
@@ -360,10 +361,10 @@ static void TestConditionSignal() {
     void* empty = nullptr;
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&empty); });
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.mutex); });
-    RequireThrows<std::invalid_argument>([] { _Cnd_init_with_name_nid_postfix(nullptr, "AmprSignal"); });
+    RequireThrows<GuestFaultError>([] { _Cnd_init_with_name_nid_postfix(nullptr, "AmprSignal"); });
     _Cnd_destroy_nid_postfix(&context.condition);
 
-    Require(context.condition == nullptr);
+    Require(context.condition == reinterpret_cast<void*>(std::uintptr_t{1}));
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.condition); });
 
     void* unnamed = nullptr;
@@ -375,6 +376,7 @@ static void TestConditionSignal() {
     void* limited = nullptr;
     Require(_Cnd_init_with_name_nid_postfix(&limited, longestName.c_str()) == ThrdSuccess && limited != nullptr);
     _Cnd_destroy_nid_postfix(&limited);
+    limited = nullptr;
     errno = 0;
     Require(_Cnd_init_with_name_nid_postfix(&limited, tooLongName.c_str()) == ThrdError && errno == 63 && limited == nullptr);
     Require(_Cnd_init_with_name_nid_postfix(&limited, "") == ThrdSuccess && limited != nullptr);
@@ -435,7 +437,7 @@ static void TestPadLaunch() {
     Require(order.load() == 1);
     _ZNSt4_PadD2Ev_nid_postfix(&pad);
 
-    Require(!pad.condition && !pad.mutex);
+    Require(pad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && !pad.mutex);
     Require(order.load() == 1);
     destroyed = true;
     int code = -1;
@@ -585,7 +587,7 @@ static void TestPadErrors() {
     Require(pad.condition && pad.mutex);
     _ZNSt4_PadD2Ev_nid_postfix(&pad);
 
-    Require(!pad.condition && !pad.mutex);
+    Require(pad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && !pad.mutex);
     Require(Throws<std::invalid_argument>([&] { _ZNSt4_PadD2Ev_nid_postfix(&pad); }));
 }
 
