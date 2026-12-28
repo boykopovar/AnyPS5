@@ -1743,7 +1743,6 @@ int APS5_VABI libSceNKWebKitLegacyUnknown_sskXCk7XoHY_nid_no_patch();
 int APS5_VABI _ZN7WebCore11DisplayList8DrawPathD0Ev();
 int APS5_VABI _ZN7WebCore17FrameLoaderClientC2ERKS0_();
 int APS5_VABI _ZN7WebCore17LibWebRTCProvider19unregisterMDNSNamesEN3WTF16ObjectIdentifierINS_22DocumentIdentifierTypeEEE();
-int APS5_VABI _ZNK7WebCore16HTMLInputElement4sizeEv();
 int APS5_VABI libSceNKWebKitLegacyUnknown_t9XUoJbebeo_nid_no_patch();
 int APS5_VABI _ZN7Nicosia29ImageBackingTextureMapperImpl11flushUpdateEv();
 int APS5_VABI _ZN7WebCore20DecodeOrderSampleMap20findDependentSamplesEPNS_11MediaSampleE();

@@ -191,13 +191,10 @@ namespace {
 using namespace NKWebKit;
 using namespace NKWebKit::WebCoreAbi;
 using Dom::Checked;
+using Dom::ValueOf;
 using Markup::NodeName;
 using WtfAbi::AtomString;
 using WtfAbi::String;
-
-const AtomString& ValueOf(const Element& element, NodeName name) {
-    return Dom::ValueOf(Dom::FindAttribute(element, *Markup::NameForNode(name).Get()));
-}
 
 OwnedUrl AddressOf(const Element& anchor) {
     return Dom::CompleteUrl(Dom::DocumentOf(anchor), ValueOf(anchor, NodeName::hrefAttr).string, false);
