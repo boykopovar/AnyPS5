@@ -98,9 +98,11 @@ static std::uint32_t RackMaxChannels(std::uint32_t rackId, const RackOptions& op
     return NGS2_MAX_CHANNELS;
 }
 
-static bool CustomMasteringHasModules(std::uint32_t rackId, const Ngs2RackOption* option) {
-    if (rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING || PS4_LIBRARY || option->size < sizeof(Ngs2CustomRackOption)) return false;
-    return reinterpret_cast<const Ngs2CustomRackOption*>(option)->num_modules != 0;
+static bool CustomMasteringHasModules(std::uint32_t rackId, const Ngs2RackOption* option, std::uint32_t optionSize) {
+    if (rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING || PS4_LIBRARY || optionSize < sizeof(Ngs2CustomRackOption)) return false;
+    Ngs2CustomRackOption custom{};
+    if (!ReadGuest(reinterpret_cast<const Ngs2CustomRackOption*>(option), custom)) GuestFault_nid_no_patch(__func__);
+    return custom.num_modules != 0;
 }
 
 enum class RackOperation { Query, Create };
@@ -111,31 +113,36 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
         options = DefaultRackOption(rackId);
         return SCE_NGS2_OK;
     }
-    if (option->size != size) {
-        if (CustomMasteringHasModules(rackId, option)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
+    std::uint32_t optionSize = 0;
+    if (!ReadGuestBytes(&optionSize, option, sizeof(optionSize))) GuestFault_nid_no_patch(__func__);
+    if (optionSize != size) {
+        if (CustomMasteringHasModules(rackId, option, optionSize)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
         const auto* bytes = reinterpret_cast<const unsigned char*>(option);
-        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_SAMPLER && option->size == 168) {
+        const auto copyRange = [&](void* dst, std::size_t offset, std::size_t count) {
+            if (!ReadGuestBytes(dst, bytes + offset, count)) GuestFault_nid_no_patch(__func__);
+        };
+        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_SAMPLER && optionSize == 168) {
             options = {};
             options.common.size = size;
-            std::memcpy(options.common.name, bytes + 8, 16);
-            std::memcpy(&options.common.flags, bytes + 24, 6 * sizeof(std::uint32_t));
-            std::memcpy(&options.sampler.max_channel_works, bytes + 128, 9 * sizeof(std::uint32_t));
-        } else if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_MASTERING && option->size == 136) {
+            copyRange(options.common.name, 8, 16);
+            copyRange(&options.common.flags, 24, 6 * sizeof(std::uint32_t));
+            copyRange(&options.sampler.max_channel_works, 128, 9 * sizeof(std::uint32_t));
+        } else if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_MASTERING && optionSize == 136) {
             options = {};
             options.common.size = size;
-            std::memcpy(options.common.name, bytes + 8, 16);
-            std::memcpy(&options.common.flags, bytes + 24, 6 * sizeof(std::uint32_t));
-            std::memcpy(&options.mastering.max_channels, bytes + 128, 2 * sizeof(std::uint32_t));
-        } else if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_REVERB && option->size == 136) {
+            copyRange(options.common.name, 8, 16);
+            copyRange(&options.common.flags, 24, 6 * sizeof(std::uint32_t));
+            copyRange(&options.mastering.max_channels, 128, 2 * sizeof(std::uint32_t));
+        } else if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_REVERB && optionSize == 136) {
             options = {};
             options.common.size = size;
-            std::memcpy(options.common.name, bytes + 8, 16);
-            std::memcpy(&options.common.flags, bytes + 24, 6 * sizeof(std::uint32_t));
-            std::memcpy(&options.reverb.max_channels, bytes + 128, 2 * sizeof(std::uint32_t));
-        } else throw std::invalid_argument("NGS2: unexpected rack option size " + std::to_string(option->size));
+            copyRange(options.common.name, 8, 16);
+            copyRange(&options.common.flags, 24, 6 * sizeof(std::uint32_t));
+            copyRange(&options.reverb.max_channels, 128, 2 * sizeof(std::uint32_t));
+        } else throw std::invalid_argument("NGS2: unexpected rack option size " + std::to_string(optionSize));
     } else {
         options = {};
-        std::memcpy(&options, option, size);
+        if (!ReadGuestBytes(&options, option, size)) GuestFault_nid_no_patch(__func__);
     }
     if (!PS4_LIBRARY && (rackId == SCE_NGS2_RACK_ID_SAMPLER || rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER)) {
         const auto blocks = rackId == SCE_NGS2_RACK_ID_SAMPLER ? options.sampler.max_waveform_blocks : options.customSampler.max_waveform_blocks;
