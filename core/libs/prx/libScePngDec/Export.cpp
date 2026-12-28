@@ -841,8 +841,6 @@ int32_t APS5_VABI scePngDecDecode(void* handle, const PngDecDecodeParam* param, 
         return decodePngBytes(localContext, localParam, std::span<const std::uint8_t>(pngBytes.get(), localParam.png_mem_size), imageInfo);
     } catch (const std::bad_alloc&) {
         return SCE_PNG_DEC_ERROR_DECODE_ERROR;
-    } catch (const std::runtime_error&) {
-        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
     }
 }
 
@@ -876,8 +874,6 @@ int32_t APS5_VABI scePngDecParseHeader(const PngDecParseParam* param, PngDecImag
         if (!CopyOutPreservingErrno(imageInfo, &localInfo, sizeof(localInfo))) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
         return 0;
     } catch (const std::bad_alloc&) {
-        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
-    } catch (const std::runtime_error&) {
         return SCE_PNG_DEC_ERROR_DECODE_ERROR;
     }
 }
