@@ -9296,16 +9296,23 @@ bool GuestBufferMemory::guestMirrorReachable(bool addressable) const {
     if (!GuestMirror::Possible(context)) return false;
     if (std::ranges::any_of(regions, [&](const Region& region) { return guestMirrorCandidate(region, addressable) && GuestMirror::Armable(region.begin); })) return true;
     if (!addressable || space == nullptr || !context.bufferDeviceAddress) return false;
+    constexpr std::uint32_t PostponedBuilds = 64;
     static std::atomic<std::uint64_t> probed{0};
-    if (space->serial != 0 && probed.exchange(space->serial, std::memory_order_relaxed) == space->serial) return false;
+    static std::atomic<std::uint32_t> buildsLeft{0};
+    if (space->serial != 0 && probed.exchange(space->serial, std::memory_order_relaxed) == space->serial) {
+        if (buildsLeft.load(std::memory_order_relaxed) == 0u || buildsLeft.fetch_sub(1u, std::memory_order_relaxed) != 1u) return false;
+    }
     bool held = false;
+    bool postponed = false;
     for (const auto& range : space->ranges) {
         if ((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u) continue;
         const bool heldBefore = GuestMirror::ArmingHeld(range.begin);
         if (GuestMirror::Armable(range.begin)) return true;
         held = held || heldBefore || GuestMirror::ArmingHeld(range.begin);
+        postponed = postponed || GuestMirror::ArmingPostponed(range.begin);
     }
     if (held) probed.store(0, std::memory_order_relaxed);
+    buildsLeft.store(postponed ? PostponedBuilds : 0u, std::memory_order_relaxed);
     return false;
 }
 

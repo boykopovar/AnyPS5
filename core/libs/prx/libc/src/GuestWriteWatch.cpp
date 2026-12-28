@@ -1238,6 +1238,18 @@ public:
         return false;
     }
 
+    bool WritesPostponed(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || !Watch::Get().Available() || !_running.load(std::memory_order_acquire)) return false;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+        std::vector<std::vector<std::uintptr_t>> groups;
+        if (!armedRanges(pageStart(begin), pageEnd(end), ranges, groups)) return false;
+        const std::lock_guard lock(_lock);
+        return std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+            const auto overlaps = [&](const auto& held) { return held.first < range.second && range.first < held.second; };
+            return std::any_of(_hostWrites.begin(), _hostWrites.end(), overlaps) || std::any_of(_writableHolds.begin(), _writableHolds.end(), overlaps) || std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < range.second && range.first < trap.last; }) || protectionIs(range.first, range.second, PROT_READ | PROT_WRITE);
+        });
+    }
+
     bool WritesArmed(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin || !_noticing.load(std::memory_order_acquire)) return false;
         const std::lock_guard lock(_lock);
@@ -3876,6 +3888,16 @@ bool GuestWriteWatchArmWrites_nid_no_patch(std::uintptr_t address, std::size_t b
 bool GuestWriteWatchWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
 #if defined(APS5_LINUX_READ_TRAPS)
     return bytes != 0 && address + bytes > address && ReadTraps::Get().WritesArmed(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+bool GuestWriteWatchWritesPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#if defined(APS5_LINUX_READ_TRAPS)
+    return bytes != 0 && address + bytes > address && ReadTraps::Get().WritesPostponed(address, address + bytes);
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);

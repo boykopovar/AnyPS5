@@ -141,6 +141,7 @@ public:
         std::uint64_t graphicsQueueSubmits = 0;
         std::uint64_t firstUses = 0;
         std::uint64_t heldArms = 0;
+        std::uint64_t postponedArms = 0;
         std::uint64_t reused = 0;
         std::uint64_t reclaimed = 0;
         std::uint64_t residentBlocks = 0;
@@ -157,9 +158,11 @@ public:
     static void SetGraphicsQueueBindsForTests(bool enabled);
     static void SetBeforeRecordForTests(std::function<void()> action);
     static void RunBeforeRecordForTests();
+    static void SetAfterArmForTests(std::function<void()> action);
     static bool Possible(const Context& context);
     static bool Armable(std::uint64_t address);
     static bool ArmingHeld(std::uint64_t address);
+    static bool ArmingPostponed(std::uint64_t address);
 
     ~GuestMirror();
     GuestMirror(const GuestMirror&) = delete;
@@ -213,9 +216,15 @@ private:
     bool submit(const Job& job);
     void retire(std::uint64_t block, Recorder& recorder);
     void refuseRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
-    enum class Arming : std::uint8_t { Armed, Held, Refused };
+    enum class Arming : std::uint8_t { Armed, Held, Postponed, Refused };
+    struct Retry {
+        std::uint64_t at = 0;
+        std::uint64_t wait = 0;
+    };
     Arming arm(std::uint64_t begin, std::uint64_t end);
-    bool armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end);
+    Arming armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end);
+    void postpone(std::uint64_t block);
+    bool awaitsRetry(std::uint64_t block) const;
     void uploadPages(Work& work, Recorder& recorder);
     void dropUnreadable(Recorder& recorder);
     void dropAliased(Recorder& recorder);
@@ -255,6 +264,8 @@ private:
     std::atomic<bool> anyUnrecorded{false};
     std::uint64_t epoch = 1;
     std::unordered_map<std::uint64_t, bool> refusedKeys;
+    std::unordered_map<std::uint64_t, Retry> retries;
+    std::uint64_t services = 0;
     std::mutex observedMutex;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> observed;
     std::deque<Job> jobs;

@@ -157,6 +157,7 @@ bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_
 void GuestArenaHoldArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaArmingPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestArenaWriteNoticePages_nid_no_patch();
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;

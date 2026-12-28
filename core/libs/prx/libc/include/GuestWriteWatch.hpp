@@ -46,6 +46,7 @@ std::uint64_t GuestWriteWatchReadTrapGeneration_nid_postfix();
 void GuestWriteWatchSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
 bool GuestWriteWatchArmWrites_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchWritesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestWriteWatchWritesPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestWriteWatchWriteOpens_nid_no_patch();
 bool GuestWriteWatchRetryStore_nid_no_patch(std::uintptr_t address);
 void GuestWriteWatchHoldWritable_nid_no_patch(const void* pointer, std::size_t bytes);

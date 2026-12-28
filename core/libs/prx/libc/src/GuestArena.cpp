@@ -1502,6 +1502,14 @@ bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes
 #endif
 }
 
+bool GuestArenaArmingPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().ArmingPostponed(address, bytes);
+#else
+    return GuestWriteWatch::GuestWriteWatchWritesPostponed_nid_no_patch(address, bytes);
+#endif
+}
+
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
     accessObserver.store(callback, std::memory_order_release);
 }

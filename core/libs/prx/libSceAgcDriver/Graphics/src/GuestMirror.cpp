@@ -31,6 +31,9 @@ constexpr std::uint64_t Page = GuestMirrorTable::PageBytes;
 constexpr std::uint64_t DefaultSpanGiB = 64;
 constexpr std::uint32_t AllPages = (1u << (Block / Page)) - 1u;
 constexpr std::size_t EvictionsPerService = 64;
+constexpr std::uint64_t FirstRetryServices = 16;
+constexpr std::uint64_t LastRetryServices = 4096;
+constexpr std::size_t RetriesKept = 4096;
 constexpr VkAccessFlags MirrorReads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 
 std::atomic<std::uint64_t> spanForTests{0};
@@ -40,6 +43,7 @@ thread_local GuestMirrorUse* currentUse = nullptr;
 constexpr std::chrono::milliseconds UnbindRetryPause{250};
 std::atomic<bool> beforeRecordSet{false};
 std::function<void()> beforeRecordForTests;
+std::function<void()> afterArmForTests;
 
 std::uint64_t settingOr(const char* value, std::uint64_t fallback) {
     if (value == nullptr || *value == '\0') return fallback;
@@ -405,6 +409,11 @@ void GuestMirror::RunBeforeRecordForTests() {
     action();
 }
 
+void GuestMirror::SetAfterArmForTests(std::function<void()> action) {
+    const std::lock_guard lock(GuestMemory::GpuMutex());
+    afterArmForTests = std::move(action);
+}
+
 bool GuestMirror::Possible(const Context& context) {
     if (!Enabled() || !context.sparseBinding || !context.sparseResidencyBuffer || context.device == VK_NULL_HANDLE) return false;
     auto& held = registry();
@@ -422,6 +431,10 @@ bool GuestMirror::Armable(std::uint64_t address) {
 
 bool GuestMirror::ArmingHeld(std::uint64_t address) {
     return GuestPushPages().ArmingHeld(address / Block * Block, static_cast<std::size_t>(Block));
+}
+
+bool GuestMirror::ArmingPostponed(std::uint64_t address) {
+    return GuestPushPages().ArmingPostponed(address / Block * Block, static_cast<std::size_t>(Block));
 }
 
 std::shared_ptr<GuestMirror> GuestMirror::Existing(VkDevice device) {
@@ -780,21 +793,41 @@ bool GuestMirror::FirstRefusal(std::uint64_t key) {
 GuestMirror::Arming GuestMirror::arm(std::uint64_t begin, std::uint64_t end) {
     GuestPushPages pages;
     const auto held = [&] { return pages.ArmingHeld(begin, static_cast<std::size_t>(end - begin)); };
+    auto arming = Arming::Refused;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (held()) return Arming::Held;
-        if (armNow(pages, begin, end)) return Arming::Armed;
+        arming = armNow(pages, begin, end);
+        if (arming == Arming::Armed) return arming;
     }
-    return held() ? Arming::Held : Arming::Refused;
+    return held() ? Arming::Held : arming;
 }
 
-bool GuestMirror::armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end) {
+GuestMirror::Arming GuestMirror::armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end) {
+    const auto size = static_cast<std::size_t>(end - begin);
+    const auto unarmed = [&] { return pages.ArmingPostponed(begin, size) ? Arming::Postponed : Arming::Refused; };
     if (subscription == nullptr) {
-        if (!pages.Arm(begin, static_cast<std::size_t>(end - begin))) return false;
+        if (!pages.Arm(begin, size)) return unarmed();
         subscription = std::make_unique<PushSubscription>();
     }
-    if (!subscription->Live()) return false;
-    static_cast<void>(subscription->HoldAndArm(pages, begin, end));
-    return subscription->Cover(pages, begin, end) == PushCoverage::Trapped && GuestHasOneView(begin, end);
+    if (!subscription->Live()) return Arming::Refused;
+    const bool armed = subscription->HoldAndArm(pages, begin, end);
+    if (afterArmForTests) afterArmForTests();
+    if (!GuestHasOneView(begin, end)) return Arming::Refused;
+    if (subscription->Cover(pages, begin, end) == PushCoverage::Trapped) return Arming::Armed;
+    return armed ? Arming::Postponed : unarmed();
+}
+
+void GuestMirror::postpone(std::uint64_t block) {
+    ++statistics.postponedArms;
+    if (retries.size() >= RetriesKept && !retries.contains(block)) retries.clear();
+    auto& retry = retries[block];
+    retry.wait = std::clamp(retry.wait * 2u, FirstRetryServices, LastRetryServices);
+    retry.at = services + retry.wait;
+}
+
+bool GuestMirror::awaitsRetry(std::uint64_t block) const {
+    const auto found = retries.find(block);
+    return found != retries.end() && services < found->second.at;
 }
 
 void GuestMirror::noteUnrecorded(const Unrecorded& lost) {
@@ -851,6 +884,9 @@ void GuestMirror::uploadPages(Work& work, Recorder& recorder) {
             if (const auto arming = arm(begin, end); arming != Arming::Armed) {
                 if (arming == Arming::Held) {
                     ++statistics.heldArms;
+                    retire(block, recorder);
+                } else if (arming == Arming::Postponed) {
+                    postpone(block);
                     retire(block, recorder);
                 } else {
                     const std::array run{std::pair{blockAddress, blockAddress + Block}};
@@ -942,7 +978,7 @@ void GuestMirror::schedule(Recorder& recorder) {
     std::size_t unserved = 0;
     const bool paused = bindFailed || std::chrono::steady_clock::now() < bindPausedUntil;
     for (const auto block : state.Requests()) {
-        if (paused) {
+        if (paused || awaitsRetry(block)) {
             static_cast<void>(state.Retire(block, 0));
             continue;
         }
@@ -960,6 +996,11 @@ void GuestMirror::schedule(Recorder& recorder) {
             ReturnGuestMirrorBytes(Block);
             if (arming == Arming::Held) {
                 ++statistics.heldArms;
+                continue;
+            }
+            if (arming == Arming::Postponed) {
+                postpone(block);
+                static_cast<void>(state.Retire(block, 0));
                 continue;
             }
             const std::array run{std::pair{begin, begin + Block}};
@@ -1011,6 +1052,11 @@ void GuestMirror::fillBound(Work& work, Recorder& recorder) {
             ++statistics.heldArms;
             continue;
         }
+        if (arming == Arming::Postponed) {
+            postpone(block);
+            retire(block, recorder);
+            continue;
+        }
         if (arming == Arming::Refused) {
             const std::array run{std::pair{begin, end}};
             refuseRuns(run, recorder);
@@ -1026,6 +1072,7 @@ void GuestMirror::fillBound(Work& work, Recorder& recorder) {
         work.copies.push_back({at, begin - base, Block});
         work.pages[block] = AllPages;
         state.Fill(block, recorder.OpenSerial());
+        retries.erase(block);
         tableChanges.emplace_back(block, state.Entry(block));
         statistics.fillBytes += Block;
     }
@@ -1110,6 +1157,7 @@ void GuestMirror::Service(Recorder& recorder) {
         writes.swap(observed);
     }
     std::lock_guard lock(mutex);
+    ++services;
     Work work;
     work.clearTable = !std::exchange(tableCleared, true);
     refuseRuns(writes, recorder);
@@ -1352,10 +1400,10 @@ void GuestMirror::report() {
     if (now - reportedAt < 10u) return;
     reportedAt = now;
     const auto counts = state.Totals();
-    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu arms held, %llu views served, %llu views missed, %llu shader misses\n",
+    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu arms held, %llu arms put off, %llu views served, %llu views missed, %llu shader misses\n",
         state.ResidentBlocks(), state.Slots(), static_cast<unsigned long long>(counts.requested), static_cast<unsigned long long>(counts.filled), statistics.fillBytes / 1048576.0,
         static_cast<unsigned long long>(statistics.pageUploads), statistics.pageBytes / 1048576.0, static_cast<unsigned long long>(counts.retired), static_cast<unsigned long long>(statistics.evicted),
-        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(statistics.heldArms), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
+        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(statistics.heldArms), static_cast<unsigned long long>(statistics.postponedArms), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
 }
 
 }

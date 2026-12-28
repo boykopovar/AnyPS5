@@ -409,6 +409,13 @@ public:
         return overlapsOwnedRange(armingHeld, address & ~(ownedBlockBytes - 1), ((address + bytes - 1) | (ownedBlockBytes - 1)) + 1);
     }
 
+    bool ArmingPostponed(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        if (!sharedViewMade.load(std::memory_order_acquire) && !armPrivateBlocks()) return false;
+        std::lock_guard lock(mutex);
+        return visitNoticed(address, address + bytes, [&](std::uintptr_t block) { return noticeable(block) || inUse(block); }, [&](SharedPage& page, std::uint8_t) { return noticeable(page) || inUse(page); });
+    }
+
     bool ArmNotices(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
         std::lock_guard lock(mutex);
@@ -1360,6 +1367,10 @@ private:
         const auto view = views.find(block);
         if (view != views.end() ? !view->second.resident : privateAllocationEnd(block) < block + ownedBlockBytes) return false;
         return wholeBlockWritable(block);
+    }
+
+    bool inUse(std::uintptr_t block) const {
+        return armPrivateBlocks() && (armingHeldOver(block) || overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes));
     }
 
     bool armNotice(std::uintptr_t block) {
@@ -2416,6 +2427,17 @@ private:
             const auto& view = views.at(alias);
             return !view.resident && !view.fileBacked && view.hostWrites == 0 && view.hostImports == 0;
         });
+    }
+
+    bool inUse(const SharedPage& page) const {
+        if (page.comparedWhenShared) return false;
+        bool used = page.pins != 0;
+        for (const auto alias : page.aliases) {
+            const auto& view = views.at(alias);
+            if (view.resident || view.fileBacked) return false;
+            used = used || view.hostWrites != 0 || view.hostImports != 0;
+        }
+        return used;
     }
 
     bool tracked(const SharedPage& page, std::uint8_t mask) const {

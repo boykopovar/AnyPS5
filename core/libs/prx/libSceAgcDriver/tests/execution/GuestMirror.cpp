@@ -1104,6 +1104,115 @@ void DiscardedPagesTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     std::cout << "a discarded batch's dirty pages are uploaded again\n";
 }
 
+int ReadsUntilResidentAgain(const Mirror& mirror, std::uint64_t address, int most, const std::function<void()>& read, const std::string& what) {
+    for (int reads = 1; reads <= most; ++reads) {
+        read();
+        mirror.Settle();
+        Require(mirror.StateOf(address) != State::Refused, "guest mirror: " + what + " was refused for good at read " + std::to_string(reads));
+        if (mirror.StateOf(address) == State::Resident) return reads;
+    }
+    Require(false, "guest mirror: " + what + " is " + StateName(mirror.StateOf(address)) + " after " + std::to_string(most) + " reads");
+    return 0;
+}
+
+std::unique_ptr<GuestArena::HostWrite> ReadFileInto(const GuestHeap& heap, std::uint64_t block) {
+    return std::make_unique<GuestArena::HostWrite>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(heap.Address() + block * Block + Block / 2u)), static_cast<std::size_t>(Block / 4u));
+}
+
+void ReadBothWays(AgcDriver::VulkanDevice& device, const GuestHeap& heap, std::uint64_t block, std::uint32_t seed, const OutputBlock& output, const std::string& what) {
+    CopyView(device, heap.At(block), output);
+    RequireRead(output, seed, "a V# read of " + what);
+    LoadAddress(device, heap.At(block), output);
+    RequireRead(output, seed, "an address read of " + what);
+}
+
+#ifdef _WIN32
+void FileReadFirstMirrorTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const auto existing = [&] { return GuestMirror::Existing(device.graphicsContext().device); };
+    heap.Fill(0, 0xd0000000u);
+    auto file = ReadFileInto(heap, 0);
+    for (int read = 0; read < 8; ++read) {
+        LoadAddress(device, heap.At(0), output);
+        RequireRead(output, 0xd0000000u, "an address read while a file read fills part of the first block");
+        Require(existing() == nullptr, "guest mirror: a mirror was made while a file read fills part of the first block");
+    }
+    file.reset();
+    int reads = 0;
+    for (; reads < 200 && existing() == nullptr; ++reads) LoadAddress(device, heap.At(0), output);
+    Require(existing() != nullptr, "guest mirror: no mirror was made after the file read into the first block ended");
+    std::cout << "a mirror whose first block a file read was filling is made " << reads << " address reads after the file read ends\n";
+}
+#endif
+
+void FileReadTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    MakeResident(device, heap, 1, 0xd1000000u, output);
+    for (const bool resident : {false, true}) {
+        const std::uint64_t block = resident ? 1u : 2u;
+        const std::string what = resident ? "a resident block a file read fills in part" : "a block a file read fills in part";
+        const auto before = mirror.Counters();
+        auto file = ReadFileInto(heap, block);
+        int reads = 0;
+        for (; reads < 40; ++reads) {
+            const auto seed = 0xd2000000u + (resident ? 0x800000u : 0u) + (static_cast<std::uint32_t>(reads) << 8u);
+            heap.Fill(block, seed);
+            ReadBothWays(device, heap, block, seed, output, what);
+            mirror.Settle();
+            const auto state = mirror.StateOf(heap.At(block));
+            Require(state != State::Resident && state != State::Refused, "guest mirror: " + what + " is " + StateName(state));
+        }
+        const auto during = mirror.Counters();
+        const auto tries = during.postponedArms - before.postponedArms;
+        Require(tries != 0u && tries <= 6u, "guest mirror: " + what + " was tried " + std::to_string(tries) + " times over " + std::to_string(2 * reads) + " reads");
+        Require(during.orderedBinds == before.orderedBinds && during.threadBinds == before.threadBinds, "guest mirror: " + what + " was given device memory");
+        file.reset();
+        heap.Fill(block, 0xd4000000u);
+        const auto until = ReadsUntilResidentAgain(mirror, heap.At(block), 600, [&] { CopyView(device, heap.At(block), output); }, what);
+        RequireRead(output, 0xd4000000u, "a V# read after the file read ended");
+        heap.Fill(block, 0xd4000100u);
+        ReadBothWays(device, heap, block, 0xd4000100u, output, "a block that joined after its file read");
+        Require(mirror.Counters().served > during.served, "guest mirror: a block that joined after its file read is not what its V# range reads");
+        std::cout << what << " is tried " << tries << " times over " << 2 * reads << " reads and joins " << until << " V# reads after the file read ends\n";
+    }
+}
+
+void WritesWhileArmingTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const OutputBlock& output) {
+    const Mirror mirror(device);
+    struct Case {
+        std::uint64_t block;
+        int skipped;
+        const char* where;
+    };
+    for (const auto& [block, skipped, where] : {Case{3, 0, "before its bind"}, Case{4, 1, "before its fill"}, Case{5, 0, "at a page upload"}}) {
+        const std::string what = std::string("a block the title writes twice while it is armed ") + where;
+        const auto seed = 0xd5000000u + static_cast<std::uint32_t>(block << 16u);
+        const bool resident = block == 5u;
+        if (resident) MakeResident(device, heap, block, seed + 0x100u, output);
+        heap.Fill(block, seed);
+        const auto before = mirror.Counters();
+        int arms = 0;
+        int writes = 0;
+        GuestMirror::SetAfterArmForTests([&] {
+            if (arms++ < skipped || writes == 2) return;
+            heap.Store(block * Block + Block / 2u, static_cast<std::uint32_t>(++writes));
+        });
+        for (int read = 0; read < Attempts && writes < 2; ++read) {
+            CopyView(device, heap.At(block), output);
+            RequireRead(output, seed, "a V# read of " + what);
+            mirror.Settle();
+        }
+        GuestMirror::SetAfterArmForTests(nullptr);
+        Require(writes == 2 && mirror.Counters().postponedArms == before.postponedArms + 1u, "guest mirror: " + what + " was put off " + std::to_string(mirror.Counters().postponedArms - before.postponedArms) + " times by " + std::to_string(writes) + " writes");
+        Require(mirror.StateOf(heap.At(block)) != State::Refused && mirror.StateOf(heap.At(block)) != State::Resident, "guest mirror: " + what + " is " + StateName(mirror.StateOf(heap.At(block))));
+        const auto until = ReadsUntilResidentAgain(mirror, heap.At(block), 100, [&] {
+            CopyView(device, heap.At(block), output);
+            RequireRead(output, seed, "a V# read of " + what);
+        }, what);
+        ReadBothWays(device, heap, block, seed, output, what);
+        std::cout << what << " joins the mirror " << until << " V# reads later\n";
+    }
+}
+
 void ArmBlocks() {
     GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::ArmBlocks); });
 }
@@ -1112,6 +1221,7 @@ void UnarmableBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     const Mirror mirror(device);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
     const auto before = mirror.Counters();
+    const auto file = ReadFileInto(heap, 30);
     for (std::uint32_t round = 0; round < 3; ++round) {
         const auto view = 0x90000000u + (round << 20u);
         const auto load = 0xa0000000u + (round << 20u);
@@ -1126,6 +1236,7 @@ void UnarmableBlockTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap,
     const auto after = mirror.Counters();
     Require(mirror.StateOf(heap.At(30)) == State::Refused && mirror.StateOf(heap.At(31)) == State::Refused, "guest mirror: blocks that cannot be armed are " + StateName(mirror.StateOf(heap.At(30))) + " and " + StateName(mirror.StateOf(heap.At(31))) + ", not refused");
     Require(after.orderedBinds == before.orderedBinds && after.threadBinds == before.threadBinds && after.served == before.served, "guest mirror: a block that cannot be armed was given device memory");
+    Require(after.postponedArms == before.postponedArms, "guest mirror: a block that can never be armed was put off instead of refused");
     ArmBlocks();
     std::cout << "a block that cannot be armed is refused before it gets device memory, and its reads see every title write\n";
 }
@@ -1192,6 +1303,15 @@ int main(int argc, char** argv) {
         if (discardedFirst) {
             DiscardedFirstBatchTests(*device, heap, output);
             std::puts("guest mirror discarded first batch tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--late-arming") {
+#ifdef _WIN32
+            FileReadFirstMirrorTests(*device, heap, output);
+#endif
+            FileReadTests(*device, heap, output);
+            WritesWhileArmingTests(*device, heap, output);
+            std::puts("guest mirror late arming tests passed");
             return 0;
         }
         if (bindFailure) {
