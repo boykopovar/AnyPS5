@@ -206,7 +206,7 @@ OwnedUrl AddressOf(const Element& anchor) {
 String CrossOriginOf(const Element& element) {
     const String& value = ValueOf(element, NodeName::crossoriginAttr).string;
     if (!value.impl) return String();
-    return WtfAbi::MakeString(WtfAbi::EqualsLettersIgnoringAsciiCase(value.impl, "use-credentials") ? u"use-credentials" : u"anonymous");
+    return WtfAbi::MakeString(WtfAbi::EqualsIgnoringAsciiCase(value.impl, "use-credentials") ? u"use-credentials" : u"anonymous");
 }
 
 String ChildTextOf(const Element& parent) {
