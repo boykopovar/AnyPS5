@@ -188,6 +188,95 @@ std::optional<std::string> SystemLibraryPath(std::string_view path) {
 #if !defined(__EMSCRIPTEN__)
 namespace {
 
+#if defined(_WIN32)
+bool FirstSegmentForData(std::uint64_t address, std::uint64_t& first) {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(address), &module)) return false;
+  const auto base = reinterpret_cast<std::uint64_t>(module);
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+  const auto* sections = IMAGE_FIRST_SECTION(nt);
+  const auto count = nt->FileHeader.NumberOfSections;
+  bool relinked = false;
+  for (unsigned index = 0; index < count; ++index)
+    relinked = relinked || std::strncmp(reinterpret_cast<const char*>(sections[index].Name), ".elf0", IMAGE_SIZEOF_SHORT_NAME) == 0;
+  bool hasFirst = false;
+  for (unsigned index = 0; index < count; ++index) {
+    const auto& section = sections[index];
+    if (relinked && std::strncmp(reinterpret_cast<const char*>(section.Name), ".elf", 4) != 0) continue;
+    const auto start = base + section.VirtualAddress;
+    if (!hasFirst) first = start;
+    hasFirst = true;
+    if (address < start || address - start >= section.Misc.VirtualSize) continue;
+    return (section.Characteristics & IMAGE_SCN_MEM_WRITE) != 0 && (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0;
+  }
+  return false;
+}
+#else
+struct DataSegmentSearch {
+  std::uint64_t address;
+  std::uint64_t first;
+  bool contains;
+  bool data;
+};
+
+int FindDataSegment(dl_phdr_info* image, std::size_t, void* data) {
+  auto& search = *static_cast<DataSegmentSearch*>(data);
+  const Elf64_Phdr* first = nullptr;
+  for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
+    const auto& header = image->dlpi_phdr[index];
+    if (header.p_type != PT_LOAD) continue;
+    if (first == nullptr && !IsPageZeroAlias(*image, header)) first = &header;
+    const auto start = image->dlpi_addr + header.p_vaddr;
+    if (search.address < start || search.address - start >= header.p_memsz) continue;
+    search.contains = true;
+    search.data = search.data || ((header.p_flags & PF_W) != 0 && (header.p_flags & PF_X) == 0);
+  }
+  if (!search.contains) return 0;
+  if (first == nullptr) search.data = false;
+  else search.first = image->dlpi_addr + first->p_vaddr;
+  return 1;
+}
+
+bool FirstSegmentForData(std::uint64_t address, std::uint64_t& first) {
+  DataSegmentSearch search{address, 0, false, false};
+  dl_iterate_phdr(FindDataSegment, &search);
+  if (search.contains) {
+    first = search.first;
+    return search.data;
+  }
+#if defined(__APPLE__)
+  Dl_info image{};
+  if (!dladdr(reinterpret_cast<void*>(address), &image) || image.dli_fbase == nullptr) return false;
+  const auto* header = static_cast<const mach_header_64*>(image.dli_fbase);
+  first = reinterpret_cast<std::uint64_t>(header);
+  const auto forEachSegment = [header](auto visit) {
+    const auto* command = reinterpret_cast<const load_command*>(header + 1);
+    for (std::uint32_t index = 0; index < header->ncmds; ++index) {
+      if (command->cmd == LC_SEGMENT_64) visit(*reinterpret_cast<const segment_command_64*>(command));
+      command = reinterpret_cast<const load_command*>(reinterpret_cast<const std::uint8_t*>(command) + command->cmdsize);
+    }
+  };
+  std::uint64_t slide = 0;
+  forEachSegment([&](const segment_command_64& segment) {
+    if (std::strncmp(segment.segname, SEG_TEXT, sizeof(segment.segname)) == 0) slide = first - segment.vmaddr;
+  });
+  bool data = false;
+  forEachSegment([&](const segment_command_64& segment) {
+    const auto start = slide + segment.vmaddr;
+    if (address >= start && address - start < segment.vmsize)
+      data = (segment.initprot & VM_PROT_WRITE) != 0 && (segment.initprot & VM_PROT_EXECUTE) == 0;
+  });
+  return data;
+#else
+  return false;
+#endif
+}
+#endif
+
 int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
 #if defined(_WIN32)
   if (FillKnownUnwindImage(addr, info)) return 0;
@@ -328,9 +417,9 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleIn
   std::uint64_t size = 0;
   if (!CopyUnwindSize(info, size)) return SCE_KERNEL_ERROR_EFAULT;
   if (size < sizeof(ModuleInfoForUnwind)) return SCE_KERNEL_ERROR_EINVAL;
-  if (flags == 2) NotImplemented_nid_no_patch("sceKernelGetModuleInfoForUnwind: flags 2, a search by the module's second address range");
   ModuleInfoForUnwind local{};
-  if (FindModuleInfoForUnwind(addr, &local) != 0) {
+  std::uint64_t search = addr;
+  if ((flags == 2 && !FirstSegmentForData(addr, search)) || FindModuleInfoForUnwind(search, &local) != 0) {
     constexpr ModuleInfoForUnwind empty{};
     if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_KERNEL_ERROR_ESRCH;

@@ -183,9 +183,10 @@ endif()
 
 if(BUILD_TESTING)
     add_test(NAME guest_http2_dns_override COMMAND guest_http2_transport_tests --dns-override)
-    set_tests_properties(guest_http2_dns_override PROPERTIES TIMEOUT 30)
+    add_test(NAME guest_http2_pending_lookups COMMAND guest_http2_transport_tests --pending-lookups)
+    set_tests_properties(guest_http2_dns_override guest_http2_pending_lookups PROPERTIES TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(guest_http2_dns_override PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_http2_dns_override guest_http2_pending_lookups PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
     endif()
 endif()

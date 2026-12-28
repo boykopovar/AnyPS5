@@ -1,0 +1,9 @@
+# libkernel
+
+## change [scePthreadCondWait / scePthreadCondTimedwait]
+
+- [scePthreadCondWait / scePthreadCondTimedwait](../../../core/libs/prx/libkernel/Pthread/src/Cond.cpp) (libkernel): Cancellation order and title processes are unmeasured. A null mutex still throws a host exception in the untimed wait. Only the timed wait with a live condition was measured for this case (11.60, one payload, signal 11). Ownership is checked before waiting, as in libthr's [`cond_wait_common`](https://github.com/freebsd/freebsd-src/blob/main/lib/libthr/thread/thr_cond.c#L1992-L2029). PS5 payloads gave `EPERM` for unowned mutexes (13.60 all types, 11.60 default). On 13.60 the adaptive initializer (slot 1), an uninitialized slot and another thread's mutex gave `EPERM`, a destroyed mutex (slot 2) gave `EINVAL`, and recursive waits released and restored the full depth. Destroy stores 1 (rejected with `EINVAL`) and leaves uninitialized slots alone. Cancellation restores the mutex and depth before cleanup and forwards a wake per POSIX.
+
+## change [scePthreadMutexTrylock]
+
+- [scePthreadMutexTrylock](../../../core/libs/prx/libkernel/Pthread/src/Mutex.cpp) (libkernel) - a second trylock by the thread that holds an adaptive mutex (type 4) returns `EINVAL`, as a PS5 payload process (firmware 11.60, one run) did and as [obSCEne measured on a PS5 with system software 12.40](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L4057-L4061); FreeBSD libthr returns `EBUSY`. An error-check mutex gave `EBUSY` in both, a normal one in obSCEne's, as here. Both probes set the type with `scePthreadMutexattrSettype`; the adaptive static initializer and `pthread_mutex_trylock` use the same type here and are taken to answer alike, unmeasured. A blocking relock still returns `EDEADLK`, from libthr, unmeasured.

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
@@ -16,6 +17,14 @@
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
+
+void AddActiveLabelWaiter() {
+    activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void RemoveActiveLabelWaiter() {
+    activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed);
+}
 
 DeferredLabels& deferredLabels() {
     struct Slot {};
@@ -85,6 +94,10 @@ std::chrono::microseconds Driver::labelFlushDeadline() {
 }
 
 std::chrono::microseconds Driver::labelIdleDeadline() {
+    return EffectiveLabelIdleDeadline(labelDeadlines());
+}
+
+std::chrono::microseconds Driver::labelIdleFallbackDeadline() {
     return labelDeadlines().idle;
 }
 
@@ -150,6 +163,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         VulkanDevice* device;
         ~Clear() {
             const bool failed = std::uncaught_exceptions() != 0;
+            if (failed) NoteResultWarning(ResultWarning::LabelsDropped);
             if (failed) std::fprintf(stderr, "[gpu] queue 0x%x dropped %zu queued labels: their record failed\n", queue, labels.size());
             if (failed && device != nullptr) {
                 device->DropEarlyLabelReap();
@@ -347,6 +361,19 @@ Driver::RecaptureScope::RecaptureScope() {
 
 Driver::RecaptureScope::~RecaptureScope() {
     Recapturing::Set(false);
+}
+
+bool& Driver::specializedImageSelectors() {
+    thread_local bool specialized = false;
+    return specialized;
+}
+
+Driver::SpecializedSelectorsScope::SpecializedSelectorsScope() : previous(specializedImageSelectors()) {
+    specializedImageSelectors() = true;
+}
+
+Driver::SpecializedSelectorsScope::~SpecializedSelectorsScope() {
+    specializedImageSelectors() = previous;
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {
