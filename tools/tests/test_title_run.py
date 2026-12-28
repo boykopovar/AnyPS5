@@ -327,6 +327,35 @@ class AnalysisTests(unittest.TestCase):
                 path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
                 self.assertEqual(title_run.read_summary(path), dict(identity, presents=400, fps=20.0))
 
+    def test_malformed_periodic_rows_do_not_hide_valid_capture_measurements(self):
+        path = self.root / "aps5-summary.jsonl"
+        identity = {"gpu": "GPU", "driver": "Driver", "os": "OS"}
+        capture = dict(identity, presents=300, window={"ms": 10000}, trace="capture.json.gz")
+        malformed = [
+            {"interval_start_s": None},
+            {"interval_start_s": 10, "interval_end_s": 0, "presents": 100, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "presents": 100, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "interval_end_s": 10, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "interval_end_s": 10, "presents": 100, "window": {}},
+            {"interval_start_s": True, "interval_end_s": 10, "presents": 100, "window": {"ms": 10000}},
+        ]
+        for marker in malformed:
+            with self.subTest(marker=marker):
+                for rows in ([capture, marker], [marker, capture]):
+                    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                    self.assertEqual(title_run.read_summary(path),
+                                     dict(identity, presents=300, fps=30.0))
+
+    def test_fractional_periodic_endpoints_are_valid(self):
+        path = self.root / "aps5-summary.jsonl"
+        identity = {"gpu": "GPU", "driver": "Driver", "os": "OS"}
+        intervals = [dict(identity, interval_start_s=0.25, interval_end_s=10.25,
+                          presents=300, window={"ms": 10000}),
+                     dict(identity, interval_start_s=10.25, interval_end_s=20.5,
+                          presents=500, window={"ms": 10250})]
+        path.write_text("\n".join(map(json.dumps, intervals)), encoding="utf-8")
+        self.assertEqual(title_run.read_summary(path), dict(identity, presents=800, fps=39.5))
+
     def test_unicode_separators_inside_title_names_keep_periodic_measurements(self):
         path = self.root / "aps5-summary.jsonl"
         identity = {"gpu": "GPU", "driver": "Driver", "os": "OS"}
