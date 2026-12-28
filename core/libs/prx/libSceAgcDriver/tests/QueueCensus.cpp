@@ -135,14 +135,17 @@ void CensusRetention() {
         Stream first;
         Stream next;
         std::array<std::size_t, 18> offsets{};
+        std::array<std::size_t, 18> waitOffsets{};
         std::array<std::uint64_t, 18> serials{};
         for (std::uint32_t value = 1; value <= count; ++value) {
             auto& stream = value <= 8u ? first : next;
             offsets[value] = stream.WriteData(&labelA, value);
+            waitOffsets[value] = stream.Wait(&labelB, value);
             serials[value] = value <= 8u ? 41u : 42u;
         }
         next.Flip();
         next.WriteData(&labelA, 1000u);
+        next.Wait(&labelB, 1000u);
         std::array<QueueCensusSegment, 2> submitted{{
             {std::make_shared<const std::vector<std::uint32_t>>(first.words), {}, 41, false},
             {std::make_shared<const std::vector<std::uint32_t>>(next.words), {}, 42, false},
@@ -152,15 +155,21 @@ void CensusRetention() {
         const auto lastCount = std::min<std::size_t>(count > 8u ? count - 8u : 0u, 8u);
         Check(census.flip && census.labels.total == count, "the census retains the label total and stops counting at the flip");
         Check(census.labels.first.size() == firstCount && census.labels.last.size() == lastCount, "the census retains the first and last eight label writes");
+        Check(census.waits.total == count, "the census retains the wait total and stops counting at the flip");
+        Check(census.waits.first.size() == firstCount && census.waits.last.size() == lastCount, "the census retains the first and last eight waits");
         for (std::size_t i = 0; i < census.labels.first.size(); ++i) {
             const auto& label = census.labels.first[i];
+            const auto& wait = census.waits.first[i];
             const auto value = static_cast<std::uint32_t>(i + 1);
             Check(label.value == value && label.serial == serials[value] && label.offset == offsets[value], "a leading label retains its value, segment serial and packet offset");
+            Check(wait.reference == value && wait.serial == serials[value] && wait.offset == waitOffsets[value], "a leading wait retains its reference, segment serial and packet offset");
         }
         for (std::size_t i = 0; i < census.labels.last.size(); ++i) {
             const auto value = static_cast<std::uint32_t>(count - census.labels.last.size() + i + 1);
             const auto& label = census.labels.last[i];
+            const auto& wait = census.waits.last[i];
             Check(label.value == value && label.serial == serials[value] && label.offset == offsets[value], "a trailing label retains its value, segment serial and packet offset");
+            Check(wait.reference == value && wait.serial == serials[value] && wait.offset == waitOffsets[value], "a trailing wait retains its reference, segment serial and packet offset");
         }
     }
 }
