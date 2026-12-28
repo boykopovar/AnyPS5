@@ -17,10 +17,10 @@ export function memoryEstimate(archiveBytes, selectedBytes, libraryBytes, entrie
 export function batchMemoryEstimate(summaries, target, libraryBytes, locale = "en") {
   if (target !== "linux" && target !== "windows") throw new Error(translate(locale, "unsupportedTarget", { target }));
   return summaries.reduce((total, summary) => safeSize(total + memoryEstimate(
-    summary.totalBytes,
+    summary.retainedBytes ?? summary.totalBytes,
     target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes,
     libraryBytes,
-    summary.entryCount ?? summary.files,
+    summary.retainedEntryCount ?? summary.entryCount ?? summary.files,
     locale
   ), locale), 0);
 }

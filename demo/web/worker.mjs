@@ -1,6 +1,7 @@
 import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
 import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
+import { releaseAsset } from "./release-manifest.mjs";
 
 let archive;
 let inputs = [];
@@ -31,18 +32,22 @@ function reportFor(item, index) {
   };
 }
 
+function errorText(error) {
+  return error && typeof error.message === "string" ? error.message : String(error);
+}
+
+function archiveCloseText(error, locale) {
+  return translate(locale, "archiveCloseFailed", { message: errorText(error) });
+}
+
 export async function downloadLibraries(target, locale = "en") {
   if (target !== "linux" && target !== "windows") throw new Error(translate(locale, "invalidLibraryTarget"));
   report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries" });
   const response = await fetch("./release.json", { cache: "no-cache" });
   if (!response.ok) throw new Error(translate(locale, "cannotLoadManifest", { status: response.status }));
   const release = await response.json();
-  const asset = release?.platforms?.[target];
-  if (!release || typeof release.tag !== "string" || !/^v[0-9A-Za-z][0-9A-Za-z._-]*$/u.test(release.tag) || release.tag.endsWith(".")
-      || !asset || typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(asset.sha256)
-      || asset.path !== `libraries/${target}-${asset.sha256}.zip`
-      || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 512 * 1024 * 1024
-      || !Number.isSafeInteger(asset.expandedBytes) || asset.expandedBytes < 0 || asset.expandedBytes > 512 * 1024 * 1024) throw new Error(translate(locale, "invalidReleaseManifest"));
+  const asset = releaseAsset(release, target);
+  if (!asset) throw new Error(translate(locale, "invalidReleaseManifest"));
   const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
@@ -88,6 +93,8 @@ export async function downloadLibraries(target, locale = "en") {
 async function convertInput(item, index, native, libraries, data, destination, directory, writer, locale) {
   const current = archive ?? new Archive(item.files ?? item.file, locale);
   archive = null;
+  let result;
+  let failure;
   try {
     const itemReport = reportFor(item, index);
     if (inputs.length > 1) await current.inspect(itemReport);
@@ -100,18 +107,28 @@ async function convertInput(item, index, native, libraries, data, destination, d
       if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
     }
     if (data.patch !== undefined) input.patch = data.patch;
+    const patchSupplied = input.patch !== undefined;
     const converted = native.Convert(input, itemReport);
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
-    const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel) };
-    const options = inputs.length > 1 ? { prefix: `${batchOutputDirectory(item.name, index, locale)}/`, writer, receipt } : { receipt };
+    const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel), patchSupplied };
+    const outputFolder = inputs.length > 1 ? batchOutputDirectory(item.name, index, locale) : null;
+    const options = outputFolder
+      ? { prefix: `${outputFolder}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
+      : { receipt, expandedLibraryBytes: libraries.expandedBytes };
     await packageArchive(current, converted, input.outputName, libraries.file, destination, itemReport, directory, options, locale);
-    return input.outputName;
+    result = { outputName: input.outputName, outputFolder };
   } catch (error) {
-    throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
-  } finally {
-    await current.close();
+    failure = error;
   }
+  let closeFailure;
+  try { await current.close(); }
+  catch (error) { closeFailure = error; }
+  if (failure || closeFailure) {
+    const message = [failure && errorText(failure), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean).join("\n");
+    throw new Error(translate(locale, "errorPrefixed", { name: item.name, message }));
+  }
+  return result;
 }
 
 self.onmessage = async ({ data }) => {
@@ -136,19 +153,29 @@ self.onmessage = async ({ data }) => {
         const item = inputs[index];
         const current = new Archive(item.files ?? item.file, locale);
         let keepOpen = false;
+        let failure;
         try {
           const summary = await current.inspect(reportFor(item, index));
           summaries.push(summary);
-          if (inputs.length === 1) {
-            archive = current;
-            keepOpen = true;
-          }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
-        } finally {
-          if (!keepOpen) await current.close();
+          failure = error;
+        }
+        if (!failure && inputs.length === 1) {
+          archive = current;
+          keepOpen = true;
+        }
+        let closeFailure;
+        if (!keepOpen) {
+          try { await current.close(); }
+          catch (error) { closeFailure = error; }
+        }
+        if (failure || closeFailure) {
+          const parts = [failure && errorText(failure), closeFailure && archiveCloseText(closeFailure, locale)].filter(Boolean);
+          const message = parts.join("\n");
+          throw new Error(inputs.length > 1 || closeFailure
+            ? translate(locale, "errorPrefixed", { name: item.name, message })
+            : message);
         }
       }
       self.postMessage({ type: "inspection-complete", count: inputs.length });
@@ -173,6 +200,7 @@ self.onmessage = async ({ data }) => {
         if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target: data.target }));
       }
       const libraries = await downloadLibraries(data.target, locale);
+      self.postMessage({ type: "verified-release", release: { tag: libraries.release.tag, revision: libraries.revision } });
       if (data.mode === "memory") {
         data.memoryBytes = batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale);
         if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
@@ -182,6 +210,7 @@ self.onmessage = async ({ data }) => {
       const chunks = [];
       let size = 0;
       let outputName = "anyps5-apps";
+      const outputFolders = [];
       const send = (event, transfer = []) => new Promise(resolve => {
         pendingWrite = resolve;
         self.postMessage(event, transfer);
@@ -201,7 +230,9 @@ self.onmessage = async ({ data }) => {
             });
           }
         };
-        outputName = await convertInput(inputs[0], 0, native, libraries, data, destination, true, undefined, locale);
+        const result = await convertInput(inputs[0], 0, native, libraries, data, destination, true, undefined, locale);
+        outputName = result.outputName;
+        if (result.outputFolder) outputFolders.push({ inputName: inputs[0].name, folderName: result.outputFolder });
       } else {
         const destination = new WritableStream({
           async write(chunk) {
@@ -217,13 +248,14 @@ self.onmessage = async ({ data }) => {
         });
         const writer = inputs.length > 1 ? createPackageWriter(destination) : null;
         for (let index = 0; index < inputs.length; index++) {
-          const name = await convertInput(inputs[index], index, native, libraries, data, destination, false, writer, locale);
-          if (inputs.length === 1) outputName = name;
+          const result = await convertInput(inputs[index], index, native, libraries, data, destination, false, writer, locale);
+          if (result.outputFolder) outputFolders.push({ inputName: inputs[index].name, folderName: result.outputFolder });
+          if (inputs.length === 1) outputName = result.outputName;
         }
         if (writer) await writer.close();
         await destination.close();
       }
-      self.postMessage({ type: "complete", mode: data.mode, blob: data.mode === "memory" ? new Blob(chunks, { type: "application/zip" }) : null, outputName, size, release: libraries.release.tag, revision: libraries.revision, apps: inputs.length });
+      self.postMessage({ type: "complete", mode: data.mode, blob: data.mode === "memory" ? new Blob(chunks, { type: "application/zip" }) : null, outputName, outputFolders, size, release: libraries.release.tag, revision: libraries.revision, apps: inputs.length });
       inputs = [];
       summaries = [];
     } else throw new Error(translate(locale, "unknownWorkerRequest"));
