@@ -9,6 +9,7 @@
 
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libSceIcu/Tracing.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
@@ -169,9 +170,12 @@ void APS5_VABI u_cleanup_nid_postfix() {
         const std::lock_guard lock(MemoryLock);
         Memory = {};
     }
-    const std::lock_guard lock(DirectoryLock);
-    DataDirectory.clear();
-    TimeZoneDirectory.clear();
+    {
+        const std::lock_guard lock(DirectoryLock);
+        DataDirectory.clear();
+        TimeZoneDirectory.clear();
+    }
+    IcuResetTracing_nid_no_patch();
 }
 
 void APS5_VABI ucln_registerCleanup_nid_postfix(std::int32_t library, Icu::LibraryCleanup callback) {
