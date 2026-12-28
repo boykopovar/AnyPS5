@@ -222,6 +222,8 @@ int main() {
     std::filesystem::create_directory(host / "directory");
     std::ofstream(host / "file") << "text";
     Require(chdir_nid_postfix("/libcxx-filesystem-permissions") == 0, "guest chdir failed");
+    FileStat attributes{};
+    Require(stat_nid_postfix("file", &attributes) == 0 && attributes.st_size == 4, "libkernel stat of the test file");
     CheckModes();
     CheckErrors();
 #ifndef _WIN32
