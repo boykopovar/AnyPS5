@@ -2855,11 +2855,10 @@ std::uint32_t PointSampleLevelU32(SpirvValueEmitContext& ctx, const ImageEmitAcc
     return Unary(state, spv::OpConvertFToU, u32, selected);
 }
 
-std::uint32_t PointSampleSnapComponent(SpirvValueEmitContext& ctx, std::uint32_t value, std::uint32_t extent, bool unnormalized) {
-    auto& state = ctx.state;
+std::uint32_t PointSampleSnapValue(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent) {
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
-    const auto scaled = unnormalized ? value : Binary(state, spv::OpFMul, f32, value, Unary(state, spv::OpConvertUToF, f32, extent));
+    const auto scaled = Binary(state, spv::OpFMul, f32, value, Unary(state, spv::OpConvertUToF, f32, extent));
     const auto floored = state.module.AllocateId();
     state.module.AddFunction(spv::OpExtInst, f32, floored, GlslStd450(state), GLSLstd450Floor, scaled);
     const auto fraction = Binary(state, spv::OpFSub, f32, scaled, floored);
@@ -2888,8 +2887,7 @@ std::uint32_t PointSampleSnapComponent(SpirvValueEmitContext& ctx, std::uint32_t
         const auto significand = Select(state, u32, isSubnormal, mantissa, Binary(state, spv::OpBitwiseOr, u32, mantissa, ConstantU32(state, 0x800000u)));
         const auto exponentSigned = Unary(state, spv::OpBitcast, i32, exponent);
         const auto kValue = Select(state, i32, isSubnormal, ConstantI32(state, -141), Binary(state, spv::OpISub, i32, exponentSigned, ConstantI32(state, 142)));
-        const auto multiplier = unnormalized ? ConstantU32(state, 1u) : extent;
-        const auto product = Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, significand), Unary(state, spv::OpUConvert, u64, multiplier));
+        const auto product = Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, significand), Unary(state, spv::OpUConvert, u64, extent));
         const auto kNonNegative = Binary(state, spv::OpSGreaterThanEqual, boolean, kValue, ConstantI32(state, 0));
         const auto kBits = Unary(state, spv::OpBitcast, u32, kValue);
         const auto kShift = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, kBits, ConstantU32(state, 63u)), ConstantU32(state, 63u), kBits);
@@ -2922,37 +2920,78 @@ std::uint32_t PointSampleSnapComponent(SpirvValueEmitContext& ctx, std::uint32_t
         const auto index = Binary(state, spv::OpShiftRightArithmetic, i64, signedValue, ConstantU32(state, 8u));
         const auto coordinate = Unary(state, spv::OpConvertSToF, f32, index);
         const auto centre = Binary(state, spv::OpFAdd, f32, coordinate, ConstantF32Value(state, 0.5f));
-        const auto snapped = unnormalized ? centre : Binary(state, spv::OpFDiv, f32, centre, Unary(state, spv::OpConvertUToF, f32, extent));
+        const auto snapped = Binary(state, spv::OpFDiv, f32, centre, Unary(state, spv::OpConvertUToF, f32, extent));
         return Select(state, f32, isNonFinite, value, snapped);
     });
 }
 
-std::uint32_t PointSampleBuildCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord) {
-    const auto& dimensionInfo = setup.dimensionInfo;
-    const auto spatial = dimensionInfo.spatialComponents;
-    const auto components = dimensionInfo.coordinateComponents;
-    std::array<std::uint32_t, 3> values{};
-    for (std::uint32_t component = 0; component < components; ++component) {
-        const auto value = PointSampleExtractF32(ctx, setup, coord, component);
-        if (component < spatial) values[component] = PointSampleSnapComponent(ctx, value, 0u, true);
-        else values[component] = value;
-    }
-    return PointSampleComposeF32(ctx, values, components);
+std::uint32_t PointSampleSnapFunction(SpirvEmitterState& state) {
+    if (state.pointSampleSnapFunction != 0u) return state.pointSampleSnapFunction;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto id = state.module.AllocateId();
+    struct Restore {
+        SpirvEmitterState& state;
+        std::uint32_t label;
+        ~Restore() {
+            state.module.EndHelperFunction();
+            state.currentLabel = label;
+        }
+    };
+    state.module.BeginHelperFunction();
+    const Restore restore{state, state.currentLabel};
+    state.module.AddName(id, "point_sample_snap");
+    state.module.AddFunction(spv::OpFunction, f32, id, spv::FunctionControlMaskNone, state.module.Type(spv::OpTypeFunction, f32, f32, u32));
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionParameter, f32, value);
+    const auto extent = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionParameter, u32, extent);
+    EmitLabel(state, state.module.AllocateId());
+    state.module.AddFunction(spv::OpReturnValue, PointSampleSnapValue(state, value, extent));
+    state.module.AddFunction(spv::OpFunctionEnd);
+    state.pointSampleSnapFunction = id;
+    return id;
 }
 
-std::uint32_t PointSampleNormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t pointState, std::uint32_t coord) {
+std::uint32_t PointSampleSnapComponent(SpirvEmitterState& state, std::uint32_t value, std::uint32_t extent) {
+    if (state.module.InHelperFunction() && state.pointSampleSnapFunction == 0u) return PointSampleSnapValue(state, value, extent);
+    const auto function = PointSampleSnapFunction(state);
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, TypeF32(state), result, function, value, extent);
+    return result;
+}
+
+std::uint32_t PointSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t pointState, std::uint32_t unnormalized) {
     auto& state = ctx.state;
-    const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
-    const auto level = PointSampleLevelU32(ctx, access, setup, image, pointState, coord);
-    const auto extents = PointSampleExtents(ctx, access, setup, image, level);
-    const auto& dimensionInfo = setup.dimensionInfo;
-    const auto spatial = dimensionInfo.spatialComponents;
-    const auto components = dimensionInfo.coordinateComponents;
+    const auto u32 = TypeU32(state);
+    const auto spatial = setup.dimensionInfo.spatialComponents;
+    const auto components = setup.dimensionInfo.coordinateComponents;
+    const auto type = spatial == 1u ? u32 : TypeU32Composite(state, spatial);
+    const auto compose = [&](const std::array<std::uint32_t, 3>& values) {
+        if (spatial == 1u) return values[0];
+        const auto vector = state.module.AllocateId();
+        if (spatial == 2u) state.module.AddFunction(spv::OpCompositeConstruct, type, vector, values[0], values[1]);
+        else state.module.AddFunction(spv::OpCompositeConstruct, type, vector, values[0], values[1], values[2]);
+        return vector;
+    };
+    const auto extents = EmitValueIfElse(state, unnormalized, type, [&] {
+        const auto one = ConstantU32(state, 1u);
+        return compose({one, one, one});
+    }, [&] {
+        const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
+        const auto level = PointSampleLevelU32(ctx, access, setup, image, pointState, setup.coord);
+        return compose(PointSampleExtents(ctx, access, setup, image, level));
+    });
     std::array<std::uint32_t, 3> values{};
     for (std::uint32_t component = 0; component < components; ++component) {
-        const auto value = PointSampleExtractF32(ctx, setup, coord, component);
-        if (component < spatial) values[component] = PointSampleSnapComponent(ctx, value, extents[component], false);
-        else values[component] = value;
+        values[component] = PointSampleExtractF32(ctx, setup, setup.coord, component);
+        if (component >= spatial) continue;
+        auto extent = extents;
+        if (spatial != 1u) {
+            extent = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, extent, extents, component);
+        }
+        values[component] = PointSampleSnapComponent(state, values[component], extent);
     }
     return PointSampleComposeF32(ctx, values, components);
 }
@@ -2979,11 +3018,7 @@ std::uint32_t PointRoundSampleCoord(SpirvValueEmitContext& ctx, const ImageEmitA
     const auto type = components == 1u ? TypeF32(state) : TypeF32Vector(state, components);
     return EmitValueIfElse(state, snap, type, [&] {
         const auto unnormalized = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, pointState, ConstantU32(state, PipelineSpecialization::PointRoundCoordUnnormalized)), ConstantU32(state, 0u));
-        return EmitValueIfElse(state, unnormalized, type, [&] {
-            return PointSampleBuildCoord(ctx, access, setup, setup.coord);
-        }, [&] {
-            return PointSampleNormalizedCoord(ctx, access, setup, pointState, setup.coord);
-        });
+        return PointSampleCoord(ctx, access, setup, pointState, unnormalized);
     }, [&] {
         return setup.coord;
     });

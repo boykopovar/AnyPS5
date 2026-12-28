@@ -1253,6 +1253,7 @@ private:
     static thread_local SubmitCause submitCause;
     static std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> transferred;
     static std::atomic<bool> buffering;
+    static void (*windowClosedForTest)();
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;
     static thread_local const char* localName;

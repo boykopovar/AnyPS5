@@ -135,7 +135,7 @@ bool Player::WarningDelivered(std::uint64_t ticket) {
 }
 
 void Player::OnError() {
-    queue({0, 0, false, true});
+    queue({0, 0, false, true, 0, playback});
 }
 
 void Player::controllerLoop(const bool& closed) {
@@ -164,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && state != State::Stop) {
+        if (source && event.playback == playback && state != State::Stop) {
             previous = state;
             state = State::Error;
         }
@@ -217,6 +217,8 @@ void Player::checkEndOfFile() {
     {
         std::lock_guard lock(mutex);
         if (!source || state != State::Play || !source->Finished()) return;
+        std::lock_guard eventLock(eventMutex);
+        if (!events.empty()) return;
         previous = state;
         state = State::EndOfFile;
     }
@@ -323,6 +325,7 @@ int Player::Start(std::uint64_t startTime) {
 int Player::startLocked(std::uint64_t startTime) {
     if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    ++playback;
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;
@@ -472,6 +475,11 @@ bool Player::AudioEofHeldForTest() {
 bool Player::AudioEndedForTest() {
     std::lock_guard lock(mutex);
     return source && source->AudioEndedForTest();
+}
+
+bool Player::HasDeferredLoopErrorForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->HasDeferredLoopErrorForTest();
 }
 
 int Player::QueuedAudioForTest() {

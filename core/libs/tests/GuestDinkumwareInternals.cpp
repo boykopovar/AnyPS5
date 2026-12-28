@@ -142,6 +142,16 @@ void TestDecimalFloat() {
     _mm_setcsr(0x1f80);
     Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("1e-34", nullptr, -6)) == 0x116c3, "_Stof applies the external decimal scale");
     Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"1e-34", nullptr, -6)) == 0x116c3, "_WStof applies the external decimal scale");
+    const char16_t* below = u"100000004.499!";
+    char16_t* end = nullptr;
+    *__error_nid_postfix() = 25;
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(below, &end, 0)) == 0x4cbebc20, "_WStof keeps a tail below half");
+    Require(end == below + 13 && *__error_nid_postfix() == 25, "_WStof consumes the entire tail and keeps errno");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"100000004.500", nullptr, 0)) == 0x4cbebc21, "_WStof rounds half up");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"-100000004.499", nullptr, 0)) == 0xccbebc20, "_WStof rounds a magnitude");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000449e-2", nullptr, 0)) == 0x4cbebc20, "_WStof keeps the first discarded integer digit");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000451", nullptr, -2)) == 0x4cbebc21, "_WStof rounds before scaling");
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("100000004.001", nullptr, 0)) == 0x4cbebc21, "_Stof still rounds a nonzero tail up");
     _mm_setcsr(saved);
 }
 
@@ -584,6 +594,38 @@ void TestScaledNan() {
     Require(std::fesetenv(&saved) == 0, "restore scaled NaN environment");
 }
 
+void TestRejectedSign() {
+    const auto signedBase = [](auto parse, const char* text) {
+        char* end = nullptr;
+        *__error_nid_postfix() = 19;
+        Require(parse(text, &end, 1) == 0 && end == text && *__error_nid_postfix() == 19, "signed conversion rejects the sign before the base");
+    };
+    const auto extended = [](auto parse, const char* text) {
+        for (const int base : {0, 10, 37}) {
+            char* end = nullptr;
+            int error = 77;
+            *__error_nid_postfix() = 19;
+            Require(parse(text, &end, base, &error) == 0 && end == text, "rejected sign leaves the end at the start");
+            Require(error == 77 && *__error_nid_postfix() == 19, "rejected sign preserves both errors");
+        }
+    };
+    for (const char* text : {"--7", "++7", " \t+-4", " -+3", "+ 1", "-\t9", "+\n1", "-\v2", "+\f3", "-\r4"}) {
+        signedBase(strtol_nid_postfix, text);
+        signedBase(strtoll_nid_postfix, text);
+        extended(_Stolx_nid_postfix, text);
+        extended(_Stollx_nid_postfix, text);
+    }
+    const char* lone = "-";
+    char* end = nullptr;
+    int error = 77;
+    *__error_nid_postfix() = 19;
+    Require(_Stollx_nid_postfix(lone, &end, 10, &error) == 0 && end == lone && error == 0, "a lone sign clears the error output");
+    Require(strtol_nid_postfix(lone, &end, -1) == 0 && end == lone && *__error_nid_postfix() == InvalidArgument, "a lone sign reaches the base check");
+    const char* repeated = "++1";
+    error = 77;
+    Require(_Stoulx_nid_postfix(repeated, &end, 10, &error) == 0 && end == repeated && error == 0, "unsigned parsing still clears the error");
+}
+
 void TestIntegerErrors() {
     char* end = nullptr;
     int error = 99;
@@ -658,6 +700,9 @@ void TestIntegerOutputsUnmapped() {
     auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
     char* end = nullptr;
     int error = 7;
+    Require(!throws([&] { _Stolx_nid_postfix("-+1", &end, 10, unmappedError); }), "a second sign skips the error output");
+    Require(!throws([&] { _Stollx_nid_postfix("- 1", &end, 1, unmappedError); }), "space after the sign skips the error output");
+    Require(throws([&] { _Stollx_nid_postfix("- 1", unmappedEnd, 1, &error); }) && error == 7, "a rejected sign still writes the end");
     Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }), "_Stollx with an unwritable error output throws");
     Require(throws([&] { _Stoullx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoullx with an unwritable error output throws");
     Require(throws([&] { _Stoulx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoulx with an unwritable error output throws");
@@ -1114,6 +1159,7 @@ int main() {
     TestFloatErrors();
     TestScaledHexadecimal();
     TestScaledNan();
+    TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
     TestArithmetic();

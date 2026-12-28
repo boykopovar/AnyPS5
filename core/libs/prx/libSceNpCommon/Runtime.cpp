@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -383,6 +384,10 @@ void UnmapKernelMemory(NpKernelMemory* memory) {
     memory->address = nullptr;
 }
 
+bool MappedWithRefusedName(int result) {
+    return result == SCE_KERNEL_ERROR_ENAMETOOLONG || result == SCE_KERNEL_ERROR_EFAULT;
+}
+
 int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
     NpHeap local = LoadGuestHeap(heap, __func__);
     RequireGuestHeapWritable(heap, sizeof(local), __func__);
@@ -414,6 +419,11 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
     RequireGuestHeapWritable(heap, sizeof(local), __func__);
     int result = MapKernelMemory(&local.memory, AlignKernelMemory(size), name);
+    if (MappedWithRefusedName(result)) {
+        const int savedErrno = errno;
+        UnmapKernelMemory(&local.memory);
+        errno = savedErrno;
+    }
     if (result < 0) return result;
     local.heap.mspace = sceLibcMspaceCreate_nid_postfix(name, local.memory.address, local.memory.size, 0);
     if (local.heap.mspace == nullptr) {
