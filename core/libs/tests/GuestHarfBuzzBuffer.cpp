@@ -1,4 +1,5 @@
 #include "prx/libharfbuzz/libharfbuzz.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <hb.h>
 
@@ -8,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <random>
 #include <string_view>
 #include <vector>
@@ -34,12 +34,14 @@ static void Check(bool value, int line) {
 
 #define Require(value) Check((value), __LINE__)
 
-template<typename TAction>
+template<typename TException, typename TAction>
 static void RequireThrows(TAction action) {
     try {
         action();
-    } catch (const std::exception&) {
+    } catch (const TException&) {
         return;
+    } catch (...) {
+        Require(false);
     }
     Require(false);
 }
@@ -451,34 +453,51 @@ static void GlyphLengthPointers() {
     auto* infos = hb_buffer_get_glyph_infos_nid_postfix(pair.guest, &validLength);
     Require(infos && validLength == expected);
     Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, nullptr) == infos);
-
-    validLength = 0xFFFFFFFFu;
-    auto* positions = hb_buffer_get_glyph_positions_nid_postfix(pair.guest, &validLength);
-    Require(positions && validLength == expected);
-    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, nullptr) == positions);
+    Require(!hb_buffer_has_positions(pair.guest));
 
     GlyphLengthPages pages;
     auto* mappedLength = reinterpret_cast<unsigned*>(pages.memory);
     *mappedLength = 0xFFFFFFFFu;
     Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, mappedLength) == infos && *mappedLength == expected);
-    *mappedLength = 0xFFFFFFFFu;
-    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, mappedLength) == positions && *mappedLength == expected);
+    Require(!hb_buffer_has_positions(pair.guest));
 
     auto* readOnlyLength = reinterpret_cast<unsigned*>(pages.memory + pages.pageSize);
     *readOnlyLength = 0xA5A5A5A5u;
     pages.Protect(pages.memory + pages.pageSize, false);
-    RequireThrows([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, readOnlyLength); });
-    RequireThrows([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, readOnlyLength); });
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, readOnlyLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, nullptr) == infos);
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, readOnlyLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
     pages.Protect(pages.memory + pages.pageSize, true);
     Require(*readOnlyLength == 0xA5A5A5A5u);
 
     auto* unmappedLength = reinterpret_cast<unsigned*>(pages.memory + 2 * pages.pageSize);
-    RequireThrows([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, unmappedLength); });
-    RequireThrows([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, unmappedLength); });
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, unmappedLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, unmappedLength); });
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
 
+    unsigned char* straddlingBytes = pages.memory + 2 * pages.pageSize - 4;
+    straddlingBytes[0] = 0x11;
+    straddlingBytes[1] = 0x22;
+    straddlingBytes[2] = 0x33;
+    straddlingBytes[3] = 0x44;
     auto* straddlingLength = reinterpret_cast<unsigned*>(pages.memory + 2 * pages.pageSize - 2);
-    RequireThrows([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, straddlingLength); });
-    RequireThrows([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, straddlingLength); });
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_infos_nid_postfix(pair.guest, straddlingLength); });
+    Require(straddlingBytes[0] == 0x11 && straddlingBytes[1] == 0x22 && straddlingBytes[2] == 0x33 && straddlingBytes[3] == 0x44);
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+    RequireThrows<GuestFaultError>([&] { hb_buffer_get_glyph_positions_nid_postfix(pair.guest, straddlingLength); });
+    Require(straddlingBytes[0] == 0x11 && straddlingBytes[1] == 0x22 && straddlingBytes[2] == 0x33 && straddlingBytes[3] == 0x44);
+    Require(hb_buffer_get_length_nid_postfix(pair.guest) == expected && !hb_buffer_has_positions(pair.guest));
+
+    validLength = 0xFFFFFFFFu;
+    auto* positions = hb_buffer_get_glyph_positions_nid_postfix(pair.guest, &validLength);
+    Require(positions && validLength == expected);
+    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, nullptr) == positions);
+    Require(hb_buffer_has_positions(pair.guest));
+    *mappedLength = 0xFFFFFFFFu;
+    Require(hb_buffer_get_glyph_positions_nid_postfix(pair.guest, mappedLength) == positions && *mappedLength == expected);
 
     validLength = 0;
     Require(hb_buffer_get_glyph_infos_nid_postfix(pair.guest, &validLength) == infos && validLength == expected);
