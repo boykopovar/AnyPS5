@@ -288,7 +288,6 @@ public:
     }
 
     std::shared_ptr<AgcDriver::IRenderingWait> CaptureReachedFlipsWait(std::uint32_t index) override {
-        require(index < VIDEO_OUT_BUFFER_NUM_MAX, "invalid wait buffer");
         return ReachedFlipsWait_nid_no_patch(cfg, index);
     }
 
@@ -437,6 +436,11 @@ bool FlipRequest::ReleaseLocked() noexcept {
 }
 
 std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index) {
+    {
+        std::lock_guard lock(cfg->mutex);
+        checkConfig(*cfg);
+        require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[index].Occupied(), "wait buffer is not registered");
+    }
     return std::make_shared<ReachedFlipsWait>(std::move(cfg), index);
 }
 

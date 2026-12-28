@@ -138,6 +138,7 @@ bool WaitEndsBeforeALaterFlip(std::chrono::milliseconds head) {
     auto cfg = std::make_shared<VideoOutConfig>();
     cfg->opened = true;
     const auto queue = std::make_shared<FlipQueue>();
+    cfg->buffers[0].groupIndex = 0;
     const auto reached = ReserveFlip(cfg, queue);
     const auto later = ReserveFlip(cfg, queue);
     reached->GpuReached();
@@ -157,6 +158,22 @@ bool WaitEndsBeforeALaterFlip(std::chrono::milliseconds head) {
     waiter.join();
     Require(!early, "a wait did not wait for the flip that the GPU got to before");
     return inTime;
+}
+
+void CheckWaitNeedsARegisteredBuffer() {
+    auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->opened = true;
+    cfg->buffers[0].groupIndex = 0;
+    static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, 0));
+    for (const std::uint32_t index : {1u, static_cast<std::uint32_t>(VIDEO_OUT_BUFFER_NUM_MAX)}) {
+        bool refused = false;
+        try {
+            static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, index));
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused, "a wait for the reached flips of a buffer that is not registered was accepted");
+    }
 }
 
 void CheckWaitCoversReachedFlips() {
@@ -209,6 +226,7 @@ int main() {
     CheckFlipQueueWakeup(ReleaseAction::Fail);
     CheckRegisteredSetRefusesMoreBuffers();
     CheckReadyFlipIsReached();
+    CheckWaitNeedsARegisteredBuffer();
     CheckWaitCoversReachedFlips();
     std::puts("video_out_buffer_and_flip_wakeup: ok");
     return 0;
