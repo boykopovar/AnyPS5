@@ -15,6 +15,16 @@ void Require(bool condition) {
     }
 }
 
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
+
 void TestKratosUnsupportedState() {
     bool threw = false;
     try {
@@ -75,7 +85,7 @@ void TestInvalidUserIdRejection() {
         Require(number == -1);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(invalidId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, &color); }));
         Require(color == -1);
 
         char name[32]{};
@@ -103,7 +113,7 @@ void TestNullOutputPointers() {
     Require(sceUserServiceGetInitialUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr); }));
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 32) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, 0) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetRegisteredUserIdList(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
@@ -115,7 +125,7 @@ void TestNullOutputPointers() {
 
     for (int invalidId : {0, -1, USER_SERVICE_USER_ID_INVALID, 123}) {
         Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
         Require(sceUserServiceGetUserName(invalidId, nullptr, 32) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetKeyboardType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceGetJapaneseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
