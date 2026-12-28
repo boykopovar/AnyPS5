@@ -5764,16 +5764,50 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
 
 std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected, std::vector<std::byte>* guest) {
     const auto before = GuestMemory::CollectWritesUncached(address, bytes);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> composed;
     for (const auto& image : images) {
         std::vector<bool> layers(image->trackedLayers, false);
         for (std::uint32_t layer = 0; layer < image->trackedLayers; ++layer) layers[layer] = image->layerPending[layer] && image->layerBegin(layer) < address + bytes && address < image->layerBegin(layer) + image->layerBytes(layer);
         const auto decision = image->decideStores(layers, true, [] {});
         if (decision.refused || decision.unsavedOutsideWatch) return nullptr;
+        const auto& stores = decision.drawn.rect ? decision.spans : decision.keep;
+        composed.insert(composed.end(), stores.begin(), stores.end());
     }
+    std::sort(composed.begin(), composed.end());
+    std::vector<std::pair<std::uint64_t, HostImportCopy>> written;
+    const auto readsGuest = [&](std::uint64_t from, std::uint64_t to) {
+        if (from >= to) return true;
+        const auto size = static_cast<std::size_t>(to - from);
+        if (AnyShadowedOverlaps(from, size)) PublishShadow(from, size, PublishScope::Whole, PublishReason::Upload);
+        if (AnyShadowedOverlaps(from, size)) return false;
+        if (!Recorder::SnapshotWriteOverlaps(from, size)) return true;
+        if (!GuestMemory::Watched(address, bytes)) return false;
+        const auto sources = ExistingHostImportCopies(context, from, size);
+        for (auto offset = from - address; const auto& source : sources) {
+            written.emplace_back(offset, source);
+            offset += source.bytes;
+        }
+        return !sources.empty();
+    };
+    auto read = address;
+    for (const auto& [from, to] : composed) {
+        if (!readsGuest(read, std::min(from, address + bytes))) return nullptr;
+        read = std::max(read, to);
+    }
+    if (!readsGuest(read, address + bytes)) return nullptr;
     auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     GuestMemory::ReadCommittedUnsynced(address, staging->Bytes());
     if (guest != nullptr) guest->assign(staging->Bytes().begin(), staging->Bytes().end());
     if (collected != nullptr) *collected = before;
+    if (!written.empty()) {
+        const auto commands = recorder.Commands(PassBreak::Upload);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const auto& [offset, source] : written) {
+            CopyBuffer(context, commands, source.buffer, source.offset, staging->Handle(), offset, source.bytes);
+            recorder.NotePendingRead(address + offset, static_cast<std::size_t>(source.bytes), Recorder::ReadKind::StorageUpload);
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+    }
     for (const auto& image : images) {
         image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
         image->lent = true;
