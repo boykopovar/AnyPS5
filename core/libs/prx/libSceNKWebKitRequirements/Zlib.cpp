@@ -201,11 +201,10 @@ int End(GuestZStream* guest, bool inflating, TEnd end) {
     Load(*host, local);
     const int result = end(host->stream);
     Store(local, *host, false);
-    if (!host->stream.state) {
-        local.state = nullptr;
-        delete host;
-    }
+    const bool finished = !host->stream.state;
+    if (finished) local.state = nullptr;
     if (!StoreStream(guest, local)) return Z_STREAM_ERROR;
+    if (finished) delete host;
     return result;
 }
 
