@@ -350,6 +350,77 @@ void RequireMultistreamCreate(int callerApplication) {
     RequireThrows([&] { sceOpusCeltEncTerminate(&context); });
 }
 
+void RequireCrossKindReuse(int callerApplication) {
+    constexpr std::size_t stateBytes = 1024;
+    constexpr std::uint8_t canary = 0x5A;
+    const std::array<std::uint8_t, 12> identity{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    std::array<std::int16_t, 1920> pcm{};
+    std::array<std::uint8_t, 1500> packet{};
+
+    std::uint32_t singleContext = 0;
+    std::uint32_t multistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&singleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&multistreamContext) == 0);
+
+    std::array<std::uint8_t, stateBytes> singleThenMultistream{};
+    singleThenMultistream.fill(canary);
+    Require(sceOpusCeltEncCreateEx(&singleContext, ToState(singleThenMultistream), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltEncEncode(ToState(singleThenMultistream), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltMultistreamEncCreateEx(&multistreamContext, ToMultistreamState(singleThenMultistream), 48000, 2, 1, identity.data(), callerApplication) == 0);
+    std::uint32_t reusedMarker = 0;
+    std::memcpy(&reusedMarker, singleThenMultistream.data() + 0x98, sizeof reusedMarker);
+    Require(reusedMarker == 0x17B2u);
+    Require(sceOpusCeltEncDestroy(ToState(singleThenMultistream)) == EncoderError(0x16));
+    Require(sceOpusCeltEncTerminate(&singleContext) == 0);
+    RequireThrows([&] { sceOpusCeltEncTerminate(&multistreamContext); });
+
+    std::uint32_t reusedSingleContext = 0;
+    std::uint32_t reusedMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&reusedSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&reusedMultistreamContext) == 0);
+    std::array<std::uint8_t, stateBytes> multistreamThenSingle{};
+    multistreamThenSingle.fill(canary);
+    Require(sceOpusCeltMultistreamEncCreateEx(&reusedMultistreamContext, ToMultistreamState(multistreamThenSingle), 48000, 2, 1, identity.data(), callerApplication) == 0);
+    Require(sceOpusCeltEncCreateEx(&reusedSingleContext, ToState(multistreamThenSingle), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(multistreamThenSingle), 4000) == EncoderError(0x16));
+    Require(sceOpusCeltEncEncode(ToState(multistreamThenSingle), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltEncTerminate(&reusedMultistreamContext) == 0);
+    Require(sceOpusCeltEncDestroy(ToState(multistreamThenSingle)) == 0);
+    Require(sceOpusCeltEncTerminate(&reusedSingleContext) == 0);
+
+    std::uint32_t faultSingleContext = 0;
+    std::uint32_t faultMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&faultSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&faultMultistreamContext) == 0);
+    const std::size_t page = PageBytes();
+    std::uint8_t* live = MapPages(page, true);
+    Require(live != nullptr);
+    std::memset(live, canary, page);
+    Require(sceOpusCeltEncCreateEx(&faultSingleContext, reinterpret_cast<OpusCeltEncoder*>(live), 48000, 1, callerApplication) == 0);
+    Require(ProtectReadOnly(live, page));
+    RequireGuestFault([&] { sceOpusCeltMultistreamEncCreateEx(&faultMultistreamContext, reinterpret_cast<OpusCeltMultistreamEncoder*>(live), 48000, 1, 0, identity.data(), callerApplication); });
+    Require(ProtectReadWrite(live, page));
+    Require(sceOpusCeltEncEncode(reinterpret_cast<OpusCeltEncoder*>(live), pcm.data(), 960, packet.data(), static_cast<int>(packet.size())) > 0);
+    Require(sceOpusCeltEncDestroy(reinterpret_cast<OpusCeltEncoder*>(live)) == 0);
+    Require(sceOpusCeltEncTerminate(&faultSingleContext) == 0);
+    Require(sceOpusCeltEncTerminate(&faultMultistreamContext) == 0);
+
+    std::uint32_t faultReuseSingleContext = 0;
+    std::uint32_t faultReuseMultistreamContext = 0;
+    Require(sceOpusCeltEncInitialize(&faultReuseSingleContext) == 0);
+    Require(sceOpusCeltEncInitialize(&faultReuseMultistreamContext) == 0);
+    std::uint8_t* liveMultistream = MapPages(page, true);
+    Require(liveMultistream != nullptr);
+    std::memset(liveMultistream, canary, page);
+    Require(sceOpusCeltMultistreamEncCreateEx(&faultReuseMultistreamContext, reinterpret_cast<OpusCeltMultistreamEncoder*>(liveMultistream), 48000, 1, 0, identity.data(), callerApplication) == 0);
+    Require(ProtectReadOnly(liveMultistream, page));
+    RequireGuestFault([&] { sceOpusCeltEncCreateEx(&faultReuseSingleContext, reinterpret_cast<OpusCeltEncoder*>(liveMultistream), 48000, 1, callerApplication); });
+    Require(ProtectReadWrite(liveMultistream, page));
+    RequireThrows([&] { sceOpusCeltMultistreamEncCtl(reinterpret_cast<OpusCeltMultistreamEncoder*>(liveMultistream), 4000); });
+    UnmapPages(live, page);
+    UnmapPages(liveMultistream, page);
+}
+
 void RequireEarlyAnswers(int callerApplication) {
     std::array<std::uint8_t, 1024> blank{};
     std::array<std::uint8_t, 1024> wideMarker{};
@@ -830,6 +901,7 @@ int main() {
     RequireCtl(callerApplication, codecApplication);
     RequireEarlyAnswers(callerApplication);
     RequireMultistreamCreate(callerApplication);
+    RequireCrossKindReuse(callerApplication);
     RequireConcurrentDestroyAndIndependentEncoders(callerApplication, codecApplication);
     RequireGuestStatePointers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
