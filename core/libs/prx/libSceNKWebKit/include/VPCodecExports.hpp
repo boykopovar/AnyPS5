@@ -27,7 +27,6 @@
 
 #include "SceTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
-#include <optional>
 
 namespace WebCore {
 
@@ -134,17 +133,8 @@ static_assert(offsetof(VPCodecConfigurationRecord, videoFullRangeFlag) == 12);
 static_assert(offsetof(VPCodecConfigurationRecord, colorPrimaries) == 13);
 static_assert(offsetof(VPCodecConfigurationRecord, transferCharacteristics) == 14);
 static_assert(offsetof(VPCodecConfigurationRecord, matrixCoefficients) == 15);
-struct LegacyOptionalVPCodecConfigurationRecord {
-    bool engaged { false };
-    VPCodecConfigurationRecord value;
-};
-
-static_assert(sizeof(LegacyOptionalVPCodecConfigurationRecord) == 24);
-static_assert(alignof(LegacyOptionalVPCodecConfigurationRecord) == 8);
-static_assert(offsetof(LegacyOptionalVPCodecConfigurationRecord, engaged) == 0);
-static_assert(offsetof(LegacyOptionalVPCodecConfigurationRecord, value) == 8);
-static_assert(!std::is_trivially_destructible_v<LegacyOptionalVPCodecConfigurationRecord>);
+static_assert(!std::is_trivially_destructible_v<VPCodecConfigurationRecord>);
 
 }  // namespace WebCore
 
-extern "C" WebCore::LegacyOptionalVPCodecConfigurationRecord APS5_VABI _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE(NKWebKit::WtfAbi::StringView input);
+extern "C" void* APS5_VABI _ZN7WebCore22parseVPCodecParametersEN3WTF10StringViewE(void* result, NKWebKit::WtfAbi::StringView input);

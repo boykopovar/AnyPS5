@@ -448,15 +448,14 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             std::uint64_t address = 0;
             if (node.op == Op::ReadConstBuffer) {
                 const auto records = d;
-                const auto byteOffset = static_cast<std::uint64_t>(immediate) + static_cast<std::uint32_t>(c);
-                const auto aligned = byteOffset & ~std::uint64_t {3};
+                const auto byteOffset = static_cast<std::uint64_t>(immediate & ~std::int64_t {3}) + (static_cast<std::uint32_t>(c) & ~3u);
                 const auto stride = (static_cast<std::uint32_t>(b) >> 16u) & 0x3fffu;
                 const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
-                if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+                if (byteOffset > size || size - byteOffset < sizeof(std::uint32_t)) {
                     result = 0;
                     return true;
                 }
-                address = ((base & ~std::uint64_t {3}) + byteOffset) & ~std::uint64_t {3};
+                address = (base & ~std::uint64_t {3}) + byteOffset;
             } else {
                 const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(c) & ~3u);
                 if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) return false;

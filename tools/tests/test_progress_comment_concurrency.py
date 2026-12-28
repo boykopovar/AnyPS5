@@ -34,6 +34,13 @@ def parse_mapping(text):
     return root
 
 
+def is_success_condition(value):
+    condition = value.strip()
+    if condition.startswith("${{") and condition.endswith("}}"):
+        condition = condition[3:-2].strip()
+    return condition == SUCCESS
+
+
 def problems(text):
     root = parse_mapping(text)
     found = []
@@ -46,7 +53,7 @@ def problems(text):
     for name in grouped:
         job = jobs[name]
         condition = job.children.get("if")
-        if condition is None or SUCCESS not in condition.value:
+        if condition is None or not is_success_condition(condition.value):
             found.append(f"job {name} sets concurrency without the success condition")
         concurrency = job.children["concurrency"].children
         group = concurrency.get("group")
@@ -97,6 +104,27 @@ jobs:
 class ProgressCommentConcurrencyTests(unittest.TestCase):
     def test_group_sits_on_the_job_that_carries_the_success_condition(self):
         self.assertEqual(problems(WORKFLOW.read_text(encoding="utf-8")), [])
+
+    def test_expression_wrapped_success_condition_is_accepted(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        wrapped = text.replace(f"if: {SUCCESS}", "if: ${{ " + SUCCESS + " }}", 1)
+        self.assertEqual(problems(wrapped), [])
+
+    def test_negated_and_extended_success_conditions_fail(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        failure = "job comment sets concurrency without the success condition"
+        mutations = {
+            "negated predicate": text.replace(f"if: {SUCCESS}", f"if: !({SUCCESS})", 1),
+            "success or failure": text.replace(
+                f"if: {SUCCESS}",
+                f"if: {SUCCESS} || github.event.workflow_run.conclusion == 'failure'",
+                1,
+            ),
+            "always-true suffix": text.replace(f"if: {SUCCESS}", f"if: {SUCCESS} || true", 1),
+        }
+        for mutation, changed in mutations.items():
+            with self.subTest(mutation=mutation):
+                self.assertIn(failure, problems(changed))
 
     def test_workflow_level_group_fails(self):
         self.assertIn("concurrency is set at workflow level", problems(OLD_WORKFLOW))

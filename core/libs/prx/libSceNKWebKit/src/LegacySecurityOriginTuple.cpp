@@ -1,4 +1,5 @@
 // Derived from https://github.com/WebKit/WebKit/blob/73a35b43be7ae44c084885bd3fa4b403e59723c8/Source/WebCore/page/SecurityOriginData.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/5b9a715490246c58c0957c2d1e8102c5f965d98f/Source/WebCore/page/SecurityOriginData.cpp
 /*
  * Copyright (C) 2011, 2015 Apple Inc. All rights reserved.
  *
@@ -47,8 +48,9 @@
  */
 
 // Derived from https://github.com/WebKit/WebKit/blob/73a35b43be7ae44c084885bd3fa4b403e59723c8/Source/WTF/wtf/text/StringToIntegerConversion.h
+// Derived from https://github.com/WebKit/WebKit/blob/5b9a715490246c58c0957c2d1e8102c5f965d98f/Source/WTF/wtf/text/StringToIntegerConversion.h
 /*
- * Copyright (C) 2018-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2018-2021 Apple Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -100,6 +102,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/LegacySecurityOriginTupleExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -110,11 +113,14 @@
 #include <cstdint>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::LegacyOptionalSecurityOriginTuple;
+using NKWebKit::WebCoreAbi::OptionalSecurityOriginTuple613;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 
@@ -143,8 +149,17 @@ constexpr std::int32_t kWhiteSpaceNeutral = 9;
 constexpr char16_t kSeparator = u'_';
 constexpr unsigned kNotFound = ~0U;
 
+template<typename TOperation>
+decltype(auto) WithResultLayout(TOperation operation) {
+    return NKWebKit::WithProgramLayout<LegacyOptionalSecurityOriginTuple, OptionalSecurityOriginTuple613, LegacyOptionalSecurityOriginTuple>(operation);
+}
+
+bool IsAsciiSpace(char16_t c) {
+    return c == u' ' || (c <= 0xD && c >= 0x9);
+}
+
 bool IsSpaceOrNewline(char16_t c) {
-    if (c <= 0xFF) return c == u' ' || (c <= 0xD && c >= 0x9);
+    if (c <= 0xFF) return IsAsciiSpace(c);
     return u_charDirection_nid_postfix(c) == kWhiteSpaceNeutral;
 }
 
@@ -205,6 +220,25 @@ int ToInt(GuestText& text, unsigned start, bool& ok) {
     return static_cast<int>(negative ? 0U - value : value);
 }
 
+std::optional<std::uint16_t> ParsePort610(GuestText& text, unsigned start) {
+    bool ok = false;
+    const int port = ToInt(text, start, ok);
+    if (!ok || port < 0 || port > std::numeric_limits<std::uint16_t>::max()) return std::nullopt;
+    return static_cast<std::uint16_t>(port);
+}
+
+std::optional<std::uint16_t> ParsePort613(GuestText& text, unsigned position) {
+    while (position != text.length && IsAsciiSpace(text.At(position))) ++position;
+    if (position != text.length && text.At(position) == u'+') ++position;
+    if (position == text.length || !IsDigit(text.At(position))) return std::nullopt;
+    std::uint32_t value = 0;
+    for (; position != text.length && IsDigit(text.At(position)); ++position) {
+        value = value * 10 + (text.At(position) - u'0');
+        if (value > std::numeric_limits<std::uint16_t>::max()) return std::nullopt;
+    }
+    return static_cast<std::uint16_t>(value);
+}
+
 StringImpl* Create(GuestText& text, unsigned start, unsigned length) {
     void* characters = nullptr;
     StringImpl* impl = NKWebKit::WtfAbi::TryCreateUninitialized(length, text.is8Bit, characters);
@@ -230,35 +264,41 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
     LegacyOptionalSecurityOriginTuple* result, const String* databaseIdentifier) {
     if (!result) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null result");
     if (!databaseIdentifier) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String");
-    if (!GuestWritable_nid_no_patch(result, sizeof(bool)))
+    bool* const engagedFlag = WithResultLayout([result]<typename TOptional>(std::type_identity<TOptional>) {
+        return reinterpret_cast<bool*>(reinterpret_cast<std::uintptr_t>(result) + offsetof(TOptional, engaged));
+    });
+    if (!GuestWritable_nid_no_patch(engagedFlag, sizeof(bool)))
         throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
     const ErrnoGuard savedErrno;
 
-    const auto finish = [result](bool engaged, StringImpl* protocol, StringImpl* host, bool portEngaged, std::uint16_t portValue) -> LegacyOptionalSecurityOriginTuple* {
+    const auto finish = [result, engagedFlag](bool engaged, StringImpl* protocol, StringImpl* host, bool portEngaged, std::uint16_t portValue) -> LegacyOptionalSecurityOriginTuple* {
         if (!engaged) {
             const bool falseValue = false;
-            const GuestArena::HostWrite write(result, sizeof(falseValue));
-            if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &falseValue, sizeof(falseValue)))
+            const GuestArena::HostWrite write(engagedFlag, sizeof(falseValue));
+            if (!write.Open() || !GuestCopyOut_nid_no_patch(engagedFlag, &falseValue, sizeof(falseValue)))
                 throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
             return result;
         }
-        LegacyOptionalSecurityOriginTuple value{};
-        value.engaged = true;
-        value.value.protocol = protocol;
-        value.value.host = host;
-        value.value.port.engaged = portEngaged;
-        value.value.port.value = portValue;
-        try {
-            if (!GuestWritable_nid_no_patch(result, sizeof(value)))
-                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
-            const GuestArena::HostWrite write(result, sizeof(value));
-            if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
-                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
-        } catch (...) {
-            NKWebKit::WtfAbi::Release(protocol);
-            NKWebKit::WtfAbi::Release(host);
-            throw;
-        }
+        WithResultLayout([&]<typename TOptional>(std::type_identity<TOptional>) {
+            constexpr std::size_t writtenBytes = std::max(offsetof(TOptional, value) + sizeof(TOptional::value), offsetof(TOptional, engaged) + sizeof(bool));
+            TOptional value{};
+            value.engaged = true;
+            value.value.protocol = protocol;
+            value.value.host = host;
+            value.value.port.engaged = portEngaged;
+            value.value.port.value = portValue;
+            try {
+                if (!GuestWritable_nid_no_patch(result, writtenBytes))
+                    throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
+                const GuestArena::HostWrite write(result, writtenBytes);
+                if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &value, writtenBytes))
+                    throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
+            } catch (...) {
+                NKWebKit::WtfAbi::Release(protocol);
+                NKWebKit::WtfAbi::Release(host);
+                throw;
+            }
+        });
         return result;
     };
 
@@ -284,11 +324,11 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
         last = index;
     }
     if (first == kNotFound || first == last) return finish(false, nullptr, nullptr, false, 0);
-    bool portOkay = false;
-    const int port = ToInt(view, last + 1, portOkay);
     const bool portAbsent = last == view.length - 1;
-    if (!portOkay && !portAbsent) return finish(false, nullptr, nullptr, false, 0);
-    if (port < 0 || port > std::numeric_limits<std::uint16_t>::max()) return finish(false, nullptr, nullptr, false, 0);
+    const bool is613 = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V613;
+    const auto parsedPort = is613 ? ParsePort613(view, last + 1) : ParsePort610(view, last + 1);
+    if (!parsedPort && !portAbsent) return finish(false, nullptr, nullptr, false, 0);
+    const std::uint16_t port = parsedPort.value_or(0);
     StringImpl* protocol = Create(view, 0, first);
     StringImpl* host = nullptr;
     try {
@@ -297,7 +337,7 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
         NKWebKit::WtfAbi::Release(protocol);
         throw;
     }
-    return finish(true, protocol, host, port != 0, static_cast<std::uint16_t>(port));
+    return finish(true, protocol, host, port != 0, port);
 }
 
 }
