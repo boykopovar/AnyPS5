@@ -42,7 +42,7 @@ int ReadHostInterfaces(std::vector<HostInterface>& interfaces) {
         storage.resize(size);
         result = GetAdaptersAddresses(AF_UNSPEC, options, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()), &size);
     }
-    if (result == ERROR_NO_DATA) return 0;
+    if (result == ERROR_NO_DATA || result == ERROR_ADDRESS_NOT_ASSOCIATED) return 0;
     if (result == ERROR_BUFFER_OVERFLOW) return errorNoBuffers;
     if (result == ERROR_NOT_ENOUGH_MEMORY) return errorNoMemory;
     if (result != NO_ERROR) throw std::runtime_error("IP_MULTICAST_IF: GetAdaptersAddresses failed with " + std::to_string(result));

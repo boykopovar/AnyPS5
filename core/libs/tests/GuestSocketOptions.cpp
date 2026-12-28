@@ -525,6 +525,7 @@ struct InterfaceSeen {
     std::uint32_t index = 0;
     std::uint32_t flags = 0;
     std::array<std::uint8_t, 4> address{};
+    std::vector<std::array<std::uint8_t, 4>> addresses{};
 };
 
 std::vector<InterfaceSeen> InterfacesSeen() {
@@ -539,10 +540,13 @@ std::vector<InterfaceSeen> InterfacesSeen() {
         if (bytes[1] == familyLink) {
             std::uint16_t index;
             std::memcpy(&index, bytes + 2, sizeof(index));
-            interfaces.push_back({index, item->flags, {}});
+            interfaces.push_back({index, item->flags, {}, {}});
             names.emplace_back(item->name);
-        } else if (bytes[1] == familyInternet && !names.empty() && names.back() == item->name && interfaces.back().address == std::array<std::uint8_t, 4>{}) {
-            std::memcpy(interfaces.back().address.data(), bytes + 4, 4);
+        } else if (bytes[1] == familyInternet && !names.empty() && names.back() == item->name) {
+            std::array<std::uint8_t, 4> address;
+            std::memcpy(address.data(), bytes + 4, address.size());
+            if (interfaces.back().addresses.empty()) interfaces.back().address = address;
+            interfaces.back().addresses.push_back(address);
         }
     }
     freeifaddrs_nid_postfix(list);
@@ -569,6 +573,11 @@ void MulticastInterfaceByIndex() {
     std::uint32_t highest = 0;
     std::uint32_t loopback = 0;
     for (const auto& entry : interfaces) highest = std::max(highest, entry.index);
+    const auto owners = [&interfaces](const std::array<std::uint8_t, 4>& address) {
+        return std::count_if(interfaces.begin(), interfaces.end(), [&address](const InterfaceSeen& entry) {
+            return std::find(entry.addresses.begin(), entry.addresses.end(), address) != entry.addresses.end();
+        });
+    };
     const auto readsBack = [datagram](const InterfaceSeen& expected) {
         std::array<std::uint8_t, 12> request;
         request.fill(0xaa);
@@ -592,8 +601,10 @@ void MulticastInterfaceByIndex() {
         Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, request.data(), request.size()) == 0, "selecting an interface by its index failed");
         Require(readsBack(entry), "an interface selected by index reads back as its index and first address, as inp_getmoptions returns");
         Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, none.data(), none.size()) == 0 && readsBack({}), "index 0 clears a selected interface");
-        Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, entry.address.data(), entry.address.size()) == 0, "selecting an interface by its address failed");
-        Require(readsBack(entry), "an interface selected by address reads back as its index and first address");
+        if (owners(entry.address) == 1) {
+            Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, entry.address.data(), entry.address.size()) == 0, "selecting an interface by its address failed");
+            Require(readsBack(entry), "an interface selected by address reads back as its index and first address");
+        }
         if ((entry.flags & flagLoopback) != 0) loopback = entry.index;
     }
     Require(loopback != 0, "the host has no loopback interface that is up");
@@ -608,7 +619,9 @@ void MulticastInterfaceByIndex() {
         Require(SetFails(datagram, 0, IpMulticastInterface, unused.data(), unused.size(), ErrorAddressNotAvailable), "an unused index below the highest must fail with EADDRNOTAVAIL (49)");
         break;
     }
-    const std::array<std::uint8_t, 4> foreign{192, 0, 2, 1};
+    std::array<std::uint8_t, 4> foreign{192, 0, 2, 1};
+    while (owners(foreign) != 0 && foreign[3] < 254) ++foreign[3];
+    Require(owners(foreign) == 0, "every address of 192.0.2.0/24 belongs to a host interface");
     Require(SetFails(datagram, 0, IpMulticastInterface, foreign.data(), foreign.size(), ErrorAddressNotAvailable), "an address of no interface must fail with EADDRNOTAVAIL (49)");
     Require(readsBack(*selected), "a rejected request leaves the selected interface unchanged");
     Require(SetFails(stream, 0, IpMulticastInterface, request.data(), request.size(), ErrorNotSupported), "a stream socket must fail IP_MULTICAST_IF with EOPNOTSUPP (45)");

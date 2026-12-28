@@ -3646,9 +3646,14 @@ static void CheckIpLevelOptions() {
     Require(sceNetSetsockopt(datagram, 0, IpMulticastInterface, interfaceRequest.data(), interfaceRequest.size()) == 0);
     std::array<std::uint8_t, 12> selectedInterface{};
     size = selectedInterface.size();
-    interfaceRequest[4] = 127;
-    interfaceRequest[7] = 1;
-    Require(sceNetGetsockopt(datagram, 0, IpMulticastInterface, selectedInterface.data(), &size) == 0 && size == 12 && selectedInterface == interfaceRequest);
+    Require(sceNetGetsockopt(datagram, 0, IpMulticastInterface, selectedInterface.data(), &size) == 0 && size == 12 &&
+        std::memcmp(selectedInterface.data() + 8, &loopbackIndex, sizeof(loopbackIndex)) == 0);
+    const int kernelDatagram = socket_nid_postfix(2, 2, 0);
+    Require(kernelDatagram >= 0 && setsockopt_nid_postfix(kernelDatagram, 0, IpMulticastInterface, interfaceRequest.data(), interfaceRequest.size()) == 0);
+    std::array<std::uint8_t, 12> kernelInterface{};
+    size = kernelInterface.size();
+    Require(getsockopt_nid_postfix(kernelDatagram, 0, IpMulticastInterface, kernelInterface.data(), &size) == 0 && size == 12 && kernelInterface == selectedInterface);
+    Require(close_nid_postfix(kernelDatagram) == 0);
     const std::array<std::uint8_t, 8> neverJoined{224, 0, 0, 253, 0, 0, 0, 0};
     Require(Failed(sceNetSetsockopt(datagram, 0, IpDropMembership, neverJoined.data(), neverJoined.size()), 49));
     const int on = 1;
