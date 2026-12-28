@@ -2509,6 +2509,29 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(title["unsupportedInstructions"])
         self.assertEqual(title["missingFunctionsCount"], {"before": 1, "now": 0})
 
+    def test_native_report_incompleteness_is_preserved_per_side_without_changing_metrics(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                         "report": {"incomplete": False}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                       "report": {"incomplete": True}}])
+        document = json.loads(feature("compare_json")(now, before))
+        title = document["titles"]["PPSA00001"]
+        self.assertEqual(title["reportIncomplete"], {"before": False, "now": True})
+        self.assertEqual(title["fps"], {"before": 20.0, "now": 20.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Native report incomplete | no | yes |", lines)
+        self.assertIn("Game PPSA00001 (PPSA00001), native report incomplete on candidate; compared metrics may be partial.", lines)
+
+    def test_missing_and_nonboolean_native_incompleteness_remain_unknown(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": {}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                       "report": {"incomplete": "false"}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["reportIncomplete"], {"before": None, "now": None})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Native report incomplete | not recorded | not recorded |", lines)
+        self.assertFalse(any("native report incomplete on" in line for line in lines))
+
     def test_summaries_from_before_the_report_are_not_recorded_everywhere(self):
         old = {"outcome": "rendering", "fps": 20.0}
         document = json.loads(feature("compare_json")(self.summary(PPSA00001=[old]), self.summary(PPSA00001=[old])))
@@ -2869,6 +2892,14 @@ class ReportFileTests(unittest.TestCase):
             path = self.write(directory, "report.json",
                               json.dumps({"format": "anyps5-report", "run": {"averageFps": 60}}))
             self.assertEqual(title_run.read_report(path)["averageFps"], 60)
+
+    def test_read_report_preserves_only_a_boolean_incomplete_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for value, expected in ((True, True), (False, False), (None, None), ("false", None), (1, None)):
+                with self.subTest(value=value):
+                    path = self.write(directory, "report.json",
+                                      json.dumps({"format": "anyps5-report", "run": {"incomplete": value}}))
+                    self.assertIs(title_run.read_report(path)["incomplete"], expected)
 
     def test_read_report_returns_none_for_other_or_unreadable_files(self):
         with tempfile.TemporaryDirectory() as directory:
