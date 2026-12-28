@@ -34,6 +34,7 @@ constexpr std::uint64_t LongFlag = 1;
 constexpr std::uint64_t MinimumAllocation = (sizeof(LongString) - 1) / sizeof(Character);
 constexpr std::uint64_t Alignment = 16;
 constexpr std::uint64_t AlignedCharacters = Alignment / sizeof(Character);
+constexpr std::uint64_t BlockSize = 2048;
 constexpr std::uint64_t MaximumSize = UINT64_MAX / sizeof(Character) - Alignment;
 
 struct WideString {
@@ -75,7 +76,7 @@ WideString ReadString(const void* string) {
 }
 
 void Copy(Character* destination, const Character* source, std::uint64_t count) {
-    std::array<Character, 2048> block{};
+    std::array<Character, BlockSize> block{};
     for (std::uint64_t copied = 0; copied < count;) {
         const auto step = std::min<std::uint64_t>(block.size(), count - copied);
         if (!GuestCopyIn_nid_no_patch(block.data(), source + copied, step * sizeof(Character)) ||
@@ -88,7 +89,7 @@ void Copy(Character* destination, const Character* source, std::uint64_t count) 
 
 std::vector<Character> ReadText(const WideString& string) {
     std::vector<Character> text;
-    std::array<Character, 2048> block{};
+    std::array<Character, BlockSize> block{};
     while (text.size() < string.size) {
         const auto step = std::min<std::uint64_t>(block.size(), string.size - text.size());
         if (!GuestCopyIn_nid_no_patch(block.data(), string.data + text.size(), step * sizeof(Character))) Inaccessible();
@@ -104,7 +105,7 @@ void WriteRepresentation(void* string, const WideString& current, const Represen
 }
 
 void Fill(Character* destination, std::uint64_t count, Character value) {
-    std::array<Character, 2048> block{};
+    std::array<Character, BlockSize> block{};
     block.fill(value);
     for (std::uint64_t written = 0; written < count;) {
         const auto step = std::min<std::uint64_t>(block.size(), count - written);
@@ -114,12 +115,31 @@ void Fill(Character* destination, std::uint64_t count, Character value) {
 }
 
 void SetSize(void* string, const WideString& current, std::uint64_t size) {
+    Fill(current.data + size, 1, 0);
     const auto shortSize = static_cast<unsigned char>(size << 1u);
     const bool written = current.isLong
         ? GuestCopyOut_nid_no_patch(static_cast<std::byte*>(string) + offsetof(LongString, size), &size, sizeof(size))
         : GuestCopyOut_nid_no_patch(string, &shortSize, sizeof(shortSize));
     if (!written) Inaccessible();
-    Fill(current.data + size, 1, 0);
+}
+
+template <typename TWrite>
+void Rewrite(void* string, const WideString& current, std::uint64_t first, std::uint64_t size, TWrite&& write) {
+    auto replaced = current;
+    replaced.data += first;
+    replaced.size = std::min(size, current.size) - first + 1;
+    const auto text = ReadText(replaced);
+    try {
+        write();
+        SetSize(string, current, size);
+    } catch (...) {
+        GuestCopyOut_nid_no_patch(string, current.representation.data(), sizeof(current.representation));
+        for (std::uint64_t restored = 0; restored < text.size(); restored += BlockSize) {
+            const auto step = std::min<std::uint64_t>(BlockSize, text.size() - restored);
+            GuestCopyOut_nid_no_patch(replaced.data + restored, text.data() + restored, step * sizeof(Character));
+        }
+        throw;
+    }
 }
 
 std::uint64_t Recommend(std::uint64_t size) {
@@ -184,8 +204,9 @@ void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE7r
 void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6resizeEmw_nid_postfix(void* string, std::uint64_t size, std::uint16_t value) {
     const auto current = ReadString(string);
     if (size <= current.capacity) {
-        if (size > current.size) Fill(current.data + current.size, size - current.size, value);
-        SetSize(string, current, size);
+        Rewrite(string, current, std::min(size, current.size), size, [&] {
+            if (size > current.size) Fill(current.data + current.size, size - current.size, value);
+        });
         return;
     }
     const auto added = size - current.capacity;
@@ -202,8 +223,7 @@ void* APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEEa
         WriteRepresentation(string, current, from.representation);
     } else if (from.size <= current.capacity) {
         const auto text = ReadText(from);
-        Copy(current.data, text.data(), text.size());
-        SetSize(string, current, from.size);
+        Rewrite(string, current, 0, from.size, [&] { Copy(current.data, text.data(), text.size()); });
     } else {
         GrowAndReplace(string, current, from.size - current.capacity, current.size, 0, current.size, {from.data, from.size, 0});
     }

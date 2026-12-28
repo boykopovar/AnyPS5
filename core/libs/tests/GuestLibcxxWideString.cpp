@@ -298,12 +298,55 @@ void TestPartlyReadableSource() {
     Require(!small.IsLong() && small.Text() == Sample(3));
 }
 
+void TestPartlyWritableDestination() {
+    PagePair pages;
+    constexpr std::size_t Written = 3000;
+    const auto original = Sample(Written + 1000);
+    auto* const data = reinterpret_cast<char16_t*>(pages.Boundary()) - Written;
+    std::memcpy(data, original.c_str(), 2 * original.size() + 2);
+    pages.ProtectAfter(true);
+    const Fields target{(original.size() + 2) | 1, original.size(), data};
+    auto fields = target;
+    const auto unchanged = [&] { return std::memcmp(&fields, &target, sizeof(target)) == 0 && std::u16string(data, original.size() + 1) == original + u'\0'; };
+    RequireThrows<std::invalid_argument>([&] { resize(&fields, Written + 1, 0); });
+    Require(unchanged());
+    RequireThrows<std::invalid_argument>([&] { resize(&fields, original.size() + 1, u'x'); });
+    Require(unchanged());
+    for (const std::size_t size : {Written, Written + 1, original.size()}) {
+        const WideString source(std::u16string(size, u'z'));
+        RequireThrows<std::invalid_argument>([&] { assign(&fields, source.words.data()); });
+        Require(unchanged());
+    }
+    resize(&fields, Written - 1, 0);
+    Require(fields.size == Written - 1 && data[Written - 1] == 0 && std::u16string(data, Written - 1) == original.substr(0, Written - 1));
+}
+
+void TestReadOnlyHeader() {
+    PagePair pages;
+    std::array<char16_t, 48> data{};
+    const auto original = Sample(40);
+    std::memcpy(data.data(), original.data(), 2 * original.size());
+    const auto before = data;
+    const Fields fields{48 | 1, original.size(), data.data()};
+    auto* const string = pages.Boundary();
+    std::memcpy(string, &fields, sizeof(fields));
+    pages.ProtectAfter(true);
+    const WideString source(std::u16string(u"zzz"));
+    RequireThrows<std::invalid_argument>([&] { assign(string, source.words.data()); });
+    Require(std::u16string(data.data(), 41) == std::u16string(before.data(), 41));
+    for (const std::uint64_t size : {0u, 3u, 40u, 45u}) {
+        RequireThrows<std::invalid_argument>([&] { resize(string, size, u'x'); });
+        Require(std::u16string(data.data(), 41) == std::u16string(before.data(), 41));
+    }
+    Require(std::memcmp(string, &fields, sizeof(fields)) == 0);
+}
+
 }
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     const auto before = BytesInUse();
-    for (const auto test : {TestResize, TestReserve, TestAssignment, TestGrowAndReplace, TestInvalidRepresentation, TestPartlyWritableHeader, TestPartlyReadableSource}) {
+    for (const auto test : {TestResize, TestReserve, TestAssignment, TestGrowAndReplace, TestInvalidRepresentation, TestPartlyWritableHeader, TestPartlyReadableSource, TestPartlyWritableDestination, TestReadOnlyHeader}) {
         test();
         Require(BytesInUse() == before);
     }
