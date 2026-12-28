@@ -122,9 +122,11 @@ bool IsAsciiLetter(char c) {
 }
 
 bool IsOnlineIdText(const char* text) {
-    const std::size_t length = std::strlen(text);
-    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(text[0])) return false;
-    return std::all_of(text + 1, text + length, [](char c) {
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, NP_ONLINE_ID_MAX + 1, copied) != 0) return false;
+    const std::size_t length = copied.size();
+    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(copied[0])) return false;
+    return std::all_of(copied.begin() + 1, copied.end(), [](char c) {
         return IsAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
@@ -133,7 +135,8 @@ constexpr int NP_ERROR_BUFFER_TOO_SMALL = static_cast<int>(0x80558008);
 
 int ReadClock(RtcTick* time, int result) {
     if (result >= 0) return 0;
-    time->tick = 0;
+    const RtcTick zero{};
+    GuestCopyOut_nid_no_patch(time, &zero, sizeof(zero));
     return result;
 }
 
@@ -1385,27 +1388,33 @@ NpTime* APS5_VABI _ZN3sce2np4Time7AddDaysEl(NpTime* self, std::int64_t days) {
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
     const auto limit = static_cast<std::uint64_t>(timeout);
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool timedOut = timeout < 0 || self->tick < since->tick || limit <= elapsed;
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool timedOut = timeout < 0 || selfTick < sinceTick || limit <= elapsed;
     WriteOptionalGuest(remaining, timedOut ? std::int64_t{0} : static_cast<std::int64_t>(limit - elapsed));
     return timedOut;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(const NpTime* self, const NpTime* since, std::uint32_t timeout,
     std::uint32_t* remaining) {
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool before = self->tick < since->tick;
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool before = selfTick < sinceTick;
     WriteOptionalGuest(remaining, before || elapsed > timeout ? std::uint32_t{0} : timeout - static_cast<std::uint32_t>(elapsed));
     return before || timeout <= elapsed;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceSeconds");
     bool timedOut = true;
     std::uint64_t left = 0;
-    if (timeout >= 0 && self->tick >= since->tick) {
-        const std::uint64_t elapsed = self->tick - since->tick;
+    if (timeout >= 0 && selfTick >= sinceTick) {
+        const std::uint64_t elapsed = selfTick - sinceTick;
         const std::uint64_t limit = static_cast<std::uint64_t>(timeout) * 1000000;
         timedOut = limit <= elapsed;
         left = (elapsed <= limit ? limit - elapsed : 0) / 1000000;
