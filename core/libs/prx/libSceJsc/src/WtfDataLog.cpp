@@ -80,9 +80,12 @@ FilePrintStream* RequireFile(FilePrintStream* stream) {
 
 LockedPrintStream* RequireLocked(PrintStream* stream) {
     if (!stream) throw std::invalid_argument("WTF::LockedPrintStream: null stream");
-    auto* locked = reinterpret_cast<LockedPrintStream*>(stream);
-    if (!locked->target) throw std::logic_error("WTF::LockedPrintStream: null target");
-    return locked;
+    return reinterpret_cast<LockedPrintStream*>(stream);
+}
+
+PrintStream* RequireTarget(const LockedPrintStream& locked) {
+    if (!locked.target) throw std::logic_error("WTF::LockedPrintStream: null target");
+    return locked.target;
 }
 
 void APS5_VABI FilePrintStreamCompleteDestructor_nid_no_patch(PrintStream* stream) {
@@ -123,19 +126,23 @@ void APS5_VABI LockedPrintStreamDeletingDestructor_nid_no_patch(PrintStream*) {
 void APS5_VABI LockedPrintStreamVprintf_nid_no_patch(PrintStream* stream, const char* format, VaList* args) {
     auto* locked = RequireLocked(stream);
     std::lock_guard guard(locked->lock);
-    Slot<Vprintf>(locked->target, Jsc::WtfAbi::PrintStreamVprintf)(locked->target, format, args);
+    PrintStream* target = RequireTarget(*locked);
+    Slot<Vprintf>(target, Jsc::WtfAbi::PrintStreamVprintf)(target, format, args);
 }
 
 void APS5_VABI LockedPrintStreamFlush_nid_no_patch(PrintStream* stream) {
     auto* locked = RequireLocked(stream);
     std::lock_guard guard(locked->lock);
-    Slot<Flush>(locked->target, Jsc::WtfAbi::PrintStreamFlush)(locked->target);
+    PrintStream* target = RequireTarget(*locked);
+    Slot<Flush>(target, Jsc::WtfAbi::PrintStreamFlush)(target);
 }
 
 PrintStream* APS5_VABI LockedPrintStreamBegin_nid_no_patch(PrintStream* stream) {
     auto* locked = RequireLocked(stream);
-    locked->lock.lock();
-    return locked->target;
+    std::unique_lock guard(locked->lock);
+    PrintStream* target = RequireTarget(*locked);
+    guard.release();
+    return target;
 }
 
 void APS5_VABI LockedPrintStreamEnd_nid_no_patch(PrintStream* stream) {
@@ -174,15 +181,16 @@ PrintStream* LockedFileData() {
 }
 
 void InstallDataFile(FilePrintStream* file) {
+    static auto* const locked = new (lockedFileData) LockedPrintStream{LockedPrintStreamVtable + 2, {}, nullptr};
+    std::lock_guard guard(locked->lock);
     if (PrintStream* previous = dataFile.load(std::memory_order_acquire)) Slot<Flush>(previous, Jsc::WtfAbi::PrintStreamFlush)(previous);
-    auto* locked = new (lockedFileData) LockedPrintStream{};
-    locked->vtable = LockedPrintStreamVtable + 2;
     locked->target = reinterpret_cast<PrintStream*>(file);
     dataFile.store(LockedFileData(), std::memory_order_release);
 }
 
 void SetDefaultDataFile() {
-    InstallDataFile(new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow});
+    static auto* const file = new (fileData) FilePrintStream{FilePrintStreamVtable + 2, &_Stdout_nid_postfix, Jsc::WtfAbi::FilePrintStreamBorrow};
+    InstallDataFile(file);
 }
 
 void InitializeLogFileOnce() {
