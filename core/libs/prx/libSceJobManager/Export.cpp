@@ -499,7 +499,16 @@ void Sequence::Advance(bool publisherCanRun) try {
     }
 } catch (...) {
     if (!compute) throw;
-    if (!manager->computeFailure) manager->computeFailure = std::current_exception();
+    if (!manager->computeFailure) {
+        manager->computeFailure = std::current_exception();
+        try {
+            throw;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "JobManager compute failure: %s\n", error.what());
+        } catch (...) {
+            std::fputs("JobManager compute failure: unknown exception\n", stderr);
+        }
+    }
     for (SequenceSlot& slot : manager->computeSequences) slot.value.CancelWaits();
 }
 
