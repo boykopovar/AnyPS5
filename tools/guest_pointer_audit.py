@@ -75,8 +75,12 @@ _DECLARATION_EXTRAS = re.compile(rf"^[ \t]*#.*$|\[\[[^\]]*\]\]|\b(?:alignas|decl
 _SAFE_FIELD_TAIL = re.compile(r"\s*\w+(?:\s*\.\s*\w+)*\s*\)*$")
 _SAFE_NULL_COMPARE_LEFT = re.compile(r"\b(?:nullptr|NULL|0)\s*(?:==|!=)\s*$")
 _SAFE_NULL_COMPARE_RIGHT = re.compile(r"^\s*(?:==|!=)\s*(?:nullptr|NULL|0)\b")
-_SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!?\s*|\breturn\s+!?\s*)$")
+_SAFE_BOOL_BEFORE = re.compile(r"(?:!|&&|\|\||\bif\s*\(\s*!?\s*|\bwhile\s*\(\s*!?\s*)$")
 _SAFE_BOOL_AFTER = re.compile(r"^\s*(?:\)|&&|\|\||;)")
+_CAST_ONLY = re.compile(r"^(?:\(\s*[\w\s:*<>]+\)(?=\s*\S)|(?:reinterpret|static|const)_cast\s*" + CAST_TYPE + r")\s*")
+_FUNCTION_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(", re.MULTILINE)
+_PARAM_NAME = re.compile(r"(\w+)\s*(?:=[^,]*)?$")
+_UNSAFE_OFFSET = re.compile(r"[\[\]*?:,=;{}]|\+\+|--|->")
 _WORD_BOUNDARY_CACHE = {}
 _NOT_HELPERS = frozenset(("if", "for", "while", "switch", "catch", "return", "constexpr", "requires", *SAFE, *UNEVALUATED, *RAW_CALLS))
 HELPER_KIND = "helper call"
@@ -601,6 +605,16 @@ class Helper:
         self.body = body
 
 
+class UnmodeledHelper:
+    def __init__(self, name, source, internal, signature):
+        parts, self.variadic = split_parameters(signature)
+        self.name = name
+        self.source = source
+        self.internal = internal
+        self.required = required_count(parts)
+        self.max_args = len(parts)
+
+
 def helper_definitions(text, source=None, header=False):
     spans = anonymous_spans(text)
     statements = None
@@ -629,6 +643,81 @@ def helper_definitions(text, source=None, header=False):
                      signature, text[start:progress.body_end(text, start) + 1])
 
 
+def unmodeled_helpers(text, source=None, header=False):
+    spans = anonymous_spans(text)
+    found = []
+    for match in _HELPER_NAME.finditer(text):
+        name = match.group(1)
+        if name in _NOT_HELPERS or name[0].isdigit():
+            continue
+        before = text_before(text, match.start())
+        if not before or not (before[-1].isalnum() or before[-1] in "_*&>:"):
+            continue
+        open_paren = match.end(2)
+        close_paren = closing(text, open_paren)
+        signature = text[open_paren + 1:close_paren]
+        if _HELPER_BODY.match(text, close_paren + 1) is None:
+            continue
+        if "*" in signature or "[" in signature:
+            continue
+        internal = internal_linkage(text, match.start(), spans)
+        found.append(UnmodeledHelper(name, source, internal and not header, signature))
+    return found
+
+
+def _all_parameter_names(signature):
+    names = set()
+    for _, part in split_top_level(signature):
+        part = part.split("=")[0].strip()
+        if not part or "(" in part:
+            continue
+        part = re.sub(r"\[[^\]]*\]$", "", part).strip()
+        match = _PARAM_NAME.search(part)
+        if match is not None:
+            names.add(match.group(1))
+    return names
+
+
+def _has_local_binding(body, parameter_names, called):
+    if called in parameter_names:
+        return True
+    word = re.escape(called)
+    if re.search(rf"(?:^|[;{{}},(\n])\s*(?:const\s+|volatile\s+|static\s+|auto\s+|constexpr\s+)*\b{word}\s*(?:=|\{{)", body):
+        return True
+    if re.search(rf"\b(?:auto|decltype\s*\([^)]*\)|using)\s+(?:const\s+|volatile\s+|[&*]\s*)*{word}\b", body):
+        return True
+    return False
+
+
+def _strip_casts_only(argument):
+    argument = argument.strip()
+    while True:
+        stripped = _CAST_ONLY.sub("", argument, count=1).lstrip()
+        if stripped == argument:
+            return argument
+        argument = stripped
+
+
+def _is_safe_offset_tail(tail, name):
+    tail = tail.strip()
+    if not tail:
+        return True
+    if tail[0] not in "+-" or tail.startswith(("++", "--", "->")):
+        return False
+    offset = tail[1:].strip()
+    if not offset or _UNSAFE_OFFSET.search(offset) is not None or _word_pattern(name).search(offset) is not None:
+        return False
+    depth = 0
+    for character in offset:
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 def _safe_wrapper_addressed_access(argument, name, index, kind):
     if not _addressed_access(argument, name, index, kind):
         return False
@@ -643,22 +732,26 @@ def _safe_wrapper_addressed_access(argument, name, index, kind):
 def _word_pattern(name):
     pattern = _WORD_BOUNDARY_CACHE.get(name)
     if pattern is None:
-        pattern = re.compile(rf"(?<![.>:])\b{re.escape(name)}\b")
+        pattern = re.compile(rf"(?<![.>])(?<!::)\b{re.escape(name)}\b")
         _WORD_BOUNDARY_CACHE[name] = pattern
     return pattern
 
 
 def _passes_plain_pointer(argument, name):
-    argument = _strip_leading_casts(argument)
-    match = re.match(rf"\(*\s*{re.escape(name)}\b[\s)]*", argument)
+    argument = _strip_casts_only(argument)
+    if not argument:
+        return False
+    if argument.startswith("("):
+        end = closing(argument, 0)
+        if argument[end:end + 1] != ")":
+            return False
+        inner = argument[1:end]
+        tail = argument[end + 1:]
+        return _passes_plain_pointer(inner, name) and _is_safe_offset_tail(tail, name)
+    match = re.match(rf"{re.escape(name)}\b", argument)
     if match is None:
         return False
-    tail = argument[match.end():]
-    if not tail:
-        return True
-    if tail[0] == "+" or (tail[0] == "-" and tail[1:2] != ">"):
-        return _word_pattern(name).search(tail[1:]) is None and "->" not in tail[1:] and "*" not in tail[1:]
-    return False
+    return _is_safe_offset_tail(argument[match.end():], name)
 
 
 def _is_safe_null_check(text, start, end):
@@ -671,13 +764,15 @@ def _is_safe_null_check(text, start, end):
     return False
 
 
-def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source):
+def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source, parameter_names=()):
     found_by_name = {name: set() for name in names}
     if helpers is None or "&" not in evaluated_body or ("->" not in evaluated_body and "[" not in evaluated_body):
         return found_by_name
     for match in _HELPER_NAME.finditer(evaluated_body):
         called = match.group(1)
         if called in _NOT_HELPERS or called not in helpers.by_name:
+            continue
+        if called in helpers.macros or _has_local_binding(evaluated_body, parameter_names, called):
             continue
         before = text_before(evaluated_body, match.start())
         if before.endswith((".", "->", "::")):
@@ -709,20 +804,39 @@ def _safe_wrapper_addressed_accesses(evaluated_body, names, helpers, source):
 
 
 class Helpers:
-    def __init__(self, definitions):
+    def __init__(self, definitions, macros=(), unmodeled=()):
         self.by_name = {}
         self.defaults = {}
         self.steps = {}
         self.chains = {}
+        self.macros = frozenset(macros)
+        self.unmodeled = {}
         self._safe_param_ids = None
         for definition in definitions:
             by_name = self.defaults if isinstance(definition, Defaults) else self.by_name
             by_name.setdefault(definition.name, []).append(definition)
+        for entry in unmodeled:
+            self.unmodeled.setdefault(entry.name, []).append(entry)
 
-    def _safe_positions_from(self, called, count, source, safe_ids, caller=None):
+    def _has_unmodeled_overload(self, name, count, source):
+        for entry in self.unmodeled.get(name, ()):
+            if entry.internal and entry.source != source:
+                continue
+            if entry.required <= count and (entry.variadic or count <= entry.max_args):
+                return True
+        return False
+
+    def safety_candidates(self, name, count, source):
+        if name in self.macros or self._has_unmodeled_overload(name, count, source):
+            return []
+        found = [helper for helper in self.by_name.get(name, ())
+                 if self.accepts(helper, count, source) and (not helper.internal or helper.source == source)]
+        return [] if any(helper.exported for helper in found) else found
+
+    def _safe_positions_from(self, called, count, source, safe_ids):
         if called in SAFE:
             return SAFE[called]
-        candidates = self.candidates(called, count, source, caller)
+        candidates = self.safety_candidates(called, count, source)
         if not candidates:
             return ()
         common = None
@@ -762,12 +876,13 @@ class Helpers:
                 }
                 if not active:
                     continue
+                helper_params = {name for name in helper.pointers if name is not None}
                 calls = []
                 for match in _HELPER_NAME.finditer(uneval):
                     called = match.group(1)
                     if called in UNEVALUATED or (called in _NOT_HELPERS and called not in SAFE):
                         continue
-                    if called not in SAFE and called not in self.by_name:
+                    if called not in SAFE and (called not in self.by_name or called in self.macros or _has_local_binding(uneval, helper_params, called)):
                         continue
                     if text_before(uneval, match.start()).endswith((".", "->", "::")):
                         continue
@@ -805,7 +920,7 @@ class Helpers:
                 helper, position, uneval, matches, call_args = item
                 allowed = []
                 for called, count, arg_pos, start, end in call_args:
-                    if arg_pos in self._safe_positions_from(called, count, helper.source, safe_ids, helper):
+                    if arg_pos in self._safe_positions_from(called, count, helper.source, safe_ids):
                         allowed.append((start, end))
                 if allowed and all(
                     any(start <= m.start() and m.end() <= end for start, end in allowed)
@@ -820,9 +935,9 @@ class Helpers:
         self._safe_param_ids = safe_ids
         return safe_ids
 
-    def safe_positions_for_call(self, called, count, source, caller=None):
+    def safe_positions_for_call(self, called, count, source):
         safe_ids = self._compute_safe_params()
-        return self._safe_positions_from(called, count, source, safe_ids, caller)
+        return self._safe_positions_from(called, count, source, safe_ids)
 
     def accepts(self, helper, count, source):
         if count > len(helper.pointers):
@@ -957,10 +1072,13 @@ def audit_text(text, helpers=None, source=None, follow_helpers=True):
         if helpers is not None and "&" in original_body and ("->" in original_body or "[" in original_body):
             if evaluated_body is None:
                 evaluated_body = quiet(original_body, safe=False)
-            suppressed = _safe_wrapper_addressed_accesses(evaluated_body, active_set, helpers, source)
+            parameter_names = _all_parameter_names(text[open_paren + 1:close_paren])
+            suppressed = _safe_wrapper_addressed_accesses(evaluated_body, active_set, helpers, source, parameter_names)
             for parameter in active:
                 if suppressed[parameter]:
                     by_param[parameter] = [hit for hit in by_param[parameter] if hit not in suppressed[parameter]]
+                    if checked is not None and checked[parameter]:
+                        checked[parameter] = [hit for hit in checked[parameter] if hit not in suppressed[parameter]]
         line_base += text.count("\n", line_pos, body_start)
         line_pos = body_start
         through = helpers.calls(original_body, active_set, source) if (helpers is not None and follow_helpers) else {}
@@ -996,10 +1114,15 @@ def _library_sources(library, suffixes=(".cpp",)):
 
 def library_helpers(library):
     definitions = []
+    macros = set()
+    unmodeled = []
     for source in _library_sources(library, (".cpp", ".hpp", ".h", ".inl")):
         text = source_code(source.read_text(encoding="utf-8", errors="ignore"))
-        definitions.extend(helper_definitions(text, source, header=source.suffix != ".cpp"))
-    return Helpers(definitions)
+        header = source.suffix != ".cpp"
+        definitions.extend(helper_definitions(text, source, header=header))
+        macros.update(_FUNCTION_MACRO.findall(text))
+        unmodeled.extend(unmodeled_helpers(text, source, header=header))
+    return Helpers(definitions, macros=macros, unmodeled=unmodeled)
 
 
 class _LazyHelpers:
@@ -1016,8 +1139,12 @@ class _LazyHelpers:
     def by_name(self):
         return self._load().by_name
 
-    def safe_positions_for_call(self, called, count, source, caller=None):
-        return self._load().safe_positions_for_call(called, count, source, caller)
+    @property
+    def macros(self):
+        return self._load().macros
+
+    def safe_positions_for_call(self, called, count, source):
+        return self._load().safe_positions_for_call(called, count, source)
 
     def calls(self, body, names, source):
         return self._load().calls(body, names, source)

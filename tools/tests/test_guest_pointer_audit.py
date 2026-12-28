@@ -710,6 +710,75 @@ class SafeCopyWrapperTests(unittest.TestCase):
                 entry, = guest_pointer_audit.audit([root / "core" / "libs" / "prx" / "libSceExample"])
             self.assertEqual(entry["line"], 8)
 
+    def test_pointer_returns_colon_ternary_and_postfix_forwarding_remain_reported(self):
+        files = {
+            "libSceExample/Export.cpp": (
+                "namespace {\n"
+                "int* ReturnsPointer(int* p) { int v = 0; GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); return p; }\n"
+                "bool TernaryUnknown(int* p, bool flag) { int v = 0; Unknown(flag ? nullptr:p); return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "bool IndexedForward(int** p) { int v = 0; return GuestCopyOut_nid_no_patch((p + 0)[0], &v, sizeof(v)); }\n"
+                "bool PostfixForward(int** p) { int v = 0; return GuestCopyOut_nid_no_patch(p++[0], &v, sizeof(v)); }\n"
+                "bool OffsetForward(int* p) { int v = 0; return GuestCopyOut_nid_no_patch((p + 0), &v, sizeof(v)); }\n"
+                "}\n"
+                "int APS5_VABI sceExampleReturn(Info* out) { return *ReturnsPointer(&out->a); }\n"
+                "int APS5_VABI sceExampleColon(Info* out, bool flag) { return TernaryUnknown(&out->a, flag); }\n"
+                "int APS5_VABI sceExampleIndexed(Info* out) { return IndexedForward(&out->ptr); }\n"
+                "int APS5_VABI sceExamplePostfix(Info* out) { return PostfixForward(&out->ptr); }\n"
+                "int APS5_VABI sceExampleOffset(Info* out) { return OffsetForward(&out->a); }\n"
+            ),
+        }
+        self.assertEqual(self.audit_files(files, follow_helpers=False), [
+            ("sceExampleReturn", "out", ["member"]),
+            ("sceExampleColon", "out", ["member"]),
+            ("sceExampleIndexed", "out", ["member"]),
+            ("sceExamplePostfix", "out", ["member"]),
+        ])
+
+    def test_macros_local_bindings_unmodeled_and_cross_file_overloads_block_suppression(self):
+        files = {
+            "libSceExample/Other.cpp": (
+                "bool CrossCopy(int* p) { *p = 1; return true; }\n"
+            ),
+            "libSceExample/Export.cpp": (
+                "bool MacroCopy(int* p) { int v = 0; return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "#define MacroCopy(ptr) (*(ptr) = 1)\n"
+                "bool LocalCopy(int* p) { int v = 0; return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "bool TplCopy(void* p) { int v = 0; return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "template <class T> bool TplCopy(T p) { *p = 1; return true; }\n"
+                "bool CrossCopy(void* p) { int v = 0; return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "bool Sink(int* p) { int v = 0; return GuestCopyOut_nid_no_patch(p, &v, sizeof(v)); }\n"
+                "#define Sink(ptr) (*(ptr) = 1)\n"
+                "bool UsesMacroSink(int* p) { return Sink(p); }\n"
+                "bool UsesLocalSink(int* p) { auto Sink = [](int* q) { *q = 1; return true; }; return Sink(p); }\n"
+                "int APS5_VABI sceExampleMacro(Info* out) { return MacroCopy(&out->a); }\n"
+                "int APS5_VABI sceExampleLocal(Info* out) { auto LocalCopy = [](int* q) { *q = 1; return true; }; return LocalCopy(&out->a); }\n"
+                "int APS5_VABI sceExampleTemplate(Info* out) { return TplCopy(&out->a); }\n"
+                "int APS5_VABI sceExampleCross(Info* out) { return CrossCopy(&out->a); }\n"
+                "int APS5_VABI sceExampleMacroSink(Info* out) { return UsesMacroSink(&out->a); }\n"
+                "int APS5_VABI sceExampleLocalSink(Info* out) { return UsesLocalSink(&out->a); }\n"
+            ),
+        }
+        self.assertEqual(self.audit_files(files, follow_helpers=False), [
+            ("sceExampleMacro", "out", ["member"]),
+            ("sceExampleLocal", "out", ["member"]),
+            ("sceExampleTemplate", "out", ["member"]),
+            ("sceExampleCross", "out", ["member"]),
+            ("sceExampleMacroSink", "out", ["member"]),
+            ("sceExampleLocalSink", "out", ["member"]),
+        ])
+
+    def test_nested_safe_wrapper_address_inside_safe_call_is_not_reported(self):
+        files = {
+            "libSceExample/Export.cpp": (
+                "namespace {\n"
+                "int ReadField(const int* p) { int v = 0; GuestCopyIn_nid_no_patch(&v, p, sizeof(v)); return v; }\n"
+                "}\n"
+                "int APS5_VABI sceExampleNested(int* out, const Info* in) { return WriteGuest(out, ReadField(&in->a)); }\n"
+            ),
+        }
+        self.assertEqual(self.audit_files(files, follow_helpers=False), [])
+        self.assertEqual(self.audit_files(files, follow_helpers=True), [])
+
 
 class LinkageTests(unittest.TestCase):
     def test_anonymous_namespace_callback_is_not_reported(self):
