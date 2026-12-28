@@ -5801,6 +5801,10 @@ void multisampleTests() {
     for (const auto offset : {0x31cu, 0x32bu}) nibbles.context[offset] = (nibbles.context[offset] & ~0x41f7cu) | (19u << 2u) | (2u << 11u);
     const auto nibblePass = DecodeColorMetadataPass(nibbles);
     Require(nibblePass.has_value() && nibblePass->mode == ColorMetadataPass::Mode::Resolve && nibblePass->source.has_value() && nibblePass->source->packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets.size() == 1, "a CB resolve of a 4_4_4_4 unorm target was refused");
+    auto oneSample = nibbles;
+    oneSample.context[0x31d] = 0x1000u;
+    oneSample.context[0x292] &= ~1u;
+    expectFailure([&] { DecodeColorMetadataPass(oneSample); }, "4_4_4_4 unorm color target that stores one sample");
     nibbles.context[0x32b] |= 0x40000u;
     expectFailure([&] { DecodeColorMetadataPass(nibbles); }, "4_4_4_4 unorm color targets of different layouts or ROUND_MODE");
     for (const auto offset : {0x31cu, 0x32bu}) packed.context[offset] = (packed.context[offset] & ~0x41f7cu) | (7u << 2u) | (7u << 8u) | (2u << 11u) | 0x40000u;
