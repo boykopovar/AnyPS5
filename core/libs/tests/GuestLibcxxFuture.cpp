@@ -127,7 +127,7 @@ static void CheckTypes() {
     table.onZeroShared(NewCountingState(0));
     REQUIRE(deletes == 1);
     LibcxxAssocSubState* state = NewCountingState(0);
-    REQUIRE(table.execute == _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix);
+    REQUIRE(FutureErrorCode([&] { _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix(state); }) == 3);
     REQUIRE(FutureErrorCode([&] { table.execute(state); }) == 3);
     table.deleteObject(state);
     REQUIRE(deletes == 1);
@@ -343,8 +343,15 @@ static void CheckGet() {
     LibcxxFutureVoid future {};
     _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(&future, &promise);
     std::atomic<bool> set {false};
+    const auto waiting = [state] {
+        REQUIRE(pthread_mutex_lock_nid_postfix(&state->mutex) == 0);
+        const bool entered = state->condition != nullptr;
+        REQUIRE(pthread_mutex_unlock_nid_postfix(&state->mutex) == 0);
+        return entered;
+    };
+    REQUIRE(!waiting());
     std::thread worker([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        while (!waiting()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         set.store(true);
         _ZNSt3__17promiseIvE9set_valueEv_nid_postfix(&promise);
     });
