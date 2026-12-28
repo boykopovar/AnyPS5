@@ -194,6 +194,15 @@ def same_reset_directory(path, missing):
         return False
 
 
+def ordinary_path(path):
+    drive = path.drive
+    if drive.casefold().startswith("\\\\?\\unc\\"):
+        return type(path)("\\\\" + str(path)[8:])
+    if len(drive) == 6 and drive.startswith("\\\\?\\") and drive.endswith(":"):
+        return type(path)(str(path)[4:])
+    return path
+
+
 def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
         if same_reset_directory(prefix, missing):
@@ -209,17 +218,11 @@ def comparison_path(path, links=frozenset(), missing=None):
         identity = (prefix.parent.resolve() / prefix.name).parts
         if identity in links:
             raise RuntimeError("symbolic link cycle")
-        target = prefix.readlink()
+        target = ordinary_path(prefix.readlink())
         destination = target if target.is_absolute() else prefix.parent / target
         resolved_target = comparison_path(destination, links | {identity}, missing)
         return comparison_path(resolved_target / path.relative_to(prefix), links, missing)
-    resolved = path.resolve()
-    drive = resolved.drive
-    if drive.casefold().startswith("\\\\?\\unc\\"):
-        return type(resolved)("\\\\" + str(resolved)[8:])
-    if len(drive) == 6 and drive.startswith("\\\\?\\") and drive.endswith(":"):
-        return type(resolved)(str(resolved)[4:])
-    return resolved
+    return ordinary_path(path.resolve())
 
 
 def report_overlaps_dump(report, dump):

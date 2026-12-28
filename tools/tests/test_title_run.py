@@ -2358,6 +2358,34 @@ class PadTests(unittest.TestCase):
         self.assertFalse(title_run.pad_paths_match(external, saved, work))
         self.assertTrue(title_run.pad_paths_match(external, saved))
 
+    def test_replay_reset_handles_prefixed_windows_link_targets(self):
+        from pathlib import PureWindowsPath
+
+        class WindowsPath(PureWindowsPath):
+            def is_symlink(self):
+                return self in links
+
+            def readlink(self):
+                return links[self]
+
+            def resolve(self):
+                return self
+
+        for root, extended in (
+            (WindowsPath("C:/runs"), WindowsPath("//?/C:/runs")),
+            (WindowsPath("//server/share/runs"), WindowsPath("//?/UNC/server/share/runs")),
+        ):
+            work = root / "work"
+            external = root / "external"
+            previous = work / "previous"
+            prefixed = extended / "work/previous"
+            saved = root / "saved.txt"
+            links = {external: prefixed, previous: saved, prefixed: saved}
+            for target, expected in ((previous, True), (saved, False)):
+                with self.subTest(root=root, target=target):
+                    self.assertEqual(title_run.pad_paths_match(external, target, work), expected)
+            self.assertTrue(title_run.pad_paths_match(external, saved))
+
     def test_replay_parent_traversal_follows_the_host(self):
         work = self.work.resolve()
         sibling = work.parent / "sibling"
