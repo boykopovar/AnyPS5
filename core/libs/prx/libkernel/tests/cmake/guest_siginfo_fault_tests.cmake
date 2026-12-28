@@ -6,7 +6,7 @@ if(BUILD_TESTING)
     if(NOT APPLE)
         add_test(NAME guest_siginfo_fault COMMAND guest_siginfo_fault_tests)
         set_tests_properties(guest_siginfo_fault PROPERTIES TIMEOUT 30)
-        add_asan_test_options(guest_siginfo_fault handle_segv=0)
+        add_asan_test_options(guest_siginfo_fault handle_segv=0:handle_sigbus=0)
         if(WIN32)
             set_tests_properties(guest_siginfo_fault PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")

@@ -426,7 +426,7 @@ def ctest_bundle_context(baseline, candidate):
               "runner.arch", "runner.image_os", "runner.image_version", "toolchain.python",
               "toolchain.winlibs_release", "toolchain.winlibs_zip", "toolchain.winlibs_sha256",
               "toolchain.winlibs_identifiers_are_configured", "test.selection", "test.repeat",
-              "test.require_vulkan")
+              "test.build_directory", "test.require_vulkan")
     manifests = [baseline["manifest"], candidate["manifest"]]
     differences, unknowns = [], []
     for field in fields:
@@ -534,6 +534,10 @@ def render_ctest_bundle_comparison(report):
                     "run": manifest["ci"].get("run_id"), "attempt": manifest["ci"].get("run_attempt"),
                     "job": manifest["ci"].get("job"), "matrix": manifest.get("matrix")}
         lines.append(f"{side}: " + json.dumps(identity, ensure_ascii=False, sort_keys=True))
+        test = manifest["test"]
+        exit_code = test.get("exit_code")
+        lines.append(f"  step outcome: {test.get('step_outcome') or 'unknown'}; "
+                     f"exit code: {exit_code if exit_code is not None else 'unknown'}")
         lines.append(f"  cases: {summary[side + '_cases']}; states: " +
                      json.dumps(summary["state_counts"][side], sort_keys=True))
     lines += ["", "Transitions:"]

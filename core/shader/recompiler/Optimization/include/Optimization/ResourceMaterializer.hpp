@@ -110,6 +110,7 @@ public:
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
+    static void MergeRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey);
     static std::shared_ptr<const ResolvedImageTables> UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot);
     static std::uint32_t ImageTableCount(const ShaderInfo& info);

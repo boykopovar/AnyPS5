@@ -50,14 +50,14 @@ inline float FixedMulUnitsToF26Dot6(std::int64_t fixed16, std::uint16_t unitsPer
     return static_cast<float>(rounded >> 16) * ONE_OVER_64;
 }
 
-inline int FloorToInt(float value) {
-    int result = static_cast<int>(std::trunc(value));
+inline std::int64_t FloorToInt(float value) {
+    auto result = static_cast<std::int64_t>(std::trunc(value));
     if (static_cast<float>(result) > value) --result;
     return result;
 }
 
-inline int CeilToInt(float value) {
-    int result = static_cast<int>(std::trunc(value));
+inline std::int64_t CeilToInt(float value) {
+    auto result = static_cast<std::int64_t>(std::trunc(value));
     if (static_cast<float>(result) < value) ++result;
     return result;
 }

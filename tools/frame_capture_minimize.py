@@ -231,7 +231,7 @@ class Minimizer:
         self.replay = Path(args.replay).resolve()
         self.capture = Path(args.capture).resolve()
         self.output = Path(os.path.abspath(args.output))
-        self.output_created = False
+        self.remove_output_on_error = False
         self.cleanup_failed = False
 
     def cleanup(self, path, ignore_errors=False):
@@ -428,13 +428,13 @@ class Minimizer:
             if candidate.is_symlink() or not candidate.is_dir():
                 raise RuntimeError("final capture filter did not create a capture directory")
             output.mkdir()
-            self.output_created = True
+            self.remove_output_on_error = True
             try:
                 for entry in candidate.iterdir():
                     entry.replace(output / entry.name)
             except BaseException:
                 shutil.rmtree(output)
-                self.output_created = False
+                self.remove_output_on_error = False
                 raise
 
 
@@ -533,19 +533,20 @@ def main(argv=None):
             if not matched:
                 print(f"final capture failed confirmation ({detail}): {minimizer.output}", file=sys.stderr)
                 shutil.rmtree(minimizer.output, ignore_errors=True)
-                minimizer.output_created = False
+                minimizer.remove_output_on_error = False
                 return 1
+        minimizer.remove_output_on_error = False
         completeness = "minimality search completed" if calls_complete and chunks_complete else "trial limit reached; result is reduced but may not be minimal"
         write_stdout(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
         return 0
     except KeyboardInterrupt:
         print("frame capture minimization interrupted", file=sys.stderr)
-        if minimizer.output_created:
+        if minimizer.remove_output_on_error:
             minimizer.cleanup(minimizer.output, ignore_errors=True)
         return 130
     except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(str(error), file=sys.stderr)
-        if "minimizer" in locals() and minimizer.output_created:
+        if "minimizer" in locals() and minimizer.remove_output_on_error:
             minimizer.cleanup(minimizer.output, ignore_errors=True)
         return 2
 

@@ -1,5 +1,7 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <thread>
@@ -42,21 +44,22 @@ int main() {
     _Mtx_destroy_nid_postfix(&mutex);
 
     _Cnd_destroy_nid_postfix(&condition);
-    Require(condition == nullptr);
+    void* const destroyed = reinterpret_cast<void*>(std::uintptr_t{1});
+    Require(condition == destroyed);
     _Cnd_destroy_nid_postfix(&condition);
-    Require(condition == nullptr);
+    Require(condition == destroyed);
 
     void* unnamed = nullptr;
     Require(_Cnd_init_with_default_name_override_nid_postfix(&unnamed, nullptr) == success);
     Require(unnamed != nullptr);
     _Cnd_destroy_nid_postfix(&unnamed);
-    Require(unnamed == nullptr);
+    Require(unnamed == destroyed);
 
     void* empty = nullptr;
-    RequireThrows<std::invalid_argument>([] {
+    RequireThrows<GuestFaultError>([] {
         _Cnd_init_with_default_name_override_nid_postfix(nullptr, "NullHandle");
     });
-    RequireThrows<std::invalid_argument>([] { _Cnd_destroy_nid_postfix(nullptr); });
+    RequireThrows<GuestFaultError>([] { _Cnd_destroy_nid_postfix(nullptr); });
     RequireThrows<std::invalid_argument>([] { _Cnd_signal_nid_postfix(nullptr); });
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&empty); });
     RequireThrows<std::invalid_argument>([] { _Cnd_broadcast_nid_postfix(nullptr); });

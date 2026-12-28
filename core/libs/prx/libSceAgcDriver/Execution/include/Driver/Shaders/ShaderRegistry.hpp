@@ -352,6 +352,7 @@ bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
 bool TrySubmitComputePrebuild(std::function<void()> task);
+bool SubmitPipelinePrebuild(std::function<void()> task);
 bool SubmitIdleComputePrebuild(std::function<void()> task);
 void DropIdleComputePrebuilds();
 void AwaitLibraryPrebuilds();
@@ -371,7 +372,6 @@ struct SplitTableCallPart {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
 };
 constexpr std::uint64_t SplitTableCallMaxCalleeBytes = 64u << 20u;
-constexpr std::size_t SplitTableCallMaxTargets = 2048u;
 std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead);
 std::size_t SplitTableCallPartCount(const SplitTableCallParts& parts);
 std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
@@ -389,6 +389,7 @@ struct OwnedRecompileRequest {
     std::vector<std::uint32_t> userData;
     std::vector<std::uint32_t> fallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::vector<std::byte>> regionBytes;
     std::vector<ShaderRecompiler::MemoryRegion> regions;
     std::vector<std::vector<std::uint32_t>> linkedWords;

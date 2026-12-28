@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
 
 namespace {
 
@@ -68,20 +67,21 @@ int APS5_VABI libSceCommonDialogUnknown_aUS4PgJye98_nid_no_patch(const void* sel
 APS5_EXPORT("aUS4PgJye98", libSceCommonDialogUnknown_aUS4PgJye98_nid_no_patch);
 
 int APS5_VABI libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch(const void* param) {
+    if (param == nullptr) GuestFault_nid_no_patch(__func__);
     const auto address = reinterpret_cast<std::uintptr_t>(param);
     std::uint32_t magic = 0;
-    if (param == nullptr ||
-        address > std::numeric_limits<std::uintptr_t>::max() - offsetof(CommonDialogBaseParam, magic) ||
-        !GuestCopyIn_nid_no_patch(&magic, static_cast<const std::byte*>(param) + offsetof(CommonDialogBaseParam, magic), sizeof(magic))) {
-        throw std::invalid_argument("afLdI6i0lQw: unreadable parameter");
-    }
+    const int savedErrno = errno;
+    const bool magicReadable = address <= std::numeric_limits<std::uintptr_t>::max() - offsetof(CommonDialogBaseParam, magic) &&
+        GuestCopyIn_nid_no_patch(&magic, static_cast<const std::byte*>(param) + offsetof(CommonDialogBaseParam, magic), sizeof(magic));
+    errno = savedErrno;
+    if (!magicReadable) GuestFault_nid_no_patch(__func__);
     if (magic != static_cast<std::uint32_t>(address) - 1060003575u) {
         return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
     }
     CommonDialogBaseParam local{};
-    if (!GuestCopyIn_nid_no_patch(&local, param, sizeof(local))) {
-        throw std::invalid_argument("afLdI6i0lQw: unreadable parameter");
-    }
+    const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return ValidateCommonDialogBaseParam(local, address) ? COMMON_DIALOG_OK : COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
 }
 APS5_EXPORT("afLdI6i0lQw", libSceCommonDialogUnknown_afLdI6i0lQw_nid_no_patch);
