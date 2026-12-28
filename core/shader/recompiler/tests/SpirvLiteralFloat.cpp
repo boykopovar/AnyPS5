@@ -79,6 +79,7 @@ int main() {
             } else ++roundTrips;
         }
     }
-    std::printf("SPIRV literal float: 16 parser checks, %u exact round trips, %u controls, %u failures\n", roundTrips, controls, failed);
+    std::printf("SPIRV literal float: %zu parser checks, %u exact round trips, %u controls, %u failures\n",
+                literals.size() * 2, roundTrips, controls, failed);
     return failed == 0 ? 0 : 1;
 }
