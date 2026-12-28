@@ -303,6 +303,7 @@ private:
             if (!encoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream encoder");
             multistreamEncoders.emplace(state, std::move(encoder));
         } catch (...) {
+            Retire(replaced);
             clearMultistreamState(state);
             throw;
         }
