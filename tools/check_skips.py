@@ -111,7 +111,11 @@ def skips(path, require_tests=False):
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name!r}")
         skipped = case.find("skipped")
-        ctest_skip = skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
+        if skipped is not None and (status == "fail" or case.find("failure") is not None or case.find("error") is not None):
+            raise ValueError(f"{path}: testcase {name!r} is both skipped and failed")
+        if len(case.findall("skipped")) > 1:
+            raise ValueError(f"{path}: testcase {name!r} has more than one skipped record")
+        ctest_skip =skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
         if status == "disabled" or (status == "notrun" and not ctest_skip):
             raise ValueError(f"{path}: testcase {name!r} is {status} and was not run")
         if skipped is None:
