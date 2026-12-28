@@ -8459,12 +8459,26 @@ void verifyBindlessRegistrations() {
     sampler.codes = SharedValues<std::uint32_t>({2u});
     const auto changed = tables();
     require(changed.at(0).uses.size() == 1u && changed.at(0).uses.begin()->sampler[0] == 13u, "bindless registrations: ignored new sampler keys");
+    sampler.layoutOnly = true;
+    const auto layout = tables();
+    require(layout.at(0).uses.size() == 1u && layout.at(0).uses.begin()->sampler[0] == 0u, "bindless registrations: reused sampler words for a layout-only table");
+    sampler.layoutOnly = false;
+    require(tables().at(0).uses.begin()->sampler[0] == 13u, "bindless registrations: lost sampler words after a layout change");
     sampler.fault = 1u;
     require(tables().empty(), "bindless registrations: registered a faulted sampler table");
     sampler.fault = 0u;
     column.words = {};
     column.codes = {};
+    column.keys = 3u;
+    column.layoutOnly = true;
     require(tables().empty(), "bindless registrations: reused a layout-only table");
+    column.lazyLinear = true;
+    const auto lazy = tables();
+    require(lazy.size() == 1u && lazy.at(0).base == column.base && lazy.at(0).records == 3u, "bindless registrations: lost the lazy linear image range");
+    column.keys = 5u;
+    require(tables().at(0).records == 5u, "bindless registrations: reused a stale lazy linear key count");
+    column.lazyLinear = false;
+    require(tables().empty(), "bindless registrations: kept an old lazy image range");
 }
 
 void verifyImageTableRegistrationResult() {
