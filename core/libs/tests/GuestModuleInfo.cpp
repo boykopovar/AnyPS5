@@ -82,9 +82,10 @@ static int QueryWhileHostModulesUnload() {
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     unsigned queries = 0;
+    const unsigned unloadsBefore = unloads;
     std::string failure;
     try {
-        for (; std::chrono::steady_clock::now() < deadline || unloads < 100 || queries < 100; ++queries) {
+        for (; std::chrono::steady_clock::now() < deadline || unloads < unloadsBefore + 100 || queries < 100; ++queries) {
             std::size_t available = 0, count = 0;
             Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
             std::vector<KernelModule> handles(256);
