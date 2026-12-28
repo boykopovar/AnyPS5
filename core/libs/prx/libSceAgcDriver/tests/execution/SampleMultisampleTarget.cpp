@@ -3097,6 +3097,13 @@ void BufferPublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     Draw(*device, TargetState(movedColor));
     NoteColorMetadataFill(movedSource.Address(), static_cast<std::size_t>(MultisampledColorBytes(movedColor)), 0u);
     CheckUniform(LoadSamples(*device, movedSource), std::array<float, 4>{}, "before moved recipe publication");
+    {
+        const auto movedOutput = CompileBufferLoad(*device, movedSource.Address() + 4u, block.Address());
+        AgcDriver::VulkanDevice::IndirectOutcome outcome{};
+        const auto replay = device->DispatchRecipe(movedOutput, 1u, 1u, 1u, 0u, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()), movedHit, outcome);
+        Require(replay == AgcDriver::RecipeOutcome::Rebuild, "the moved dispatch recipe accepted a changed writable buffer");
+        Require(Refused(block.Address(), Threads * 4u, "the rejected recipe output"), "the rejected writable move retired the guarded color target");
+    }
     check([&] {
         AgcDriver::VulkanDevice::IndirectOutcome outcome{};
         const auto replay = device->DispatchRecipe(movedProgram, 1u, 1u, 1u, 0u, reinterpret_cast<std::uintptr_t>(BufferLoadCode.data()), movedHit, outcome);
