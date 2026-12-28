@@ -76,6 +76,15 @@ void testFingerprints() {
     check(RegisterStateKey(queue, false, true, nullptr, &parts) != beforeRuntimeKey, "runtime-register mutation did not change the key");
     check(parts.userDataRegisters != beforeRuntimeMutation.userDataRegisters && parts.auxiliaryRegisters == beforeRuntimeMutation.auxiliaryRegisters && parts.stableRegisters == beforeRuntimeMutation.stableRegisters, "user-data register change was not isolated");
     queue = QueueState{};
+    queue.shader[0x14b] = 0x1fu << 1u | 1u << 27u;
+    for (std::uint32_t offset = 0x14cu; offset < 0x16cu; ++offset) {
+        const auto beforeLocalKey = RegisterStateKey(queue, false, true, nullptr, &parts);
+        const auto beforeLocal = parts;
+        queue.shader[offset] = offset;
+        check(RegisterStateKey(queue, false, true, nullptr, &parts) != beforeLocalKey, "a GCN local-stage user data word change did not change the draw register key");
+        check(parts.stableRegisters != beforeLocal.stableRegisters, "a GCN local-stage user data word change was not attributed to the stable registers");
+    }
+    queue = QueueState{};
     for (const auto& [offset, first, second, message] : {
              std::tuple{0x2d3u, 64u, 32u, "a changed GE_NGG_SUBGRP_CNTL kept the draw key"},
              std::tuple{0x280u, 0x00080008u, 0x00200020u, "a changed PA_SU_POINT_SIZE kept the draw key"},
