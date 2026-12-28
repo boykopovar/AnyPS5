@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
@@ -7,12 +8,15 @@
 #include "VulkanTestDevice.hpp"
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
+#include <latch>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,8 +26,9 @@ using AgcDriver::Graphics::Require;
 
 constexpr std::array<std::uint32_t, 3> ChannelOrders{0xfacu, 0xf2eu, 0xfa5u};
 constexpr std::size_t SourceDraws = 4;
-constexpr std::size_t Draws = SourceDraws + ChannelOrders.size();
-constexpr std::size_t Modules = 1 + ChannelOrders.size();
+constexpr std::size_t RectLists = 1;
+constexpr std::size_t Draws = SourceDraws + ChannelOrders.size() + RectLists;
+constexpr std::size_t Groups = 1 + ChannelOrders.size() + RectLists;
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadingVertexCode{0xe00c0000u, 0x80020000u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
@@ -102,6 +107,8 @@ std::vector<std::uint32_t> EveryDraw() {
         Append(commands, 0x76, {0x08b, 4u << 1u, static_cast<std::uint32_t>(positions), static_cast<std::uint32_t>(positions >> 32u) & 0xffffu, sizeof(Sources), 0x3104d000u | order});
         Append(commands, 0x2d, {3, 2});
     }
+    Append(commands, 0x79, {0x242, 17});
+    Append(commands, 0x2d, {3, 2});
     return commands;
 }
 
@@ -109,6 +116,15 @@ void Pass(std::vector<std::uint32_t>& commands) {
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+std::jthread HoldDrawCommitsUntilBuiltAhead() {
+    static std::latch released(1);
+    AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([] { released.wait(); }, {});
+    return std::jthread([] {
+        for (int waited = 0; waited < 10000 && AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts().builtAhead < Groups; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        released.count_down();
+    });
 }
 
 void NoGraphicsPipelineBuiltUnderTheGpuMutex(bool inlineDraws) {
@@ -129,7 +145,7 @@ void LibrariesQueuedAhead(bool ahead) {
     AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
     const auto visits = AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts();
     const auto counted = std::to_string(visits.queued) + " first visits queued from the worker, " + std::to_string(visits.builtAhead) + " built ahead and " + std::to_string(visits.takenOver) + " taken over by the draw-commit thread";
-    if (ahead) Require(visits.queued == Modules && visits.builtAhead + visits.takenOver == visits.queued, "pipelined first-visit draws of " + std::to_string(Modules) + " specialized vertex modules: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead or taken over");
+    if (ahead) Require(visits.queued == Groups && visits.builtAhead == Groups, "pipelined first-visit draws of " + std::to_string(Groups) + " shader groups, held from the draw-commit thread: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead");
     else Require(visits.queued == 0, "APS5_NO_LIBRARIES_AHEAD=1: " + counted + "; the worker must queue none");
     std::cout << counted << '\n';
 }
@@ -148,6 +164,7 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
         }
+        const auto held = ahead ? HoldDrawCommitsUntilBuiltAhead() : std::jthread{};
         NoGraphicsPipelineBuiltUnderTheGpuMutex(argc > 1 && std::string_view(argv[1]) == "inline");
         if (ahead || notAhead) LibrariesQueuedAhead(ahead);
         AgcDriverShutdown_nid_postfix();

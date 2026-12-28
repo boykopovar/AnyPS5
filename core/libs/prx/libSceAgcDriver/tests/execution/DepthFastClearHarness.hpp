@@ -60,6 +60,7 @@ struct DrawOptions {
     AgcDriver::Graphics::DepthBiasUnits depthBiasUnits = AgcDriver::Graphics::DepthBiasUnits::Target;
     bool rasterizerDiscard = false;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    bool rectList = false;
 };
 
 inline std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -119,10 +120,12 @@ inline Shaders Compile(AgcDriver::VulkanDevice& device, const void* vertices = T
 
 inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
     std::fill(pixels.begin(), pixels.end(), std::byte{0});
-    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+    std::vector<AgcDriver::Graphics::CompiledShader> shaders{
         {ShaderStage::Vertex, &compiled.vertex, 0},
         {ShaderStage::Fragment, &compiled.pixel, PixelPushOffset(compiled.vertexPush, device.Target())}
-    }};
+    };
+    const auto rectangle = options.rectList ? ShaderRecompiler::BuildRectListShaders(compiled.vertex, compiled.pixel, device.Target()) : ShaderRecompiler::RectListShaders{};
+    if (options.rectList) shaders.insert(shaders.begin() + 1, {{ShaderStage::TessellationControl, &rectangle.control, 0}, {ShaderStage::TessellationEvaluation, &rectangle.evaluation, 0}});
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
     state.color = {reinterpret_cast<std::uintptr_t>(pixels.data()), extent, VK_FORMAT_R8G8B8A8_UNORM, pixels.size(), 0xe4u};
@@ -144,7 +147,8 @@ inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compil
     state.depthBiasUnits = options.depthBiasUnits;
     state.rasterizerDiscard = options.rasterizerDiscard;
     state.renderExtent = extent;
-    state.topology = options.topology;
+    state.rectList = options.rectList;
+    state.topology = options.rectList ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : options.topology;
     state.viewport = {0, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), options.minDepth, options.maxDepth};
     state.negativeOneToOne = false;
     state.scissor = options.scissor.value_or(VkRect2D{{0, 0}, extent});

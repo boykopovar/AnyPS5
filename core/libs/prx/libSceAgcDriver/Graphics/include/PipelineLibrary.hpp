@@ -38,7 +38,6 @@ enum class PipelineLibraryPath : std::uint32_t {
     ExecutableInfo,
     TessellationWithoutCache,
     DepthBiasPerFace,
-    RectList,
     LinePrimitives,
     BarycentricPatches,
     AlternateAlpha,
