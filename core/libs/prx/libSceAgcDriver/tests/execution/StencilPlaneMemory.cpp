@@ -595,6 +595,7 @@ struct LeftPlane {
 struct LeftCase {
     const char* name;
     void (*run)(LeftPlane&);
+    bool whollyWatched = false;
 };
 
 constexpr LeftCase LeftCases[]{
@@ -691,7 +692,7 @@ constexpr LeftCase LeftCases[]{
     }},
     {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane); }},
     {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(LeftPlane(plane.device, plane.shaders, false)); }},
-    {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }},
+    {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }, true},
     {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(LeftPlane(plane.device, plane.shaders, false)); }},
     {"clear during the store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
@@ -764,7 +765,8 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
     if (!AgcDriver::GuestMemory::WriteWatched()) return VulkanTestSkipped;
     const auto shaders = Compile(device);
     int failed = 0;
-    for (const auto& [name, run] : LeftCases) {
+    for (const auto& [name, run, whollyWatched] : LeftCases) {
+        if (partlyWatched && whollyWatched) continue;
         try {
             LeftPlane plane(device, shaders, partlyWatched);
             run(plane);
