@@ -287,7 +287,6 @@ private:
         bool operator==(const FastProof&) const = default;
     };
     struct ServeSnapshot {
-        bool valid = false;
         const Recorder* recorder = nullptr;
         std::uint64_t batch = 0;
         std::uint64_t epoch = 0;
@@ -296,6 +295,9 @@ private:
         FastProof proof;
         std::vector<std::uint64_t> ids;
     };
+    static constexpr std::size_t FastSnapshots = 8u;
+    bool tableReady(const Tracked& tracked) const { return tracked.state == TableState::Done && tracked.pending.empty(); }
+    void setTableState(Tracked& tracked, TableState state);
     void markDirty();
     bool fastProof(FastProof& proof);
 
@@ -406,7 +408,9 @@ private:
     std::atomic<std::uint64_t> fastEpoch{0};
     std::atomic<std::uint64_t> fastServes{0};
     std::atomic<std::uint64_t> fastServeNanoseconds{0};
-    ServeSnapshot fastSnapshot;
+    std::vector<ServeSnapshot> fastSnapshots;
+    std::size_t unfinishedTables = 0;
+    std::size_t retryProducers = 0;
 };
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);

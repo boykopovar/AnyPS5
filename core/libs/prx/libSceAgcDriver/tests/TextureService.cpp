@@ -1996,8 +1996,22 @@ void serveFastPathTests(const Device& device) {
             "a new batch did not keep the serve off the fast path and publish a new miss ring");
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
     Require(service.Totals().fastServes == advanced.fastServes + 1u, "the serve after the new batch publication did not take the fast path");
+    const std::array<BindlessTableRegistration, 1> other{fixture.Registration(8u, 8u)};
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    auto alternating = service.Totals().fastServes;
+    const auto alternatingCollects = fixture.memory->Collects();
+    const auto alternatingPublications = fixture.table->Totals().publications;
+    for (std::uint32_t turn = 0; turn < 2u; ++turn) {
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
+        Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
+                "serving two primed tables in turn did not keep a fast path snapshot for each of them");
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
+                "serving two primed tables in turn did not keep a fast path snapshot for each of them");
+    }
     recorder.Sync();
-    std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once\n";
+    std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast\n";
 }
 
 void oversizedWorkerTests(const Device& device) {

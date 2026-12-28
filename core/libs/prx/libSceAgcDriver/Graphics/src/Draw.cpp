@@ -4058,16 +4058,20 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
+struct BindlessShaderCache {
+    const TextureService* service = nullptr;
+    std::vector<BindlessTableRegistration> tables;
+    std::vector<std::uint64_t> ids;
+};
+
+struct BindlessShaderCachesStorage {};
+struct BindlessServedIdsStorage {};
+
 bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
     if (BindlessHeapStages(shaders) == 0u) return false;
     Require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image draw needs the device's descriptor heap and texture service");
-    struct ShaderCache {
-        const TextureService* service = nullptr;
-        std::vector<BindlessTableRegistration> tables;
-        std::vector<std::uint64_t> ids;
-    };
-    thread_local std::unordered_map<const ShaderRecompiler::RecompileResult*, ShaderCache> caches;
-    thread_local std::vector<std::uint64_t> servedIds;
+    auto& caches = HostThreadLocal<std::unordered_map<const ShaderRecompiler::RecompileResult*, BindlessShaderCache>, BindlessShaderCachesStorage>();
+    auto& servedIds = HostThreadLocal<std::vector<std::uint64_t>, BindlessServedIdsStorage>();
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
     auto& service = *context.textureService;
