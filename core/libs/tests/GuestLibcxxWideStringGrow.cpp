@@ -60,20 +60,26 @@ void ThrowingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
     }
 }
 
-void* secondPage = nullptr;
+void* protectedPage = nullptr;
 std::uintptr_t straddlingDescriptor = 0;
 bool straddlingProtected = false;
+bool snapshotTaken = false;
+std::uintptr_t snapshotDataAddress = 0;
 
 void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t) {
-    if (straddlingProtected || address < straddlingDescriptor ||
-        address >= straddlingDescriptor + sizeof(Representation))
-        return;
+    if (address < straddlingDescriptor || address >= straddlingDescriptor + sizeof(Representation)) return;
+    if (address == straddlingDescriptor && !snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(straddlingDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+    }
+    if (straddlingProtected) return;
     straddlingProtected = true;
 #ifdef _WIN32
     DWORD oldProtect = 0;
-    VirtualProtect(secondPage, 4096, PAGE_READONLY, &oldProtect);
+    VirtualProtect(protectedPage, 4096, PAGE_READONLY, &oldProtect);
 #else
-    mprotect(secondPage, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
+    mprotect(protectedPage, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
 #endif
 }
 
@@ -190,9 +196,62 @@ void TestPartialPublication() {
     std::memcpy(descriptor, &before, sizeof(before));
     std::array<unsigned char, sizeof(Representation)> expected{};
     std::memcpy(expected.data(), descriptor, expected.size());
-    secondPage = bytes + pageSize;
+    protectedPage = bytes;
     straddlingDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
     straddlingProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectingDescriptorWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 23, 30, 20, 0, 0, 4);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != reinterpret_cast<std::uintptr_t>(characters));
+    std::array<unsigned char, sizeof(Representation)> after{};
+    std::memcpy(after.data(), descriptor, after.size());
+    Require(after == expected);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false) != nullptr);
+    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x200 + index));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+    _ZdlPv_nid_postfix(characters);
+}
+
+void TestUnwritableDescriptorPage() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* const characters = static_cast<Character*>(_Znwm_nid_postfix(24 * sizeof(Character)));
+    for (std::size_t index = 0; index < 24; ++index) characters[index] = static_cast<Character>(0x300 + index);
+    const LongString before{25, 20, characters};
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, &before, sizeof(before));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    protectedPage = bytes + pageSize;
+    straddlingDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    straddlingProtected = false;
+    snapshotTaken = false;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectingDescriptorWriteHook);
     bool rejected = false;
     try {
@@ -207,7 +266,7 @@ void TestPartialPublication() {
     std::memcpy(after.data(), descriptor, after.size());
     Require(after == expected);
     Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false) != nullptr);
-    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x200 + index));
+    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x300 + index));
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
@@ -224,5 +283,6 @@ int main() {
     TestGrowth();
     TestPublicationFailure();
     TestPartialPublication();
+    TestUnwritableDescriptorPage();
     return 0;
 }

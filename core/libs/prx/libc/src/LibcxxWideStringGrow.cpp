@@ -92,10 +92,27 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     const auto storeField = [&](std::size_t offset, std::size_t value) {
         return GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(self) + offset, &value, sizeof(value));
     };
-    const auto restorePrevious = [&] {
+    const auto flagIsPrevious = [&] {
+        std::size_t currentFlag = 0;
         try {
-            if (storeField(offsetof(StringStorage, allocationAndFlag), previous.allocationAndFlag))
-                storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
+            if (!GuestCopyIn_nid_no_patch(&currentFlag,
+                    reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, allocationAndFlag), sizeof(currentFlag)))
+                return false;
+        } catch (const std::exception&) {
+            return false;
+        }
+        return currentFlag == previous.allocationAndFlag;
+    };
+    const auto restorePrevious = [&] {
+        bool restored = false;
+        try {
+            restored = storeField(offsetof(StringStorage, allocationAndFlag), previous.allocationAndFlag);
+        } catch (const std::exception&) {
+            restored = false;
+        }
+        if (!restored && !flagIsPrevious()) return;
+        try {
+            storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
         } catch (const std::exception&) {
         }
     };
