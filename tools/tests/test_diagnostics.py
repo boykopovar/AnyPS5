@@ -941,6 +941,43 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         window.analyze()
         window.start.assert_called_once_with("analyze", str(self.trace), "--full")
 
+    def test_gui_retains_capture_process_notice(self):
+        try:
+            import diagnostics_gui as gui
+        except ImportError as error:
+            self.skipTest(str(error))
+        window = gui.Window.__new__(gui.Window)
+        window.inbox = gui.queue.Queue()
+        window.child = None
+        window.closing = False
+        window.tools = []
+        for name in ("root", "path", "step", "guide", "status", "progress", "section", "raw", "details",
+                     "overview", "tabs", "full", "populate"):
+            setattr(window, name, mock.Mock())
+        window.path.get.return_value = str(self.folder)
+        window.status.get.side_effect = lambda: window.status.set.call_args.args[0]
+        window.budget = mock.Mock(return_value=[])
+        with mock.patch.object(gui.subprocess, "Popen") as launch, mock.patch.object(gui.threading, "Thread"):
+            for running, outcome in ((True, "complete"), (True, "failed"), (True, "launch failed"), (False, "complete")):
+                window.start("capture", "--exe", "app", "--output", str(self.folder))
+                launch.side_effect = OSError(outcome) if outcome == "launch failed" else None
+                window.inbox.put({"status": "complete", "pid": 123, "process_left_running": running})
+                window.finish()
+                self.assertEqual(window.operation, "analyze")
+                launch.side_effect = None
+                if outcome != "launch failed":
+                    self.assertEqual("123" in window.status.get(), running)
+                    result = {"status": "error", "errors": [outcome]} if outcome == "failed" else {"status": "complete"}
+                    window.inbox.put(result)
+                    window.finish()
+                status = window.status.get()
+                self.assertEqual("Process 123 was running when recording ended." in status, running)
+                self.assertIn(outcome, status)
+                window.analyze()
+                window.inbox.put({"status": "complete"})
+                window.finish()
+                self.assertEqual(window.status.get(), "complete")
+
     @unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
     def test_gui(self):
         import diagnostics_gui
