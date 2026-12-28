@@ -323,39 +323,14 @@ std::uint32_t SharedAccessDwords(IrOpcode opcode) {
 
 }
 
-std::uint32_t FunctionLdsDwords(const IrProgram& program) {
-    AddressBound bound;
-    std::uint64_t needed = 0;
-    for (const IrBlock* block : program.BlockOrder()) {
-        for (const IrValue* inst : block->Instructions()) {
-            const auto access = SharedAccessOf(inst->Opcode());
-            if (access == SharedAccess::None) continue;
-            const auto index = inst->Flags<MemoryFlags>().index;
-            if (index >= program.Resources().memoryInfo.size()) return FunctionLdsDwordLimit;
-            const auto& memory = program.Resources().memoryInfo[index];
-            if (memory.kind != ResourceKind::Lds) continue;
-            if (access == SharedAccess::Append || access == SharedAccess::Consume) {
-                needed = std::max<std::uint64_t>(needed, (std::uint64_t{memory.offset} >> 2u) + 1u);
-                if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
-                continue;
-            }
-            const auto dwords = SharedAccessDwords(inst->Opcode());
-            if (dwords == 0u || inst->ArgumentCount() == 0) return FunctionLdsDwordLimit;
-            const auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
-            if (!address || *address + memory.offset > 0xffffffffull) return FunctionLdsDwordLimit;
-            needed = std::max(needed, ((*address + memory.offset) >> 2u) + dwords);
-            if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
-        }
-    }
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>((needed + 63u) & ~63ull, 64u), FunctionLdsDwordLimit));
-}
-
 namespace {
 
 struct LaneAffine {
     std::uint64_t stride = 0;
     std::uint64_t constant = 0;
 };
+
+std::optional<std::uint64_t> LaneAffineMaximum(const LaneAffine& affine);
 
 std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth, std::unordered_map<const IrValue*, LaneAffine>& cache) {
     if (value == nullptr || depth > 64u) return std::nullopt;
@@ -374,6 +349,11 @@ std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth
         if (a && b) result = LaneAffine{a->stride + b->stride, a->constant + b->constant};
         break;
     }
+    case IrOpcode::ISub32: {
+        const auto a = argument(0), b = argument(1);
+        if (a && b && b->stride == 0u && a->constant >= b->constant) result = LaneAffine{a->stride, a->constant - b->constant};
+        break;
+    }
     case IrOpcode::IMul32: {
         const auto a = argument(0), b = argument(1);
         if (!a || !b) break;
@@ -390,10 +370,50 @@ std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth
     default:
         break;
     }
+    if (result && !LaneAffineMaximum(*result)) result.reset();
     if (result) cache.emplace(value, *result);
     return result;
 }
 
+std::optional<std::uint64_t> LaneAffineMaximum(const LaneAffine& affine) {
+    constexpr std::uint64_t maxAddress = 0xffffffffull;
+    constexpr std::uint64_t maxLane = 63u;
+    if (affine.constant > maxAddress || affine.stride > (maxAddress - affine.constant) / maxLane) return std::nullopt;
+    return affine.constant + affine.stride * maxLane;
+}
+
+}
+
+std::uint32_t FunctionLdsDwords(const IrProgram& program) {
+    AddressBound bound;
+    std::unordered_map<const IrValue*, LaneAffine> affineCache;
+    std::uint64_t needed = 0;
+    for (const IrBlock* block : program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            const auto access = SharedAccessOf(inst->Opcode());
+            if (access == SharedAccess::None) continue;
+            const auto index = inst->Flags<MemoryFlags>().index;
+            if (index >= program.Resources().memoryInfo.size()) return FunctionLdsDwordLimit;
+            const auto& memory = program.Resources().memoryInfo[index];
+            if (memory.kind != ResourceKind::Lds) continue;
+            if (access == SharedAccess::Append || access == SharedAccess::Consume) {
+                needed = std::max<std::uint64_t>(needed, (std::uint64_t{memory.offset} >> 2u) + 1u);
+                if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
+                continue;
+            }
+            const auto dwords = SharedAccessDwords(inst->Opcode());
+            if (dwords == 0u || inst->ArgumentCount() == 0) return FunctionLdsDwordLimit;
+            auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
+            if (!address) {
+                const auto affine = LaneAffineOf(inst->Argument(0), 0u, affineCache);
+                if (!affine || !(address = LaneAffineMaximum(*affine))) return FunctionLdsDwordLimit;
+            }
+            if (!address || *address + memory.offset > 0xffffffffull) return FunctionLdsDwordLimit;
+            needed = std::max(needed, ((*address + memory.offset) >> 2u) + dwords);
+            if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
+        }
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>((needed + 63u) & ~63ull, 64u), FunctionLdsDwordLimit));
 }
 
 std::unordered_map<const IrValue*, std::uint32_t> FunctionLdsLaneAddresses(const IrProgram& program, std::uint32_t dwords) {
