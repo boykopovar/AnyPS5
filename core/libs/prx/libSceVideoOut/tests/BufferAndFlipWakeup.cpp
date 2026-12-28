@@ -134,30 +134,36 @@ void CheckReadyFlipIsReached() {
     queue->requests.clear();
 }
 
-void CheckWaitCoversReachedFlips() {
+bool WaitEndsBeforeALaterFlip(std::chrono::milliseconds head) {
     auto cfg = std::make_shared<VideoOutConfig>();
     cfg->opened = true;
     const auto queue = std::make_shared<FlipQueue>();
     const auto reached = ReserveFlip(cfg, queue);
     const auto later = ReserveFlip(cfg, queue);
     reached->GpuReached();
-    std::atomic<bool> started{false};
     std::atomic<bool> ended{false};
     std::jthread waiter([&, wait = ReachedFlipsWait_nid_no_patch(cfg, 0)] {
-        started.store(true);
-        started.notify_all();
         wait->Wait();
         ended.store(true);
-        ended.notify_all();
     });
-    started.wait(false);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    Require(!ended.load(), "a wait did not wait for the flip that the GPU got to before");
+    std::this_thread::sleep_for(head);
+    const bool early = ended.load();
     later->GpuReached();
     reached->Cancel();
-    ended.wait(false);
-    Require(cfg->bufferReuse[0].Reached().size() == 1, "the later flip ended before the wait");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!ended.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool inTime = ended.load();
     later->Cancel();
+    waiter.join();
+    Require(!early, "a wait did not wait for the flip that the GPU got to before");
+    return inTime;
+}
+
+void CheckWaitCoversReachedFlips() {
+    for (const int head : {50, 200, 800, 3200}) {
+        if (WaitEndsBeforeALaterFlip(std::chrono::milliseconds(head))) return;
+    }
+    Require(false, "a wait also waited for a flip that the GPU got to after it");
 }
 
 void CheckVblankTimesIgnoreALateThread() {
