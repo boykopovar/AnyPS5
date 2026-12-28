@@ -140,7 +140,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t 
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t inputAddr, std::span<const std::uint32_t> pixelCode, VkRect2D scissor, std::uint32_t height) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t inputAddr, std::span<const std::uint32_t> pixelCode, VkRect2D area, bool scissored, std::uint32_t height) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -186,9 +186,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.hasColorTarget = true;
     state.renderExtent = {Width, height};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    state.viewport = {0, static_cast<float>(height), static_cast<float>(Width), -static_cast<float>(height), 0, 1};
+    const VkRect2D viewport = scissored ? VkRect2D{{0, 0}, {Width, height}} : area;
+    state.viewport = {static_cast<float>(viewport.offset.x), static_cast<float>(viewport.offset.y + static_cast<std::int32_t>(viewport.extent.height)), static_cast<float>(viewport.extent.width), -static_cast<float>(viewport.extent.height), 0, 1};
     state.negativeOneToOne = false;
-    state.scissor = scissor;
+    state.scissor = scissored ? area : VkRect2D{{0, 0}, {Width, height}};
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.blends = {blend};
@@ -224,7 +225,7 @@ void StoreDuringDraw(std::uint64_t address, std::size_t bytes) {
     stored = true;
 }
 
-void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D scissor, std::span<const CpuStore> stores, const std::string& what) {
+void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D area, std::span<const CpuStore> stores, const std::string& what, bool scissored = true) {
     const auto targetBytes = std::size_t{Width} * height * TexelBytes;
     Require(AgcDriver::Graphics::ColorTargetLayout(Width, height, AgcDriver::Graphics::ColorTileMode::Linear, TexelBytes).Bytes() == targetBytes, what + ": the linear target is padded");
     Block block(std::max(targetBytes, BlockBytes));
@@ -238,7 +239,7 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D sciss
     if (!stores.empty()) AgcDriver::GuestMemory::SetFlushHook(&StoreDuringDraw);
     const std::span<const std::uint32_t> program(PositionProgram.data(), 10);
     try {
-        Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionFixedPoint), program, scissor, height);
+        Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionFixedPoint), program, area, scissored, height);
     } catch (...) {
         if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr && !stores.empty()) recorder->Activate();
         throw;
@@ -250,10 +251,10 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D sciss
     }
     storeTarget = nullptr;
     const auto result = ReadBack(device, block.Address(), targetBytes);
-    const auto x0 = static_cast<std::uint32_t>(scissor.offset.x);
-    const auto y0 = static_cast<std::uint32_t>(scissor.offset.y);
+    const auto x0 = static_cast<std::uint32_t>(area.offset.x);
+    const auto y0 = static_cast<std::uint32_t>(area.offset.y);
     const auto inside = [&](std::uint32_t x, std::uint32_t y) {
-        return x >= x0 && x < x0 + scissor.extent.width && y >= y0 && y < y0 + scissor.extent.height;
+        return x >= x0 && x < x0 + area.extent.width && y >= y0 && y < y0 + area.extent.height;
     };
     for (std::uint32_t y = 0; y < height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
@@ -263,7 +264,7 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D sciss
                 std::array<float, 4> drawn{};
                 std::memcpy(drawn.data(), texel, sizeof(drawn));
                 const std::array<float, 4> expected{static_cast<float>(x), static_cast<float>(y), 0.0f, 1.0f};
-                Require(drawn == expected, pixel + " inside the scissor holds (" + std::to_string(drawn[0]) + ", " + std::to_string(drawn[1]) + ", " + std::to_string(drawn[2]) + ", " + std::to_string(drawn[3]) + ")");
+                Require(drawn == expected, pixel + " inside the drawn area holds (" + std::to_string(drawn[0]) + ", " + std::to_string(drawn[1]) + ", " + std::to_string(drawn[2]) + ", " + std::to_string(drawn[3]) + ")");
                 continue;
             }
             std::uint8_t expected = 0xff;
@@ -271,7 +272,7 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t height, VkRect2D sciss
                 if (store.x == x && store.y == y) expected = store.value;
             }
             for (std::size_t at = 0; at < TexelBytes; ++at) {
-                Require(texel[at] == expected, pixel + " outside the scissor holds byte " + std::to_string(texel[at]) + " at " + std::to_string(at) + ", expected " + std::to_string(expected) + (expected != 0xff ? " (the CPU stored it while the draw ran)" : ""));
+                Require(texel[at] == expected, pixel + " outside the drawn area holds byte " + std::to_string(texel[at]) + " at " + std::to_string(at) + ", expected " + std::to_string(expected) + (expected != 0xff ? " (the CPU stored it while the draw ran)" : ""));
             }
         }
     }
@@ -294,6 +295,7 @@ int main() {
         Check(*device, 64, {{8, 16}, {32, 16}}, stores, "partial scissor");
         constexpr std::array<CpuStore, 1> rowStore{{{50, 0, 0x33}}};
         Check(*device, 1, {{8, 0}, {32, 1}}, rowStore, "partial scissor on a one-row target");
+        Check(*device, 64, {{8, 16}, {32, 16}}, stores, "whole-target scissor over a small draw", false);
         std::puts("linear target scissor rows tests passed");
         return 0;
     } catch (const std::exception& error) {

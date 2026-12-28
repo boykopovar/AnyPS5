@@ -291,7 +291,7 @@ class Window:
             self.step.set("")
             self.step.configure(values=[])
             self.display(self.guide, {})
-        if self.operation == "analyze" and not getattr(self, "automatic", False):
+        if self.operation in ("analyze", "compare") and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
             self.tools = [x for x in self.tools if x["status"] != "output"]
@@ -352,7 +352,11 @@ class Window:
         if self.closing:
             self.root.destroy()
             return
-        self.status.set(str(data.get("errors") or data.get("reason") or data["status"])[:180])
+        capture = self.report if self.operation == "analyze" else data
+        notice = ""
+        if capture.get("process_left_running"):
+            notice = f"Process {capture['pid']} was running when recording ended. "
+        self.status.set(notice + str(data.get("errors") or data.get("reason") or data["status"])[:180])
         if data["status"] == "error":
             self.evidence_rows = []
             self.display(self.details, data)
@@ -396,8 +400,6 @@ class Window:
             for item in data.get("artifacts", []):
                 for name, value in item.get("additional", {}).items():
                     self.tools.append({"name": name, "status": "output", "description": item["artifact"], "value": value})
-            if data.get("process_left_running"):
-                self.status.set(f"Recording ended. Process {data['pid']} is still running.")
             self.display(self.raw, data)
             self.display(self.details, data.get("artifacts", data))
             self.display(self.overview, engine.overview(data))
@@ -412,8 +414,8 @@ class Window:
                         self.analyze()
                     finally:
                         self.automatic = False
-                    if self.child and data.get("process_left_running"):
-                        self.status.set(f"Analyzing. Process {data['pid']} is still running.")
+                    if notice:
+                        self.status.set(notice + self.status.get())
         self.populate()
 
     def cancel(self):
