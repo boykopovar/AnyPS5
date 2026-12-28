@@ -42,6 +42,15 @@ bool ReadWord(const void* source, std::uint32_t& value) {
     return GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
 }
 
+void SetOutputMode(void* out, std::int32_t value, std::uint8_t fill, const char* function) {
+    if (out == nullptr) return;
+    if (value < 0) NotImplemented_nid_no_patch(function);
+    const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
+    std::vector<std::uint8_t> buffer(totalBytes, fill);
+    std::memcpy(buffer.data(), &value, sizeof(value));
+    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
+}
+
 } // namespace
 
 extern "C" {
@@ -623,21 +632,11 @@ int APS5_VABI sceAvSettingSet2dVrMode(std::uint32_t mode) {
 }
 
 void APS5_VABI sceAvSettingSetAudioOutModeAny_(void* out, std::int32_t value) {
-    if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
-    const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
-    std::vector<std::uint8_t> buffer(totalBytes, 0xff);
-    std::memcpy(buffer.data(), &value, sizeof(value));
-    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
+    SetOutputMode(out, value, 0xff, __func__);
 }
 
 void APS5_VABI sceAvSettingSetAudioOutModeInvalid_(void* out, std::int32_t value) {
-    if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
-    const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
-    std::vector<std::uint8_t> buffer(totalBytes, 0x00);
-    std::memcpy(buffer.data(), &value, sizeof(value));
-    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
+    SetOutputMode(out, value, 0x00, __func__);
 }
 
 int APS5_VABI sceAvSettingSetAvOutputMode(std::uint32_t mode, const void* argument2) {
@@ -668,21 +667,11 @@ int APS5_VABI sceAvSettingSetHdmiGamutMetadata_() {
 }
 
 void APS5_VABI sceAvSettingSetVideoOutModeAny_(void* out, std::int32_t value) {
-    if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
-    const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
-    std::vector<std::uint8_t> buffer(totalBytes, 0xff);
-    std::memcpy(buffer.data(), &value, sizeof(value));
-    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
+    SetOutputMode(out, value, 0xff, __func__);
 }
 
 void APS5_VABI sceAvSettingSetVideoOutModeInvalid_(void* out, std::int32_t value) {
-    if (out == nullptr) return;
-    if (value < 0) NotImplemented_nid_no_patch(__func__);
-    const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
-    std::vector<std::uint8_t> buffer(totalBytes, 0x00);
-    std::memcpy(buffer.data(), &value, sizeof(value));
-    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
+    SetOutputMode(out, value, 0x00, __func__);
 }
 
 void APS5_VABI sceAvSettingSetVideoOutSource(std::int32_t* out, std::int32_t source) {
