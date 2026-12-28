@@ -964,6 +964,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `APS5_PLAYGO_UNLISTED_CHUNKS` | string | `core/libs/prx/libScePlayGo/Export.cpp` |  | answer for a chunk ID the playgo manifest does not list: installed, absent, or a comma-separated list of installed chunk ids; unset throws instead of answering |
 
+### libSceRegMgr
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_REGMGR_STORE` | path | `core/libs/prx/libSceRegMgr/Export.cpp` |  | path of the host registry store file, defaulting to anyps5-regmgr.store beside the executable |
+
 ### libSceSaveData.native
 
 | Name | Kind | Source | Default | Description |

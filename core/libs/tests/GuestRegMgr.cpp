@@ -7,14 +7,23 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
 #include <windows.h>
 #else
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -47,6 +56,124 @@ static bool ReportsNotImplemented(const char* name, TCall call) {
         return std::string(error.what()) == std::string(name) + " not implemented";
     }
     return false;
+}
+
+static std::filesystem::path StorePath() {
+#ifdef _WIN32
+    const wchar_t* configured = _wgetenv(L"ANYPS5_REGMGR_STORE");
+    Require(configured != nullptr && configured[0] != 0);
+    return configured;
+#else
+    const char* configured = std::getenv("ANYPS5_REGMGR_STORE");
+    Require(configured != nullptr && configured[0] != 0);
+    return configured;
+#endif
+}
+
+static void IsolateStore() {
+#ifdef _WIN32
+    const wchar_t* configured = _wgetenv(L"ANYPS5_REGMGR_STORE");
+    if (configured != nullptr && configured[0] != 0) return;
+#else
+    const char* configured = std::getenv("ANYPS5_REGMGR_STORE");
+    if (configured != nullptr && configured[0] != 0) return;
+#endif
+    std::error_code error;
+    const auto directory = std::filesystem::temp_directory_path(error);
+    Require(!error);
+#ifdef _WIN32
+    const auto path = directory / ("anyps5-regmgr-" + std::to_string(_getpid()) + ".store");
+    Require(_wputenv_s(L"ANYPS5_REGMGR_STORE", path.c_str()) == 0);
+#else
+    const auto path = directory / ("anyps5-regmgr-" + std::to_string(getpid()) + ".store");
+    Require(setenv("ANYPS5_REGMGR_STORE", path.c_str(), 1) == 0);
+#endif
+    std::filesystem::remove(path, error);
+}
+
+static void WriteStoreBytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    Require(static_cast<bool>(file));
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    Require(static_cast<bool>(file));
+}
+
+static int RunChild(const std::filesystem::path& executable, const char* mode) {
+#ifdef _WIN32
+    std::wstring command = L"\"" + executable.wstring() + L"\" " + std::wstring(mode, mode + std::strlen(mode));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    Require(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process) != 0);
+    Require(WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0);
+    DWORD code = 1;
+    Require(GetExitCodeProcess(process.hProcess, &code) != 0);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(code);
+#else
+    const std::string program = executable.string();
+    char* arguments[] = {const_cast<char*>(program.c_str()), const_cast<char*>(mode), nullptr};
+    pid_t child = 0;
+    Require(posix_spawn(&child, program.c_str(), nullptr, nullptr, arguments, environ) == 0);
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status));
+    return WEXITSTATUS(status);
+#endif
+}
+
+static int PersistReadChild() {
+    int32_t intVal = 0;
+    char strBuf[64] = {};
+    uint8_t binBuf[8] = {};
+    Require(sceRegMgrGetInt(0x4100, &intVal) == 0 && intVal == -7);
+    Require(sceRegMgrGetStr(0x4101, strBuf, sizeof(strBuf)) == 0 && std::strcmp(strBuf, "persist") == 0);
+    const uint8_t expected[] = {0x10, 0x20, 0x30};
+    Require(sceRegMgrGetBin(0x4102, binBuf, sizeof(binBuf)) == 0);
+    Require(std::memcmp(binBuf, expected, sizeof(expected)) == 0);
+    Require(sceRegMgrGetInt(0x4103, &intVal) == static_cast<int>(0x80820002));
+    return 0;
+}
+
+static int PersistCorruptChild() {
+    int32_t intVal = 0x55AA;
+    Require(sceRegMgrGetInt(0x4100, &intVal) == static_cast<int>(0x80820002));
+    Require(intVal == 0x55AA);
+    Require(sceRegMgrSetInt(0x4104, -1) == 0);
+    Require(sceRegMgrGetInt(0x4104, &intVal) == 0 && intVal == -1);
+    return 0;
+}
+
+static void CheckMissingStore() {
+    const auto path = StorePath();
+    std::error_code error;
+    const auto status = std::filesystem::status(path, error);
+    Require(status.type() == std::filesystem::file_type::not_found);
+    int32_t intVal = 0x55AA;
+    Require(sceRegMgrGetInt(0x4100, &intVal) == static_cast<int>(0x80820002));
+    Require(intVal == 0x55AA);
+}
+
+static void CheckPersistence(const std::filesystem::path& executable) {
+    const auto path = StorePath();
+    Require(sceRegMgrSetInt(0x4100, -7) == 0);
+    Require(sceRegMgrSetStr(0x4101, "persist", 8) == 0);
+    const uint8_t payload[] = {0x10, 0x20, 0x30};
+    Require(sceRegMgrSetBin(0x4102, payload, sizeof(payload)) == 0);
+    Require(sceRegMgrSetInt(0x4103, 9) == 0);
+    Require(sceRegMgrResetVal(0x4103, 0) == 0);
+    Require(RunChild(executable, "--persist-read") == 0);
+
+    WriteStoreBytes(path, "not-a-registry-store\nI 16640 -1\n");
+    Require(RunChild(executable, "--persist-corrupt") == 0);
+
+    WriteStoreBytes(path, "APS5REGMGR 1\nI 16640 -");
+    Require(RunChild(executable, "--persist-corrupt") == 0);
+
+    WriteStoreBytes(path, "APS5REGMGR 1\nI 16640 -1x\n");
+    Require(RunChild(executable, "--persist-corrupt") == 0);
 }
 
 static void CheckBoundedBinaryInput() {
@@ -309,7 +436,11 @@ static void CheckStringAndMemsetHelpers() {
 #endif
 }
 
-int main() {
+int main(int argc, char** argv) {
+    IsolateStore();
+    if (argc > 1 && std::strcmp(argv[1], "--persist-read") == 0) return PersistReadChild();
+    if (argc > 1 && std::strcmp(argv[1], "--persist-corrupt") == 0) return PersistCorruptChild();
+    CheckMissingStore();
     CheckRemovedRangeKeys();
     CheckStringPageBoundary();
     CheckStringLengthCap();
@@ -490,5 +621,13 @@ int main() {
     Require(sceRegMgrGetVersion() == static_cast<int>(0x01140001));
 
     CheckBoundedBinaryInput();
+#ifdef _WIN32
+    wchar_t self[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, self, 32768);
+    Require(length != 0 && length < 32768);
+    CheckPersistence(self);
+#else
+    CheckPersistence(std::filesystem::read_symlink("/proc/self/exe"));
+#endif
     return 0;
 }
