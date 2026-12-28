@@ -1,0 +1,275 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "DepthFastClearHarness.hpp"
+#include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using AgcDriver::Graphics::ColorTargetLayout;
+using AgcDriver::Graphics::ColorTileMode;
+using DepthFastClearHarness::DrawOptions;
+using DepthFastClearHarness::HtileBytes;
+using DepthFastClearHarness::Require;
+using DepthFastClearHarness::Surface;
+
+constexpr std::size_t Unit = 65536;
+constexpr std::size_t Units = 4;
+constexpr VkExtent2D Extent{448, 200};
+constexpr std::size_t Texels = static_cast<std::size_t>(Extent.width) * Extent.height;
+constexpr VkRect2D AcrossUnits{{100, 90}, {200, 61}};
+constexpr std::uint16_t Untouched = 0x1111;
+constexpr std::uint16_t Quarter = 0x4000;
+constexpr std::uint32_t StoreThreads = 32;
+constexpr std::uint32_t Unorm16 = 7;
+constexpr std::uint32_t Uint16 = 11;
+alignas(256) std::array<std::uint32_t, HtileBytes / 4u> Htile{};
+alignas(256) std::array<std::byte, Texels * 4u> Pixels{};
+alignas(256) constexpr std::array<std::uint32_t, 6> StoreOneCode{0x7e02020du, 0x7e04020cu, 0x7e0602f2u, 0xf0201108u, 0x00010300u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 6> StoreFourCode{0x7e02020du, 0x7e04020cu, 0x7e060284u, 0xf0201108u, 0x00010300u, 0xbf810000u};
+
+using Depths = std::vector<std::uint16_t>;
+
+void* AllocateWatched(std::size_t bytes) {
+#ifdef _WIN32
+    void* block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Unit);
+    GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+#else
+    void* raw = mmap(nullptr, bytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(raw != MAP_FAILED, "cannot map the depth plane block");
+    const auto begin = reinterpret_cast<std::uintptr_t>(raw);
+    const auto aligned = (begin + Unit - 1) & ~static_cast<std::uintptr_t>(Unit - 1);
+    if (aligned != begin) munmap(raw, aligned - begin);
+    if (aligned + bytes != begin + bytes + Unit) munmap(reinterpret_cast<void*>(aligned + bytes), begin + Unit - aligned);
+    void* block = reinterpret_cast<void*>(aligned);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+#endif
+    GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+    return block;
+}
+
+Depths Pattern(std::uint32_t seed) {
+    Depths depths(Texels);
+    for (std::uint32_t texel = 0; texel < Texels; ++texel) {
+        const auto value = static_cast<std::uint16_t>((texel + seed) * 40503u);
+        depths[texel] = value >= 0x7ff0u && value <= 0x8010u ? std::uint16_t{0} : value;
+    }
+    return depths;
+}
+
+void Fill(Depths& depths, const VkRect2D& rect, std::uint16_t value) {
+    for (std::uint32_t y = 0; y < rect.extent.height; ++y) {
+        std::fill_n(depths.begin() + static_cast<std::ptrdiff_t>((rect.offset.y + y) * Extent.width + rect.offset.x), rect.extent.width, value);
+    }
+}
+
+std::uint32_t Behind(const Depths& depths) {
+    return static_cast<std::uint32_t>(std::count_if(depths.begin(), depths.end(), [](std::uint16_t depth) { return depth > 0x8000u; }));
+}
+
+void StoreRow(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t format) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Extent.width - 1u) & 3u) << 30u), ((Extent.width - 1u) >> 2u) | ((Extent.height - 1u) << 14u), 0xfacu | (24u << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{StoreThreads, 1, 1}, 0, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+}
+
+class Plane {
+public:
+    Plane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, std::uint32_t slice, bool htile, std::string name)
+        : device(device), shaders(shaders), name(std::move(name)),
+          layout(Extent.width, Extent.height, ColorTileMode::Z64KBX, 2u, slice == 0u ? 0u : AgcDriver::Graphics::SwizzleSliceXor(*AgcDriver::Graphics::FindTextureSwizzleEquation(24u, 2u), slice)),
+          memory(static_cast<std::uint16_t*>(AllocateWatched(Units * Unit))), expected(Units * Unit),
+          surface{reinterpret_cast<std::uintptr_t>(memory), 0, 0, false, format, slice, 0, 24u} {
+        Require(layout.Bytes() == Units * Unit, "the plane of 16-bit depth is not four 64 KiB tiles");
+        if (format == VK_FORMAT_D16_UNORM_S8_UINT) surface.stencil = reinterpret_cast<std::uintptr_t>(AllocateWatched(Units * Unit));
+        if (htile) {
+            Htile.fill(0xffffffffu);
+            surface.htile = reinterpret_cast<std::uintptr_t>(Htile.data());
+        }
+        std::fill_n(memory, Units * Unit / sizeof(*memory), Untouched);
+        std::memcpy(expected.data(), memory, expected.size());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+
+    std::uint32_t Draw(const DrawOptions& options) {
+        return DepthFastClearHarness::Draw(device, shaders, surface, options, Extent, Pixels);
+    }
+
+    void DrawQuarter(const VkRect2D& rect) {
+        const auto covered = Draw({.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f, .scissor = rect});
+        Require(covered == rect.extent.width * rect.extent.height, "a draw into the " + name + " did not cover its rectangle");
+    }
+
+    void Write(const Depths& depths, std::size_t firstUnit, std::size_t units) {
+        std::vector<std::byte> tiled(expected);
+        layout.Tile(std::as_bytes(std::span(depths)), tiled);
+        std::memcpy(expected.data() + firstUnit * Unit, tiled.data() + firstUnit * Unit, units * Unit);
+        std::memcpy(reinterpret_cast<std::byte*>(memory) + firstUnit * Unit, tiled.data() + firstUnit * Unit, units * Unit);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+
+    Depths Expected() const {
+        Depths depths(Texels);
+        layout.Detile(expected, std::as_writable_bytes(std::span(depths)));
+        return depths;
+    }
+
+    void Expect(const Depths& depths) {
+        layout.Tile(std::as_bytes(std::span(depths)), expected);
+    }
+
+    void ExpectDepth(const std::string& when) {
+        const auto passed = Draw({});
+        const auto behind = Behind(Expected());
+        Require(passed == behind, std::to_string(passed) + " texels of the " + name + " lie behind depth 0.5 " + when + ", expected " + std::to_string(behind));
+    }
+
+    void ExpectMemory(const std::string& when, std::size_t bytes = Units * Unit) {
+        std::size_t wrong = 0;
+        for (std::size_t at = 0; at < bytes; at += sizeof(*memory)) wrong += std::memcmp(reinterpret_cast<const std::byte*>(memory) + at, expected.data() + at, sizeof(*memory)) != 0 ? 1u : 0u;
+        Require(wrong == 0u, std::to_string(wrong) + " of " + std::to_string(bytes / sizeof(*memory)) + " texels in the memory of the " + name + " are wrong " + when);
+    }
+
+    void ExpectStored(const std::string& when) {
+        AgcDriver::Graphics::FlushDepthPlanes(surface.depth, Units * Unit);
+        device.WaitIdle();
+        ExpectMemory(when);
+    }
+
+    std::uint64_t Address() const { return surface.depth; }
+    const std::uint16_t* Memory() const { return memory; }
+
+private:
+    AgcDriver::VulkanDevice& device;
+    const DepthFastClearHarness::Shaders& shaders;
+    std::string name;
+    ColorTargetLayout layout;
+    std::uint16_t* memory;
+    std::vector<std::byte> expected;
+    Surface surface;
+};
+
+void TestUnits(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, std::uint32_t slice, const std::string& name) {
+    Plane plane(device, shaders, format, slice, false, name);
+    plane.DrawQuarter({{0, 0}, Extent});
+    plane.Expect(Depths(Texels, Quarter));
+    const Surface other{reinterpret_cast<std::uintptr_t>(AllocateWatched(Unit)), 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    const auto reader = DepthFastClearHarness::Compile(device, plane.Memory());
+    static_cast<void>(DepthFastClearHarness::Draw(device, reader, other, {.depthTest = false}));
+    plane.ExpectMemory("after a vertex fetch from its first 64 KiB behind a draw", Unit);
+    plane.ExpectStored("after a draw into all of it");
+
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(plane.Address(), Units * Unit)) {
+        std::puts("guest memory is not write-watched here: CPU writes into the depth plane are not exercised");
+        return;
+    }
+    plane.Write(Pattern(0), 0, Units);
+    plane.ExpectDepth("after a CPU write into all of it");
+    auto depths = plane.Expected();
+    plane.DrawQuarter(AcrossUnits);
+    Fill(depths, AcrossUnits, Quarter);
+    plane.Expect(depths);
+    plane.ExpectStored("after a draw across the 64 KiB units a CPU write filled");
+
+    plane.DrawQuarter({{0, 0}, {64, 64}});
+    Fill(depths, {{0, 0}, {64, 64}}, Quarter);
+    plane.Expect(depths);
+    plane.Write(Pattern(77), 3, 1);
+    plane.ExpectDepth("after a CPU write into the last 64 KiB behind a draw into the first");
+    plane.ExpectStored("after a CPU write into the last 64 KiB behind a draw into the first");
+}
+
+void TestClears(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
+    Plane plane(device, shaders, format, 0, true, name + " with HTILE");
+    const auto touch = [&] { static_cast<void>(plane.Draw({.depthWrite = true, .depthCompare = VK_COMPARE_OP_NEVER})); };
+    plane.DrawQuarter({{0, 0}, Extent});
+    plane.Expect(Depths(Texels, Quarter));
+    plane.ExpectStored("after a draw into all of it");
+    AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(Htile.data()), HtileBytes, 0u);
+    touch();
+    plane.Expect(Depths(Texels, 0xffffu));
+    plane.ExpectStored("after an HTILE clear to 1.0");
+    AgcDriver::Graphics::NoteDepthMetadataFill(plane.Address(), Units * Unit, 0x60016001u);
+    touch();
+    plane.Expect(Depths(Texels, 0x6001u));
+    plane.ExpectStored("after a fill of the plane with 0x6001");
+}
+
+void TestStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
+    Plane plane(device, shaders, format, 0, false, name + " under a storage image");
+    plane.DrawQuarter({{0, 0}, Extent});
+    auto depths = Depths(Texels, Quarter);
+    plane.Expect(depths);
+    plane.ExpectStored("after a draw into all of it");
+    StoreRow(device, StoreOneCode, plane.Address(), Unorm16);
+    Fill(depths, {{0, 0}, {StoreThreads, 1}}, 0xffffu);
+    plane.Expect(depths);
+    plane.ExpectDepth("after an R16_UNORM store of 1.0");
+    plane.DrawQuarter({{0, 100}, {300, 100}});
+    plane.ExpectStored("after an R16_UNORM store of 1.0 and a draw below it");
+    StoreRow(device, StoreFourCode, plane.Address(), Uint16);
+    Fill(depths, {{0, 0}, {StoreThreads, 1}}, 4u);
+    plane.Expect(depths);
+    plane.ExpectDepth("after an R16_UINT store of 4");
+    plane.DrawQuarter({{0, 100}, {300, 100}});
+    plane.ExpectStored("after an R16_UINT store of 4 and a draw below it");
+}
+
+void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& name) {
+    const auto shaders = DepthFastClearHarness::Compile(device);
+    TestUnits(device, shaders, format, 0, name);
+    TestUnits(device, shaders, format, 1, "second slice of a " + name);
+    TestClears(device, shaders, format, name);
+    TestStorage(device, shaders, format, name);
+}
+
+}
+
+int main() {
+    try {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        Run(*device, VK_FORMAT_D16_UNORM, "Z_16 plane");
+        Run(*device, VK_FORMAT_D16_UNORM_S8_UINT, "Z_16 plane with stencil");
+        std::puts("16-bit depth plane memory tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

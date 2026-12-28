@@ -546,6 +546,24 @@ void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestPendingMultisampleClearCoversPlane(const Context& context) {
+    constexpr VkExtent2D extent{1024, 512};
+    for (const auto format : {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+        ClearDepthSurfaces(context.device);
+        const auto htileBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+        std::vector<std::uint32_t> words(htileBytes / 4u, 0xffffffffu);
+        DepthTarget target{0xc8000000, 0, extent, format, 1.0f, 0, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()))};
+        target.samples = 2;
+        const std::uint64_t planeBytes = static_cast<std::uint64_t>(extent.width) * extent.height * target.samples * (format == VK_FORMAT_D16_UNORM ? 2u : 4u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        DepthSurfaceView(context, target);
+        NoteHtileDepthClear(target.htileAddress, htileBytes);
+        Require(DepthSurfacePendingResultsOverlap(target.address, 4u), "the pending clear fixture needs a multisampled surface with a pending clear");
+        Require(DepthSurfacePendingResultsOverlap(target.address + planeBytes - 4u, 4u), "a pending HTILE clear did not cover the last samples of a multisampled depth plane of format " + std::to_string(format));
+    }
+    ClearDepthSurfaces(context.device);
+}
+
 void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -2237,6 +2255,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
     TestPendingDepthClearKeepsOwnStencilView(context);
+    TestPendingMultisampleClearCoversPlane(context);
     TestFilledHtileAfterCopyClears(context);
     TestReplacedCopyWordsClear(context);
     TestSplitCopyNoteEvictsNoOther(context);
