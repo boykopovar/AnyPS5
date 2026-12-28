@@ -110,7 +110,7 @@ constexpr std::array<float, 8> LineV{0.0f, 0.5f, 1.0f, 1.5f, -0.25f, 3.0f, 0.25f
 constexpr std::array<float, 4> OtherGradients{0.0f, 8.0f, -3.0f, 0.5f};
 
 std::uint32_t TexelOf(std::uint32_t tid) {
-    return (tid * 7u + 3u) % Size;
+    return (tid / 4u * 7u + 3u) % Size;
 }
 
 std::uint32_t Bits(float value) {
