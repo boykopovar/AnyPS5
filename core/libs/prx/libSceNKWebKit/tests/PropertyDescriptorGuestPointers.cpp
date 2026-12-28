@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/include/PropertyDescriptorExports.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,7 +10,19 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 using NKWebKit::JscAbi::PropertyDescriptor;
 
@@ -33,10 +46,10 @@ static bool Throws(Call call) {
 
 static unsigned char* MapPages() {
 #ifdef _WIN32
-    void* pages = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* pages = VirtualAlloc(nullptr, HostPageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(pages != nullptr);
 #else
-    void* pages = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* pages = mmap(nullptr, HostPageSize() * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(pages != MAP_FAILED);
 #endif
     return static_cast<unsigned char*>(pages);
@@ -45,9 +58,9 @@ static unsigned char* MapPages() {
 static void Protect(unsigned char* page, bool readable) {
 #ifdef _WIN32
     DWORD previous = 0;
-    Require(VirtualProtect(page, 4096, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(page, HostPageSize(), readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
 #else
-    Require(mprotect(page, 4096, readable ? PROT_READ : PROT_NONE) == 0);
+    Require(mprotect(page, HostPageSize(), readable ? PROT_READ : PROT_NONE) == 0);
 #endif
 }
 
@@ -55,7 +68,7 @@ static void UnmapPages(unsigned char* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -75,11 +88,12 @@ static bool AllFail(Descriptor* descriptor) {
 }
 
 int main() {
+    const std::size_t pageSize = HostPageSize();
     Require(AllFail(reinterpret_cast<PropertyDescriptor*>(std::uintptr_t{0x10})));
 
     unsigned char* pages = MapPages();
-    Protect(pages + 4096, false);
-    Require(AllFail(reinterpret_cast<PropertyDescriptor*>(pages + 4096 - 16)));
+    Protect(pages + pageSize, false);
+    Require(AllFail(reinterpret_cast<PropertyDescriptor*>(pages + pageSize - 16)));
 
     auto* descriptor = reinterpret_cast<PropertyDescriptor*>(pages);
     *descriptor = {0x1234, 0, 0x9abc, 0x2, 0x8};
@@ -94,7 +108,7 @@ int main() {
     Require(std::memcmp(descriptor, &before, sizeof(before)) == 0);
 
     unsigned char* writablePages = MapPages();
-    auto* writable = reinterpret_cast<PropertyDescriptor*>(writablePages + 4096 - sizeof(PropertyDescriptor));
+    auto* writable = reinterpret_cast<PropertyDescriptor*>(writablePages + pageSize - sizeof(PropertyDescriptor));
     *writable = {0, 0, 0, 0x2, 0};
     _ZN3JSC18PropertyDescriptor11setWritableEb(writable, true);
     Require(writable->attributes == 0 && writable->seenAttributes == 0x1);
