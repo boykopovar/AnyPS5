@@ -60,6 +60,15 @@ static bool RunGuarded(JpegBinding* b, Call call) {
     return true;
 }
 
+struct UnregisteredHostDecompress {
+    JpegBinding* binding = nullptr;
+
+    ~UnregisteredHostDecompress() {
+        if (!binding) return;
+        RunGuarded(binding, [this] { jpeg_destroy_decompress(&binding->host_cinfo); });
+    }
+};
+
 static void HostEmitMessage(j_common_ptr cinfo, int msg_level) {
     auto* b = static_cast<JpegBinding*>(cinfo->client_data);
     if (!b || !b->guest_cinfo || !b->guest_cinfo->err) return;
@@ -547,17 +556,20 @@ void APS5_VABI jpeg_CreateDecompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
     b->host_src.resync_to_restart = HostResyncToRestart;
     b->host_src.term_source = HostTermSource;
 
+    UnregisteredHostDecompress release{b.get()};
     b->guest_cinfo = &staged;
     SyncHostToGuest(b.get());
     b->guest_cinfo = cinfo;
     if (!GuestCopyOut_nid_no_patch(cinfo, &staged, sizeof(staged))) {
-        jpeg_destroy_decompress(&b->host_cinfo);
         GuestFault_nid_no_patch(__func__);
     }
 
-    std::lock_guard<std::mutex> lock(g_jpegMutex);
-    g_jpegBindings[cinfo] = std::move(b);
-    g_jpegGeneration.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_jpegMutex);
+        g_jpegBindings[cinfo] = std::move(b);
+        g_jpegGeneration.fetch_add(1, std::memory_order_release);
+    }
+    release.binding = nullptr;
 }
 
 void APS5_VABI jpeg_destroy_decompress_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo) {
