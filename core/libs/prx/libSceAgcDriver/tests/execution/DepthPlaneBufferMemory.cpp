@@ -439,7 +439,7 @@ private:
     std::binary_semaphore finish{0};
 };
 
-void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool storesAgain) {
+void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool storesAgain, int leavesWatch = -1, int returnsToWatch = -1) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
     alignas(256) static std::array<std::byte, whole * 4u> pixels{};
@@ -453,16 +453,26 @@ void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearH
         options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, writes ? 0xffu : 0u, 11u};
         return Draw(device, shaders, target, options, extent, pixels);
     };
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> watched{{{target.stencil, target.stencil + Block}}};
+    const auto reached = [&](int step) {
+        if (step == leavesWatch) AgcDriver::GuestMemory::UnwatchImportBookkeeping(target.stencil, Block);
+        if (step == returnsToWatch) AgcDriver::GuestMemory::RewatchSettled(watched);
+    };
+    reached(0);
     {
         const QueuedRead read(target.stencil, Block);
         const auto store = [&] { static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u)); };
         store();
+        reached(1);
         Require(draw(true) == whole, "the draw while a queued draw reads the memory did not cover its stencil plane");
+        reached(2);
         if (storesAgain) store();
         else static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.stencil, Block));
+        reached(3);
     }
+    reached(4);
     const auto samples = draw(false);
-    Require(samples >= whole - (storesAgain ? LoadThreads : 0u), std::to_string(samples) + " of " + std::to_string(whole) + " samples hold the draw that came " + (storesAgain ? "between two plain stores" : "after a plain store") + " into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory");
+    Require(samples >= whole - (storesAgain ? LoadThreads : 0u), std::to_string(samples) + " of " + std::to_string(whole) + " samples hold the draw that came " + (storesAgain ? "between two plain stores" : "after a plain store") + " into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory" + (leavesWatch < 0 ? std::string() : ", which left the write watch at step " + std::to_string(leavesWatch) + " and returned at step " + std::to_string(returnsToWatch)));
 }
 
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
@@ -581,7 +591,13 @@ int main(int argc, char** argv) {
 
         const auto drawBesideQueuedReads = [&] {
             for (const auto& entry : SliceXors) {
-                for (const bool storesAgain : {false, true}) DrawBesideQueuedRead(*device, shaders, depth, entry.first, storesAgain);
+                for (const bool storesAgain : {false, true}) {
+                    DrawBesideQueuedRead(*device, shaders, depth, entry.first, storesAgain);
+                    if (!AgcDriver::GuestMemory::RewatchSupported()) continue;
+                    for (int leaves = 0; leaves < 4; ++leaves) {
+                        for (int returns = leaves + 1; returns < 5; ++returns) DrawBesideQueuedRead(*device, shaders, depth, entry.first, storesAgain, leaves, returns);
+                    }
+                }
             }
         };
         if (queuedReads) {

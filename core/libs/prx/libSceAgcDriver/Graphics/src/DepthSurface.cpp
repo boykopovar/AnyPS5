@@ -2503,6 +2503,10 @@ public:
         ApplyFastClear();
         if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
         copyPlane(stencilMirror, stencilMirror.storage, true, true, true);
+        const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
+        const auto taken = stencilTaken.lock();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> stored{{{target.stencilAddress, target.stencilAddress + bytes}}};
+        if (taken != nullptr && stencilTakenVersion == taken->Version() && StorageTexture::FindPending(target.stencilAddress, bytes) == taken) StorageTexture::DiscardPendingCovered(stored, stencilMirror.storage.get());
         stencilMirror.storage->MarkWholeWritten();
         stencilStale = false;
         return stencilMirror.storage;
