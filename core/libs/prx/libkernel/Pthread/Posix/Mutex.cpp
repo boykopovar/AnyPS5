@@ -116,7 +116,14 @@ int APS5_VABI pthread_mutex_lock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_timedlock_nid_postfix(PthreadMutex* mutex, const KernelTimespec* abstime) {
-    if (!abstime) return pthread_mutex_lock_nid_postfix(mutex);
+    if (!abstime) {
+        if (!mutex) GuestFault_nid_no_patch(__func__);
+        {
+            ErrnoGuard errnoGuard;
+            if (!MutexOperations::ProbeSlot(mutex)) GuestFault_nid_no_patch(__func__);
+        }
+        return pthread_mutex_lock_nid_postfix(mutex);
+    }
     if (!_initializeStatic(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     if (scePthreadMutexTrylock(mutex) == 0) return 0;
     std::uint64_t deadlineNanos = 0;

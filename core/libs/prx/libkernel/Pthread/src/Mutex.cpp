@@ -64,8 +64,13 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize, const char* func
             GuestFault_nid_no_patch(funcName);
     }
     std::atomic_ref<PthreadMutex> slot(*mutex);
-    if (const auto loaded = slot.load(std::memory_order_acquire); isInitializedMutex(loaded))
-        return loaded;
+    {
+        const auto loaded = slot.load(std::memory_order_acquire);
+        if (isInitializedMutex(loaded))
+            return loaded;
+        if (loaded == destroyedMutex())
+            return nullptr;
+    }
     if (!initialize)
         throw std::runtime_error("Mutex is not initialized");
     if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) {

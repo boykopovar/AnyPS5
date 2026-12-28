@@ -135,6 +135,7 @@ static void CheckBadPointers(PthreadMutex* valid) {
         Require(Faults("pthread_mutex_lock_nid_postfix", [&] { pthread_mutex_lock_nid_postfix(unreadableSlot); }) && errno == 71);
         Require(Faults("pthread_mutex_trylock_nid_postfix", [&] { pthread_mutex_trylock_nid_postfix(unreadableSlot); }) && errno == 71);
         Require(Faults("pthread_mutex_timedlock_nid_postfix", [&] { pthread_mutex_timedlock_nid_postfix(unreadableSlot, &deadline); }) && errno == 71);
+        Require(Faults("pthread_mutex_timedlock_nid_postfix", [&] { pthread_mutex_timedlock_nid_postfix(unreadableSlot, nullptr); }) && errno == 71);
         Require(Faults("pthread_mutex_reltimedlock_np_nid_postfix", [&] { pthread_mutex_reltimedlock_np_nid_postfix(unreadableSlot, 1000); }) && errno == 71);
         PthreadMutex fresh = nullptr;
         Require(scePthreadMutexInit(&fresh, static_cast<const PthreadMutexattr*>(pointer), "unreadable attr") == SCE_KERNEL_ERROR_EFAULT && fresh == nullptr);
@@ -159,6 +160,8 @@ static void CheckBadPointers(PthreadMutex* valid) {
     Require(pthread_mutex_lock_nid_postfix(readOnly + 1) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
     Require(pthread_mutex_trylock_nid_postfix(readOnly) == 14 && *readOnly == nullptr && errno == 71);
     Require(pthread_mutex_timedlock_nid_postfix(readOnly + 1, &deadline) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_timedlock_nid_postfix(readOnly, nullptr) == 14 && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_timedlock_nid_postfix(readOnly + 1, nullptr) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
     Require(pthread_mutex_reltimedlock_np_nid_postfix(readOnly, 1000) == 14 && *readOnly == nullptr && errno == 71);
     auto* const straddling = reinterpret_cast<PthreadMutex*>(static_cast<char*>(guard.Unreadable()) - sizeof(PthreadMutex) / 2);
     Require(scePthreadMutexUnlock(straddling) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
