@@ -57,7 +57,7 @@ elseif(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOI
     target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
     target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwm)
     set(agcTestStdExportScript "${CMAKE_CURRENT_BINARY_DIR}/libSceAgcDriverTestStdExports.ver")
-    file(CONFIGURE OUTPUT "${agcTestStdExportScript}" CONTENT "{\n  local:\n    _ZSt*;\n    _ZNSt*;\n    _ZNKSt*;\n    _ZNRSt*;\n    _ZNKRSt*;\n    _ZNOSt*;\n    _ZNKOSt*;\n    _ZNSa*;\n    _ZNKSa*;\n    __wrap__Znwm;\n};\n")
+    file(CONFIGURE OUTPUT "${agcTestStdExportScript}" CONTENT "{\n  local:\n    _ZSt*;\n    _ZNSt*;\n    _ZNKSt*;\n    _ZNRSt*;\n    _ZNKRSt*;\n    _ZNOSt*;\n    _ZNKOSt*;\n    _ZNSa*;\n    _ZNKSa*;\n    _ZN9__gnu_cxx*;\n    _ZNK9__gnu_cxx*;\n    __wrap__Znwm;\n};\n")
     target_link_options(libSceAgcDriver PRIVATE "LINKER:--version-script=${agcTestStdExportScript}")
     set_property(TARGET libSceAgcDriver APPEND PROPERTY LINK_DEPENDS "${agcTestStdExportScript}")
 endif()
