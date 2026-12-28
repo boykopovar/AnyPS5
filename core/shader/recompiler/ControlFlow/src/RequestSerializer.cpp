@@ -121,7 +121,7 @@ ShaderStage readShaderStage(Reader& reader) {
 
 ProgramRole readProgramRole(Reader& reader) {
     const auto value = reader.ReadU8();
-    if (value > static_cast<std::uint8_t>(ProgramRole::Fragment)) {
+    if (value > static_cast<std::uint8_t>(ProgramRole::Copy)) {
         throw std::runtime_error("RequestSerializer: invalid ProgramRole value");
     }
     return static_cast<ProgramRole>(value);
