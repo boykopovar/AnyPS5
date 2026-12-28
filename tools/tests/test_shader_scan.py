@@ -519,6 +519,17 @@ class ReportTests(unittest.TestCase):
         texts = re.findall(r'<text x="([\d.]+)" y="([\d.]+)" font-family="[\w-]+" font-size="\d+" fill="#ffffff" text-anchor="(\w+)">([^<]*)</text>', svg)
         return [(float(x), float(y), float(w), fill) for x, y, w, fill in rows], [(float(x), float(y), anchor, value) for x, y, anchor, value in texts]
 
+    def test_still_needed_panel_starts_below_both_shader_maps(self):
+        profile = {key: self.SOURCE[key] for key in ("instructions", "dpp", "forms", "untranslated")}
+        both = {**self.SOURCE, "profiles": {"gfx1013": {"isa": "LLVM gfx1013 reference", **profile}}}
+
+        def heading_y(svg, title):
+            return float(re.search(r'<text x="[^"]+" y="([^"]+)"[^>]*>' + re.escape(title), svg).group(1))
+
+        for source, offset in ((both, 0.0), (self.SOURCE, float(progress.HEADER + progress.MAP_HEIGHT))):
+            svg = progress.render(dict(self.GROUP), dict(self.GROUP), source)
+            self.assertEqual(heading_y(svg, "Unsupported-throw sites by area") - heading_y(svg, "Instruction forms still needed"), offset)
+
     def test_still_needed_panel_lists_names_and_draws_the_bars(self):
         svg = progress.render(dict(self.GROUP), dict(self.GROUP), self.SOURCE)
         bars, texts = self.panel(svg)

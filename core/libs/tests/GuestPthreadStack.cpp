@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "SceTypes.hpp"
 #ifdef __linux__
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -12,6 +13,14 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
+#ifdef _WIN32
+#include "prx/libc/include/HostThreadLocal.hpp"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <windows.h>
+#include <psapi.h>
 #endif
 #include <cstddef>
 #include <cstdint>
@@ -151,6 +160,145 @@ static bool ReusesOneOf(const StackProbe& probe, const StackProbe* previous, std
 }
 #endif
 
+#ifdef _WIN32
+enum class ThreadEnd { Return, Exit, Cancel };
+
+constexpr int THREAD_ENDS = 3;
+
+struct EndedStack {
+    ThreadEnd end = ThreadEnd::Return;
+    std::uintptr_t start = 0;
+    std::size_t size = 0;
+    std::uintptr_t marker = 0;
+    DWORD hostThread = 0;
+    std::atomic<bool> done{false};
+};
+
+static std::atomic<int> threadObjectsDestroyed{0};
+static std::atomic<DWORD> lastDestroyedOn{0};
+
+struct ThreadObject {
+    bool used = false;
+    ~ThreadObject() {
+        volatile char used[100000];
+        for (std::size_t i = 0; i < sizeof(used); i += 4096) used[i] = 1;
+        lastDestroyedOn.store(GetCurrentThreadId());
+        threadObjectsDestroyed.fetch_add(1);
+    }
+};
+
+static void* APS5_VABI EndedStackWorker(void* opaque) {
+    auto& ended = *static_cast<EndedStack*>(opaque);
+    PthreadAttr attr = nullptr;
+    void* address = nullptr;
+    HostThreadLocal<ThreadObject, ThreadObject>().used = true;
+    ended.hostThread = GetCurrentThreadId();
+    Require(scePthreadAttrInit(&attr) == SCE_OK && scePthreadAttrGet(scePthreadSelf(), &attr) == SCE_OK);
+    Require(scePthreadAttrGetstack(&attr, &address, &ended.size) == SCE_OK && scePthreadAttrDestroy(&attr) == SCE_OK);
+    ended.start = reinterpret_cast<std::uintptr_t>(address);
+    *reinterpret_cast<std::uintptr_t*>(ended.start + ended.size / 2) = ended.marker;
+    ended.done.store(true, std::memory_order_release);
+    if (ended.end == ThreadEnd::Exit) scePthreadExit(nullptr);
+    while (ended.end == ThreadEnd::Cancel) {
+        scePthreadTestcancel();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return nullptr;
+}
+
+static Pthread StartEndedStack(EndedStack& ended, std::size_t stackSize) {
+    PthreadAttr attr = nullptr;
+    Pthread thread = nullptr;
+    Require(scePthreadAttrInit(&attr) == SCE_OK && scePthreadAttrSetstacksize(&attr, stackSize) == SCE_OK);
+    Require(scePthreadCreate(&thread, &attr, EndedStackWorker, &ended, nullptr) == SCE_OK && scePthreadAttrDestroy(&attr) == SCE_OK);
+    if (ended.end == ThreadEnd::Cancel) {
+        while (!ended.done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(scePthreadCancel(thread) == SCE_OK);
+    }
+    return thread;
+}
+
+static bool StillReadable(const EndedStack& ended) {
+    for (auto cursor = ended.start; cursor < ended.start + ended.size;) {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory));
+        if (memory.State != MEM_COMMIT || memory.Protect != PAGE_READWRITE) return false;
+        cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+    }
+    return *reinterpret_cast<const std::uintptr_t*>(ended.start + ended.size / 2) == ended.marker;
+}
+
+static void EndedStacksStayMapped() {
+    constexpr std::size_t SmallStack = 81920;
+    constexpr std::size_t LargeStack = 1u << 20;
+    constexpr int LargeThreads = 80;
+    constexpr int KeptThreads = 64;
+    constexpr auto ExitTime = std::chrono::milliseconds(300);
+    static EndedStack joined[THREAD_ENDS];
+    static EndedStack detached[THREAD_ENDS];
+    static EndedStack large[LargeThreads];
+    for (int i = 0; i < THREAD_ENDS; ++i) {
+        joined[i].end = detached[i].end = static_cast<ThreadEnd>(i);
+        joined[i].marker = 0x77010000u + static_cast<unsigned>(i);
+        detached[i].marker = 0x77020000u + static_cast<unsigned>(i);
+    }
+    for (auto& ended : joined) {
+        const int before = threadObjectsDestroyed.load();
+        Require(scePthreadJoin(StartEndedStack(ended, SmallStack), nullptr) == SCE_OK);
+        Require(threadObjectsDestroyed.load() == before + 1 && lastDestroyedOn.load() == ended.hostThread);
+    }
+    const int before = threadObjectsDestroyed.load();
+    for (auto& ended : detached) Require(scePthreadDetach(StartEndedStack(ended, SmallStack)) == SCE_OK);
+    while (threadObjectsDestroyed.load() < before + THREAD_ENDS) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(ExitTime);
+    Require(threadObjectsDestroyed.load() == before + THREAD_ENDS);
+    for (const auto& ended : joined) Require(StillReadable(ended));
+    for (const auto& ended : detached) Require(StillReadable(ended));
+    for (int i = 0; i < LargeThreads; ++i) {
+        large[i].marker = 0x77030000u + static_cast<unsigned>(i);
+        Require(scePthreadJoin(StartEndedStack(large[i], LargeStack), nullptr) == SCE_OK);
+    }
+    int kept = 0;
+    for (const auto& ended : large) kept += StillReadable(ended);
+    Require(kept == KeptThreads);
+    Require(!StillReadable(large[0]) && StillReadable(large[LargeThreads - 1]));
+}
+
+static void OversizedStackIsFreed() {
+    constexpr std::size_t OversizedStack = 80u << 20;
+    static EndedStack oversized;
+    oversized.marker = 0x77050000u;
+    Require(scePthreadJoin(StartEndedStack(oversized, OversizedStack), nullptr) == SCE_OK);
+    Require(!StillReadable(oversized));
+}
+
+static void FailedThreadCreationFreesEndedStacks() {
+    constexpr std::size_t SmallStack = 1u << 20;
+    constexpr std::size_t LargeStack = 16u << 20;
+    constexpr std::size_t CommitLeft = 8u << 20;
+    constexpr int SmallThreads = 32;
+    static EndedStack ended[SmallThreads];
+    static EndedStack last;
+    for (int i = 0; i < SmallThreads; ++i) {
+        ended[i].marker = 0x77060000u + static_cast<unsigned>(i);
+        Require(scePthreadJoin(StartEndedStack(ended[i], SmallStack), nullptr) == SCE_OK);
+    }
+    for (const auto& stack : ended) Require(StillReadable(stack));
+    PROCESS_MEMORY_COUNTERS memory{};
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = memory.PagefileUsage + CommitLeft;
+    const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    Require(job != nullptr && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)));
+    Require(AssignProcessToJobObject(job, GetCurrentProcess()));
+    last.marker = 0x7706ffffu;
+    Require(scePthreadJoin(StartEndedStack(last, LargeStack), nullptr) == SCE_OK);
+    for (const auto& stack : ended) Require(!StillReadable(stack));
+    Require(StillReadable(last));
+}
+#endif
+
 int main() {
 #ifdef __linux__
     GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(&ObserveUnmap);
@@ -251,5 +399,10 @@ int main() {
     }
     Require(observedUnmaps.load(std::memory_order_relaxed) != 0);
     GuestAllocations::GuestAllocationsSetUnmapObserver_nid_postfix(nullptr);
+#endif
+#ifdef _WIN32
+    EndedStacksStayMapped();
+    OversizedStackIsFreed();
+    FailedThreadCreationFreesEndedStacks();
 #endif
 }
