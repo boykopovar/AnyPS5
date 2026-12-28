@@ -911,6 +911,15 @@ def write_ppm(path, width, height, rgb_bytes):
 
 
 class FrameIntervalSummaryTests(unittest.TestCase):
+    def test_one_pct_low_reports_the_samples_it_averages(self):
+        for count, samples in ((100, 1), (101, 2)):
+            with self.subTest(count=count):
+                intervals = [10.0] * (count - samples) + [40.0, 60.0][-samples:]
+                summary = performance_compare.summarize_frame_intervals(intervals)
+                self.assertEqual(summary["one_pct_low_samples"], samples)
+                slowest = sorted(intervals)[-samples:]
+                self.assertAlmostEqual(summary["one_pct_low_fps"], 1000.0 / (sum(slowest) / samples))
+
     def test_summarize_tails_one_pct_low_and_hitches(self):
         intervals = [16.0] * 196 + [40.0, 55.0, 120.0, 200.0]
         summary = performance_compare.summarize_frame_intervals(intervals)

@@ -399,6 +399,7 @@ def summarize_frame_intervals(intervals_ms):
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
         "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
         "hitches_50ms_per_min": hitches_50ms / minutes,
