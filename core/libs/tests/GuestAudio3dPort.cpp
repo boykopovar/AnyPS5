@@ -412,8 +412,7 @@ void CheckFlush() {
 
 void CheckPushWithConcurrentOutput() {
     auto parameters = Defaults();
-    parameters.granularity = 0x1000;
-    parameters.queue_depth = 8;
+    parameters.queue_depth = 2;
     std::uint32_t id = 7;
     Require(Open(parameters, &id) == 0 && id == 0, "open for concurrent push");
     const int first = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
@@ -424,24 +423,34 @@ void CheckPushWithConcurrentOutput() {
         Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill first output");
     }
     Require(sceAudio3dAudioOutOutput(second, block.data()) == 0, "queue second output");
-    int result = -1;
-    std::thread push([&] { result = sceAudio3dPortPush(0, 1); });
-    int refill = NOT_READY;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (refill == NOT_READY && std::chrono::steady_clock::now() < deadline) {
-        refill = sceAudio3dAudioOutOutput(first, block.data());
-        if (refill == NOT_READY) std::this_thread::yield();
-    }
-    Require(refill == 0, "refill the first output during push");
-    std::uint64_t secondTime = 0;
-    Require(sceAudioOutGetLastOutputTime(second, &secondTime) == 0 && secondTime == 0, "refill before the second output");
-    push.join();
+    struct Refill {
+        int first;
+        const void* block;
+        unsigned submissions = 0;
+    } refill{first, block.data()};
+    GuestAudio3dTest::SetSubmissionHook_nid_no_patch([](int handle, void* data) {
+        auto& state = *static_cast<Refill*>(data);
+        if (handle != state.first) {
+            Require(state.submissions >= 2, "refill before the second output");
+            return;
+        }
+        if (++state.submissions != 2) return;
+        std::thread producer([&] {
+            Require(sceAudio3dAudioOutOutput(state.first, state.block) == 0, "refill during the second submission");
+            Require(sceAudio3dAudioOutOutput(state.first, state.block) == NOT_READY, "in-flight block counts toward capacity");
+        });
+        producer.join();
+    }, &refill);
+    const int result = sceAudio3dPortPush(0, 1);
+    GuestAudio3dTest::SetSubmissionHook_nid_no_patch(nullptr, nullptr);
     Require(result == 0, "push both associated outputs");
+    Require(refill.submissions == parameters.queue_depth, "push must leave the refill for the next push");
+    std::uint64_t secondTime = 0;
     Require(sceAudioOutGetLastOutputTime(second, &secondTime) == 0 && secondTime != 0, "push reached the second output");
     for (std::uint32_t i = 1; i < parameters.queue_depth; ++i) {
         Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "fill the remaining queue slots");
     }
-    Require(sceAudio3dAudioOutOutput(first, block.data()) == NOT_READY, "push must leave the refill for the next push");
+    Require(sceAudio3dAudioOutOutput(first, block.data()) == NOT_READY, "refill occupies a queue slot");
     Require(sceAudio3dPortPush(0, 1) == 0, "push the refilled queue");
     Require(sceAudio3dAudioOutOutput(first, block.data()) == 0, "next push freed queue space");
     Require(sceAudio3dAudioOutClose(first) == 0 && sceAudio3dAudioOutClose(second) == 0, "close associated outputs");

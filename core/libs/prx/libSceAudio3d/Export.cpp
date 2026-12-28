@@ -317,12 +317,16 @@ std::size_t AudioOutBufferBytes(std::uint32_t len, std::uint32_t param) {
     return static_cast<std::size_t>(len) * channels[format] * sample_size[format];
 }
 
+thread_local GuestAudio3dTest::SubmissionHook g_submissionHook = nullptr;
+thread_local void* g_submissionHookData = nullptr;
+
 int DrainAssociatedAudioOuts() {
     std::unique_lock lock(g_mutex);
     for (auto& [handle, output] : g_port.audio_out_ports) {
         for (auto remaining = output.pending.size(); remaining != 0; --remaining) {
             const auto& frame = output.pending.front();
             lock.unlock();
+            if (g_submissionHook) g_submissionHook(handle, g_submissionHookData);
             const int result = AudioOutOutput_nid_no_patch(handle, output.generation, frame.data(), frame.size());
             if (result < 0) return result;
             lock.lock();
@@ -392,6 +396,11 @@ bool CopyOutU32(std::uint32_t* dst, std::uint32_t value) {
     return copied;
 }
 
+}
+
+void GuestAudio3dTest::SetSubmissionHook_nid_no_patch(SubmissionHook hook, void* data) {
+    g_submissionHook = hook;
+    g_submissionHookData = data;
 }
 
 extern "C" {
