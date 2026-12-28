@@ -140,6 +140,13 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertIn("invalid tested record fields", errors)
         self.assertIn("target hashes must cover exactly the patch targets", errors)
 
+    def test_outer_whitespace_contributor_duplicates_are_rejected(self):
+        entry = dict(self.entry, contributors=["Alice", " alice "])
+        result, output, errors = self.run_validator([entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn("duplicate contributor", errors)
+
     def test_patch_file_requires_format_one(self):
         self.patch.write_text('[[patch]]\ntarget = "module.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')
         result, _, errors = self.run_validator()
