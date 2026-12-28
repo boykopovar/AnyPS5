@@ -129,7 +129,7 @@ bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::timed_mutex& native) 
     return spinAcquire(mutex, native);
 }
 
-bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native) {
+bool MutexOperations::SpinAcquire(PthreadMutex mutex, RecursiveTimedMutex& native) {
     return spinAcquire(mutex, native);
 }
 
