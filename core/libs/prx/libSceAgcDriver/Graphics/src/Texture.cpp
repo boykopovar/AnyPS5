@@ -9952,23 +9952,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);
-    std::vector<ImportSegment> segments;
-    if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
-    else segments = importSegments();
-    const bool intoShadow = blockUnits && guestBytes > SmallStoreBytes && UnitShadowEnabled();
-    const bool onCpu = (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0) || (evicted.load(std::memory_order_acquire) && !intoShadow);
-    if (onCpu && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
-    struct OwnStoreExempt {
-        StoringLink link;
-        bool active = false;
-        ~OwnStoreExempt() {
-            if (active) Storing::Set(link.outer);
-        }
-    } ownStoreExempt{{this, Storing::Get()}};
-    if (segments.empty()) {
-        ownStoreExempt.active = true;
-        Storing::Set(&ownStoreExempt.link);
-    }
     // The keep-blocks decision must see every CPU write to the stored span up to now, so it
     // bypasses the per-packet collect memo (a Refresh collect earlier in the same packet would
     // satisfy it); the unselected layers keep their own generations and are collected by their
@@ -10094,6 +10077,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     // own stamps, so every later import writer stamps newer.
     std::vector<ShadowedRange> shadowed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imported;
+    std::vector<ImportSegment> segments;
     const auto markShadowed = [&](std::uint64_t generation) {
         for (const auto& segment : segments) {
             std::vector<ShadowedRange> ranges;
@@ -10175,6 +10159,22 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     if (stores.empty()) {
         storeNothing();
         return;
+    }
+    if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
+    else segments = importSegments();
+    const bool intoShadow = blockUnits && guestBytes > SmallStoreBytes && UnitShadowEnabled();
+    const bool onCpu = (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0) || (evicted.load(std::memory_order_acquire) && !intoShadow);
+    if (onCpu && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
+    struct OwnStoreExempt {
+        StoringLink link;
+        bool active = false;
+        ~OwnStoreExempt() {
+            if (active) Storing::Set(link.outer);
+        }
+    } ownStoreExempt{{this, Storing::Get()}};
+    if (segments.empty()) {
+        ownStoreExempt.active = true;
+        Storing::Set(&ownStoreExempt.link);
     }
     if (!segments.empty()) {
         Require(!unsavedOutsideWatch, unsavedCause);
@@ -10438,7 +10438,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
                 const auto offset = static_cast<std::size_t>(at - begin);
                 const bool edge = (at & ~(block - 1)) < begin || (at & ~(block - 1)) + block > begin + held.size();
                 const bool shared = (at | next) % page != 0;
-                const bool unchanged = again ? std::memcmp(held.data() + offset, before.data() + offset, static_cast<std::size_t>(next - at)) == 0 : (shared && !layerOriginal[layer]) || cpuLeftUnchanged(layer, at, next, edge);
+                const auto bytes = static_cast<std::size_t>(next - at);
+                const bool unchanged = again ? std::memcmp(held.data() + offset, before.data() + offset, bytes) == 0 : (shared && !layerOriginal[layer]) || GuestMemory::OnlyRewatchedSince(at, bytes, decidedAt) || cpuLeftUnchanged(layer, at, next, edge);
                 if (!unchanged) left.emplace_back(at, next);
                 at = next;
             }
