@@ -1453,14 +1453,19 @@ static bool WritableForHostTransfer(void* pointer, std::size_t bytes) {
     }
 }
 
-static bool TextModeStream(std::FILE* native) {
+static std::optional<bool> TextModeStream(std::FILE* native) {
     const int savedErrno = errno;
     const int descriptor = ::_fileno(native);
-    if (descriptor < 0) { errno = savedErrno; return false; }
+    if (descriptor < 0) { errno = EBADF; return std::nullopt; }
+    errno = 0;
     const int duplicate = ::_dup(descriptor);
-    if (duplicate < 0) { errno = savedErrno; return false; }
+    const int duplicateError = errno;
+    if (duplicate < 0) { errno = duplicateError != 0 ? GuestErrnoFromHost_nid_no_patch(duplicateError) : EIO; return std::nullopt; }
+    errno = 0;
     const int previous = ::_setmode(duplicate, _O_BINARY);
+    const int modeError = errno;
     ::_close(duplicate);
+    if (previous == -1) { errno = modeError != 0 ? GuestErrnoFromHost_nid_no_patch(modeError) : EIO; return std::nullopt; }
     errno = savedErrno;
     return previous == _O_TEXT;
 }
@@ -1470,24 +1475,31 @@ static std::optional<std::size_t> TextModeDeliverable(std::FILE* native, std::si
     NativeStreamLock lock(native);
     auto* const state = reinterpret_cast<UcrtStreamState*>(native);
     const long flags = std::atomic_ref<long>(state->flags).load();
-    if ((flags & 0x0002) != 0) { errno = savedErrno; return std::nullopt; }
+    if ((flags & 0x0002) != 0) { errno = EIO; return std::nullopt; }
     std::size_t produced = 0;
     if (state->count > 0) produced = std::min(request, static_cast<std::size_t>(state->count));
     if (produced >= request || (flags & 0x0008) != 0) { errno = savedErrno; return produced; }
     const int descriptor = ::_fileno(native);
-    if (descriptor < 0) { errno = savedErrno; return std::nullopt; }
+    if (descriptor < 0) { errno = EBADF; return std::nullopt; }
     const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
-    if (handle == INVALID_HANDLE_VALUE) { errno = savedErrno; return std::nullopt; }
+    if (handle == INVALID_HANDLE_VALUE) { errno = EBADF; return std::nullopt; }
     LARGE_INTEGER zero{};
-    LARGE_INTEGER saved{};
-    if (!::SetFilePointerEx(handle, zero, &saved, FILE_CURRENT)) { errno = savedErrno; return std::nullopt; }
+    LARGE_INTEGER position{};
+    if (!::SetFilePointerEx(handle, zero, &position, FILE_CURRENT)) { errno = EIO; return std::nullopt; }
+    const auto scan = ::ReOpenFile(handle, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN);
+    if (scan == INVALID_HANDLE_VALUE) { errno = WindowsOpenError_nid_no_patch(::GetLastError()); return std::nullopt; }
+    if (!::SetFilePointerEx(scan, position, nullptr, FILE_BEGIN)) {
+        ::CloseHandle(scan);
+        errno = EIO;
+        return std::nullopt;
+    }
     unsigned char raw[4096];
     bool ok = true;
     bool stopped = false;
     bool pendingCR = false;
     while (produced < request && !stopped) {
         DWORD got = 0;
-        if (!::ReadFile(handle, raw, sizeof(raw), &got, nullptr)) { ok = false; break; }
+        if (!::ReadFile(scan, raw, sizeof(raw), &got, nullptr)) { ok = false; break; }
         if (got == 0) break;
         for (DWORD index = 0; index < got && produced < request; ++index) {
             const unsigned char byte = raw[index];
@@ -1502,8 +1514,8 @@ static std::optional<std::size_t> TextModeDeliverable(std::FILE* native, std::si
             else ++produced;
         }
     }
-    if (!::SetFilePointerEx(handle, saved, nullptr, FILE_BEGIN)) ok = false;
-    if (!ok) { errno = savedErrno; return std::nullopt; }
+    ::CloseHandle(scan);
+    if (!ok) { errno = EIO; return std::nullopt; }
     if (pendingCR && produced < request) ++produced;
     errno = savedErrno;
     return produced;
@@ -1550,11 +1562,14 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
             GuestFault_nid_no_patch("fread_nid_postfix");
         }
         std::size_t deliverable = 0;
-        if (TextModeStream(handle)) {
+        const auto textMode = TextModeStream(handle);
+        if (!textMode) {
+            return 0;
+        }
+        if (*textMode) {
             const auto available = TextModeDeliverable(handle, bytes);
             if (!available) {
-                errno = previousError;
-                GuestFault_nid_no_patch("fread_nid_postfix");
+                return 0;
             }
             deliverable = *available;
         } else {
