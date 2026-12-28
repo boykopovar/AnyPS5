@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -58,7 +59,11 @@ class Descriptor {
 public:
     explicit Descriptor(int value) : value(value) {}
     ~Descriptor() {
-        if (value >= 0) Kernel().close(value);
+        if (value < 0) return;
+        try {
+            Kernel().close(value);
+        } catch (const std::exception&) {
+        }
     }
     Descriptor(const Descriptor&) = delete;
     Descriptor& operator=(const Descriptor&) = delete;
@@ -163,7 +168,7 @@ std::optional<bool> CopyFile(const std::string& from, const std::string& to, std
     const bool exists = Present(targetAttributes);
     if (exists) {
         if (targetAttributes.type != FileType::Regular) return fail(NotSupported);
-        if (SameFile(from, sourceAttributes, to, targetAttributes)) return fail(Exists);
+        if (SameStat(sourceAttributes.stat, targetAttributes.stat)) return fail(Exists);
         if ((options & OptionSkipExisting) != 0) return false;
         if ((options & OptionUpdateExisting) != 0) {
             if (!Newer(sourceAttributes.stat, targetAttributes.stat)) return false;

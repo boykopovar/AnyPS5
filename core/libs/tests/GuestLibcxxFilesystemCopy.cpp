@@ -151,6 +151,7 @@ void CheckExisting() {
     RequireContents("target", "new");
 
     const auto time = std::filesystem::last_write_time(host / "source");
+    std::filesystem::last_write_time(host / "source", time);
     Write("target", "previous contents");
     std::filesystem::last_write_time(host / "target", time);
     RequireCopyFile("source", "target", UpdateExisting, false, 0);
@@ -213,6 +214,22 @@ void CheckTransfers() {
         };
     }, BadDescriptor, "target");
     RequireContents("target", "kept");
+    WithForwards([](auto& forwards) {
+        forwards.close = [](int descriptor) APS5_VABI -> int {
+            sceKernelClose(descriptor);
+            throw std::runtime_error("close failed");
+        };
+    }, 0, "target");
+    RequireContents("target", text);
+    std::filesystem::create_hard_link(host / "source", host / "alias");
+    WithForwards([](auto& forwards) {
+        forwards.pathIdentity = [](const char* path, File::FileIdentity* identity) {
+            *identity = {1, std::strlen(path), false};
+            return true;
+        };
+    }, Exists, "alias");
+    RequireContents("source", text);
+    std::filesystem::remove(host / "alias");
 }
 
 void CheckTree() {
@@ -271,19 +288,19 @@ void CheckDispatch() {
 
 template <typename TOperation>
 void RequireNotImplemented(TOperation operation, const std::string& name) {
-    bool thrown = false;
+    std::string failure;
     try {
         operation();
-    } catch (const std::exception&) {
-        thrown = true;
+    } catch (const std::exception& error) {
+        failure = error.what();
     }
-    Require(thrown, name + " must report that it is not implemented");
+    Require(failure == "std::filesystem::copy: " + name + " not implemented", name + " must report that it is not implemented: " + failure);
 }
 
 void CheckLinks() {
     ErrorCode code;
-    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateSymlinks, &code); }, "create_symlinks");
-    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateHardLinks, &code); }, "create_hard_links");
+    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateSymlinks, &code); }, "copy_options::create_symlinks");
+    RequireNotImplemented([&] { Copy(GuestPath("source"), GuestPath("copy"), CreateHardLinks, &code); }, "copy_options::create_hard_links");
     RequireMissing("copy");
 #ifndef _WIN32
     std::filesystem::create_symlink("source", host / "link");
@@ -297,7 +314,7 @@ void CheckLinks() {
     RequireCopy("link", "link", SkipSymlinks, FunctionNotSupported);
     std::filesystem::create_symlink("source", host / "link2");
     RequireCopy("link", "link2", SkipSymlinks, 0);
-    RequireNotImplemented([&] { Copy(GuestPath("link"), GuestPath("copy"), CopySymlinks, &code); }, "copy_symlinks");
+    RequireNotImplemented([&] { Copy(GuestPath("link"), GuestPath("copy"), CopySymlinks, &code); }, "copying a symbolic link");
     RequireMissing("copy");
     std::filesystem::create_symlink("nowhere", host / "dangling");
     RequireCopy("dangling", "copy", None, NoSuchFile);
