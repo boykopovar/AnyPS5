@@ -211,6 +211,25 @@ int main() {
     Require(scePadGetControllerType(special, &ctrlType) == PAD_OK && ctrlType == PAD_CONTROLLER_TYPE_UNKNOWN);
 
     Require(!scePadIsDS4Connected(standard));
+    PadInputState kindState{};
+    kindState.deviceKind = 1;
+    PadPublishInputForPort_nid_postfix(0, kindState);
+    Require(!scePadIsDS4Connected(standard));
+    kindState.deviceKind = PAD_DEVICE_TYPE_DUAL_SHOCK_4;
+    PadPublishInputForPort_nid_postfix(0, kindState);
+    Require(scePadIsDS4Connected(standard));
+    PadSetPortConnected_nid_postfix(0, false);
+    Require(!scePadIsDS4Connected(standard));
+    PadSetPortConnected_nid_postfix(0, true);
+    Require(!scePadIsDS4Connected(standard));
+    kindState.deviceKind = PAD_DEVICE_TYPE_DUAL_SHOCK_4;
+    PadPublishInputForPort_nid_postfix(0, kindState);
+    Require(scePadIsDS4Connected(standard));
+    kindState.deviceKind = PAD_DEVICE_TYPE_DUAL_SENSE;
+    PadPublishInputForPort_nid_postfix(0, kindState);
+    Require(!scePadIsDS4Connected(standard));
+    kindState.deviceKind = 0;
+    PadPublishInputForPort_nid_postfix(0, kindState);
     Require(!scePadIsBlasterConnected(standard));
     Require(!scePadIsMoveConnected(standard));
     Require(!scePadIsDS4Connected(special));
