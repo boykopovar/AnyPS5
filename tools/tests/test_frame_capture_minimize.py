@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import contextlib
+import errno
 import io
 import json
 import os
@@ -548,6 +549,21 @@ if command == 'inspect':
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 0)
             self.assertEqual(counter.read_text(encoding="utf-8"), "4")
+
+    def test_summary_error_preserves_confirmed_capture(self):
+        cases = ((OSError(errno.ENOSPC, "stdout full"), 2, "stdout full"),
+                 (KeyboardInterrupt(), 130, "minimization interrupted"))
+        for error, status, diagnostic in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                arguments, capture_filter, _, output = self.empty_cli(Path(directory))
+                with capture_filter.open("a", encoding="utf-8") as script:
+                    script.write("    (target / 'capture.bin').write_bytes(b'confirmed')\n")
+                stderr = io.StringIO()
+                with patch.object(frame_capture_minimize, "write_stdout", side_effect=error), contextlib.redirect_stderr(stderr):
+                    result = frame_capture_minimize.main(arguments)
+                self.assertEqual(result, status)
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertEqual((output / "capture.bin").read_bytes(), b"confirmed")
 
     def test_failed_final_confirmation_removes_output(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,5 +1,6 @@
 #include "Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -300,6 +301,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
                 }
                 read[input] = true;
                 interpolated[input] = true;
+                if (program.Metadata().pixelIteratesSamples && input < 32u && (program.Metadata().pixelSampleInputs >> input & 1u) != 0u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
             } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
                 const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
                 const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
@@ -510,7 +512,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if ((exportInfo.en & (1u << component)) == 0u) {
                             continue;
                         }
-                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
+                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component, GcnGuestShaders());
                         if (output.viewport) {
                             AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
                         }
@@ -541,14 +543,15 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
     }
 }
 
-std::uint16_t SamplerUseOf(IrOpcode opcode, std::uint32_t flags, IrShaderStage stage) {
+std::uint16_t SamplerUseOf(IrOpcode opcode, const IrProgram& program, const MemoryInfo& memory) {
+    const auto flags = memory.imageSampleFlags;
     if (opcode == IrOpcode::ImageGatherRaw) {
         return static_cast<std::uint16_t>((flags & RdnaImageSampleFlagLod) != 0u ? SamplerUseGather | SamplerUseGatherLod : SamplerUseGather);
     }
     if (opcode == IrOpcode::ImageQueryLod) {
         return SamplerUseQueryLod;
     }
-    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : ImageSampleExplicitLod(flags, stage) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
+    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : SampleExplicitLod(program, memory) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
     if (use == SamplerUseExplicitLod && (flags & RdnaImageSampleFlagLevelZero) == 0u) {
         use |= SamplerUseNonZeroLod;
     }
@@ -605,7 +608,7 @@ void CollectSamplerUses(const IrProgram& program, ShaderInfo& info) {
                 return Fail("image instruction references an unknown sampler");
             }
             auto& sampler = info.samplers[memory.sampler];
-            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
+            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), program, memory) | (memory.imagePacked ? SamplerUsePackedGather : 0u));
         }
     }
 }
@@ -664,7 +667,7 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     for (const auto& pair : next.sampledPairs) {
         auto& image = next.images.at(pair.image);
         const auto& sampler = next.samplers.at(pair.sampler);
-        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler)) continue;
+        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler) || SamplesBaseLevelIfUnnormalized(sampler)) continue;
         image.cubeTexelOffsetsOnly = true;
         cubeOffsetsOnly = true;
     }
