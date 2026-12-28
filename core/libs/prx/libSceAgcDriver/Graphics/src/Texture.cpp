@@ -10413,7 +10413,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         return;
     }
     if (const auto hook = storePreparedHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    // The store below compares against the guest bytes, read above when `original` did not hold
+    // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
