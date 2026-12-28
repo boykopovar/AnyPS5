@@ -1012,6 +1012,7 @@ private:
                     reposition.reset();
                     if (result < 0 && (requested->announce || deferredLoopError)) {
                         deferredLoopError = false;
+                        minEpoch = ++demuxEpoch;
                         events.OnError();
                         finish(DemuxState::Error);
                         continue;
