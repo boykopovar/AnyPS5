@@ -1,9 +1,11 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_TRUETYPE_TABLES_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -13,8 +15,13 @@ using namespace FreeType;
 namespace {
 
 FT_CharMap HostCharmap(const GuestCharMapRec* charmap) {
-    if (!charmap || !charmap->face) return nullptr;
-    const GuestFace* owner = FaceOf(static_cast<const GuestFaceRec*>(charmap->face));
+    if (!charmap) return nullptr;
+    const int savedErrno = errno;
+    GuestFaceRec* face = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&face, &charmap->face, sizeof(face));
+    errno = savedErrno;
+    if (!ok || !face) return nullptr;
+    const GuestFace* owner = FaceOf(static_cast<const GuestFaceRec*>(face));
     if (owner && owner->host) {
         for (std::size_t index = 0; index < owner->charmapPointers.size(); ++index) {
             if (owner->charmapPointers[index] == charmap) return owner->host->charmaps[index];
