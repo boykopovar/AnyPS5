@@ -148,6 +148,18 @@ void ResetLocal(GuestGlyphLoaderRec& loader) {
     RewindLocal(loader);
 }
 
+struct MemGuard {
+    GuestMemoryRec* memory;
+    void* block;
+    ~MemGuard() {
+        if (!block) return;
+        try {
+            ft_mem_free_nid_postfix(memory, block);
+        } catch (...) {
+        }
+    }
+};
+
 std::int32_t CheckPointsLocal(GuestGlyphLoaderRec* guestLoader, GuestGlyphLoaderRec& loader, std::uint32_t n_points, std::uint32_t n_contours, const char* function) {
     GuestMemoryRec* memory = loader.memory;
     std::int32_t error = 0;
@@ -165,37 +177,58 @@ std::int32_t CheckPointsLocal(GuestGlyphLoaderRec* guestLoader, GuestGlyphLoader
     const std::int64_t oldPoints = loader.max_points;
     const bool extraTables = pointsMax && loader.use_extra;
     GuestVector* newPoints = pointsMax ? Allocate<GuestVector>(memory, pointsMax, error) : nullptr;
+    MemGuard pointsGuard{memory, newPoints};
     unsigned char* newTags = pointsMax ? Allocate<unsigned char>(memory, pointsMax, error) : nullptr;
+    MemGuard tagsGuard{memory, newTags};
     GuestVector* newExtra = extraTables ? Allocate<GuestVector>(memory, 2 * pointsMax, error) : nullptr;
+    MemGuard extraGuard{memory, newExtra};
     std::uint16_t* newContours = contoursMax ? Allocate<std::uint16_t>(memory, contoursMax, error) : nullptr;
-    if (error) {
-        ft_mem_free_nid_postfix(memory, newPoints);
-        ft_mem_free_nid_postfix(memory, newTags);
-        ft_mem_free_nid_postfix(memory, newExtra);
-        ft_mem_free_nid_postfix(memory, newContours);
-        return error;
-    }
+    MemGuard contoursGuard{memory, newContours};
+    if (error) return error;
 
     if (pointsMax) {
         Copy(newPoints, base.points, oldPoints, function);
         Copy(newTags, base.tags, oldPoints, function);
-        Replace(memory, base.points, newPoints);
-        Replace(memory, base.tags, newTags);
         if (extraTables) {
             Copy(newExtra, loader.base.extra_points, oldPoints, function);
             Copy(newExtra + pointsMax, loader.base.extra_points2, oldPoints, function);
-            Replace(memory, loader.base.extra_points, newExtra);
+        }
+    }
+    if (contoursMax) {
+        Copy(newContours, base.contours, loader.max_contours, function);
+    }
+
+    GuestVector* oldPointsPtr = nullptr;
+    unsigned char* oldTagsPtr = nullptr;
+    GuestVector* oldExtraPtr = nullptr;
+    std::uint16_t* oldContoursPtr = nullptr;
+    if (pointsMax) {
+        oldPointsPtr = base.points;
+        oldTagsPtr = base.tags;
+        base.points = newPoints;
+        base.tags = newTags;
+        if (extraTables) {
+            oldExtraPtr = loader.base.extra_points;
+            loader.base.extra_points = newExtra;
             loader.base.extra_points2 = newExtra + pointsMax;
         }
         loader.max_points = static_cast<std::uint32_t>(pointsMax);
     }
     if (contoursMax) {
-        Copy(newContours, base.contours, loader.max_contours, function);
-        Replace(memory, base.contours, newContours);
+        oldContoursPtr = base.contours;
+        base.contours = newContours;
         loader.max_contours = static_cast<std::uint32_t>(contoursMax);
     }
     AdjustPoints(&loader);
     StoreLoader(guestLoader, loader, function);
+    pointsGuard.block = nullptr;
+    tagsGuard.block = nullptr;
+    extraGuard.block = nullptr;
+    contoursGuard.block = nullptr;
+    Free(memory, oldPointsPtr);
+    Free(memory, oldTagsPtr);
+    Free(memory, oldExtraPtr);
+    Free(memory, oldContoursPtr);
     return 0;
 }
 
