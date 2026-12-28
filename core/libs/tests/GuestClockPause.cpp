@@ -599,23 +599,28 @@ static void SleepEndingBeforeTheDelayIsNotHeld() {
 }
 
 static void SleepReachingPastTheDelayWaitsOutTheHold() {
-    std::atomic<bool> held{false};
-    Clock::time_point resuming;
-    std::thread holder([&] {
-        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
-        held.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        resuming = Clock::now();
-        KernelResumeGuestClockForPipeline_nid_no_patch();
+    RetryLateAttempts([] {
+        std::atomic<bool> held{false};
+        Clock::time_point resuming;
+        std::thread holder([&] {
+            Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+            held.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            resuming = Clock::now();
+            KernelResumeGuestClockForPipeline_nid_no_patch();
+        });
+        while (!held.load()) std::this_thread::yield();
+        const auto guestStart = GuestNanos();
+        const auto start = Clock::now();
+        Require(sceKernelUsleep_nid_postfix(150000) == 0);
+        const auto end = Clock::now();
+        const auto guestEnd = GuestNanos();
+        holder.join();
+        if (start + std::chrono::milliseconds(200) >= resuming) return false;
+        Require(guestEnd - guestStart >= 150 * Millisecond);
+        Require(end >= resuming);
+        return true;
     });
-    while (!held.load()) std::this_thread::yield();
-    const auto guestStart = GuestNanos();
-    Require(sceKernelUsleep_nid_postfix(150000) == 0);
-    const auto end = Clock::now();
-    const auto guestEnd = GuestNanos();
-    holder.join();
-    Require(guestEnd - guestStart >= 150 * Millisecond);
-    Require(end >= resuming);
 }
 
 static void ResumeWaitReturnsWhileTheClockStillRuns() {

@@ -355,6 +355,13 @@ static void MarkPassedDeadlines(GuestClockPause& pause) {
     }
 }
 
+static void ClearFutureDeadlines(GuestClockPause& pause) {
+    const auto pausedAt = pause.pausedAt.load();
+    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
+        if (watch->deadline > pausedAt) watch->passed = false;
+    }
+}
+
 static void StartGuestClockPause(GuestClockPause& pause, std::uint64_t delayNanos, std::uint64_t delayTicks) {
     pause.generation.fetch_add(1);
     pause.sequence.fetch_add(1);
@@ -362,6 +369,7 @@ static void StartGuestClockPause(GuestClockPause& pause, std::uint64_t delayNano
     pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load() + delayTicks);
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
+    ClearFutureDeadlines(pause);
     MarkPassedDeadlines(pause);
 }
 
@@ -370,10 +378,7 @@ static void StopGuestClockNow(GuestClockPause& pause) {
     pause.pausedAt.store(std::min(pause.pausedAt.load(), RawMonotonicNanos() - pause.pausedNanos.load()));
     pause.pausedAtTicks.store(std::min(pause.pausedAtTicks.load(), OrderedTsc() - pause.pausedTicks.load()));
     pause.sequence.fetch_add(1);
-    const auto pausedAt = pause.pausedAt.load();
-    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
-        if (watch->deadline > pausedAt) watch->passed = false;
-    }
+    ClearFutureDeadlines(pause);
 }
 
 static void NoteEndedPause(GuestClockPause& pause, std::uint64_t now) {

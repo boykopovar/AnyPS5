@@ -343,6 +343,28 @@ static void ImmediatePauseBeforeTheDeadlineIsCredited() {
     std::abort();
 }
 
+static void ShortPipelineWaitKeepsTheCreditOfALaterPause() {
+    for (int tries = 0; tries < 3; ++tries) {
+        const auto start = Clock::now();
+        Sleeper sleeper(Usleep500);
+        std::this_thread::sleep_for(milliseconds(430));
+        Require(KernelPauseGuestClockForPipeline_nid_no_patch());
+        std::this_thread::sleep_for(milliseconds(10));
+        KernelResumeGuestClockForPipeline_nid_no_patch();
+        KernelPauseGuestClock_nid_no_patch();
+        const bool pausedInTime = Since(start) < milliseconds(480);
+        std::this_thread::sleep_for(milliseconds(300));
+        const bool returned = sleeper.done.load();
+        KernelResumeGuestClock_nid_no_patch();
+        Require(WaitFor(sleeper.done, milliseconds(5000)));
+        if (!pausedInTime) continue;
+        Require(!returned);
+        Require(LastHeldSleepPausedCreditForTesting() >= 290000000ULL);
+        return;
+    }
+    std::abort();
+}
+
 static void ReleaseLateSleeper() {
     lateSleepPhase.store(3);
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
@@ -577,6 +599,7 @@ int main(int argc, char** argv) {
     if (mode == "delayed") {
         DeadlineBeforeTheDelayedPauseIsNotCredited();
         ImmediatePauseBeforeTheDeadlineIsCredited();
+        ShortPipelineWaitKeepsTheCreditOfALaterPause();
         return 0;
     }
     if (mode == "paused") {
