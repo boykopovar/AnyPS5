@@ -13,9 +13,33 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+bool g_trackAllocations = false;
+std::size_t g_trackedAllocations = 0;
+
+}
+
+void* operator new(std::size_t size) {
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) {
+        if (g_trackAllocations) ++g_trackedAllocations;
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -339,6 +363,14 @@ int main(int argc, char** argv) {
     Require(sceVideoRecordingCopyBGRAtoNV12(nv12.data(), bgra.data(), 3, 2) == InvalidArgument, "conversion with odd width");
     Require(sceVideoRecordingCopyBGRAtoNV12(nv12.data(), bgra.data(), 2, 3) == InvalidArgument, "conversion with odd height");
     Require(sceVideoRecordingCopyBGRAtoNV12(nv12.data(), bgra.data(), 16386, 2) == InvalidArgument, "conversion with a width above the bound");
+    std::array<std::uint8_t, 16> allocationInput{};
+    std::array<std::uint8_t, 6> allocationOutput{};
+    g_trackedAllocations = 0;
+    g_trackAllocations = true;
+    const int allocationResult = sceVideoRecordingCopyBGRAtoNV12(allocationOutput.data(), allocationInput.data(), 2, 2);
+    g_trackAllocations = false;
+    Require(allocationResult == 0 && g_trackedAllocations == 1,
+            "conversion must allocate its row storage once per call");
     errno = 71;
     Require(sceVideoRecordingCopyBGRAtoNV12(nv12.data(), reinterpret_cast<const void*>(0x10), 2, 2) == InvalidArgument, "conversion read an unmapped source");
     Require(errno == 71, "errno was preserved across an unmapped source");
