@@ -1347,7 +1347,7 @@ int Request::Send(const void* data, std::size_t size) {
             const bool dropBody = (retrieve || method != state->method) && (method == "GET" || method == "HEAD");
             std::erase_if(state->settings.headers, [&](const auto& header) {
                 const auto& key = header.first;
-                return (differentOrigin && (key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
+                return (differentOrigin && (key == "host" || key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
                     (dropBody && (key.starts_with("content-") || key == "digest" || key == "last-modified"));
             });
             if (dropBody) { payload = nullptr; payloadSize = 0; }

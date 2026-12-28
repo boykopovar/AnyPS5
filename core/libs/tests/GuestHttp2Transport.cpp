@@ -1419,6 +1419,37 @@ void RedirectFollow(int ssl, int status, const char* replacement = nullptr, bool
     if (!clearCallback) Require(observed.request == client.request && observed.status == status && observed.method == (retrieve ? "GET" : "POST") && observed.location == destination, "follow callback arguments");
 }
 
+void RedirectHost(int ssl) {
+    for (const bool http2 : {true, false}) {
+        const std::string name = http2 ? ":authority" : "host";
+        Server target(http2 ? Mode::Normal : Mode::Http11);
+        const std::string destination = target.Url();
+        Server redirect(http2 ? Mode::Redirect : Mode::Http11Redirect, destination);
+        Client client(ssl, 1, 0, http2 ? 3 : 2);
+        client.Create(redirect.Url());
+        Require(sceHttp2AddRequestHeader(client.request, "host", "origin.example", 0) == 0, "redirect host header");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "redirect with a host header");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Headers().count(name) == 1 && redirect.Headers().find(name)->second == "origin.example", "first origin receives the host header");
+        const auto start = destination.find("//") + 2;
+        const std::string authority = destination.substr(start, destination.find('/', start) - start);
+        Require(target.Headers().count(name) == 1, "one authority at a new origin");
+        const std::string received = target.Headers().find(name)->second;
+        Require(received == authority, ("new origin " + authority + " received " + name + " " + received).c_str());
+    }
+    Server server(Mode::RedirectOnce, "/another", 307);
+    Client client(ssl, 1);
+    client.Create(server.Url());
+    Require(sceHttp2AddRequestHeader(client.request, "host", "origin.example", 0) == 0, "same origin host header");
+    Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "same origin redirect with a host header");
+    Response(client, 200);
+    server.Join();
+    Require(server.Headers().find(":path")->second == "/another", "same origin redirect followed");
+    Require(server.Headers().count(":authority") == 1 && server.Headers().find(":authority")->second == "origin.example", "same origin retains the host header");
+}
+
 void RelativeRedirects(int ssl) {
     for (const auto& [reference, expected] : std::vector<std::pair<const char*, const char*>>{
         {"another", "/another"}, {"../another", "/another"}, {"/a/b/../c/.", "/a/c/"},
@@ -3907,6 +3938,7 @@ int main(int argc, char** argv) {
         RedirectFollow(ssl, 303, "HEAD");
         RedirectFollow(ssl, 307, nullptr, true);
         RedirectFollow(ssl, 308, nullptr, false, true);
+        RedirectHost(ssl);
         RedirectRequestMethods(ssl);
         RelativeRedirects(ssl);
         Version3CrossProtocolRedirects(ssl);
