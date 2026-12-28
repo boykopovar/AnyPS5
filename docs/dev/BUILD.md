@@ -287,7 +287,9 @@ after a failed step.
 
 When reviewing a possible recovery, run
 `python tools/compare_sanitizer_runs.py previous.json current.json --json` and locate the test by name.
-For a test that failed in the baseline, read the result as follows.
+First check the baseline JUnit XML. A testcase with `status="notrun"` and no CTest skip reason
+is exported as `failed`. A later pass can put it in `recovered` even though the baseline test
+never ran. Confirm the baseline test ran and failed before treating a pass as a recovery.
 
 | Current observation | JSON group | What to check |
 | --- | --- | --- |
