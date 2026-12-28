@@ -3199,7 +3199,7 @@ void CheckRecipePixels(AgcDriver::VulkanDevice& device, const Block& destination
     std::printf("native draw recipe: word=0x%08x covered=%u checked=%u; pixels and neighboring bytes passed\n", word, covered, checked);
 }
 
-void DrawRecipePublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
+void DrawRecipePublication(std::unique_ptr<AgcDriver::VulkanDevice>& device, bool replayMoved) {
     using namespace AgcDriver::Graphics;
     Block source(4u * BlockBytes);
     Block movedSource(4u * BlockBytes);
@@ -3279,7 +3279,7 @@ void DrawRecipePublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
             return;
         }
         const auto outcome = device->DrawFromRecipe(state, draw, shaders, {}, recipe);
-        Require(outcome == AgcDriver::RecipeOutcome::Recorded, "the unchanged guarded input did not replay from its recipe");
+        Require(outcome == AgcDriver::RecipeOutcome::Recorded, "the guarded input did not replay from its recipe");
         std::puts("native draw recipe: guarded input recorded from recipe");
     };
     const auto expected = arm(source, FillOnes);
@@ -3310,7 +3310,7 @@ void DrawRecipePublication(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     std::uint32_t movedWord = 0u;
     std::memcpy(&movedWord, movedExpected.data() + 8u, sizeof(movedWord));
     Require(movedWord != FillOnes && movedWord != word, "the moved recipe source did not distinguish current and old buffers");
-    consume(false);
+    consume(replayMoved);
     Require(SharedResourceCache().Find(retainedRecipe->key) == retainedTemplate, "the moved draw rebuilt its template instead of rebinding it");
     CheckRecipePixels(*device, destination, output, movedWord);
     checkSource(movedSource, movedExpected);
@@ -3928,7 +3928,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--compression-publication") { CompressionPublication(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--publication") { Publication(*device); return 0; }
-        if (argc == 2 && std::string_view(argv[1]) == "--draw-recipe") { DrawRecipePublication(device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--draw-recipe") { DrawRecipePublication(device, false); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--moved-draw-recipe") { DrawRecipePublication(device, true); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--buffer-refusal") { BufferAdjacentControls(device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--buffer-publication") { BufferPublication(device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-publication") { Publication(*device, true); return 0; }
