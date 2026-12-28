@@ -30,6 +30,7 @@
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libSceIcu/include/DataSwap.hpp"
+#include "prx/libSceIcu/include/ResourceFallback.hpp"
 #include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
 #include "prx/libSceIcu/UTextAccess.hpp"

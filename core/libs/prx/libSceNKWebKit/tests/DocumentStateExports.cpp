@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -301,6 +302,10 @@ void TestBodyAttributes() {
     Require(_ZNK7WebCore8Document7bgColorEv(frames.Get())->string.impl == WtfAbi::EmptyStringImpl());
     Require(Is(_ZNK7WebCore8Document3dirEv(frames.Get()), "ltr"));
     Require(!_ZNK7WebCore8Document3dirEv(Parse(u"<html dir=up>").Get())->string.impl);
+    std::thread([] {
+        const auto otherThread = Parse(u"<html dir=rtl>");
+        Require(_ZNK7WebCore8Document3dirEv(otherThread.Get())->string.impl == WtfAbi::AtomFrom("rtl").impl);
+    }).join();
     Require(!_ZNK7WebCore8Document3dirEv(Parse(u"").Get())->string.impl);
     const auto other = Parse(u"<p dir=rtl>");
     const Dom::Ref<Element> root(Dom::DocumentElementOf(*other));

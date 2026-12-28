@@ -185,7 +185,7 @@ void ProcessMetaElement(const Element& meta) {
     if (!content) return;
     Document& document = DocumentOf(meta);
     if (WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(meta, NodeName::nameAttr), "viewport")) ProcessViewport(document, *content);
-    const bool isPolicy = WtfAbi::EqualsLettersIgnoringAsciiCase(AttributeValue(meta, NodeName::http_equivAttr), "content-security-policy");
+    const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(AttributeValue(meta, NodeName::http_equivAttr), "content-security-policy");
     if (isPolicy && IsDescendantOf(meta, HeadOf(document))) UnsupportedStateOf(document).hasContentSecurityPolicy = true;
 }
 

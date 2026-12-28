@@ -2,6 +2,8 @@ import argparse
 import hashlib
 import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 
 
@@ -11,6 +13,15 @@ ICU_68_2_SHA256 = "66fccd1aab39b466083373d36cfd2583b067f5b6c83c1caec6bd7faa49e65
 def same_input_output(header, output):
     return (os.path.normcase(os.path.realpath(header)) == os.path.normcase(os.path.realpath(output))
             or (header.exists() and output.exists() and header.samefile(output)))
+
+
+def output_mode(output):
+    try:
+        return stat.S_IMODE(output.stat().st_mode)
+    except FileNotFoundError:
+        mask = os.umask(0)
+        os.umask(mask)
+        return 0o666 & ~mask
 
 
 def main():
@@ -44,10 +55,32 @@ def main():
     for start in range(0, len(names), 10):
         lines.append("    " + ", ".join(names[start:start + 10]) + ",")
     lines += ["};", "", "}", ""]
+    rendered = "\n".join(lines).encode("ascii")
     try:
-        args.output.write_bytes("\n".join(lines).encode("ascii"))
+        if args.output.read_bytes() == rendered:
+            return
+    except OSError:
+        pass
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=args.output.parent,
+                                         prefix=f".{args.output.name}.", suffix=".tmp",
+                                         delete=False) as staged:
+            temporary = Path(staged.name)
+            staged.write(rendered)
+        os.chmod(temporary, output_mode(args.output))
+        os.replace(temporary, args.output)
+        temporary = None
     except OSError as error:
         parser.error(str(error))
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                parser.error(str(error))
 
 
 if __name__ == "__main__":

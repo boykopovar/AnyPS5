@@ -56,6 +56,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +80,7 @@ using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::JsonAbi::ValueVtableStorage;
 using NKWebKit::JsonAbi::Vector;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
 
 static_assert(sizeof(Vector<String>) == 16);
@@ -255,19 +257,22 @@ void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
     if (object.order.size > object.order.capacity || (object.order.size && !object.order.buffer))
         throw std::invalid_argument("invalid WTF JSON object storage");
 
-    NKWebKit::WtfAbi::AppendCharacter(output, '{');
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, '{');
     for (unsigned i = 0U; i < object.order.size; ++i) {
         const StringValuePair* entry = Find(object.map, object.order.buffer[i]);
         if (!entry) throw std::invalid_argument("WTF JSON object key order names a missing key");
         const Value* value = entry->value.Get();
         if (!value || !value->vptr || !value->vptr->writeJSON)
             throw std::invalid_argument("invalid WTF JSON object value");
-        if (i) NKWebKit::WtfAbi::AppendCharacter(output, ',');
-        NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(output, entry->key.impl);
-        NKWebKit::WtfAbi::AppendCharacter(output, ':');
+        {
+            StringBuilderScope scope(output);
+            if (i) NKWebKit::WtfAbi::AppendCharacter(scope.builder, ',');
+            NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(scope.builder, entry->key.impl);
+            NKWebKit::WtfAbi::AppendCharacter(scope.builder, ':');
+        }
         value->vptr->writeJSON(value, output);
     }
-    NKWebKit::WtfAbi::AppendCharacter(output, '}');
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, '}');
 }
 
 std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {
