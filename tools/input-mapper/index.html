@@ -38,6 +38,14 @@
         <div id="mappings" tabindex="-1" aria-label="Controls" data-i18n-label="controls"></div>
         <section id="configuration" class="configuration-panel" aria-label="Configuration output" data-i18n-label="output" tabindex="-1" hidden>
                 <div class="output-heading"><h2 data-i18n="configuration">Configuration</h2><span id="count" class="tag">0 / 31</span></div>
+                <label for="controller-remap-scope" data-i18n="controllerRemapScope">Controller mapping scope</label>
+                <select id="controller-remap-scope">
+                    <option value="" data-i18n="allControllers">All controllers</option>
+                    <option value="P1">P1</option>
+                    <option value="P2">P2</option>
+                    <option value="P3">P3</option>
+                    <option value="P4">P4</option>
+                </select>
                 <details class="configuration-editor">
                     <summary data-i18n="controllerButtons">Controller buttons</summary>
                     <div id="controller-remaps"></div>
@@ -82,6 +90,14 @@
             <button type="submit" value="cancel" data-i18n="keepEditing" autofocus>Keep editing</button>
             <button type="submit" value="discard" data-i18n="discard">Discard changes</button>
         </form>
+    </dialog>
+    <dialog id="draft-dialog" aria-labelledby="draft-title" aria-describedby="draft-help">
+        <h2 id="draft-title" data-i18n="draftTitle">Restore unsaved changes?</h2>
+        <p id="draft-help" data-i18n="draftHelp">This tab has a draft from before the reload. Restore it to keep editing, or discard it to start fresh.</p>
+        <div class="export-actions">
+            <button id="restore-draft" class="primary" type="button" data-i18n="restoreDraft" autofocus>Restore draft</button>
+            <button id="discard-draft" type="button" data-i18n="discard">Discard changes</button>
+        </div>
     </dialog>
     <div id="language-control" hidden></div>
     <dialog id="picker-dialog" aria-labelledby="picker-title">

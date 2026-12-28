@@ -82,12 +82,14 @@ std::uint64_t descriptorBaseAddress(std::span<const std::uint32_t> words) {
     return base << 8u;
 }
 
-std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t* pipeBankXor) {
+std::uint64_t normalizedDescriptorBaseAddress(std::uint64_t baseAddress, TextureTileMode tileMode, std::uint32_t format, bool multisampled, std::uint32_t* pipeBankXor) {
     auto xorBytes = 0u;
     if (XorSwizzleMode(tileMode) != 0) {
         xorBytes = static_cast<std::uint32_t>(baseAddress & (tileMode == TextureTileMode::kS4KBX || tileMode == TextureTileMode::kD4KBX ? 0xfffu : 0xffffu));
-        baseAddress -= xorBytes;
+    } else if (baseAddress % 32768u != 0 && !multisampled && IsGcnMacroTiled(tileMode) && !IsGcnDepthTiled(tileMode)) {
+        xorBytes = GcnBaseSwizzle(GcnTiling(tileMode, BytesPerElement(format)), baseAddress);
     }
+    baseAddress -= xorBytes;
     if (pipeBankXor != nullptr) *pipeBankXor = xorBytes;
     return baseAddress;
 }
@@ -186,15 +188,15 @@ std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const st
     const auto baseAddress = descriptorBaseAddress(words);
     if (baseAddress == 0) return std::nullopt;
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
-    TextureTileMode tileMode;
+    const auto type = static_cast<ShaderRecompiler::ImageType>((words[3] >> 28u) & 0xfu);
+    const bool multisampled = (type == ShaderRecompiler::ImageType::Color2DMsaa || type == ShaderRecompiler::ImageType::Color2DMsaaArray) && ((words[3] >> 16u) & 0xfu) != 0u;
     try {
-        tileMode = resolveDescriptorTileMode(words, gcn);
+        const auto normalized = normalizedDescriptorBaseAddress(baseAddress, resolveDescriptorTileMode(words, gcn), (words[1] >> 20u) & 0x1ffu, multisampled, nullptr);
+        if (normalized == 0) return std::nullopt;
+        return normalized;
     } catch (const std::runtime_error&) {
         return std::nullopt;
     }
-    const auto normalized = normalizedDescriptorBaseAddress(baseAddress, tileMode, nullptr);
-    if (normalized == 0) return std::nullopt;
-    return normalized;
 }
 
 std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words) {
@@ -234,6 +236,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
     std::array<std::uint32_t, 8> local{};
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
+    const auto gcnArrayDepth = gcn ? ShaderRecompiler::GcnImageArrayDepth(local[6]) : 0u;
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
     ClearIgnoredTextureFields(local);
@@ -345,7 +348,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // hardware never addresses them, so the view ends at the surface's last level.
     if (baseLevel <= maxMip) lastLevel = std::min(lastLevel, maxMip);
     std::uint32_t pipeBankXor = 0;
-    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, &pipeBankXor);
+    baseAddress = normalizedDescriptorBaseAddress(baseAddress, tileMode, format, samples > 1u, &pipeBankXor);
     Require(baseAddress != 0, "guest texture descriptor has a null base address");
 
     std::uint32_t linearPitch = 0;
@@ -419,6 +422,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         result.gcnPitch = ShaderRecompiler::GcnImagePitch(gcnTiling);
         result.gcnPow2Pad = ShaderRecompiler::GcnImagePow2Pad(gcnTiling);
         result.gcnLinearGeneral = ShaderRecompiler::GcnImageTilingIndex(gcnTiling) == 31u;
+        if (dimension == TextureDimension::k1DArray || dimension == TextureDimension::k2DArray) result.gcnAllocatedSlices = std::max(gcnArrayDepth, depth + 1u);
+        if (dimension == TextureDimension::kCube) result.gcnAllocatedSlices = std::max(gcnArrayDepth * 6u, depth + 1u);
+        if (result.gcnAllocatedSlices == 1u) result.gcnAllocatedSlices = 0u;
         requireDescribed(result.gcnPitch >= width, "PS4 texture descriptor has a pitch below its width");
     }
     result.linearPitch = linearPitch;
@@ -495,7 +501,8 @@ std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& r
     const bool array = resource.dimension == TextureDimension::k2DArray;
     Require(((resource.dimension == TextureDimension::k2D || array) && resource.samples == 1u) || (multisampled && resource.samples >= 2u && resource.samples <= 16u && std::has_single_bit(resource.samples)), "only 2D, 2D array and multisampled 2D surfaces have a texture descriptor encoding");
     Require(resource.mipCount >= 1u && resource.mipCount <= 16u && (resource.allocatedMipCount == 0u || resource.allocatedMipCount == resource.mipCount) && resource.baseLevel <= resource.lastLevel && resource.lastLevel < resource.mipCount && (array ? resource.baseArray <= resource.depthOrLastArray && resource.depthOrLastArray <= 0x1fffu : resource.depthOrLastArray == 0u && resource.baseArray == 0u), "the surface's mip levels or array slices have no texture descriptor encoding");
-    Require((!multisampled || resource.mipCount == 1u) && resource.dccAddress == 0u && resource.minLod == 0u && !resource.iterate256 && resource.bcSwizzle == 0u && resource.linearPitch == 0u, "only single-level multisampled surfaces and surfaces without metadata have a texture descriptor encoding");
+    Require((!multisampled || (resource.mipCount == 1u && resource.dccAddress == 0u)) && resource.minLod == 0u && !resource.iterate256 && resource.bcSwizzle == 0u && resource.linearPitch == 0u, "only single-level multisampled surfaces without metadata and single-sample surfaces without metadata other than DCC keys have a texture descriptor encoding");
+    Require((resource.dccAddress & 0xffu) == 0u && (resource.dccAddress >> 8u) <= 0xffffffffffull, "the surface's DCC key address has no texture descriptor encoding");
     Require(resource.width >= 1u && resource.width <= 0x4000u && resource.height >= 1u && resource.height <= 0x4000u && resource.format < 0x200u, "the surface's extent or format has no texture descriptor encoding");
     const auto xorMask = resource.tileMode == TextureTileMode::kS4KBX || resource.tileMode == TextureTileMode::kD4KBX ? 0xfffull : 0xffffull;
     Require(XorSwizzleMode(resource.tileMode) != 0 ? (resource.baseAddress & xorMask) == 0 && (resource.pipeBankXor & ~xorMask) == 0 : resource.pipeBankXor == 0, "the surface's pipe and bank XOR has no texture descriptor encoding");
@@ -528,6 +535,11 @@ std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& r
     words[3] = resource.dstSelX | (resource.dstSelY << 3u) | (resource.dstSelZ << 6u) | (resource.dstSelW << 9u) | (resource.baseLevel << 12u) | (lastLevel << 16u) | (tileMode << 20u) | ((multisampled ? 14u : array ? 13u : 9u) << 28u);
     words[4] = resource.depthOrLastArray | (resource.baseArray << 16u);
     words[5] = (multisampled ? sampleLevel : resource.mipCount - 1u) << 4u;
+    if (resource.dccAddress != 0u) {
+        const auto keys = resource.dccAddress >> 8u;
+        words[6] = (resource.dccPipeAligned ? 1u << 19u : 0u) | (1u << 21u) | (resource.dccAlphaOnMsb ? 1u << 22u : 0u) | (static_cast<std::uint32_t>(keys & 0xffu) << 24u);
+        words[7] = static_cast<std::uint32_t>(keys >> 8u);
+    }
     return words;
 }
 

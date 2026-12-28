@@ -26,6 +26,7 @@ constexpr std::uint8_t Stored = 0xab;
 
 std::atomic<unsigned> resolved{0};
 std::atomic<std::intptr_t> aliasOffset{0};
+std::vector<std::pair<std::uintptr_t, std::size_t>> invalidatedPublications;
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -156,6 +157,57 @@ void CheckHolder() {
     Require(resolved.load() == 1, "the trap was not resolved exactly once");
 }
 
+void CheckRearm() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return holding; });
+    constexpr int ReadWrite = PROT_READ | PROT_WRITE;
+    Region region(6);
+    const auto open = [](const Region& target, const std::vector<std::size_t>& pages) {
+        std::thread holder([&] {
+            holding = true;
+            for (const auto page : pages) static_cast<void>(static_cast<volatile std::uint8_t*>(target.base)[page * target.page + 3]);
+        });
+        holder.join();
+    };
+    const auto require = [&](const std::vector<int>& expected, const char* message) {
+        for (std::size_t page = 0; page < expected.size(); ++page) Require(Protection(region.base + page * region.page) == expected[page], message);
+    };
+    const std::vector<int> closed{PROT_NONE, PROT_NONE, PROT_NONE, PROT_NONE, PROT_NONE, ReadWrite};
+    const std::vector<int> opened{ReadWrite, ReadWrite, PROT_NONE, ReadWrite, PROT_NONE, ReadWrite};
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 5 * region.page), "a read-write range was not trapped");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    require(closed, "closing the traps again with nothing open changed a page");
+    for (unsigned round = 0; round < 2; ++round) {
+        open(region, {0, 1, 3});
+        require(opened, "a bypassing thread did not open exactly the pages it read");
+        const auto generation = GuestWriteWatchReadTrapGeneration_nid_postfix();
+        GuestWriteWatchRearmReadTraps_nid_postfix();
+        require(closed, "the pages a bypass opened were not closed again");
+        Require(GuestWriteWatchReadTrapGeneration_nid_postfix() == generation, "closing the traps again changed the generation");
+    }
+    Require(resolved.load() == 0, "closing the traps again ran the resolver");
+    Require(region.ReadFromThread(region.page + 3) == Stored, "a read after the trap was closed again did not see the resolver's store");
+    Require(resolved.load() == 1, "the trap was not resolved exactly once");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    require({ReadWrite, ReadWrite, ReadWrite, ReadWrite, ReadWrite, ReadWrite}, "closing the traps again closed a resolved trap");
+
+    Region failing(3);
+    Require(GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 3 * failing.page), "a read-write range was not trapped");
+    open(failing, {0, 1});
+    Require(munmap(failing.base, failing.page) == 0, "cannot unmap the opened page");
+    const auto generation = GuestWriteWatchReadTrapGeneration_nid_postfix();
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    Require(GuestWriteWatchReadTrapGeneration_nid_postfix() != generation, "a failed close kept the generation");
+    Require(Protection(failing.base + failing.page) == ReadWrite && Protection(failing.base + 2 * failing.page) == ReadWrite, "a trap that could not be closed again kept a page closed");
+    Require(!GuestWriteWatchTrapReads_nid_postfix(failing.Address(), 3 * failing.page), "a trap that could not be closed again was still held");
+
+    Region hole(3);
+    Require(GuestWriteWatchTrapReads_nid_postfix(hole.Address(), 3 * hole.page), "a read-write range was not trapped");
+    open(hole, {0});
+    Require(munmap(hole.base, 2 * hole.page) == 0, "cannot unmap the opened page and the closed one after it");
+    GuestWriteWatchRearmReadTraps_nid_postfix();
+    Require(Protection(hole.base + 2 * hole.page) == ReadWrite, "a page behind an unmapped one stayed closed without a trap");
+}
+
 void CheckTrapped() {
     Region region(4);
     std::size_t trapped = 0;
@@ -197,6 +249,33 @@ void CheckUntrapped() {
     Require(GuestWriteWatchBeginUntrappedAccess_nid_postfix(region.base, 2 * region.page), "an untrapped access was refused after the trap was released");
     GuestWriteWatchEndUntrappedAccess_nid_postfix(region.base, 2 * region.page);
     Require(resolved.load() == 0, "untrapped accesses ran the resolver");
+}
+
+void CheckFaultFallback() {
+    Region region(2);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), region.page), "a read-write page was not trapped");
+    const auto before = resolved.load();
+    Require(GuestWriteWatchHandleFault_nid_postfix(region.Address() + 1, false), "a non-write fault on a read-trapped page was not handled by the read trap");
+    Require(resolved.load() == before + 1, "the read trap fallback did not run the resolver exactly once");
+    Require(Protection(region.base) == (PROT_READ | PROT_WRITE) && region.base[1] == Stored, "the read trap fallback did not restore the page with the resolver's bytes");
+}
+
+void NoteInvalidatedPublication(std::uintptr_t address, std::size_t bytes) {
+    invalidatedPublications.emplace_back(address, bytes);
+}
+
+void CheckPublicationInvalidator() {
+    Region region(2);
+    GuestWriteWatchSetPublicationInvalidator_nid_postfix(&NoteInvalidatedPublication);
+    const auto base = region.Address();
+    Require(GuestWriteWatchBeginPublication_nid_no_patch(base, region.page), "cannot begin a guarded publication");
+    GuestWriteWatchEndPublication_nid_no_patch();
+    std::uintptr_t covered = base;
+    for (const auto& [begin, bytes] : invalidatedPublications) {
+        Require(begin == covered && bytes != 0, "a restored publication run was not reported in order");
+        covered += bytes;
+    }
+    Require(covered == base + region.page, "a restored publication did not report exactly its restored range");
 }
 
 void CheckRemap() {
@@ -274,7 +353,7 @@ void CheckThreads() {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped or remap");
+        Require(argc == 2, "expected trap, release, protect, host, unknown, unregister, threads, holder, trapped, generation, untrapped, rearm, fault-fallback, publication-invalidator or remap");
         if (!GuestWriteWatchAvailable_nid_postfix()) {
             std::puts("the userfaultfd write watch is not available");
             return Skipped;
@@ -295,6 +374,9 @@ int main(int argc, char** argv) {
         else if (mode == "trapped") CheckTrapped();
         else if (mode == "generation") CheckGeneration();
         else if (mode == "untrapped") CheckUntrapped();
+        else if (mode == "rearm") CheckRearm();
+        else if (mode == "fault-fallback") CheckFaultFallback();
+        else if (mode == "publication-invalidator") CheckPublicationInvalidator();
         else if (mode == "remap") CheckRemap();
         else throw std::runtime_error("unknown mode");
         return 0;

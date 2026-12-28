@@ -254,7 +254,7 @@ bool StoreUncompressedOnGpu(const Context& context, Recorder& recorder, std::uin
     if (AnyShadowedOverlaps(begin, count)) PublishShadow(begin, count, PublishScope::PartialUnits, PublishReason::Keys);
     // Queued on the open batch and recorded with the batch's other key stores as one run (or before
     // a later command writing the keys; see Recorder::QueueKeyStore).
-    recorder.QueueKeyStore(import->buffer, first, last, std::move(seed), begin, begin + count);
+    recorder.QueueKeyStore(import->buffer, first, last, std::move(seed), begin, begin + count, import->address != 0 ? HostImportDeviceAddress(*import, begin) : 0);
     recorder.NotePendingFill(begin, count, 0xff);
     GuestMemory::MarkWritten(begin, count);
     // After the note: an unlocked memo lookup drops an entry the snapshot does not cover yet. The
@@ -395,7 +395,9 @@ struct Layout {
 bool LayoutFor(VkFormat format, Layout& layout) {
     switch (format) {
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: layout = {1, {8}, Kind::Unorm}; return true;
+        case VK_FORMAT_R8_SNORM: layout = {1, {8}, Kind::Snorm}; return true;
         case VK_FORMAT_R8_UINT: layout = {1, {8}, Kind::Uint}; return true;
+        case VK_FORMAT_R8_SINT: layout = {1, {8}, Kind::Sint}; return true;
         case VK_FORMAT_R16_UNORM: layout = {1, {16}, Kind::Unorm}; return true;
         case VK_FORMAT_R16_SNORM: layout = {1, {16}, Kind::Snorm}; return true;
         case VK_FORMAT_R16_UINT: layout = {1, {16}, Kind::Uint}; return true;
@@ -414,10 +416,11 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_R16G16_SINT: layout = {2, {16, 16}, Kind::Sint}; return true;
         case VK_FORMAT_R16G16_SFLOAT: layout = {2, {16, 16}, Kind::Float}; return true;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: layout = {3, {11, 11, 10}, Kind::Float}; return true;
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Unorm}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {4, {10, 10, 10, 2}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: layout = {4, {8, 8, 8, 8}, Kind::Unorm}; return true;
-        case VK_FORMAT_R8G8B8A8_SNORM: layout = {4, {8, 8, 8, 8}, Kind::Snorm}; return true;
+        case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_B8G8R8A8_SNORM: layout = {4, {8, 8, 8, 8}, Kind::Snorm}; return true;
         case VK_FORMAT_R8G8B8A8_UINT: layout = {4, {8, 8, 8, 8}, Kind::Uint}; return true;
         case VK_FORMAT_R8G8B8A8_SINT: layout = {4, {8, 8, 8, 8}, Kind::Sint}; return true;
         case VK_FORMAT_R32G32_UINT: layout = {2, {32, 32}, Kind::Uint}; return true;
@@ -475,7 +478,7 @@ std::size_t DccKeyBytes(std::uint64_t surfaceBytes) {
 
 std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t width, std::uint32_t height, std::uint64_t surfaceBytes) {
     const auto keys = DccKeyBytes(surfaceBytes);
-    if (tileMode != TextureTileMode::kR64KBX || elementBytes != 4) return keys;
+    if (tileMode != TextureTileMode::kR64KBX || (elementBytes != 4 && elementBytes != 8)) return keys;
     return std::max(keys, DccMipKeySlice(width, height, elementBytes));
 }
 

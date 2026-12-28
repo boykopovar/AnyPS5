@@ -8,6 +8,16 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_owned_memory PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test_executable(guest_emutls_tests ${LIBS_INCLUDE_DIR}/tests/GuestEmutls.cpp)
+    target_include_directories(guest_emutls_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_emutls_tests PRIVATE libc)
+    configure_windows_unwind(guest_emutls_tests)
+    add_test(NAME guest_emutls COMMAND guest_emutls_tests)
+    add_asan_test_options(guest_emutls allocator_may_return_null=1)
+    if(WIN32)
+        set_tests_properties(guest_emutls PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 
     if(WIN32)
         add_test_executable(guest_owned_memory_limits_tests ${LIBS_INCLUDE_DIR}/tests/GuestOwnedMemoryLimits.cpp)
@@ -242,6 +252,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Random.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexSqrt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
@@ -254,6 +265,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedControl.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxAlign.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
@@ -275,6 +287,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemAbsolute.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemError.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemOperations.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HashSearch.cpp
@@ -338,7 +353,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DebugNidBreakpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringGrowth.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFuture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/NumericLimits.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedMutex.cpp
@@ -381,6 +398,7 @@ if(ANYPS5_ENABLE_TSAN)
 endif()
 
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/BinaryWordIo.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Emutls.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LegacySignals.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SigvecExport.cpp)
 
 if(BUILD_TESTING)
@@ -938,7 +956,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_app_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_app_archive_tests PRIVATE libc zarchive)
     configure_windows_unwind(guest_app_archive_tests)
-    foreach(mode present absent damaged invalid)
+    foreach(mode present absent damaged invalid names)
         add_test(NAME guest_app_archive_${mode} COMMAND guest_app_archive_tests ${mode})
         set_tests_properties(guest_app_archive_${mode} PROPERTIES TIMEOUT 20)
         if(WIN32)
@@ -3197,6 +3215,14 @@ if(MINGW)
             set_tests_properties(windows_guarded_read_wild_${guardedFault} PROPERTIES TIMEOUT 20
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
                 PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000005")
+        endforeach()
+        foreach(mappingsFault IN ITEMS read write)
+            add_test(NAME windows_crash_in_mappings_${mappingsFault} COMMAND windows_backtrace_report_tests mappings-${mappingsFault})
+            add_test(NAME windows_crash_in_mappings_${mappingsFault}_pthread COMMAND windows_backtrace_report_tests mappings-${mappingsFault})
+            set_tests_properties(windows_crash_in_mappings_${mappingsFault} windows_crash_in_mappings_${mappingsFault}_pthread PROPERTIES TIMEOUT 20
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+                PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000005[^~]*${mappingsFault} of 0x0000000000000000")
+            set_tests_properties(windows_crash_in_mappings_${mappingsFault}_pthread PROPERTIES ENVIRONMENT "APS5_MAPPINGS_PTHREAD_LOCK=1")
         endforeach()
         add_test(NAME windows_backtrace_failure_report COMMAND windows_backtrace_report_tests report)
         set_tests_properties(windows_backtrace_failure_report PROPERTIES TIMEOUT 20

@@ -25,6 +25,9 @@ void require(bool condition, const std::string& message) {
 std::uint64_t workgroupBytes(std::span<const std::uint32_t> words) {
     std::map<std::uint32_t, std::span<const std::uint32_t>> types;
     std::map<std::uint32_t, std::uint32_t> constants;
+    std::map<std::uint32_t, std::uint32_t> arrayStrides;
+    std::map<std::uint64_t, std::uint32_t> memberOffsets;
+    std::set<std::uint32_t> blocks;
     std::vector<std::uint32_t> pointers;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> 16u;
@@ -33,6 +36,11 @@ std::uint64_t workgroupBytes(std::span<const std::uint32_t> words) {
         const auto opcode = static_cast<spv::Op>(instruction[0] & 0xffffu);
         if (opcode == spv::OpTypeInt || opcode == spv::OpTypeFloat || opcode == spv::OpTypeVector || opcode == spv::OpTypeArray || opcode == spv::OpTypeStruct || opcode == spv::OpTypePointer) types.emplace(instruction[1], instruction);
         if (opcode == spv::OpConstant) constants.emplace(instruction[2], instruction[3]);
+        if (opcode == spv::OpDecorate && count >= 3u && instruction[2] == spv::DecorationBlock) blocks.insert(instruction[1]);
+        if (opcode == spv::OpDecorate && count >= 4u && instruction[2] == spv::DecorationArrayStride) arrayStrides.emplace(instruction[1], instruction[3]);
+        if (opcode == spv::OpMemberDecorate && count >= 5u && instruction[3] == spv::DecorationOffset) {
+            memberOffsets.emplace((static_cast<std::uint64_t>(instruction[1]) << 32u) | instruction[2], instruction[4]);
+        }
         if (opcode == spv::OpVariable && instruction[3] == spv::StorageClassWorkgroup) pointers.push_back(instruction[1]);
         offset += count;
     }
@@ -41,8 +49,20 @@ std::uint64_t workgroupBytes(std::span<const std::uint32_t> words) {
         switch (static_cast<spv::Op>(type[0] & 0xffffu)) {
         case spv::OpTypeInt: case spv::OpTypeFloat: return type[2] / 8u;
         case spv::OpTypeVector: return size(type[2]) * type[3];
-        case spv::OpTypeArray: return size(type[2]) * constants.at(type[3]);
+        case spv::OpTypeArray: {
+            const auto stride = arrayStrides.contains(id) ? static_cast<std::uint64_t>(arrayStrides.at(id)) : size(type[2]);
+            return stride * constants.at(type[3]);
+        }
         case spv::OpTypeStruct: {
+            if (blocks.contains(id)) {
+                std::uint64_t maxEnd = 0;
+                for (std::uint32_t member = 0; member < type.size() - 2u; ++member) {
+                    const auto key = (static_cast<std::uint64_t>(id) << 32u) | member;
+                    const auto offset = memberOffsets.contains(key) ? static_cast<std::uint64_t>(memberOffsets.at(key)) : std::uint64_t{0};
+                    maxEnd = std::max(maxEnd, offset + size(type[2u + member]));
+                }
+                return maxEnd;
+            }
             std::uint64_t bytes = 0;
             for (const auto member : type.subspan(2)) bytes += size(member);
             return bytes;
@@ -50,13 +70,21 @@ std::uint64_t workgroupBytes(std::span<const std::uint32_t> words) {
         default: throw std::runtime_error("unexpected Workgroup variable type");
         }
     };
+    bool hasBlock = false;
     std::uint64_t bytes = 0;
+    std::uint64_t maxEnd = 0;
     for (const auto pointer : pointers) {
         const auto type = types.at(pointer);
         require((type[0] & 0xffffu) == spv::OpTypePointer, "Workgroup variable is not a pointer");
-        bytes += size(type[3]);
+        const auto pointeeId = type[3];
+        if (blocks.contains(pointeeId)) {
+            hasBlock = true;
+            maxEnd = std::max(maxEnd, size(pointeeId));
+        } else {
+            bytes += size(pointeeId);
+        }
     }
-    return bytes;
+    return hasBlock ? maxEnd : bytes;
 }
 
 std::uint64_t namedWorkgroupBytes(std::span<const std::uint32_t> words, std::string_view name) {
@@ -114,31 +142,144 @@ std::set<std::uint32_t> compareExchangeWidths(std::span<const std::uint32_t> wor
     return found;
 }
 
-RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics) {
+RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics, bool sharedInt64Atomics = false, std::uint32_t scratchDwords = 0u) {
     static constexpr std::array<std::uint32_t, 8> code{
         0x7e020280u, 0x7e0402c1u, 0x7e060280u, 0x7e080281u,
         0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u
     };
-    static constexpr std::array<std::uint32_t, 8> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics};
-    static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    static constexpr std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics, spv::CapabilityWorkgroupMemoryExplicitLayoutKHR};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
     static constexpr std::array<std::uint32_t, 4> userData{};
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
     request.context.waveSize = waveSize;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 16u, {false, false, false}, false, 1u};
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 16u, {false, false, false}, false, 1u, {}, scratchDwords};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
     request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
-    request.target.supportedCapabilities = std::span(capabilities).first(int64Atomics ? 8u : 7u);
-    request.target.supportedExtensions = extensions;
+    request.target.supportedCapabilities = std::span(capabilities).first(sharedInt64Atomics ? 9u : int64Atomics ? 8u : 7u);
+    request.target.supportedExtensions = std::span(extensions).first(sharedInt64Atomics ? 3u : 2u);
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = limit;
+    request.target.sharedInt64Atomics = sharedInt64Atomics;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     return Recompile(request);
+}
+
+void verifyNativeSharedInt64(std::uint32_t waveSize, std::uint32_t limit) {
+    const auto result = compile(waveSize, limit, true, true);
+    require(!result.spirv.empty(), "native shared int64 LDS atomic program did not compile");
+    const auto declared = workgroupBytes(result.spirv.Words());
+    require(declared <= limit, "declared " + std::to_string(declared) + " Workgroup bytes exceeds limit " + std::to_string(limit));
+    require(result.workgroupMemoryDwords == (limit < 64u ? 18u : 0u), "incorrect device-memory LDS stride for native shared int64 atomics at limit " + std::to_string(limit));
+    if (limit >= 64u) require(declared == 64u, "native shared int64 in-budget LDS expected 64 bytes, got " + std::to_string(declared));
+    const auto widths = compareExchangeWidths(result.spirv.Words());
+    require(widths.contains(64u), "native shared int64 LDS did not emit a 64-bit compare exchange");
+    require(!widths.contains(32u), "native shared int64 LDS kept the 32-bit workgroup lock");
+    require(result.bdaAbiVersion == ShaderRecompiler::BdaAbi::Version, "a 64-bit LDS atomic did not get the fault buffer for a misaligned address at limit " + std::to_string(limit));
+}
+
+void verifyNativeSharedInt64ScratchBudget() {
+    const auto spilled = compile(32u, 64u, true, true, 4u);
+    require(spilled.workgroupMemoryDwords == 18u, "native shared int64 LDS with scratch did not reserve 4 bytes for scratch_pool_slot at exact limit 64");
+    const auto fits = compile(32u, 68u, true, true, 4u);
+    require(fits.workgroupMemoryDwords == 0u, "native shared int64 LDS with scratch unexpectedly spilled at limit 68");
+}
+
+void verifyNativeSharedInt64SpannedBudget() {
+    static constexpr std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics, spv::CapabilityWorkgroupMemoryExplicitLayoutKHR};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
+    static constexpr std::array<std::uint32_t, 4> userData{};
+    const auto compileSpanned = [&](std::span<const std::uint32_t> code, std::uint32_t limit, bool anySubgroup) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Compute, 0x22000u, code, 0, {}};
+        request.context.waveSize = 64u;
+        request.context.userData = userData;
+        request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 16u, {false, false, false}, false, 1u};
+        request.target.vulkanVersion = 0x00403000u;
+        request.target.spirvVersion = 0x00010600u;
+        request.target.subgroupSize = 32u;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+        request.target.maxWorkgroupInvocations = 1024u;
+        request.target.maxWorkgroupSharedMemoryBytes = limit;
+        request.target.spannedWaves = true;
+        request.target.spannedAnySubgroup = anySubgroup;
+        request.target.sharedInt64Atomics = true;
+        request.layout = {0, 0, 0, 128};
+        request.useCache = false;
+        return Recompile(request);
+    };
+    static constexpr std::array<std::uint32_t, 8> ballotOnly{
+        0x7d880094u, 0x7e020280u, 0x7e04026au, 0x7e060280u,
+        0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u
+    };
+    for (const auto limit : {64u, 76u}) {
+        const auto spilled = compileSpanned(ballotOnly, limit, false);
+        require(spilled.workgroupMemoryDwords == 18u, "spanned wave64 ballot shader did not spill at limit " + std::to_string(limit));
+        require(workgroupBytes(spilled.spirv.Words()) <= limit, "spanned wave64 ballot shader exceeded limit " + std::to_string(limit));
+    }
+    const auto ballotFits = compileSpanned(ballotOnly, 80u, false);
+    require(ballotFits.workgroupMemoryDwords == 0u, "spanned wave64 ballot shader unexpectedly spilled at limit 80");
+    require(workgroupBytes(ballotFits.spirv.Words()) == 80u, "spanned wave64 ballot shader did not declare 80 bytes at limit 80");
+
+    static constexpr std::array<std::uint32_t, 8> readFirstLane{
+        0x7e020280u, 0x7e100500u, 0x7e040208u, 0x7e060280u,
+        0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u
+    };
+    const auto shuffleSpills = compileSpanned(readFirstLane, 332u, false);
+    require(shuffleSpills.workgroupMemoryDwords == 18u, "spanned wave64 readfirstlane shader did not spill at limit 332");
+    require(workgroupBytes(shuffleSpills.spirv.Words()) <= 332u, "spanned wave64 readfirstlane shader exceeded limit 332");
+    const auto shuffleFits = compileSpanned(readFirstLane, 336u, false);
+    require(shuffleFits.workgroupMemoryDwords == 0u, "spanned wave64 readfirstlane shader unexpectedly spilled at limit 336");
+    require(workgroupBytes(shuffleFits.spirv.Words()) == 336u, "spanned wave64 readfirstlane shader did not declare 336 bytes at limit 336");
+
+    const auto anySubgroupSpills = compileSpanned(readFirstLane, 316u, true);
+    require(anySubgroupSpills.workgroupMemoryDwords == 18u, "spanned wave64 any-subgroup readfirstlane shader did not spill at limit 316");
+    require(workgroupBytes(anySubgroupSpills.spirv.Words()) <= 316u, "spanned wave64 any-subgroup readfirstlane shader exceeded limit 316");
+    const auto anySubgroupFits = compileSpanned(readFirstLane, 320u, true);
+    require(anySubgroupFits.workgroupMemoryDwords == 0u, "spanned wave64 any-subgroup readfirstlane shader unexpectedly spilled at limit 320");
+    require(workgroupBytes(anySubgroupFits.spirv.Words()) == 320u, "spanned wave64 any-subgroup readfirstlane shader did not declare 320 bytes at limit 320");
+
+    static constexpr std::array<std::uint32_t, 9> readLaneOnly{
+        0x7e020280u, 0xd7600006u, 0x00013f00u, 0x7e040206u, 0x7e060280u,
+        0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u
+    };
+    const auto readLaneSpills = compileSpanned(readLaneOnly, 316u, false);
+    require(readLaneSpills.workgroupMemoryDwords == 18u, "spanned wave64 readlane-only shader did not spill at limit 316");
+    require(workgroupBytes(readLaneSpills.spirv.Words()) <= 316u, "spanned wave64 readlane-only shader exceeded limit 316");
+    const auto readLaneFits = compileSpanned(readLaneOnly, 320u, false);
+    require(readLaneFits.workgroupMemoryDwords == 0u, "spanned wave64 readlane-only shader unexpectedly spilled at limit 320");
+    require(workgroupBytes(readLaneFits.spirv.Words()) == 320u, "spanned wave64 readlane-only shader did not declare 320 bytes at limit 320");
+
+    RecompileRequest multiWave{};
+    multiWave.shader = {ShaderStage::Compute, 0x22000u, readLaneOnly, 0, {}};
+    multiWave.context.waveSize = 64u;
+    multiWave.context.userData = userData;
+    multiWave.context.compute = ShaderComputeStageInfo{{128u, 1u, 1u}, 16u, {false, false, false}, false, 1u};
+    multiWave.target.vulkanVersion = 0x00403000u;
+    multiWave.target.spirvVersion = 0x00010600u;
+    multiWave.target.subgroupSize = 32u;
+    multiWave.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+    multiWave.target.supportedCapabilities = capabilities;
+    multiWave.target.supportedExtensions = extensions;
+    multiWave.target.maxWorkgroupSize = {1024u, 1024u, 64u};
+    multiWave.target.maxWorkgroupInvocations = 1024u;
+    multiWave.target.maxWorkgroupSharedMemoryBytes = 64u;
+    multiWave.target.spannedWaves = true;
+    multiWave.target.splitWaveGroups = true;
+    multiWave.target.sharedInt64Atomics = true;
+    multiWave.layout = {0, 0, 0, 128};
+    multiWave.useCache = false;
+    const auto multiWaveResult = Recompile(multiWave);
+    require(multiWaveResult.workgroupMemoryDwords == 0u, "multi-wave wave64 shader with LDS access unexpectedly spilled for unused spanned wave storage");
+    require(workgroupBytes(multiWaveResult.spirv.Words()) <= 64u, "multi-wave wave64 shader with LDS access exceeded limit 64");
 }
 
 void verify(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics) {
@@ -333,6 +474,35 @@ int main() {
                 }
             }
         }
+    }
+    for (const auto waveSize : {32u, 64u}) {
+        for (const auto limit : {60u, 64u, 68u}) {
+            const auto name = "wave" + std::to_string(waveSize) + " limit" + std::to_string(limit) + " native shared int64 atomics";
+            try {
+                verifyNativeSharedInt64(waveSize, limit);
+                std::cout << "LDS lock budget: " << name << " passed\n";
+            } catch (const std::exception& error) {
+                ++failures;
+                const std::string message(error.what());
+                std::cerr << "LDS lock budget: " << name << ": " << message.substr(0, message.find("RecompileRequest:")) << '\n';
+            }
+        }
+    }
+    try {
+        verifyNativeSharedInt64ScratchBudget();
+        std::cout << "LDS lock budget: native shared int64 scratch budget passed\n";
+    } catch (const std::exception& error) {
+        ++failures;
+        const std::string message(error.what());
+        std::cerr << "LDS lock budget: native shared int64 scratch budget: " << message.substr(0, message.find("RecompileRequest:")) << '\n';
+    }
+    try {
+        verifyNativeSharedInt64SpannedBudget();
+        std::cout << "LDS lock budget: native shared int64 spanned budget passed\n";
+    } catch (const std::exception& error) {
+        ++failures;
+        const std::string message(error.what());
+        std::cerr << "LDS lock budget: native shared int64 spanned budget: " << message.substr(0, message.find("RecompileRequest:")) << '\n';
     }
     if (failures != 0) return 1;
     std::cout << "LDS lock budget tests passed\n";

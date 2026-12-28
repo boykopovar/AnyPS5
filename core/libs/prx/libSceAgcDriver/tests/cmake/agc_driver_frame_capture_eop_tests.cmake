@@ -13,6 +13,14 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_capture_eop PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+        add_test(NAME agc_driver_frame_capture_clock COMMAND agc_driver_frame_capture_eop_tests clock)
+        set_tests_properties(agc_driver_frame_capture_clock PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TIME_SCALE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-clock;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=3;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                TIMEOUT 120)
+        if(WIN32)
+            set_tests_properties(agc_driver_frame_capture_clock PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
         add_test(NAME agc_driver_frame_capture_waiting COMMAND agc_driver_frame_capture_eop_tests waiting)
         set_tests_properties(agc_driver_frame_capture_waiting PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-waiting;APS5_FRAME_CAPTURE_TRIGGER=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-waiting-trigger-never-written;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
@@ -49,7 +57,7 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_capture_stall PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
-        foreach(mode IN ITEMS before_first before_trigger before_flip before_prior before_default before_failure)
+        foreach(mode IN ITEMS before_first before_trigger before_flip before_prior before_default before_failure before_write_failure)
             set(captureEnv "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-${mode};APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0")
             if(NOT mode STREQUAL "before_default")
                 list(APPEND captureEnv "APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT=1")

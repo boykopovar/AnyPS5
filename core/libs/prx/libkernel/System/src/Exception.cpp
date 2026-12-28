@@ -851,6 +851,10 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         const bool replaced = KernelReplacesContext(delivery.context);
         delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        if (thread->_finished.load(std::memory_order_acquire)) {
+            ResumeThread(native);
+            return Attempt::Host;
+        }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
@@ -1477,7 +1481,7 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
-    if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address)) return;
+    if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address, hostSignal == SIGSEGV && (fault.trap.error & 2) != 0)) return;
     const bool pastObject = deliverable && hostSignal == SIGBUS && info->si_code == BUS_ADRERR && fault.trap.number == TrapPage;
     if (pastObject) fault.signum = SignalSegmentation;
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
@@ -1695,7 +1699,9 @@ CodeKind FrozenCode(HANDLE native, DWORD64& image) {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL;
     if (!GetThreadContext(native, &context) || RestoringContext(context.Rip)) return CodeKind::Host;
-    return RunningCode(context.Rip, image);
+    const auto kind = RunningCode(context.Rip, image);
+    if (kind == CodeKind::Guest && image == 0 && !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(context.Rip), 1)) return CodeKind::Host;
+    return kind;
 }
 
 }

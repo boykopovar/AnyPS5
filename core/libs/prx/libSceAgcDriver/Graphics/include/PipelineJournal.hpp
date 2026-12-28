@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -15,10 +16,13 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+inline constexpr std::uint32_t PipelineJournalFileFormat = 23u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
@@ -45,7 +49,7 @@ struct GraphicsPipelineRecipe {
 };
 
 [[nodiscard]] State CanonicalPipelineState(const State& state);
-[[nodiscard]] bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage);
+[[nodiscard]] bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage);
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
@@ -112,7 +116,7 @@ struct JournalComputePipeline {
 };
 [[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
-void ReportPipelineJournal();
+void ReportPipelineJournal() noexcept;
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
 // Wait joins them. A device cancels its replay before it is replaced or destroyed.
@@ -124,11 +128,19 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
-enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled };
+enum class ComputePipelineReplayStatus { Built, Present, Building, Empty, MemoryRefused, Cancelled, Skipped };
 
 struct PipelineJournalHooks {
     std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
+    bool computeOnly = false;
 };
+
+using PipelineIdText = std::array<char, 40>;
+
+[[nodiscard]] bool PipelineIdsTraced() noexcept;
+[[nodiscard]] PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept;
+[[nodiscard]] PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept;
+void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail = "") noexcept;
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);

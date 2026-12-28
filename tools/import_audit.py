@@ -1662,12 +1662,13 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         library = record["library"]
         if library and not available(library):
             missing[library] += 1
+    unresolved = {record["module"] for record in ordered if record["class"] == "absent" and "module" in record}
     for module, (_, needed) in (module_imports or {}).items():
         for library in needed:
             if module.endswith(".guest.prx") and library == "ld-linux-x86-64.so.2":
                 continue
             if not available(library):
-                missing[library] += 1
+                missing[library] += module in unresolved
     return ordered, dict(sorted(missing.items()))
 
 
@@ -1859,6 +1860,9 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
     if summary["library_mismatch"]:
         lines.append("")
         lines.append(f"{summary['library_mismatch']} imports are exported only by a library other than the one they name: they resolve on Linux and can fail on Windows")
+        mismatched = [record for record in records if record["library_mismatch"]]
+        lines.extend(f"  {label(record)}: requested {record['library']}; observed providers: {', '.join(sorted(record['providers']))}"
+                     for record in mismatched)
     return "\n".join(lines)
 
 
@@ -1930,7 +1934,7 @@ def main(argv=None, *, linux_output=None):
             for entry in stops:
                 stop = entry["stop"] or {}
                 row = {"registry": entry["registry"], "nid": stop.get("nid"), "library": stop.get("library"), "name": stop.get("name")}
-                for key in ("linux_lookup", "guest_libc_fallback"):
+                for key in ("linux_lookup", "guest_libc_fallback", "name_verified"):
                     if key in stop:
                         row[key] = stop[key]
                 json_stops.append(row)
