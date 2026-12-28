@@ -277,7 +277,8 @@ def compare(baseline, candidate):
             "graphics_track": graphics, "notes": notes}
 
 
-FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
+FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
+INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def load_frame_intervals(path):
@@ -336,12 +337,15 @@ def load_frame_intervals(path):
                     raise ValueError(f"{path}:{line_number}: missing interval field")
                 continue
             if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                fields = FRAME_TIMING_INTERVAL_FIELD.findall(item)
+                if len(fields) > 1:
+                    raise ValueError(f"{path}:{line_number}: more than one flip_interval_ms field")
+                if fields:
+                    token = fields[0]
+                    value = float(token) if INTERVAL_TOKEN.fullmatch(token) else math.nan
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {token!r}")
+                    raw_values.append(value)
                 continue
             else:
                 for token in re.split(r"[\s,]+", item):
