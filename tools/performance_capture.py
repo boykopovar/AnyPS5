@@ -121,6 +121,8 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     if not isinstance(summary, dict):
         raise ValueError("native summary must be an object")
     performance_compare.validate(summary)
+    if not summary["trace_dropped"] and performance_compare.unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     if not summary["commit"].strip() or len(summary["commit"]) > 1024:
         raise ValueError("native summary commit must be nonempty")
     for name in ("title_id", "title", "content_version"):
@@ -268,7 +270,10 @@ def capture_warnings(summary, trace):
         if totals_full:
             completeness["totals"] = "incomplete"
             warnings.append("Native phase totals overflowed; recorded totals are incomplete.")
-        if not lost and not totals_full:
+        unbound = performance_compare.unbound_counts(summary)
+        for kind, count in unbound.items():
+            warnings.append(f"{count} unbound {kind} counts could not be attributed.")
+        if not lost and not totals_full and not unbound:
             completeness = {"events": "unknown", "totals": "unknown"}
             warnings.append("Native trace reports dropped data without a classified event or totals loss.")
     elif lost or totals_full:

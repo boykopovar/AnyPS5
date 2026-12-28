@@ -455,6 +455,34 @@ class LossEvidence(CaptureFixture):
                 self.assertEqual(result["completeness"], expected)
                 self.assertTrue(result["warnings"])
 
+    def test_unbound_counts_do_not_imply_event_or_total_loss(self):
+        self.write_trace()
+        for draw, storage in ((7, 0), (0, 3), (7, 3), (0, 0)):
+            for totals in (False, True):
+                with self.subTest(draw=draw, storage=storage, totals=totals):
+                    summary = dict(self.summary, trace_dropped=bool(draw or storage or totals),
+                                   owned_draw_counts={"OwnedDraw.unbound": draw},
+                                   owned_storage_counts={"OwnedStorage.unbound": storage})
+                    if totals:
+                        summary["trace_dropped_threads"] = {"presenter": {"totals_full": True}}
+                    self.write_summary(summary)
+                    result = self.capture_fixture()
+                    self.assertEqual(result["state"], "complete", result)
+                    expected = {"events": "complete", "totals": "incomplete" if totals else "complete"}
+                    self.assertEqual(result["completeness"], expected)
+                    self.assertEqual("7 unbound draw counts could not be attributed." in result["warnings"], bool(draw))
+                    self.assertEqual("3 unbound storage counts could not be attributed." in result["warnings"], bool(storage))
+                    self.assertEqual(len(result["warnings"]), bool(draw) + bool(storage) + totals)
+
+    def test_invalid_unbound_counts(self):
+        self.write_trace()
+        for field, key in (("owned_draw_counts", "OwnedDraw.unbound"), ("owned_storage_counts", "OwnedStorage.unbound")):
+            for counts, dropped in (({key: 7}, False), ({key: True}, True), ({key: -1}, True), ({key: "7"}, True), ([], True)):
+                with self.subTest(field=field, counts=counts, dropped=dropped):
+                    self.write_summary(dict(self.summary, trace_dropped=dropped, **{field: counts}))
+                    for metadata_only in (False, True):
+                        self.assertEqual(self.capture_fixture(metadata_only=metadata_only)["state"], "invalid")
+
     def test_gpu_loss_without_first_loss_marker(self):
         self.summary["trace_dropped"] = True
         self.summary["trace_dropped_threads"] = {
