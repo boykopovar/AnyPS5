@@ -3621,6 +3621,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     auto importing = context;
     importing.hostImportAlignment = bytes;
     std::array<void*, 4> blocks{};
+    auto* region = static_cast<std::uint8_t*>(::operator new((2 * blocks.size() - 1) * bytes, std::align_val_t{bytes}));
     std::array<std::uintptr_t, 4> at{};
     const auto change = [&](std::size_t index, bool add) {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
@@ -3629,7 +3630,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     };
     for (std::size_t index = 0; index < blocks.size(); ++index) {
-        blocks[index] = ::operator new(bytes, std::align_val_t{bytes});
+        blocks[index] = region + 2 * index * bytes;
         std::memset(blocks[index], static_cast<int>(0x40 + index), bytes);
         at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
         change(index, true);
@@ -3662,6 +3663,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     NoteHostImportFrame();
     NoteHostImportFrame();
     SetHostImportBudget(HostImportLiveBytes());
+    Require(!HostImportCovers(importing, at[3], 16), "the eviction target was already imported before its first use");
     const auto epoch = HostImportEpoch();
     use(3);
     Require(HostImportCovers(importing, at[3], 16) && !HostImportCovers(importing, at[2], 16) && HostImportEpoch() != epoch, "a range over the budget did not evict the least recent import");
@@ -3671,7 +3673,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     if (after.enabled) Require(after.hits == before.hits + 1 && after.patchedEpoch == before.patchedEpoch + 1 && after.rebuiltEpoch == before.rebuiltEpoch, "an import change outside the cached address space rebuilt it instead of patching it");
     SetHostImportBudget(0);
     for (std::size_t index = 0; index < blocks.size(); ++index) change(index, false);
-    for (auto* block : blocks) ::operator delete(block, std::align_val_t{bytes});
+    ::operator delete(region, std::align_val_t{bytes});
 }
 
 void spaceWriteMergedPastImportTests(const Context& context, const BdaTestAccess& access) {

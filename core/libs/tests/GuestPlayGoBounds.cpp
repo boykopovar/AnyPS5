@@ -92,6 +92,17 @@ struct GuardSpan {
     std::byte* BytesFromEnd(std::size_t bytesBeforeGuard) const {
         return base + pageSize - bytesBeforeGuard;
     }
+
+    void FillWritable(std::uint8_t byte = kSentinel) const {
+        std::memset(base, byte, pageSize);
+    }
+
+    bool WritableIsFilled(std::uint8_t byte = kSentinel) const {
+        for (std::size_t i = 0; i < pageSize; ++i) {
+            if (static_cast<std::uint8_t>(base[i]) != byte) return false;
+        }
+        return true;
+    }
 };
 
 struct ReadOnlyPage {
@@ -199,9 +210,17 @@ int main() {
     for (auto fn : {scePlayGoGetChunkId, scePlayGoGetInstallChunkId}) {
         std::uint32_t outCount = 77;
         Require(fn(handle, nullptr, 0, nullptr) == kErrBadPointer);
+        errno = 71;
         Require(fn(handle, nullptr, 0, reinterpret_cast<std::uint32_t*>(span.Guard())) == kErrBadPointer);
+        Require(errno == 71);
+        span.FillWritable();
+        errno = 71;
         Require(fn(handle, nullptr, 0, span.Straddle<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
+        Require(span.WritableIsFilled());
+        errno = 71;
         Require(fn(handle, nullptr, 0, roPage.As<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
 
         auto* exactEntries = span.ExactEnd<std::uint32_t>();
         *exactEntries = 0;
@@ -209,19 +228,62 @@ int main() {
         Require(*exactEntries == 1000);
 
         Require(fn(handle, reinterpret_cast<std::uint16_t*>(span.Guard()), 1, &outCount) == kErrBadPointer);
+        span.FillWritable();
+        errno = 71;
         Require(fn(handle, span.Straddle<std::uint16_t>(), 1, &outCount) == kErrBadPointer);
+        Require(errno == 71);
+        Require(span.WritableIsFilled());
+        span.FillWritable();
+        errno = 71;
+        Require(fn(handle, reinterpret_cast<std::uint16_t*>(span.BytesFromEnd(sizeof(std::uint16_t))), 4, &outCount) == kErrBadPointer);
+        Require(errno == 71);
+        Require(span.WritableIsFilled());
         Require(fn(handle, roPage.As<std::uint16_t>(), 1, &outCount) == kErrBadPointer);
         Require(outCount == 77);
 
         std::uint16_t localId = 9;
+        errno = 71;
         Require(fn(handle, &localId, 1, reinterpret_cast<std::uint32_t*>(span.Guard())) == kErrBadPointer);
+        Require(errno == 71);
+        Require(localId == 9);
+        span.FillWritable();
+        errno = 71;
         Require(fn(handle, &localId, 1, span.Straddle<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
+        Require(localId == 9);
+        Require(span.WritableIsFilled());
+        errno = 71;
         Require(fn(handle, &localId, 1, roPage.As<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
+        Require(localId == 9);
+
+        std::uint16_t localIds[4] = {9, 8, 7, 6};
+        const std::uint16_t expectedIds[4] = {9, 8, 7, 6};
+        errno = 71;
+        Require(fn(handle, localIds, 4, reinterpret_cast<std::uint32_t*>(span.Guard())) == kErrBadPointer);
+        Require(errno == 71);
+        Require(std::memcmp(localIds, expectedIds, sizeof(localIds)) == 0);
+        span.FillWritable();
+        errno = 71;
+        Require(fn(handle, localIds, 4, span.Straddle<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
+        Require(std::memcmp(localIds, expectedIds, sizeof(localIds)) == 0);
+        Require(span.WritableIsFilled());
+        errno = 71;
+        Require(fn(handle, localIds, 4, roPage.As<std::uint32_t>()) == kErrBadPointer);
+        Require(errno == 71);
+        Require(std::memcmp(localIds, expectedIds, sizeof(localIds)) == 0);
 
         auto* exactIdOut = span.ExactEnd<std::uint16_t>();
         *exactIdOut = 99;
         Require(fn(handle, exactIdOut, 1, &outCount) == 0);
         Require(*exactIdOut == 0 && outCount == 1);
+
+        auto* exactFourIds = reinterpret_cast<std::uint16_t*>(span.BytesFromEnd(4 * sizeof(std::uint16_t)));
+        std::memset(exactFourIds, 0x5A, 4 * sizeof(std::uint16_t));
+        std::uint32_t fourCount = 0;
+        Require(fn(handle, exactFourIds, 4, &fourCount) == 0);
+        Require(fourCount == 4 && exactFourIds[0] == 0 && exactFourIds[1] == 1 && exactFourIds[2] == 2 && exactFourIds[3] == 3);
     }
 
     auto* exactChunk = span.ExactEnd<std::uint16_t>();

@@ -276,13 +276,29 @@ The comparison exits 1 if a test is newly unexpected, including when a failing t
 To keep a CI summary alongside the comparison input, request both formats in one run:
 
 ```sh
-python tools/sanitizer_report.py current.xml --title "Current ASan" --json --summary summary.md > current.json
+python tools/sanitizer_report.py current.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json --summary summary.md > current.json
 ```
 
-This example checks all failures without a known-failure list. The shell replaces `current.json` and the
+This keeps the same known-failure list and sanitizer selection as the baseline above.
+The shell replaces `current.json` and the
 tool appends a Markdown section to `summary.md`. Use a fresh summary path for a standalone report.
 If the command exits 1, keep both files for diagnosis. In CI, make sure the artifact upload also runs
 after a failed step.
+
+When reviewing a possible recovery, run
+`python tools/compare_sanitizer_runs.py previous.json current.json --json` and locate the test by name.
+First check the baseline JUnit XML. A testcase with `status="notrun"` and no CTest skip reason
+is exported as `failed`. A later pass can put it in `recovered` even though the baseline test
+never ran. Confirm the baseline test ran and failed before treating a pass as a recovery.
+
+| Current observation | JSON group | What to check |
+| --- | --- | --- |
+| Passed | `recovered` | Confirm the same sanitizer and test selection ran. |
+| Skipped | `skipped_failures` | Check the skip condition and rerun the test. |
+| Absent | `missing_failures` | Check the test selection and whether the run finished. |
+
+In these groups, `report` and `known_reason` come from the earlier failure. For example, a recovered
+row can still carry an AddressSanitizer message even though `after` is `passed`.
 
 Build configuration parameters:
 

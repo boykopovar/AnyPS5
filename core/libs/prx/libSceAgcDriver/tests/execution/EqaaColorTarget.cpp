@@ -356,6 +356,17 @@ int main() {
         AgcDriver::Graphics::RetireMultisampleColorTargetsOnFmaskWrite(fillFmask.Address(), static_cast<std::size_t>(BlockBytes));
         Require(GuardRefusal(fillFmask.Address(), 256u).empty(), "a write over the whole FMASK of an EQAA target did not retire it");
         Require(GuardRefusal(fillColor.Address(), static_cast<std::size_t>(EqaaBytes)).empty(), "a write over the whole FMASK of an EQAA target left its color plane guarded");
+        Draw(*device, DecodeTarget(fillColor, &fillFmask, CompressedUnorm8x4Info, EqaaAttrib), Lower, red);
+        device->WaitIdle();
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillFmask.Address(), static_cast<std::size_t>(BlockBytes));
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillColor.Address() + EqaaBytes, static_cast<std::size_t>(MsaaBytes - EqaaBytes));
+        Require(!GuardRefusal(fillColor.Address(), 1u).empty(), "a fill beside an EQAA target's color plane claimed it");
+        AgcDriver::Graphics::ClaimMultisampleColorTargetsUnderFill(fillColor.Address() + BlockBytes, static_cast<std::size_t>(BlockBytes));
+        Require(GuardRefusal(fillColor.Address() + BlockBytes, static_cast<std::size_t>(BlockBytes)).empty(), "a fill over part of an EQAA target's color plane was refused");
+        Require(GuardRefusal(fillFmask.Address(), 256u).empty(), "a fill over part of an EQAA target's color plane left its FMASK guarded");
+        Draw(*device, DecodeTarget(fillColor, &fillFmask, CompressedUnorm8x4Info, EqaaAttrib), Lower, red);
+        device->WaitIdle();
+        Require(!GuardRefusal(fillColor.Address(), 1u).empty(), "a target drawn again after a fill took its memory is not guarded");
         std::printf("EQAA color target tests passed: 4-sample 2-fragment draws resolve like 4x MSAA (%zu bytes), %td quarter-coverage channels, FMASK guarded at the base of the last draw, either plane's removal retires both\n", eqaaTexels.size(), quarter);
         return 0;
     } catch (const std::exception& error) {
