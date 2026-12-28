@@ -471,7 +471,6 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 }
             }
             if (provider != nullptr) {
-                if (macos && scopedImport) rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (windows && symbol.Library.empty() && !scopedImport)
                     images[index].Symbols[symbolIndex].Library = Io::Utf8Path(images[provider->Provider].SourcePath.filename());
                 const auto type = symbol.Info & 15;
@@ -670,9 +669,15 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             for (const auto& function : unwindFunctions)
                 if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
         const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges);
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges, GamePatch::PatchedCode(image.PatchedRanges));
         image.Trampolines = std::move(converted.Trampolines);
         image.Bytes = std::move(converted.Bytes);
+        for (const auto& report : converted.Reports)
+            if (report.Lowering == Codegen::Amd64OnlyLowering::Kept) {
+                auto name = Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root));
+                std::replace(name.begin(), name.end(), '\\', '/');
+                progress.Message(Codegen::DescribeKept(report, name));
+            }
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RelaData = image.Dynamic.RelaData, .RelaPltData = image.Dynamic.RelaPltData});
         for (const auto& header : codeHeaders) {

@@ -307,6 +307,18 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
+    add_test_executable(guest_pad_vr_ports_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrPorts.cpp)
+    target_include_directories(guest_pad_vr_ports_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_vr_ports_tests PRIVATE libScePad libkernel libc)
+    configure_windows_unwind(guest_pad_vr_ports_tests)
+    add_test(NAME guest_pad_vr_ports_closed COMMAND guest_pad_vr_ports_tests closed)
+    add_test(NAME guest_pad_vr_ports_open COMMAND guest_pad_vr_ports_tests open)
+    set_tests_properties(guest_pad_vr_ports_closed guest_pad_vr_ports_open PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pad_vr_ports_closed guest_pad_vr_ports_open PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
     add_test_executable(guest_pad_vr_controller_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrController.cpp)
     target_include_directories(guest_pad_vr_controller_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_vr_controller_tests PRIVATE libScePad libc)
