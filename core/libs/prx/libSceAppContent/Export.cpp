@@ -166,6 +166,30 @@ static void ClearDirectory(const std::filesystem::path& directory) {
     RecordWrittenPath_nid_no_patch(directory);
 }
 
+static std::uint64_t UsedKb(const std::filesystem::path& root) {
+    std::uint64_t used = 0;
+    std::vector<std::filesystem::path> pending{root};
+    while (!pending.empty()) {
+        const auto directory = std::move(pending.back());
+        pending.pop_back();
+        std::error_code error;
+        for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+            std::error_code vanished;
+            const auto status = entry->symlink_status(vanished);
+            if (std::filesystem::is_directory(status)) {
+                pending.push_back(entry->path());
+                continue;
+            }
+            if (!entry->is_regular_file(vanished)) continue;
+            const auto size = entry->file_size(vanished);
+            if (!vanished) used += (size + 1023u) / 1024u;
+        }
+        std::error_code missing;
+        if (error && std::filesystem::exists(directory, missing)) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", directory, error);
+    }
+    return used;
+}
+
 extern "C" {
 
 int APS5_VABI sceAppContentCheckBundleLicenseOnDisc(uint32_t serviceLabel, const NpUnifiedEntitlementLabel* entitlementLabel) {
@@ -363,10 +387,7 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
     }
     const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t usedKb = 0;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
-        if (entry.is_regular_file()) usedKb += (entry.file_size() + 1023u) / 1024u;
-    }
+    const std::uint64_t usedKb = UsedKb(directory);
     const std::uint64_t hostKb = std::filesystem::space(directory).available / 1024u;
     const auto result = static_cast<size_t>(std::min(quotaKb - std::min(quotaKb, usedKb), hostKb));
     return writeOut(result) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
