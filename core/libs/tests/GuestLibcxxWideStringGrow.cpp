@@ -74,9 +74,19 @@ void ThrowingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
 }
 
 void* protectedPage = nullptr;
+void* protectedPage2 = nullptr;
 std::uintptr_t straddlingDescriptor = 0;
 std::uintptr_t protectTrigger = 0;
 bool straddlingProtected = false;
+
+void ProtectPage(void* page) {
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect);
+#else
+    mprotect(page, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
+#endif
+}
 
 void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
     if (bytes > sizeof(Representation) && replacementWrite == 0) replacementWrite = address;
@@ -88,12 +98,8 @@ void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
     }
     if (straddlingProtected || address != protectTrigger) return;
     straddlingProtected = true;
-#ifdef _WIN32
-    DWORD oldProtect = 0;
-    VirtualProtect(protectedPage, 4096, PAGE_READONLY, &oldProtect);
-#else
-    mprotect(protectedPage, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ);
-#endif
+    ProtectPage(protectedPage);
+    if (protectedPage2 != nullptr) ProtectPage(protectedPage2);
 }
 
 void TestReadOnlyDescriptor() {
@@ -339,6 +345,62 @@ void TestMisalignedDescriptor() {
 #endif
 }
 
+void TestProtectedShortString() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    Representation storage{};
+    storage[0] = 20;
+    storage[1] = 0x4142;
+    storage[2] = 0x4344;
+    storage[3] = 0x4546;
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, storage.data(), sizeof(storage));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    protectedPage = bytes;
+    protectedPage2 = bytes + pageSize;
+    straddlingDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    protectTrigger = straddlingDescriptor;
+    straddlingProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ProtectingDescriptorWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 45, 10, 0, 0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    protectedPage2 = nullptr;
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != 0);
+    Require(std::memcmp(descriptor, expected.data(), 8) == 0);
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    Require(!IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
 }
 
 int main() {
@@ -349,5 +411,6 @@ int main() {
     TestPartialPublication();
     TestUnwritableDescriptorPage();
     TestMisalignedDescriptor();
+    TestProtectedShortString();
     return 0;
 }
