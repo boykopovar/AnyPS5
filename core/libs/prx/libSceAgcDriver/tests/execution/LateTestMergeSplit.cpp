@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "AcceptedFlips.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -546,10 +547,8 @@ void RunNarrowMerge() {
     }
 }
 
-void RunPendingMerge(const ColorTargetLayout& layout) {
-    const std::array<float, 4> splitColor{0.5f, 0.25f, 0.125f, 0.5f};
-    const auto* killingBoth = PixelProgram(5, splitColor, true, false, true);
-    const std::string what = "a late-test merge split beside an additively blended RGBA8 target whose passes compile in the background (APS5_ASYNC_DRAW_COMPILE)";
+int DrawPendingSplit(const ColorTargetLayout& layout, std::size_t program, const std::array<float, 4>& splitColor, const std::string& what) {
+    const auto* killingBoth = PixelProgram(program, splitColor, true, false, true);
     std::vector<std::uint32_t> secondBefore(layout.Bytes() / 4u);
     for (std::size_t index = 0; index < secondBefore.size(); ++index) secondBefore[index] = 0x20202020u + static_cast<std::uint32_t>((index * 0x0b070503u) & 0x1f1f1f1fu);
     for (int attempt = 0; attempt < 400; ++attempt) {
@@ -569,7 +568,6 @@ void RunPendingMerge(const ColorTargetLayout& layout) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
-        Require(attempt != 0, what + " drew on its first attempt, so no pass waited on a background compile");
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
                 const auto index = layout.Offset(x, y) / 4u;
@@ -586,9 +584,20 @@ void RunPendingMerge(const ColorTargetLayout& layout) {
                 throw std::runtime_error(what + detail);
             }
         }
-        return;
+        return attempt;
     }
     throw std::runtime_error(what + " was not drawn in 400 attempts");
+}
+
+void RunPendingMerge(const ColorTargetLayout& layout) {
+    const std::string what = "a late-test merge split beside an additively blended RGBA8 target whose passes compile in the background (APS5_ASYNC_DRAW_COMPILE)";
+    for (int frame = 0; frame < 2; ++frame) {
+        Require(DrawPendingSplit(layout, 5, {0.5f, 0.25f, 0.125f, 0.5f}, what + ", into targets that were never drawn before,") == 0, what + " was skipped although its targets were never drawn before");
+        Flip();
+    }
+    Require(DrawPendingSplit(layout, 6, {0.25f, 0.5f, 0.125f, 0.5f}, what) != 0, what + " drew on its first attempt, so no pass waited on a background compile");
+    ColorMemory = AllocateWatched(BlockBytes);
+    Require(DrawPendingSplit(layout, 4, {0.125f, 0.5f, 0.25f, 0.5f}, what + ", into a new merge target,") == 0, what + " was skipped although its merge target was never drawn before");
 }
 
 struct Case {
@@ -702,9 +711,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--pending-merge") {
+            RegisterAcceptedFlips();
             RunPendingMerge(layout);
             try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
-            std::puts("a late-test merge split whose passes compile in the background was skipped whole until both passes could draw");
+            std::puts("a late-test merge split whose passes compile in the background was drawn at once into new targets and later skipped whole until both passes could draw");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--depth-clear") {

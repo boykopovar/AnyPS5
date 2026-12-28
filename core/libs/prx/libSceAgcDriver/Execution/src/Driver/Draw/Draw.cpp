@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawProgramTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawTargetHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -135,6 +136,8 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
         require(verdict != DrawVerdict::Split, merge ? "the merge pass of a late-test merge split still writes depth or stencil" : "the depth pass of a late-test merge split asked to split again");
         return verdict;
     };
+    std::optional<SynchronousDrawCompileScope> preparing;
+    if (split.synchronousCompile) preparing.emplace();
     if (pass(false, true) == DrawVerdict::Rejected || pass(true, true) == DrawVerdict::Rejected) return DrawVerdict::Rejected;
     const SynchronousDrawCompileScope synchronous;
     const auto depthPass = pass(false, false);
@@ -142,6 +145,15 @@ DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const st
     const auto mergePass = pass(true, false);
     if (mergePass == DrawVerdict::Rejected) return mergePass;
     return depthPass == DrawVerdict::Drawn || mergePass == DrawVerdict::Drawn ? DrawVerdict::Drawn : DrawVerdict::Nothing;
+}
+
+namespace {
+
+DrawTargetHistory& drawTargetHistory() {
+    static auto& history = *new DrawTargetHistory;
+    return history;
+}
+
 }
 
 struct DrawTail {
@@ -160,6 +172,7 @@ struct DrawTail {
     std::uint64_t drawAlias = 0;
     bool lookupDeferred = false;
     bool behindWait = false;
+    bool synchronousCompile = false;
     bool pipelined = false;
     bool traceIndirect = false;
     std::uint64_t dumpTarget = 0;
@@ -682,9 +695,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         NoteResultWarning(ResultWarning::DrawSkipped);
         return drawn();
     }
+    const auto waitsForShaders = [&] { return AsyncDrawCompile() && !drawTargetHistory().Redrawn(graphics, flipsCounted.load(std::memory_order_relaxed)); };
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
-        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
+        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height, waitsForShaders()};
         return DrawVerdict::Split;
     }
     auto& pixel = tail.pixel;
@@ -808,6 +822,9 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (drain) DrawFinisher::Get().Drain();
         else DrawFinisher::NoteDrain(DrawFinisher::DrainSite::Reads, false);
     }
+    std::optional<SynchronousDrawCompileScope> synchronous;
+    if (waitsForShaders()) synchronous.emplace();
+    tail.synchronousCompile = SynchronousDrawCompile();
     auto& memory = tail.memory;
     auto& linked = tail.linked;
     memory.reserve(2 * programs.size() + 32);
@@ -873,6 +890,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (profile) tail.handedAt = std::chrono::steady_clock::now();
         DrawFinisher::Get().Enqueue([this, tailHolder] {
             auto& job = *tailHolder;
+            std::optional<SynchronousDrawCompileScope> synchronousJob;
+            if (job.synchronousCompile) synchronousJob.emplace();
             const auto pickedAt = job.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PendingDrawPhases outer{};
             if (job.profile) {

@@ -313,6 +313,7 @@ std::uint32_t PackedBlendControl(std::uint32_t blendControl);
 std::uint32_t PackedBlendControl(ShaderRecompiler::ColorExportPacking packing, std::uint32_t blendControl);
 GuestTextureResource TargetMergeSurface(const ColorTarget& color);
 ColorTarget StagedMergeTarget(const ColorTarget& staged);
+bool StencilWrites(const State& state);
 bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
 std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
