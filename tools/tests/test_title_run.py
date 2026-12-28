@@ -817,6 +817,23 @@ class PreparationTests(unittest.TestCase):
         self.assertIsNotNone(again)
         again.close()
 
+    def test_busy_title_does_not_probe_recording_directory(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        titles = self.root / "titles.json"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        titles.write_text(json.dumps({"PPSA00001": {"pad": pad}}), encoding="utf-8")
+        settings = {"APS5_PAD_REPLAY": str(self.root / "Pad.txt"), "APS5_PAD_RECORD": str(self.root / "pad.txt")}
+        args = ["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "PPSA00001"]
+        with patch.dict(os.environ, settings), patch("stubgen.case_insensitive_directory", return_value=True) as probe:
+            with title_run.lock_work(out / "work/PPSA00001.lock"), self.assertRaisesRegex(SystemExit, "already running"):
+                title_run.main(args)
+            probe.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                title_run.main(args)
+            probe.assert_called_once_with(self.root.resolve())
+        self.assertFalse((out / "work/PPSA00001").exists())
+
     def test_work_lock_failure_reports_the_path_and_error(self):
         title_id = "PPSA00001"
         games = self.root / "games"
@@ -2279,6 +2296,29 @@ class PadTests(unittest.TestCase):
         title_run.reset_work(self.work)
         result, _ = self.run_with(pad)
         self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_reset_follows_case_alias_of_work(self):
+        alias = self.work.with_name("Work")
+        if not alias.exists() or not alias.samefile(self.work):
+            self.skipTest("case-insensitive directory required")
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        target = self.work / "record.txt"
+        try:
+            target.symlink_to(saved)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        alternate = alias / target.name
+        child = {"APS5_PAD_REPLAY": str(saved), "APS5_PAD_RECORD": str(alternate)}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            title_run.check_pad_replay(True, {}, child.copy(), self.work)
+        title_run.check_pad_replay(True, {}, child.copy(), self.work, before_reset=True)
+        child["APS5_PAD_REPLAY"] = str(target)
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            title_run.check_pad_replay(True, {}, child, self.work, before_reset=True)
+        title_run.reset_work(self.work)
+        self.assertFalse(title_run.pad_paths_match(saved, alternate))
         self.assertEqual(saved.read_bytes(), b"previous")
 
     def test_replay_checks_the_real_executable_directory(self):

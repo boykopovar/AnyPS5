@@ -124,7 +124,7 @@ def pad_in_reset(path, resetting):
     return resetting is not None and any(same_reset_directory(part, resetting) for part in (path, *path.parents))
 
 
-def pad_paths_match(source, target, resetting=None):
+def pad_paths_match(source, target, resetting=None, *, probe=True):
     first, second = pad_comparison_path(source, resetting), pad_comparison_path(target, resetting)
     if first.parts == second.parts:
         return True
@@ -145,6 +145,8 @@ def pad_paths_match(source, target, resetting=None):
                 break
         if same_reset_directory(left, resetting):
             break
+    if not probe:
+        return None
     from stubgen import case_insensitive_directory
     destination = resetting if target_reset else second
     return case_insensitive_directory(destination.parent)
@@ -166,7 +168,7 @@ def pad_directories(work, executable, resetting):
     return directories
 
 
-def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
+def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False, *, probe=True):
     if not pad:
         return
     if any(isinstance(value, str) and value and (key.upper() if os.name == "nt" else key) == "APS5_PAD_REPLAY"
@@ -198,16 +200,21 @@ def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
         return [path] if path.is_absolute() else [directory / path for directory in directories.values()]
 
     outputs = [(name, path) for name, target in targets for path in locations(target)]
+    needs_probe = False
     for source in locations(Path(replay)):
         for name, path in outputs:
             try:
-                if pad_paths_match(source, path, resetting):
+                match = pad_paths_match(source, path, resetting, probe=probe)
+                if match is None:
+                    needs_probe = True
+                elif match:
                     raise SystemExit(f"APS5_PAD_REPLAY conflicts with {name}: {path}")
             except (OSError, RuntimeError) as error:
                 raise SystemExit(f"cannot compare APS5_PAD_REPLAY with {name}: {error}") from error
+    return needs_probe
 
 
-def check_pad_group(entry, work, performance):
+def check_pad_group(entry, work, performance, *, probe=True):
     if not entry.get("pad"):
         return
     extra_env = entry.get("env", {})
@@ -216,7 +223,7 @@ def check_pad_group(entry, work, performance):
     child.update(extra_env)
     if performance:
         child = {key: value for key, value in child.items() if key.upper() not in ("APS5_PAD_RECORD", "APS5_TRACE_DIR")}
-    check_pad_replay(entry["pad"], extra_env, child, work, before_reset=True)
+    return check_pad_replay(entry["pad"], extra_env, child, work, before_reset=True, probe=probe)
 
 
 def pad_record_signature(path):
@@ -1929,8 +1936,12 @@ def run_cli(argv, capture_resources):
         validate_layout(args, found, ids, titles, source, platform, packages=packages)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(f"unsafe title-run layout: {error}")
+    pending_pad_checks = []
     for title_id in ids:
-        check_pad_group(titles.get(title_id, {}), args.out.resolve() / "work" / title_id, args.profile == "performance")
+        work = args.out.resolve() / "work" / title_id
+        entry = titles.get(title_id, {})
+        if check_pad_group(entry, work, args.profile == "performance", probe=False):
+            pending_pad_checks.append((entry, work))
     locks = {}
     for title_id in ids:
         handle = lock_work(args.out.resolve() / "work" / f"{title_id}.lock")
@@ -1938,6 +1949,8 @@ def run_cli(argv, capture_resources):
     busy = [title_id for title_id, handle in locks.items() if handle is None]
     if busy:
         raise SystemExit(f"already running in {args.out.resolve() / 'work'}: {', '.join(busy)}")
+    for entry, work in pending_pad_checks:
+        check_pad_group(entry, work, args.profile == "performance")
     if previous and args.ids:
         previous["titles"] = {title_id: title for title_id, title in previous["titles"].items() if title_id in ids}
     commit = git(source, "rev-parse", "--short", "HEAD")

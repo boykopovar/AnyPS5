@@ -186,7 +186,7 @@ def convert(relinker, source, output, extra, windows, flags=()):
 
 
 def same_reset_directory(path, missing):
-    if path != missing:
+    if missing is None or str(path).casefold() != str(missing).casefold():
         return False
     try:
         return path.parts == missing.parts or path.samefile(missing)
