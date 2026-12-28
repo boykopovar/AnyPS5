@@ -173,4 +173,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_nk_req_jpeg_restart PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKitRequirements>")
     endif()
+
+    add_test_executable(guest_nk_req_jpeg_create_guest_access_tests tests/JpegCreateGuestAccess.cpp)
+    target_include_directories(guest_nk_req_jpeg_create_guest_access_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nk_req_jpeg_create_guest_access_tests PRIVATE libSceNKWebKitRequirements libc)
+    configure_windows_unwind(guest_nk_req_jpeg_create_guest_access_tests)
+    add_test(NAME guest_nk_req_jpeg_create_guest_access COMMAND guest_nk_req_jpeg_create_guest_access_tests)
+    set_tests_properties(guest_nk_req_jpeg_create_guest_access PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_nk_req_jpeg_create_guest_access PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKitRequirements>")
+    endif()
 endif()

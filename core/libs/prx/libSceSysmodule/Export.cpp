@@ -66,8 +66,8 @@ bool isPs4ModuleId(const std::uint16_t id) {
     return ps4Process && std::binary_search(std::begin(kPs4ModuleIds), std::end(kPs4ModuleIds), id);
 }
 
-bool isAcceptedModuleId(const std::uint16_t id) {
-    return isPublicModuleId(id) || isPs4ModuleId(id);
+std::size_t publicModuleSlot(const std::uint16_t id) {
+    return isPublicModuleId(id) || isPs4ModuleId(id) ? moduleSlot(id) : kInvalidModuleSlot;
 }
 
 struct LoadedModuleState {
@@ -113,7 +113,7 @@ void writeLibcHandle(int* handle, int value) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
+    if (!copied) GuestFault_nid_no_patch("sceSysmoduleMapLibcForLibkernel");
 }
 
 int loadLibcForLibkernel(const char* path, int* handle, KernelModule (*loader)(const char*)) {
@@ -351,13 +351,9 @@ int APS5_VABI sceSysmoduleGetModuleHandleInternal(std::uint32_t id, std::int32_t
 }
 
 int APS5_VABI sceSysmoduleIsLoaded(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     if (gModules[slot].count < 1) {
@@ -367,13 +363,9 @@ int APS5_VABI sceSysmoduleIsLoaded(std::uint16_t id) {
 }
 
 int APS5_VABI sceSysmoduleLoadModule(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     incrementModuleLoadCount(slot);
@@ -406,13 +398,9 @@ int APS5_VABI sceSysmoduleLoadModuleInternalWithArg(std::uint32_t id, int argc, 
 }
 
 int APS5_VABI sceSysmoduleUnloadModule(std::uint16_t id) {
-    if (!isAcceptedModuleId(id)) {
-        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
-    }
-    const std::size_t slot = findModuleSlot(id);
+    const std::size_t slot = publicModuleSlot(id);
     if (slot == kInvalidModuleSlot) {
-        APS5_LOG_OUT("unknown id: %u", static_cast<unsigned>(id));
-        return 0;
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
     }
     std::lock_guard<std::mutex> lock(gMutex);
     return decrementModuleLoadCount(slot) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
@@ -567,9 +555,7 @@ int APS5_VABI sceSysmoduleMapLibcForLibkernel(int* handle) {
         writable = guard.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle));
     }
     errno = savedErrno;
-    if (!writable) {
-        throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
-    }
+    if (!writable) GuestFault_nid_no_patch(__func__);
     bool preloaded;
     KernelModule (*loader)(const char*);
     const char* (*sandboxSource)();

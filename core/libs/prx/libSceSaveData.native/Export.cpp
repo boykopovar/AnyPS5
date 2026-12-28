@@ -480,10 +480,7 @@ MemoryJournal decode_memory_journal(const std::string& journal, std::span<const 
 }
 
 bool replace_synced_memory_file(const std::filesystem::path& path, std::span<const char> bytes) {
-    const bool replaced = savedata::replace_file_with(path, bytes.data(), bytes.size(), [](const auto& temporary, const auto& destination) {
-        flush_path(temporary.string(), false);
-        return savedata::move_replacing(temporary, destination);
-    });
+    const bool replaced = savedata::replace_file(path, bytes.data(), bytes.size());
     if (replaced) {
         flush_path(path.parent_path().string(), true);
     }

@@ -707,8 +707,19 @@ void TestExtraMipAllocationAccounting() {
         clearRecords();
         mock.imageRequirementBytes = sizes.first;
         mock.extraImageRequirementBytes = sizes.second;
-        const auto texture = StorageTexture::Create(context, detiler, descriptor, 0u);
+        const auto liveBase = StorageTexture::LiveBudgetBytes(context.device, 0u);
+        const auto liveExtra = StorageTexture::LiveBudgetBytes(context.device, 1u);
+        auto texture = StorageTexture::Create(context, detiler, descriptor, 0u);
         Require(texture->AllocationBytesOnHeap(0u) == sizes.first && texture->AllocationBytesOnHeap(1u) == 5u * sizes.second, "storage memory was charged to the wrong heap");
+        const auto baseBudget = texture->BudgetBytes() - 5u * sizes.second;
+        Require(texture->HeldBytesOn(0u) == baseBudget && texture->HeldBytesOn(1u) == 5u * sizes.second, "storage eviction would release bytes on the wrong heap");
+        Require(StorageTexture::LiveBudgetBytes(context.device, 0u) == liveBase + baseBudget && StorageTexture::LiveBudgetBytes(context.device, 1u) == liveExtra + 5u * sizes.second, "live storage budget is charged to the wrong heap");
+        texture->SetCached(true);
+        const auto baseHeap = StorageTexture::CachedMemoryOnHeap(context.device, 0u);
+        const auto extraHeap = StorageTexture::CachedMemoryOnHeap(context.device, 1u);
+        texture->SetCached(false);
+        Require(baseHeap.first == sizes.first && baseHeap.second == baseBudget, "cached base image includes extra mip bytes from another heap");
+        Require(extraHeap.first == 5u * sizes.second && extraHeap.second == extraHeap.first, "cached extra mip images have the wrong heap budget");
         const auto footprint = [&](VkDeviceSize bytes) { return slabs && bytes == small ? VkDeviceSize{3072u} : bytes; };
         const auto standalone = [&](VkDeviceSize bytes) { return !slabs || bytes == large; };
         const auto pages = [&](VkDeviceSize bytes) { return standalone(bytes) ? (bytes + 0xffffu) & ~VkDeviceSize{0xffffu} : VkDeviceSize{0}; };
@@ -716,6 +727,8 @@ void TestExtraMipAllocationAccounting() {
         Require(texture->AllocationFootprint() == footprint(sizes.first) + 5u * footprint(sizes.second), "mixed extra-mip footprint includes incorrect slab padding");
         Require(texture->StandaloneAllocationCount() == static_cast<std::uint64_t>(standalone(sizes.first)) + 5u * standalone(sizes.second), "mixed extra-mip standalone allocation count is incorrect");
         Require(texture->StandaloneAllocationPages() == pages(sizes.first) + 5u * pages(sizes.second), "mixed extra-mip standalone page accounting is incorrect");
+        texture.reset();
+        Require(StorageTexture::LiveBudgetBytes(context.device, 0u) == liveBase && StorageTexture::LiveBudgetBytes(context.device, 1u) == liveExtra, "destroyed storage left a live heap charge");
     }
     mock.imageRequirementBytes = 65536u;
     mock.extraImageRequirementBytes = 0u;

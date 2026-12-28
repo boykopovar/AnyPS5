@@ -32,14 +32,28 @@ struct RedZoneFrameReport {
     std::size_t Relocated = 0;
     std::size_t RelocatedOperands = 0;
     std::size_t OutOfRange = 0;
+    std::size_t Guarded = 0;
+    std::size_t GuardStubs = 0;
+    std::size_t GuardedStores = 0;
+    std::size_t ResolvedJumpTables = 0;
+    std::size_t IslandStubs = 0;
+    std::size_t MovedBlocks = 0;
+    std::vector<Domain::VirtualAddress> LoweredSites;
     std::map<std::string, std::size_t> Skipped;
     std::map<std::string, std::size_t> NotRelocated;
+};
+
+struct RedZoneStoreGuards {
+    std::vector<Domain::ProgramHeader> TableSegments;
 };
 
 struct RedZoneDisplacement {
     Domain::FileByteOffset Offset;
     std::vector<std::uint8_t> Bytes;
 };
+
+bool StubKeepsRedZone(const TrampolineSite& site);
+void LowerRspAroundStub(TrampolineSite& site);
 
 std::vector<TrampolineSite> FrameRedZoneFunctions(
     const std::vector<std::uint8_t>& fileBytes,
@@ -50,7 +64,8 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     std::vector<RedZoneDisplacement>& displacements,
     const std::vector<Domain::CodeRange>& data = {},
     bool relocateRefused = false,
-    const std::vector<Domain::ProgramHeader>& tableSegments = {}
+    const std::vector<Domain::ProgramHeader>& tableSegments = {},
+    const RedZoneStoreGuards* storeGuards = nullptr
 );
 
 }

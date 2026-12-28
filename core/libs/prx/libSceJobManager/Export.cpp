@@ -186,7 +186,7 @@ public:
     bool Open(Manager* owner, const Counters& limit, std::uint32_t runQueue, const char* name);
     void Abandon();
     int WaitAndClose(std::uint32_t index);
-    void Advance();
+    void Advance(bool publisherCanRun = false);
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
@@ -305,7 +305,7 @@ static_assert(sizeof(Manager) <= StateEnd - StateOffset);
 
 thread_local Manager* currentWorker = nullptr;
 
-void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun = true) {
+void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun) {
     manager.workEpoch.fetch_add(1, std::memory_order_release);
     const std::uint32_t available = invocations - (publisherCanRun && currentWorker == &manager ? 1u : 0u);
     manager.wakeTokens += std::min(available, manager.sleepingWorkers - manager.wakeTokens);
@@ -399,7 +399,7 @@ void Sequence::RemoveWait(Item* item) {
     }
 }
 
-void Sequence::Advance() {
+void Sequence::Advance(bool publisherCanRun) {
     while (cursor != nullptr) {
         Item& item = *cursor;
         if (item.type == ItemType::Dispatch) {
@@ -417,7 +417,8 @@ void Sequence::Advance() {
             cursor = item.next;
             manager->runQueues[priority].Push(&item);
             manager->pendingInvocations -= item.cpu.count;
-            WakeWorkers(*manager, item.cpu.count);
+            WakeWorkers(*manager, item.cpu.count, publisherCanRun);
+            publisherCanRun = false;
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
@@ -486,7 +487,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     completed.invocations += invocations;
     ++completed.dispatches;
     --outstanding;
-    if (outstanding == 0) Advance();
+    if (outstanding == 0) Advance(true);
 }
 
 void Sequence::CancelWaits() {
