@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
@@ -4504,9 +4505,11 @@ public:
         }
         // Every caller holds the device lock today; the pool serializes its jobs regardless.
         std::lock_guard running(runMutex);
+        const bool gpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
         {
             std::lock_guard lock(mutex);
             job = blocks;
+            jobGpuHolder = gpuHolder;
             next.store(0, std::memory_order_relaxed);
             copiedBlocks.store(0, std::memory_order_relaxed);
             finished = 0;
@@ -4517,6 +4520,7 @@ public:
         std::unique_lock lock(mutex);
         done.wait(lock, [&] { return finished == helpers; });
         job = {};
+        jobGpuHolder = false;
         return copiedBlocks.load(std::memory_order_relaxed);
     }
 
@@ -4546,13 +4550,18 @@ private:
         std::uint64_t seen = 0;
         for (;;) {
             std::span<const RefreshBlock> blocks;
+            bool gpuHolder = false;
             {
                 std::unique_lock lock(mutex);
                 if (!wake.wait(lock, token, [&] { return serial != seen; })) return;
                 seen = serial;
                 blocks = job;
+                gpuHolder = jobGpuHolder;
             }
-            work(blocks);
+            {
+                const CompareHelperScope scope(gpuHolder);
+                work(blocks);
+            }
             {
                 std::lock_guard lock(mutex);
                 ++finished;
@@ -4568,6 +4577,7 @@ private:
     std::condition_variable_any wake;
     std::condition_variable done;
     std::span<const RefreshBlock> job;
+    bool jobGpuHolder = false;
     std::uint64_t serial = 0;
     unsigned finished = 0;
     std::atomic<std::size_t> next{0};
@@ -5653,6 +5663,33 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {
         if (it->second->listed) hold.bytes += it->second->accounted;
     }
     return hold;
+}
+
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions) {
+    const auto firstEndingAfter = [&](std::uint64_t address) { return std::partition_point(space.begin(), space.end(), [&](const auto& range) { return range.end <= address; }); };
+    const auto covered = [&](const ShaderRecompiler::BdaAbi::Range& range) {
+        auto reached = range.begin;
+        for (auto at = firstEndingAfter(range.begin); at != space.end() && at->begin <= reached && reached < range.end; ++at) reached = at->end;
+        return reached >= range.end;
+    };
+    const auto overReadOnly = [&](std::uint64_t begin, std::uint64_t end) {
+        for (auto at = firstEndingAfter(begin); at != space.end() && at->begin < end; ++at) {
+            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return true;
+        }
+        return false;
+    };
+    AddressTableInputs inputs;
+    for (const auto& region : regions) {
+        if (region.overlay || !covered(region.range)) inputs.regions.push_back(region.range);
+    }
+    for (const auto& [begin, end] : writes) {
+        const bool overRegion = std::any_of(inputs.regions.begin(), inputs.regions.end(), [&](const auto& range) { return range.begin < end && begin < range.end; });
+        if (overRegion || overReadOnly(begin, end)) inputs.writes.emplace_back(begin, end);
+    }
+    if (inputs.writes.empty()) return inputs;
+    inputs.regions.clear();
+    for (const auto& region : regions) inputs.regions.push_back(region.range);
+    return inputs;
 }
 
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores) {
@@ -10895,24 +10932,20 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
-    if (!shadowOverlays.empty()) return std::nullopt;
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
-    const auto& spaceRanges = space->ranges;
-    const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
-        auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
-        for (; at != spaceRanges.end() && at->begin < written.second; ++at) {
-            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return false;
-        }
-        return true;
-    });
-    if (inWritable) return CachedTable{space->serial, &space->ranges};
-    std::vector<ShaderRecompiler::BdaAbi::Range> own;
+    std::vector<AddressTableRegion> own;
     own.reserve(regions.size());
-    for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own, addressStores);
+    for (const auto& region : regions) own.push_back({addressRange(region), region.overlay});
+    const auto inputs = AddressTableInputsOver(space->ranges, writes, own);
+    if (inputs.writes.empty() && inputs.regions.empty() && shadowOverlays.empty()) return CachedTable{space->serial, &space->ranges};
+    auto key = AddressTableKey(inputs.writes, inputs.regions, addressStores);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
+        if (std::find(inputs.writes.begin(), inputs.writes.end(), *at) == inputs.writes.end()) continue;
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
+    }
+    if (!shadowOverlays.empty()) {
+        key.push_back(std::numeric_limits<std::uint64_t>::max() - 2u);
+        for (const auto& overlay : shadowOverlays) key.insert(key.end(), {overlay.begin, overlay.end, overlay.deviceAddress, overlay.importBase, overlay.importAddress});
     }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
     std::lock_guard lock(space->tableMutex);
