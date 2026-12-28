@@ -107,6 +107,29 @@ await localConverterTypeError.self.onmessage({ data: { type: "convert", locale: 
 assert.equal(localConverterTypeError.progress.find(item => item.type === "error")?.message,
   translate("en", "converterFailure", { message: "converter module failed to load" }));
 assert.equal(localConverterTypeError.requests.length, 3);
+{
+  let inspections = 0;
+  let conversionLocale;
+  const cachedArchive = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { inspections++; return { selectedBytes: 0 }; }
+      async conversionInput(target, _toIntel, _report, locale) {
+        conversionLocale = locale;
+        throw new Error(translate(locale, "selectedTooLarge", { target }));
+      }
+      async close() {}
+    }
+  });
+  await cachedArchive.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+  await cachedArchive.self.onmessage({ data: { type: "convert", locale: "de", target: "linux", mode: "memory" } });
+  const error = cachedArchive.progress.find(item => item.type === "error");
+  assert.equal(conversionLocale, "de");
+  assert.equal(inspections, 1);
+  assert.equal(error?.message, translate("de", "errorPrefixed", {
+    name: "game.zip", message: translate("de", "selectedTooLarge", { target: "linux" })
+  }));
+  assert.equal(cachedArchive.requests.length, 0);
+}
 const workerProgress = await load(valid("linux"), { Archive: class {
   async inspect(report) {
     report({ phase: translate("en", "inspectingFiles"), phaseKey: "inspectingFiles", input: "main.elf", completed: 1, total: 2 });
