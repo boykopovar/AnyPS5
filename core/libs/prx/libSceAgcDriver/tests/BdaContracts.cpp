@@ -736,12 +736,16 @@ void RunBdaContractTests() {
         std::uint32_t types = 0;
         std::uint32_t loads = 0;
         std::uint32_t stores = 0;
+        std::uint32_t byteStores = 0;
     };
     const auto narrowUsage = [](std::span<const std::uint32_t> module) {
         NarrowUsage usage;
         std::unordered_set<std::uint32_t> halfTypes;
         std::unordered_set<std::uint32_t> halfPointers;
         std::unordered_set<std::uint32_t> halfPointerValues;
+        std::unordered_set<std::uint32_t> byteTypes;
+        std::unordered_set<std::uint32_t> bytePointers;
+        std::unordered_set<std::uint32_t> bytePointerValues;
         for (std::size_t at = 5u; at < module.size();) {
             const auto count = module[at] >> 16u;
             AgcDriver::Graphics::Require(count != 0u && at + count <= module.size(), "malformed shader while counting 16-bit storage access");
@@ -758,10 +762,14 @@ void RunBdaContractTests() {
                 ++usage.types;
                 halfTypes.insert(words[1]);
             }
+            if (op == spv::OpTypeInt && count == 4u && words[2] == 8u) byteTypes.insert(words[1]);
             if (op == spv::OpTypePointer && count == 4u && words[2] == spv::StorageClassPhysicalStorageBuffer && halfTypes.contains(words[3])) halfPointers.insert(words[1]);
+            if (op == spv::OpTypePointer && count == 4u && words[2] == spv::StorageClassPhysicalStorageBuffer && byteTypes.contains(words[3])) bytePointers.insert(words[1]);
             if (op == spv::OpConvertUToPtr && count >= 4u && halfPointers.contains(words[1])) halfPointerValues.insert(words[2]);
+            if (op == spv::OpConvertUToPtr && count >= 4u && bytePointers.contains(words[1])) bytePointerValues.insert(words[2]);
             if (op == spv::OpLoad && count >= 4u && halfTypes.contains(words[1])) ++usage.loads;
             if (op == spv::OpStore && count >= 3u && halfPointerValues.contains(words[1])) ++usage.stores;
+            if (op == spv::OpStore && count >= 3u && bytePointerValues.contains(words[1])) ++usage.byteStores;
             at += count;
         }
         return usage;
@@ -771,12 +779,18 @@ void RunBdaContractTests() {
     const auto halfStore = MakeBdaStoreTestShader(0x7fff12340000ULL, 0xa1b2c3d4u, 16, false, true);
     const auto halfStoreUsage = narrowUsage(halfStore);
     const auto storeUsageText = [](const NarrowUsage& usage, const std::vector<std::uint32_t>& shader) {
-        return std::string("cap=") + std::to_string(usage.capability) + " ext=" + std::to_string(usage.extension) + " types=" + std::to_string(usage.types) + " loads=" + std::to_string(usage.loads) + " stores=" + std::to_string(usage.stores) + " probes=" + std::to_string(CallSites(shader, "probe_bda_write_pointer"));
+        return std::string("cap=") + std::to_string(usage.capability) + " ext=" + std::to_string(usage.extension) + " types=" + std::to_string(usage.types) + " loads=" + std::to_string(usage.loads) + " stores=" + std::to_string(usage.stores) + " byteStores=" + std::to_string(usage.byteStores) + " probes=" + std::to_string(CallSites(shader, "probe_bda_write_pointer"));
     };
     AgcDriver::Graphics::Require(halfStoreUsage.capability && halfStoreUsage.extension && halfStoreUsage.types != 0u && halfStoreUsage.stores != 0u && CallSites(halfStore, "probe_bda_write_pointer") != 0u, "a 16-bit BDA store on a 16-bit storage target did not use a probed halfword store: " + storeUsageText(halfStoreUsage, halfStore));
     const auto twoAlignedStore = MakeBdaWriteTestShader(0x7fff12340002ULL, 0xa1b2c3d4u, 32, false, true);
     const auto twoAlignedUsage = narrowUsage(twoAlignedStore);
     AgcDriver::Graphics::Require(twoAlignedUsage.capability && twoAlignedUsage.extension && twoAlignedUsage.types != 0u && twoAlignedUsage.stores >= 2u && CallSites(twoAlignedStore, "probe_bda_write_pointer") != 0u, "a 2-byte-aligned 32-bit BDA store on a 16-bit storage target did not use probed halfword stores: " + storeUsageText(twoAlignedUsage, twoAlignedStore));
+    const auto oddStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 32, false, true);
+    const auto oddUsage = narrowUsage(oddStore);
+    AgcDriver::Graphics::Require(oddUsage.capability && oddUsage.extension && oddUsage.types != 0u && oddUsage.stores >= 3u && oddUsage.byteStores >= 3u && CallSites(oddStore, "probe_bda_write_pointer") == 1u, "an odd 32-bit BDA store on a 16-bit storage target did not use one probed byte-halfword-byte sequence: " + storeUsageText(oddUsage, oddStore));
+    const auto oddHalfStore = MakeBdaWriteTestShader(0x7fff12340001ULL, 0xa1b2c3d4u, 16, false, true);
+    const auto oddHalfUsage = narrowUsage(oddHalfStore);
+    AgcDriver::Graphics::Require(oddHalfUsage.capability && oddHalfUsage.extension && oddHalfUsage.types != 0u && oddHalfUsage.stores >= 1u && oddHalfUsage.byteStores >= 3u && CallSites(oddHalfStore, "probe_bda_write_pointer") == 1u, "an odd 16-bit BDA store on a 16-bit storage target did not use two probed byte stores: " + storeUsageText(oddHalfUsage, oddHalfStore));
     const auto halfRead = MakeBdaTestShader(0x7fff12340000ULL, 16, 0, true);
     const auto halfReadUsage = narrowUsage(halfRead);
     AgcDriver::Graphics::Require(halfReadUsage.capability && halfReadUsage.extension && halfReadUsage.types != 0u && halfReadUsage.loads != 0u && CallSites(halfRead, "probe_bda_pointer") != 0u, "a 16-bit BDA read on a 16-bit storage target did not use a probed halfword load");
