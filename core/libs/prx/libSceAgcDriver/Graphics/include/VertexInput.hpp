@@ -127,7 +127,10 @@ inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& a
 
 inline bool VertexFetchNeedsResolvedIndex(const ShaderRecompiler::VertexAttribute& attribute) {
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-    return !NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 1u;
+    if (NullVertexDescriptor(attribute) || stride == 0) return false;
+    const auto select = VertexBufferOutOfBoundsSelect(attribute);
+    if (select == 1u) return attribute.resource.fields[2] == 0;
+    return select >= 2u && !VertexFetchOutOfRange(attribute);
 }
 
 inline VertexFormat ZeroVertexFormat(const ShaderRecompiler::VertexAttribute& attribute) {
@@ -362,8 +365,8 @@ inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute&
     const auto index = attribute.fetchIndex == 0 ? maxIndex : firstInstance + instances - 1u;
     const auto bytes = DecodeVertexFormat(attribute).bytes;
     const auto select = VertexBufferOutOfBoundsSelect(attribute);
-    const auto recordsUnchecked = stride == 0 ? select != 1u : select <= 1u;
-    if (!recordsUnchecked && index >= records) {
+    const auto indexChecked = stride == 0 && select == 1u;
+    if (indexChecked && index >= records) {
         Require(false, "vertex fetch exceeds descriptor record count: OOB_SELECT " + std::to_string(select) + ", stride " + std::to_string(stride) + ", NUM_RECORDS " + std::to_string(records) + (attribute.fetchIndex == 0 ? ", vertex index " : ", instance index ") + std::to_string(index));
     }
     const auto required = static_cast<std::uint64_t>(stride) * index + bytes;
@@ -449,6 +452,59 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
         zeroFrom = std::max(zeroFrom, attribute.resource.fields[2]);
     }
     return zeroFrom;
+}
+
+inline bool ZeroFetchAllZeroPadded(std::span<const ShaderRecompiler::VertexAttribute> attributes) {
+    for (const auto& attribute : attributes) {
+        if (NullVertexDescriptor(attribute) || attribute.fetchIndex != 0) continue;
+        const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
+        const auto select = VertexBufferOutOfBoundsSelect(attribute);
+        if (stride == 0) {
+            if (select == 1u) return false;
+            continue;
+        }
+        if (select != 0u) return false;
+    }
+    return true;
+}
+
+struct ZeroFetchClamp {
+    std::uint32_t limit;
+    std::uint32_t vertexOffset;
+    bool baseRecord = false;
+};
+
+inline std::optional<std::uint32_t> ZeroFetchBaseRecord(std::optional<std::uint32_t> zeroFrom, std::uint32_t lowest, std::uint32_t firstVertex) {
+    if (!zeroFrom || *zeroFrom == 0u || *zeroFrom > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) return std::nullopt;
+    const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    if (static_cast<std::int64_t>(lowest) + base < static_cast<std::int64_t>(*zeroFrom)) return std::nullopt;
+    return *zeroFrom;
+}
+
+inline bool ZeroFetchBasePastSlack(std::uint32_t zeroFrom, std::uint32_t highest, std::uint32_t firstVertex, std::uint32_t slack = 0x10000u) {
+    const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    return static_cast<std::int64_t>(highest) + base >= static_cast<std::int64_t>(zeroFrom) + static_cast<std::int64_t>(slack);
+}
+
+inline std::optional<ZeroFetchClamp> ZeroFetchClampFor(std::optional<std::uint32_t> zeroFrom, std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex, std::uint32_t slack = 0x10000u, bool allowBaseClamp = true) {
+    if (!zeroFrom) return std::nullopt;
+    const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    if (allowBaseClamp) {
+        if (const auto record = ZeroFetchBaseRecord(zeroFrom, lowest, firstVertex); record && ZeroFetchBasePastSlack(*record, highest, firstVertex, slack)) return ZeroFetchClamp{0u, *record, true};
+    }
+    const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - base, 0, std::numeric_limits<std::uint32_t>::max()));
+    if (highest >= limit && highest - limit >= slack) return ZeroFetchClamp{limit, firstVertex};
+    return std::nullopt;
+}
+
+inline bool VertexFetchAliasesTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t firstByte, bool zeroPaddedVertex, bool hasColorTarget, std::uint64_t targetAddress, std::uint64_t targetBytes) {
+    if (!hasColorTarget || zeroPaddedVertex) return false;
+    return address + bytes > targetAddress && targetAddress + targetBytes > address + firstByte;
+}
+
+inline bool IndexedVertexRangeFits(std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex) {
+    const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    return static_cast<std::int64_t>(lowest) + offset >= 0 && static_cast<std::int64_t>(highest) + offset <= static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
 }
 
 struct DrawIndexBounds {

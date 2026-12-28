@@ -32,7 +32,9 @@ constexpr std::uint32_t Clear = 0x11223344u;
 constexpr std::uint32_t Drawn = 0xffffffffu;
 
 alignas(4096) std::array<std::byte, 3 * 65536> SurfaceStorage{};
-const std::span<std::byte, 65536> Surface{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(SurfaceStorage.data()) + 65535u) & ~std::uintptr_t{65535u}), 65536};
+alignas(4096) std::array<std::byte, 2 * 65536> OtherStorage{};
+std::uintptr_t blockIn(std::span<const std::byte> storage) { return (reinterpret_cast<std::uintptr_t>(storage.data()) + 65535u) & ~std::uintptr_t{65535u}; }
+const std::span<std::byte, 65536> Surface{reinterpret_cast<std::byte*>(blockIn(SurfaceStorage)), 65536};
 alignas(4096) std::array<std::uint8_t, 4096> Cmask{};
 alignas(4096) std::array<std::uint8_t, 4096> Keys{};
 alignas(4096) std::array<std::uint8_t, 2 * 4096> LayerCmask{};
@@ -76,7 +78,7 @@ void prepare(const ColorTarget& color, const std::function<bool(std::uint32_t, s
     AgcDriver::GuestMemory::Write(color.cmaskAddress, mask);
 }
 
-void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D scissor) {
+void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D scissor, bool wait = true) {
     ShaderRecompiler::RecompileResult vertex;
     vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
     ShaderRecompiler::RecompileResult fragment;
@@ -102,7 +104,7 @@ void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, VkRect2D sc
     state.blendConstants = {};
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     device.Draw(state, {0, 3, 0, 1, 0, false}, shaders);
-    device.WaitIdle();
+    if (wait) device.WaitIdle();
 }
 
 void expect(AgcDriver::VulkanDevice& device, const ColorTarget& color, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& texel, const std::string& what) {
@@ -148,6 +150,42 @@ void run(AgcDriver::VulkanDevice& device, ColorTileMode mode, const std::string&
     prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX >= 3 && tileY == 1; });
     draw(device, color, {{0, 0}, {Width, 4}});
     expect(device, color, [](std::uint32_t x, std::uint32_t y) { return y < 4 ? Drawn : y >= 8 && x >= 24 ? Clear : Stale; }, name + " fast-cleared bottom edge tiles under a draw of the top rows");
+}
+
+void queuedClear(AgcDriver::VulkanDevice& device) {
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{Stale, Stale, Stale, Stale};
+        if (!device.FillBuffer(blockIn(OtherStorage), sizeof(pattern), pattern)) {
+            std::printf("the case of a clear queued between draws is left out, the device does not import guest memory\n");
+            return;
+        }
+        device.WaitIdle();
+    }
+    const auto color = target(ColorTileMode::RenderTarget);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    draw(device, color, {{0, 0}, {Width, Height}});
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    auto other = color;
+    other.address = blockIn(OtherStorage);
+    other.surfaceAddress = other.address;
+    other.cmaskAddress = 0;
+    other.cmaskBytes = 0;
+    draw(device, other, {{0, 0}, {20, Height}}, false);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::vector<std::byte> cleared(color.cmaskBytes);
+        const auto stamp = AgcDriver::GuestMemory::MarkWritten(color.cmaskAddress, cleared.size());
+        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, stamp, 0, false);
+        Require(reason == 0, "the CMASK clear was not queued behind the draw, reason " + std::to_string(reason));
+    }
+    draw(device, color, {{40, 0}, {Width - 40, Height}}, false);
+    draw(device, color, {{0, 0}, {Width, 4}}, false);
+    expect(device, color, [](std::uint32_t x, std::uint32_t y) { return x >= 40 || y < 4 ? Drawn : Clear; }, "a target cleared by a queued store between draws");
 }
 
 void unknownCode(AgcDriver::VulkanDevice& device) {
@@ -282,10 +320,12 @@ int main() {
             mutation.Add(Keys.data(), Keys.size(), true, true, true);
             mutation.Add(LayerCmask.data(), LayerCmask.size(), true, true, true);
             mutation.Add(LayerKeys.data(), LayerKeys.size(), true, true, true);
+            mutation.Add(OtherStorage.data(), OtherStorage.size(), true, true, true);
         }
         run(*device, ColorTileMode::Linear, "linear");
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
+        queuedClear(*device);
         unknownCode(*device);
         oneFragment(*device);
         dccTarget(*device);
@@ -301,6 +341,7 @@ int main() {
             mutation.Remove(Keys.data());
             mutation.Remove(LayerCmask.data());
             mutation.Remove(LayerKeys.data());
+            mutation.Remove(OtherStorage.data());
         }
         std::cout << "CMASK fast clear draw and eliminate tests passed\n";
         return 0;

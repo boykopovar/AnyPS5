@@ -3,6 +3,7 @@
 
 #include <sched.h>
 #include "SceTypes.hpp"
+#include "prx/libkernel/Pthread/include/RecursiveTimedMutex.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <atomic>
 #include <bit>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <pthread.h>
@@ -42,7 +44,7 @@ struct PthreadMutexattrPrivate {
 constexpr int ADAPTIVE_MUTEX_SPINS = 2000;
 
 struct PthreadMutexPrivate {
-    std::recursive_timed_mutex _rmtx;
+    RecursiveTimedMutex _rmtx;
     std::timed_mutex _mtx;
     MutexType _type;
     std::atomic<std::thread::id> _owner;
@@ -195,7 +197,7 @@ struct PthreadPrivate {
     std::atomic<bool> cancelPending{false};
     std::mutex cancelLock;
     TimedWait::Condition* cancelWait = nullptr;
-    bool cancelWaitExiting = false;
+    bool cancelWaitInactive = false;
     std::uint32_t hostMxcsr = 0x1f80;
 
     explicit PthreadPrivate(const PthreadAttrPrivate* attr = nullptr);
@@ -207,6 +209,7 @@ struct PthreadPrivate {
 };
 
 bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end);
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRanges(std::uintptr_t start, std::uintptr_t end);
 bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end);
 void NoteGuestStackProtection(std::uintptr_t start, std::size_t bytes, bool readWrite);
 #ifdef _WIN32

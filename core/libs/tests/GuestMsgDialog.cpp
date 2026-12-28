@@ -3,12 +3,14 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -27,6 +29,17 @@ void Require(bool value, const char* what) {
     if (value) return;
     std::fprintf(stderr, "msg dialog: %s\n", what);
     std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct UserMessage {
@@ -67,7 +80,7 @@ void Results() {
     Require(sceMsgDialogGetResult(&result) == 0, "the result of a finished dialog");
     Require(result.mode == 0 && result.result == 0 && result.button_id == 2, "a YES_NO_FOCUS_NO dialog without UI did not answer NO with result 0");
     Require(std::all_of(std::begin(result.reserved), std::end(result.reserved), [](char byte) { return byte == 0; }), "the reserved bytes of the result were not cleared");
-    Require(sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)) == ErrArgNull, "an unwritable result pointer");
+    Require(Faults([] { sceMsgDialogGetResult(reinterpret_cast<MsgDialogResult*>(0x10)); }, "sceMsgDialogGetResult"), "an unwritable result pointer faults");
 
     ModalDialogSetPresenter_nid_postfix(true);
     UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
@@ -98,6 +111,44 @@ void Results() {
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
+void ClosePreservesConcurrentAnswer() {
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0, "initialize for concurrent close");
+    UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
+    Param param(MsgDialog::ModeUserMsg, &yesNo);
+    constexpr int rounds = 512;
+    std::atomic<bool> confirm{false};
+    std::thread player([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (!confirm.load()) std::this_thread::yield();
+            ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+            confirm.store(false);
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        Require(sceMsgDialogOpen(&param) == 0, "open for concurrent close");
+        ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+        ModalDialogView view;
+        Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && view.buttons[1].selected, "NO was not focused");
+        confirm.store(true);
+        const int code = sceMsgDialogClose();
+        while (confirm.load()) std::this_thread::yield();
+        MsgDialogResult result{};
+        Require(sceMsgDialogGetResult(&result) == 0, "missing result after concurrent close");
+        std::size_t chosen = 0;
+        const auto state = Session(&chosen);
+        if (state == ModalDialogState::Answered) {
+            Require(chosen == 1 && result.button_id == MsgDialog::ButtonIdNo, "concurrent close discarded NO");
+            Require(code == ErrNotRunning, "close succeeded after the answer");
+        } else {
+            Require(state == ModalDialogState::Closed && code == 0 && result.button_id == MsgDialog::ButtonIdOk, "close lost to late input");
+        }
+    }
+    player.join();
+    Require(sceMsgDialogTerminate() == 0, "terminate after concurrent close");
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
@@ -240,6 +291,7 @@ void LogTextSanitization() {
 
 int main() {
     Results();
+    ClosePreservesConcurrentAnswer();
     Headless();
     Shown();
     NotPresented();
