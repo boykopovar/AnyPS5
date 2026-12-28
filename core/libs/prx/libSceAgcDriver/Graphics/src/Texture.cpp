@@ -22,6 +22,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
@@ -37,6 +38,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
@@ -438,7 +440,7 @@ namespace {
 void ChainMinLod(const Context& context, const GuestTextureResource& descriptor, VkImageViewCreateInfo& viewInfo, VkImageViewMinLodCreateInfoEXT& minLod, std::uint32_t firstImageLevel = 0) {
     const auto clamp = EffectiveMinLod(descriptor);
     if (clamp <= static_cast<float>(firstImageLevel)) return;
-    Require(context.imageViewMinLod || context.shaderImageMinLod, "guest texture descriptor uses a minimum LOD clamp, which needs VK_EXT_image_view_min_lod, or shaderResourceMinLod without graphics pipeline libraries");
+    Require(context.imageViewMinLod || context.shaderImageMinLod, "guest texture descriptor uses a minimum LOD clamp, which needs VK_EXT_image_view_min_lod or shaderResourceMinLod");
     if (!context.imageViewMinLod) return;
     minLod.minLod = clamp - static_cast<float>(firstImageLevel);
     minLod.pNext = viewInfo.pNext;
@@ -659,7 +661,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         const VkImageAspectFlags aspect = depthCompare || nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         const VkImageAspectFlags barrierAspect = nativeDepth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : aspect;
         const bool unpackDepthStencil = !depthCompare && IsUnpackedDepthStencilFormat(descriptor.format);
-        const bool depthToFloat = depthCompare && IsUnpackedDepthStencilFormat(descriptor.format) && colorFormat == VK_FORMAT_R32_SFLOAT;
+        const bool depth32Extract = depthCompare && descriptor.format == 146u;
+        const bool depthToFloat = depthCompare && descriptor.format == 141u && colorFormat == VK_FORMAT_R32_SFLOAT;
         if (IsBlockCompressed(descriptor.format)) {
             Require(decodeBc1 || context.textureCompressionBC, "device does not support BC compressed textures");
         }
@@ -721,7 +724,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             else uploaded.push_back({layer, static_cast<std::uint64_t>(packed - packedSlabs->begin()) * slabBytes, uploaded.size() * sliceLinearBytes});
         }
         const auto linearBytes = sliceLinearBytes * uploaded.size();
-        const std::uint64_t copyScale = decodeBc1 ? 8u : unpackDepthStencil ? 2u : 1u;
+        const std::uint64_t copyScale = decodeBc1 ? 8u : unpackDepthStencil && BytesPerElement(descriptor.format) == 4u ? 2u : 1u;
         Require(std::max(sliceLinearBytes, linearBytes) <= std::numeric_limits<std::size_t>::max() / copyScale, "sampled texture upload buffer size overflows");
 
         const bool depth1D = depthCompare && (descriptor.dimension == TextureDimension::k1D || descriptor.dimension == TextureDimension::k1DArray);
@@ -910,9 +913,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     detiler.Dispatch(commands, descriptor.tileMode, elementBytes, tiled->Handle(), packedSlabs.has_value() ? slot.tiledOffset + mip.tiledOffset : geometry.GuestOffset(slot.layer, mip), linear->Handle(), slot.linearOffset + mip.linearOffset, mip, false, slot.layer, geometry.thick, {.pipeBankXor = descriptor.pipeBankXor});
                 }
             }
-            const bool depth32Extract = descriptor.format == 146u;
             if (!uploaded.empty() && (IsRepackedTextureFormat(descriptor.format) || depthToFloat || depth32Extract || unpackDepthStencil)) {
-                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : unpackDepthStencil ? TextureRepack::DepthStencilToFloat : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
+                const auto repack = depth32Extract ? TextureRepack::Depth32Stride : unpackDepthStencil ? DepthStencilUnpackFor(descriptor.format) : depthToFloat ? TextureRepack::DepthToFloat : TextureRepackFor(descriptor.format);
                 if ((depth32Extract || unpackDepthStencil) && repacked == nullptr) repacked = recorder != nullptr ? recorder->UploadScratchBuffer(Recorder::UploadScratch::Repack, static_cast<std::size_t>(linearBytes * copyScale)) : std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes * copyScale), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                 for (const auto& slot : uploaded) {
@@ -1057,7 +1059,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                     char name[64];
                     std::snprintf(name, sizeof(name), "texture_%llx_%d.raw", static_cast<unsigned long long>(descriptor.baseAddress), count++);
                     if (std::FILE* file = std::fopen(name, "wb")) {
-                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : unpackDepthStencil ? VK_FORMAT_D24_UNORM_S8_UINT : vkFormat;
+                        const auto dumpFormat = decodeBc1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : unpackDepthStencil ? ResolveTextureFormat(descriptor.format) : vkFormat;
                         const auto& mip = mips[firstLevel + firstUploaded];
                         const std::uint32_t header[3] = {mip.pitchBytes / static_cast<std::uint32_t>(elementBytes), mip.height, static_cast<std::uint32_t>(dumpFormat)};
                         std::fwrite(header, sizeof(header), 1, file);
@@ -1142,7 +1144,7 @@ bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureR
     }
     if (!IsBlockCompressed(descriptor.format) || IsBlockCompressed(from.format) || BytesPerElement(from.format) != BytesPerElement(descriptor.format)) return false;
     if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return false;
-    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || StorageDimension(descriptor) != StorageDimension(from) || descriptor.tileMode != from.tileMode || descriptor.depthOrLastArray != from.depthOrLastArray || descriptor.mipCount > from.mipCount) return false;
+    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || StorageDimension(descriptor) != StorageDimension(from) || descriptor.tileMode != from.tileMode || descriptor.depthOrLastArray != from.depthOrLastArray || !LevelsLieAsInChain(descriptor, from)) return false;
     for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
         const auto width = std::max(descriptor.width >> level, 1u);
         const auto height = std::max(descriptor.height >> level, 1u);
@@ -1155,7 +1157,7 @@ bool Texture::CanBlockCopyFrom(const StorageTexture& source, const GuestTextureR
 bool Texture::CanRepackCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor) {
     const auto& from = source.Descriptor();
     if (!IsRepackedTextureFormat(descriptor.format) || descriptor.dimension == TextureDimension::k3D || ResolveTextureFormat(from.format) != ResolveTextureFormat(descriptor.format)) return false;
-    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.width != from.width || descriptor.height != from.height || !ArrayLayersServeView(from, descriptor) || descriptor.tileMode != from.tileMode || descriptor.mipCount > from.mipCount) return false;
+    if (descriptor.baseAddress != from.baseAddress || descriptor.pipeBankXor != from.pipeBankXor || descriptor.width != from.width || descriptor.height != from.height || !ArrayLayersServeView(from, descriptor) || descriptor.tileMode != from.tileMode || !LevelsLieAsInChain(descriptor, from)) return false;
     const auto geometry = DescribeSurface(descriptor);
     return geometry.imageDepth == 1 && source.ImageDepth() == 1 && source.ImageLayers() >= geometry.imageLayers;
 }
@@ -1580,7 +1582,7 @@ bool Texture::CanCopyFrom(const StorageTexture& source, const GuestTextureResour
     // Same memory, same layout, same texel size: the GPU copy reinterprets the texels exactly as a
     // guest read through the sampled descriptor would.
     if (IsRepackedTextureFormat(descriptor.format) || IsUnpackedDepthStencilFormat(descriptor.format)) return false;
-    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && descriptor.mipCount <= from.mipCount && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
+    return descriptor.baseAddress == from.baseAddress && descriptor.pipeBankXor == from.pipeBankXor && descriptor.width == from.width && descriptor.height == from.height && SameSurfaceLayout(descriptor, from) && ArrayLayersServeView(from, descriptor) && descriptor.tileMode == from.tileMode && LevelsLieAsInChain(descriptor, from) && BytesPerElement(descriptor.format) == BytesPerElement(from.format) && BlockWidth(descriptor.format) == BlockWidth(from.format) && source.AllowsSampledFormat(descriptor.format);
 }
 
 Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components) : context(context), storageSource(source) {
@@ -2349,6 +2351,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         pendingMiss.assign(trackedLayers, BaselineMiss::None);
         layerRecorded.assign(trackedLayers, 0);
         layerPending.assign(trackedLayers, false);
+        if (trackedLayers == 1 && !blockUnits && descriptor.dccAddress == 0 && guestBytes != 0) blocksResolved.assign(static_cast<std::size_t>((descriptor.baseAddress + guestBytes - 1) / 65536 - descriptor.baseAddress / 65536 + 1), false);
         layerOriginal.assign(trackedLayers, true);
         layerUnmapped.assign(trackedLayers, false);
         savedTicket.assign(trackedLayers, 0);
@@ -3470,6 +3473,10 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         } else {
             for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
                 if (GuestMemory::UnchangedSince(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), layerGeneration[layer])) continue;
+                if (changedByPartialStoreOnly(layer)) {
+                    layerGeneration[layer] = advanceUnchanged(layer, currentFor(layer));
+                    continue;
+                }
                 if (!keysChanged && rewatchProof(layerBegin(layer), layerBegin(layer) + layerBytes(layer), false) == RewatchProof::Unchanged) {
                     rewatchedConfirms.fetch_add(1, std::memory_order_relaxed);
                     layerGeneration[layer] = currentFor(layer);
@@ -5536,12 +5543,16 @@ bool StorageTexture::overlaps(std::uint64_t address, std::size_t bytes) const {
 
 bool StorageTexture::pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0 || guestBytes == 0 || !overlaps(address, bytes)) return false;
-    if (trackedLayers <= 1 || trackedLayerBytes == 0) return layerPending.Any();
     const auto base = descriptor.baseAddress;
     const auto tail = base + guestBytes - 1;
+    const auto lastAddress = (bytes - 1) <= (tail - address) ? address + (bytes - 1) : tail;
+    if (!blocksResolved.empty()) {
+        const auto firstBlock = static_cast<std::size_t>(std::max(address, base) / 65536 - base / 65536);
+        if (blocksResolved.AllIn(firstBlock, static_cast<std::size_t>(lastAddress / 65536 - base / 65536) - firstBlock + 1)) return false;
+    }
+    if (trackedLayers <= 1 || trackedLayerBytes == 0) return layerPending.Any();
     const auto first = address <= base ? std::size_t{0} : static_cast<std::size_t>((address - base) / trackedLayerBytes);
     if (first >= trackedLayers) return false;
-    const auto lastAddress = (bytes - 1) <= (tail - address) ? address + (bytes - 1) : tail;
     const auto last = std::min<std::size_t>(static_cast<std::size_t>((lastAddress - base) / trackedLayerBytes), trackedLayers - 1);
     return layerPending.AnyIn(first, last - first + 1);
 }
@@ -5574,7 +5585,7 @@ bool StorageTexture::keysFillMatches(std::uint64_t address, std::size_t bytes, b
 
 bool StorageTexture::keysReplacedByClear() const {
     const auto keyCount = DccKeyBytes(guestBytes);
-    if (keyCount == 0 || keyCount != DccKeyCount(descriptor, guestBytes) || keyProof.generation == 0 || keyProof.keys != uploadedKeys || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    if (keyCount == 0 || keyProof.generation == 0 || keyProof.keys != uploadedKeys || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
     if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) return false;
     if (!GuestMemory::CpuWroteSince(descriptor.dccAddress, keyCount, keyProof.generation)) return false;
     const auto keys = ReadDccKeys(descriptor.dccAddress, guestBytes);
@@ -5728,9 +5739,13 @@ void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
         pendingSnapshotHeld.assign(trackedLayers, false);
     }
     const auto last = std::min<std::uint32_t>(first + count, trackedLayers);
-    bool starts = false;
-    for (auto layer = first; layer < last; ++layer) starts = starts || !layerPending[layer];
-    bool snapshot = starts && guestBytes <= GenerationBaselineBytes && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !MultisampleColorTargetOverlaps(descriptor.baseAddress, guestBytes);
+    const bool starts = first < last && !layerPending.AllIn(first, last - first);
+    if (!starts) {
+        const auto stamp = GuestMemory::WriteWatched() ? GuestMemory::TrackerGeneration() : 0u;
+        if (first < last) std::fill(gpuWrittenAt.begin() + first, gpuWrittenAt.begin() + last, stamp);
+        return;
+    }
+    bool snapshot = guestBytes <= GenerationBaselineBytes && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !MultisampleColorTargetOverlaps(descriptor.baseAddress, guestBytes);
     for (std::uint32_t unit = 0; snapshot && unit < trackedLayers; ++unit) snapshot = unitSettled(unit);
     if (snapshot && pendingSnapshot.size() != guestBytes) pendingSnapshot.assign(static_cast<std::size_t>(guestBytes), std::byte{0});
     const auto stamp = GuestMemory::WriteWatched() ? GuestMemory::TrackerGeneration() : 0u;
@@ -5852,11 +5867,13 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         records.byAddress[descriptor.baseAddress] = {descriptor.width, descriptor.height, descriptor.tileMode, descriptor.dimension, descriptor.format, ++records.serial};
     }
     noteGpuWrite(first, count);
+    const bool resolvedRewritten = blocksResolved.Any();
+    if (resolvedRewritten) blocksResolved.assign(blocksResolved.size(), false);
     GuestMemory::NoteGpuPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
     const auto recorded = NextRecordOrder();
-    for (std::uint32_t layer = first; layer < first + count && layer < layerRecorded.size(); ++layer) layerRecorded[layer] = recorded;
+    if (first < layerRecorded.size()) std::fill_n(layerRecorded.begin() + first, std::min<std::size_t>(count, layerRecorded.size() - first), recorded);
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
@@ -5966,7 +5983,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     if (const auto format = ResolveTextureFormat(descriptor.format); format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_UNORM) eightBitWrites().fetch_add(1, std::memory_order_release);
     const bool wasLent = std::exchange(lent, false);
     if (dirty) {
-        if (wasLent || newUnits) BumpPendingSerial();
+        if (wasLent || newUnits || resolvedRewritten) BumpPendingSerial();
         return;
     }
     listPending();
@@ -6012,6 +6029,12 @@ void StorageTexture::listPending() {
     }
     dirty = true;
     pending.textures.push_back(this);
+}
+
+bool StorageTexture::HasUnstoredResults() const {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return dirty || holdsSlot;
 }
 
 bool StorageTexture::Dirty() const {
@@ -6378,7 +6401,19 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 }
 #endif
 
+// A texture trap over exactly a label demand page would share that page's trap, and a read of it
+// would resolve as a label read, which does not publish the texture, and any other overlap is
+// refused: a texture over a demand page is stored instead.
+bool TrapTextureReads(std::uint64_t address, std::size_t bytes) {
+    if (LabelDemand::NoteImage(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes))) return false;
+    return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+}
+
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
+    if (LabelDemand::Owns(begin, end)) {
+        LabelDemand::Resolve(begin, end);
+        return;
+    }
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -6413,6 +6448,14 @@ void waitForIdlePublish(const char* reason) {
 
 }
 
+bool LabelReadTrapsReady() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    return LabelTrapsEnabled();
+#else
+    return false;
+#endif
+}
+
 namespace {
 
 bool& GpuOrderedFlush() {
@@ -6427,7 +6470,15 @@ bool& GpuOrderedSkipped() {
 
 }
 
+bool StorageTexture::FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason) {
+    return flushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, VK_NULL_HANDLE, true);
+}
+
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
+    return flushPending(address, bytes, except, reason, scope, published, waited, device, false);
+}
+
+bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool gpuAccess) {
     if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
@@ -6657,7 +6708,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
             // store re-registers the image for them).
-            texture->writeBack(address, bytes);
+            texture->writeBack(address, bytes, gpuAccess);
         } catch (...) {
             if (!failure) failure = std::current_exception();
             if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
@@ -6669,7 +6720,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
         for (const auto* texture : failed) {
-            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) continue;
             texture->readTrapped.store(true, std::memory_order_release);
             texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         }
@@ -7111,6 +7162,7 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
                 const auto& context = texture->context;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     Check(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device), "private image readback wait");
                 }
                 Buffer host(context, static_cast<std::size_t>(texture->sliceLinearBytes * texture->arrayLayers), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -7224,7 +7276,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
-    if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) return false;
+    if (!TrapTextureReads(address, bytes)) return false;
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7323,7 +7375,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) {
+                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
                     texture->readTrapped.store(true, std::memory_order_release);
                     texture->readTrapGeneration = generation;
                     continue;
@@ -8487,6 +8539,28 @@ std::vector<StorageTexture::DccKeyWriterHit> StorageTexture::DccKeyWriterHits(st
     return hits;
 }
 
+void StorageTexture::TraceDccKeyWriters(const char* writer, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
+    const auto hits = DccKeyWriterHits(writes);
+    if (hits.empty()) return;
+    const auto packet = GuestMemory::CurrentPacket();
+    for (const auto& hit : hits) {
+        std::fprintf(stderr,
+            "[dcc-keys] possible writer %s surface 0x%llx+0x%llx (%s) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x%x queue 0x%x)\n",
+            writer,
+            static_cast<unsigned long long>(hit.surfaceAddress),
+            static_cast<unsigned long long>(hit.surfaceBytes),
+            DccKeysName(hit.uploadedKeys),
+            static_cast<unsigned long long>(hit.keysAddress),
+            static_cast<unsigned long long>(hit.keysBytes),
+            static_cast<unsigned long long>(hit.writeBegin),
+            static_cast<unsigned long long>(hit.writeEnd),
+            static_cast<unsigned long long>(hit.hitBegin),
+            static_cast<unsigned long long>(hit.hitEnd),
+            packet.opcode,
+            packet.queue);
+    }
+}
+
 std::size_t StorageTexture::ClearByKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key) {
     static const bool enabled = [] { const char* text = std::getenv("APS5_KEYS_FILL_CLEAR"); return text != nullptr && std::strcmp(text, "1") == 0; }();
     if (!enabled) return 0;
@@ -8581,7 +8655,22 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
     return true;
 }
 
-bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::bytesBetweenTexels(std::uint32_t layer) const {
+    constexpr std::uint64_t FillGranule = 16;
+    constexpr std::uint64_t JoinedDistance = 65536;
+    const auto first = layer == WholeImage ? std::uint64_t{0} : geometry.GuestLayerOffset(layer);
+    const std::pair<std::uint64_t, std::uint64_t> range{first, first + (layer == WholeImage ? guestBytes : geometry.layerBytes)};
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> joined;
+    for (const auto& [from, to] : uncoveredBytes(std::span(&range, 1))) {
+        const auto begin = descriptor.baseAddress + from / FillGranule * FillGranule;
+        const auto end = descriptor.baseAddress + std::min((to + FillGranule - 1) / FillGranule * FillGranule, range.second);
+        if (!joined.empty() && begin <= joined.back().second + JoinedDistance) joined.back().second = end;
+        else joined.emplace_back(begin, end);
+    }
+    return joined;
+}
+
+bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::uint32_t layer, const char*& refusal, bool allowRegisterClear, const FillBytes& fillBetweenTexels) {
     // Debug aid (APS5_TRACE_FILL_COVER=1): the first layer covers refused, with the surface, the
     // pattern and the generation the refusal was memoized at (ClassifyFill's layerRefusedGeneration).
     static const bool trace = std::getenv("APS5_TRACE_FILL_COVER") != nullptr;
@@ -8675,6 +8764,9 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // A neighbour's results shadowed in the range's edge units reach the import before the stamp
     // below makes those units stale (nothing for a 64 KiB-multiple surface).
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
+    if (fillBetweenTexels) {
+        for (const auto& [from, to] : bytesBetweenTexels(layer)) fillBetweenTexels(from, static_cast<std::size_t>(to - from));
+    }
     GuestMemory::MarkWritten(begin, bytes);
     const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);
@@ -8969,7 +9061,7 @@ std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice devi
 bool StorageTexture::SameSurfaceShape(const StorageTexture& other) const {
     const auto& mine = descriptor;
     const auto& theirs = other.descriptor;
-    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && SameSurfaceLayout(mine, theirs) && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
+    return guestBytes == other.guestBytes && mine.width == theirs.width && mine.height == theirs.height && SameSurfaceLayout(mine, theirs) && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && mine.dimension == theirs.dimension && mine.format == theirs.format && storageFormat == other.storageFormat && geometry.imageLayers == other.geometry.imageLayers && geometry.imageDepth == other.geometry.imageDepth;
 }
 
 bool StorageTexture::ImageCoversGuestBytes() const {
@@ -9175,6 +9267,18 @@ void StorageTexture::blockGenerations(std::vector<std::uint64_t>& generations) c
         const auto end = layerBegin(layer) + layerBytes(layer);
         for (auto at = layerBegin(layer) & ~(block - 1); at < end; at += block) generations[static_cast<std::size_t>((at - spanBegin) / block)] = layerGeneration[layer];
     }
+}
+
+bool StorageTexture::changedByPartialStoreOnly(std::uint32_t layer) const {
+    if (!layerPending[layer] || !blocksResolved.Any()) return false;
+    constexpr std::uint64_t block = 65536;
+    const auto begin = layerBegin(layer);
+    const auto end = begin + layerBytes(layer);
+    for (auto at = begin / block * block; at < end; at += block) {
+        const auto from = std::max(at, begin);
+        if (!GuestMemory::UnchangedSince(from, static_cast<std::size_t>(std::min(at + block, end) - from), unitBlockGeneration(layer, at))) return false;
+    }
+    return true;
 }
 
 std::uint64_t StorageTexture::unitBlockGeneration(std::uint32_t unit, std::uint64_t at) const {
@@ -9406,15 +9510,17 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
             const auto offset = theirs.baseAddress - mine.baseAddress;
             const bool sameTexels = planar(mine) && planar(theirs) && mine.format == theirs.format && mine.width == theirs.width && mine.height == theirs.height && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.samples == theirs.samples && theirs.baseArray == 0 && SameSurfaceLayout(mine, theirs);
             const bool wholeLayers = candidate->trackedLayers == candidate->geometry.imageLayers && candidate->trackedLayerBytes == trackedLayerBytes && candidate->geometry.layerBytes == geometry.layerBytes && candidate->guestBytes == candidate->trackedLayers * trackedLayerBytes && candidate->geometry.imageDepth == 1 && offset % trackedLayerBytes == 0 && offset / trackedLayerBytes + candidate->trackedLayers <= trackedLayers;
-            if (!sameTexels || !wholeLayers || !candidate->Cached() || candidate->uploadedKeys != DccKeys::Uncompressed) continue;
+            if (!sameTexels || !wholeLayers || candidate->blocksResolved.Any() || !candidate->Cached() || candidate->uploadedKeys != DccKeys::Uncompressed) continue;
             *layerShift = static_cast<std::uint32_t>(offset / trackedLayerBytes);
             return candidate;
         }
         // The same texels under another format of the same size: the device copy moves them bit
         // for bit, as the guest bytes would.
         const auto oneSlice = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2D || (resource.dimension == TextureDimension::k2DArray && resource.depthOrLastArray == 0); };
-        const bool sameDimension = mine.dimension == theirs.dimension || (oneSlice(mine) && oneSlice(theirs));
-        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && mine.baseArray == theirs.baseArray && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
+        const auto layered = [](const GuestTextureResource& resource) { return resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::kCube; };
+        const bool layerViews = layered(mine) && layered(theirs) && mine.pipeBankXor == theirs.pipeBankXor;
+        const bool sameDimension = mine.dimension == theirs.dimension || (oneSlice(mine) && oneSlice(theirs)) || layerViews;
+        const bool sameShape = mine.width == theirs.width && mine.height == theirs.height && mine.depthOrLastArray == theirs.depthOrLastArray && (layerViews || mine.baseArray == theirs.baseArray) && mine.mipCount == theirs.mipCount && mine.tileMode == theirs.tileMode && mine.pipeBankXor == theirs.pipeBankXor && SameSurfaceLayout(mine, theirs) && sameDimension && BytesPerElement(mine.format) == BytesPerElement(theirs.format) && geometry.imageLayers == candidate->geometry.imageLayers && geometry.imageDepth == candidate->geometry.imageDepth && trackedLayers == candidate->trackedLayers;
         if (candidate->guestBytes == guestBytes) {
             if (sameShape && candidate->Cached() && candidate->uploadedKeys == DccKeys::Uncompressed) return candidate;
             continue;
@@ -9590,7 +9696,7 @@ void StorageTexture::storeTrappedOverlaps(const char* reason) {
 #endif
 }
 
-void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
+void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess) {
     if (readTrapped.load(std::memory_order_acquire)) {
         address = descriptor.baseAddress;
         bytes = static_cast<std::size_t>(guestBytes);
@@ -9633,7 +9739,9 @@ void StorageTexture::writeBack(std::uint64_t address, std::size_t bytes) {
             coalescedWriteBacks.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    writeBackLayers(layers);
+    constexpr std::uint64_t block = 65536;
+    if (gpuAccess && !blocksResolved.empty()) writeBackLayers(layers, {address / block * block, (address + bytes + block - 1) / block * block});
+    else writeBackLayers(layers);
 }
 
 bool StorageTexture::unitSettled(std::uint32_t unit) const {
@@ -9697,9 +9805,10 @@ std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vect
     return kept;
 }
 
-void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
+void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
+    static_cast<void>(LabelDemand::NoteImage(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::uintptr_t>(descriptor.baseAddress + guestBytes)));
     if (const auto kept = withoutUnmapped(layers)) {
-        writeBackLayers(*kept);
+        writeBackLayers(*kept, accessBlocks);
         return;
     }
     std::uint64_t recorded = 0;
@@ -9714,16 +9823,16 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         last = std::max(last, layerBegin(layer) + layerBytes(layer));
     }
     if (!ordered || last <= first) {
-        storeLayers(layers);
+        storeLayers(layers, accessBlocks);
         return;
     }
     static_cast<void>(KeepNewerDepthUnits(first, static_cast<std::size_t>(last - first), recorded, [&] {
-        storeLayers(layers);
+        storeLayers(layers, accessBlocks);
         return GuestMemory::TrackerGeneration();
     }));
 }
 
-void StorageTexture::storeLayers(const std::vector<bool>& layers) {
+void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
@@ -9817,6 +9926,9 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     };
     bool unsavedOutsideWatch = false;
     std::string unsavedCause;
+    const bool leavesUnnamed = accessBlocks.second != 0 && tracked && !drawn.drawn;
+    const auto blockOf = [&](std::uint64_t at) { return static_cast<std::size_t>(at / block - descriptor.baseAddress / block); };
+    bool leftPending = false;
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
         const auto begin = layerBegin(layer);
@@ -9845,6 +9957,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
                 continue;
             }
             if (written && drawn.rect) skippedLayer[layer] = true;
+            if (!blocksResolved.empty() && blocksResolved[blockOf(at)]) continue;
+            if (leavesUnnamed && (to <= accessBlocks.first || from >= accessBlocks.second)) {
+                leftPending = true;
+                skippedLayer[layer] = true;
+                continue;
+            }
             if (!keep.empty() && keep.back().second == from) keep.back().second = to;
             else keep.emplace_back(from, to);
         }
@@ -9891,13 +10009,27 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         }
     };
     const auto settle = [&](bool memoizedCollect) {
+        if (leftPending) {
+            const auto first = blockOf(std::max(firstStored, accessBlocks.first));
+            blocksResolved.SetRange(first, blockOf(std::min(lastStored, accessBlocks.second) - 1) - first + 1, true);
+        }
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-            if (layers[layer]) layerPending[layer] = false;
+            if (layers[layer] && !leftPending) layerPending[layer] = false;
         }
         bool advances = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) advances = advances || (layers[layer] && !skippedLayer[layer]);
-        if (!advances && adjacent.empty() && shadowed.empty()) return;
+        const bool storedBesideLeft = leftPending && !keep.empty();
+        if (!advances && adjacent.empty() && shadowed.empty() && !storedBesideLeft) return;
         const auto now = memoizedCollect ? GuestMemory::CollectWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored)) : GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
+        if (storedBesideLeft) {
+            std::lock_guard lock(Pending().mutex);
+            if (completionKept.empty()) completionKept.assign(blocksResolved.size(), 0);
+            for (const auto& [from, to] : keep) {
+                for (auto at = from / block * block; at < to; at += block) {
+                    if (from <= std::max(at, firstStored) && std::min(at + block, lastStored) <= to) completionKept[blockOf(at)] = now;
+                }
+            }
+        }
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer] && !skippedLayer[layer]) {
                 layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);

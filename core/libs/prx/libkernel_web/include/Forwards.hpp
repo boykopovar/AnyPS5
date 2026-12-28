@@ -714,7 +714,7 @@ int APS5_VABI sceKernelMapTraceMemory_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelMapperGetIndirectBufferInfo_nid_disambig1_nid_postfix(void);
 int APS5_VABI sceKernelMapperGetParam_nid_disambig1_nid_postfix(std::uint64_t* param);
 int APS5_VABI sceKernelMapperGetUsageStatsData_nid_disambig1_nid_postfix(void);
-int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(void);
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(int threshold);
 int APS5_VABI sceKernelMemoryPoolBatch_nid_disambig1_nid_postfix(const KernelMemoryPoolBatchEntry* entries, int num_entries, int* num_entries_out, int flags);
 int APS5_VABI sceKernelMemoryPoolCommit_nid_disambig1_nid_postfix(void* addr, size_t len, int type, int prot, int flags);
 int APS5_VABI sceKernelMemoryPoolDecommit_nid_disambig1_nid_postfix(void* addr, size_t len, int flags);
