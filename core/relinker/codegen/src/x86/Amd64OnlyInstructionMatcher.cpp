@@ -13,6 +13,7 @@
 #include <codegen/x86/Sha1Operands.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <codegen/x86/ScalarCompareOperands.hpp>
+#include <codegen/x86/ScalarResult.hpp>
 #include <codegen/x86/WideStoreLowering.hpp>
 #include <codegen/x86/WideStoreOperands.hpp>
 #include <codegen/x86/MaskedStoreLowering.hpp>
@@ -165,6 +166,18 @@ void _emitScalarCompare(StubBodyBuilder& body, const DecodedInstruction& instr, 
         body.RipRelative(bytes, *operands.RipDisplacementOffset, operands.RipTarget);
     else
         body.Raw(bytes);
+}
+
+void _emitUnchanged(StubBodyBuilder& body, const DecodedInstruction& instr) {
+    const std::span<const std::uint8_t> bytes(instr.Data, instr.Length);
+    const auto info = X64InstructionDecoder().DecodeInstruction(instr.Data, instr.Length);
+    if (!info.HasRipRelativeDisp) {
+        body.Raw(bytes);
+        return;
+    }
+    std::int32_t displacement = 0;
+    std::memcpy(&displacement, instr.Data + info.RipRelativeDispOffset, sizeof(displacement));
+    body.RipRelative(bytes, info.RipRelativeDispOffset, static_cast<std::int64_t>(instr.Length) + displacement);
 }
 
 bool _isClzeroOpcode(const DecodedInstruction& instr) {
@@ -320,6 +333,7 @@ private:
     [[nodiscard]] Amd64OnlyMatch _matchClzero(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchRdpru(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchMcommit(const DecodedInstruction& instr) const;
+    [[nodiscard]] std::optional<Amd64OnlyMatch> _matchScalarResult(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing, std::span<const std::uint8_t> following) const;
     [[nodiscard]] std::optional<Amd64OnlyMatch> _matchRosettaVex(const DecodedInstruction& instr, std::uint8_t lead, std::span<const std::uint8_t> trailing, std::span<const std::uint8_t> following) const;
     [[nodiscard]] const char* _emitOutOfLine(StubBodyBuilder& body, const DecodedInstruction& instr) const;
     [[nodiscard]] const char* _emitInPlace(StubBodyBuilder& body, const DecodedInstruction& instr) const;
@@ -377,6 +391,14 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchMcommit(const DecodedInstructi
     return _inPlace(kMcommit, instr.Length, {kMcommitStc});
 }
 
+std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchScalarResult(const DecodedInstruction& instr, const std::span<const std::uint8_t> trailing, const std::span<const std::uint8_t> following) const {
+    if (_target != Amd64OnlyTarget::Rosetta || !ReloadFollowsScalarResult({instr.Data, instr.Length}, following))
+        return std::nullopt;
+    auto match = _trampoline(kScalarResult.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _emitUnchanged(body, instr); }), true);
+    match.PlacedLast = true;
+    return match;
+}
+
 std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosettaVex(const DecodedInstruction& instr, const std::uint8_t lead, std::span<const std::uint8_t> trailing, const std::span<const std::uint8_t> following) const {
     if (lead == X64OpcodeConstants::OneByteVex3) {
         if (const auto andn = DecodeAndn(instr.Data, instr.Length))
@@ -404,7 +426,7 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosettaVex(cons
         if (const auto mulx = DecodeMulx(instr.Data, instr.Length))
             return _trampoline("MULX", instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitMulx(body, *mulx); }));
     }
-    return std::nullopt;
+    return _matchScalarResult(instr, trailing, following);
 }
 
 const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, const DecodedInstruction& instr) const {
@@ -518,6 +540,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
     if (const auto compare = _target == Amd64OnlyTarget::Rosetta ? DecodeScalarCompare(instr.Data, instr.Length) : std::nullopt) {
         _emitScalarCompare(body, instr, *compare);
         return kScalarCompare.Name;
+    }
+    if (_target == Amd64OnlyTarget::Rosetta && IsScalarResult({instr.Data, instr.Length})) {
+        _emitUnchanged(body, instr);
+        return kScalarResult.Name;
     }
     if (const auto masked = _target == Amd64OnlyTarget::Rosetta ? DecodeMaskedStore(instr.Data, instr.Length) : std::nullopt) {
         EmitMaskedStore(body, *masked);
@@ -659,7 +685,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
         case 0x3A:
             if (instr.IsSha1())
                 return _matchSha1(instr, trailing);
-            return std::nullopt;
+            return _matchScalarResult(instr, trailing, following);
+        case 0x51:
+        case 0x5A:
+            return _matchScalarResult(instr, trailing, following);
         case 0x01:
             if (instr.IsMonitorx())
                 return _validWait(instr) ? _inPlace(kMonitorx, length, {}) : _unsupported(kMonitorx, length);
