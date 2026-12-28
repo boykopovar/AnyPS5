@@ -3,11 +3,12 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include <span>
+#include <vector>
 
 namespace AgcDriver::Graphics {
 
-void ReadColorTarget(const ColorTarget& target, std::span<std::byte> destination);
-void WriteColorTarget(const ColorTarget& target, std::span<const std::byte> source);
+std::vector<std::byte> ReadColorTarget(const ColorTarget& target, std::span<std::byte> destination);
+void WriteColorTarget(const ColorTarget& target, std::span<const std::byte> source, std::span<const std::byte> original);
 
 }
 

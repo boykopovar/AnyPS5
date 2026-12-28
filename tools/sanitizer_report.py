@@ -12,19 +12,19 @@ FAILED_STATUSES = ("fail", "notrun")
 SKIPPED_STATUSES = ("disabled",)
 CTEST_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 SANITIZERS = ("address", "undefined", "thread")
+NON_TIMESTAMP_PREFIX = (r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+                        r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )")
 REPORT_LINES = (
     re.compile(r"SUMMARY: \w+Sanitizer: .*"),
     re.compile(r"(?:ERROR|WARNING|FATAL): \w+Sanitizer: .*"),
-    re.compile(r"^.*runtime error: .*", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
 )
 SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
 FAILURE_LINES = (
     re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
     re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
-    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
-               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )"
-               r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
     re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
 REPORT_LENGTH = 200

@@ -27,6 +27,7 @@ INSTRUMENTATION_NAMES = {
     "APS5_LOG_SYNC", "APS5_LOG_TIMESTAMPS", "APS5_SAVEDATA_TRACE",
     "APS5_WRITE_EVIDENCE_SAMPLE", "APS5_HANG_DUMP_SECS", "APS5_PIPELINE_DRAIN_DUMPS",
     "APS5_PIPELINE_DRAIN_SAMPLE_DUMPS", "APS5_SYNC_SAMPLE_DUMPS",
+    "APS5_PIPELINE_INPUTS", "APS5_SKIP_REQUEST_DUMPS",
     "APS5_VIDEOOUT_TELEMETRY_DIR", "APS5_VIDEOOUT_FLIP_TIMING",
     "ANYPS5_LOG_FILE",
 }
@@ -120,6 +121,8 @@ def validate_summary(summary, window_kind, window, title_id, content_version):
     if not isinstance(summary, dict):
         raise ValueError("native summary must be an object")
     performance_compare.validate(summary)
+    if not summary["trace_dropped"] and performance_compare.unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     if not summary["commit"].strip() or len(summary["commit"]) > 1024:
         raise ValueError("native summary commit must be nonempty")
     for name in ("title_id", "title", "content_version"):
@@ -267,7 +270,10 @@ def capture_warnings(summary, trace):
         if totals_full:
             completeness["totals"] = "incomplete"
             warnings.append("Native phase totals overflowed; recorded totals are incomplete.")
-        if not lost and not totals_full:
+        unbound = performance_compare.unbound_counts(summary)
+        for kind, count in unbound.items():
+            warnings.append(f"{count} unbound {kind} counts could not be attributed.")
+        if not lost and not totals_full and not unbound:
             completeness = {"events": "unknown", "totals": "unknown"}
             warnings.append("Native trace reports dropped data without a classified event or totals loss.")
     elif lost or totals_full:

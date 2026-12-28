@@ -258,25 +258,15 @@ int APS5_VABI sceSystemGestureGetPrimitiveTouchEvents(int32_t gestureHandle, Sys
     const auto* context = findGestureContext(gestureHandle);
     if (!context) return SCE_SYSTEM_GESTURE_ERROR_INVALID_HANDLE;
     const std::uint32_t reported = static_cast<std::uint32_t>(std::min<std::size_t>(context->touchCount, capacityOfBuffer));
-    std::uint32_t originalNumberOfEvent = 0;
-    const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&originalNumberOfEvent, numberOfEvent, sizeof(originalNumberOfEvent))) {
-        errno = savedErrno;
-        return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-    }
+    if (!GuestWritable_nid_no_patch(numberOfEvent, sizeof(*numberOfEvent))) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     if (reported > 0) {
+        const std::size_t eventBytes = sizeof(SystemGesturePrimitiveTouchEvent) * reported;
+        if (!GuestWritable_nid_no_patch(eventBuffer, eventBytes)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
         std::array<SystemGesturePrimitiveTouchEvent, 4> events;
         for (std::uint32_t i = 0; i < reported; ++i) events[i] = buildPrimitiveTouchEvent(context->touches[i]);
-        if (!GuestCopyOut_nid_no_patch(eventBuffer, events.data(), sizeof(SystemGesturePrimitiveTouchEvent) * reported)) {
-            errno = savedErrno;
-            return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-        }
+        if (!GuestCopyOut_nid_no_patch(eventBuffer, events.data(), eventBytes)) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     }
-    if (!GuestCopyOut_nid_no_patch(numberOfEvent, &reported, sizeof(reported))) {
-        errno = savedErrno;
-        return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
-    }
-    errno = savedErrno;
+    if (!GuestCopyOut_nid_no_patch(numberOfEvent, &reported, sizeof(reported))) return SCE_SYSTEM_GESTURE_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
