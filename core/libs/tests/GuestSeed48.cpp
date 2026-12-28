@@ -57,6 +57,8 @@ int main() {
     seed48_nid_postfix(before);
     RequireGuestFault([] { seed48_nid_postfix(nullptr); }, "seed48_nid_postfix", "seed48 did not fault on a null seed");
     RequireGuestFault([] { lcong48_nid_postfix(nullptr); }, "lcong48_nid_postfix", "lcong48 did not fault on null parameters");
+    RequireGuestFault([] { seed48_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10)); }, "seed48_nid_postfix", "seed48 did not fault on an unreadable seed");
+    RequireGuestFault([] { lcong48_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10)); }, "lcong48_nid_postfix", "lcong48 did not fault on unreadable parameters");
     std::uint16_t expected[3] = {0x0123, 0x4567, 0x89ab};
     const double next = erand48_nid_postfix(expected);
     Require(drand48_nid_postfix() == next, "a faulting call changed the shared seed or parameters");

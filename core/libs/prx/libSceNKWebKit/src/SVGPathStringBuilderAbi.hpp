@@ -1,4 +1,4 @@
-// Derived from Source/WebCore/svg/SVGPathStringBuilder.h@e12a212a531aeddc11259e8515671cf5188e038d
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/svg/SVGPathStringBuilder.h
 /*
  * Copyright (C) Research In Motion Limited 2010. All rights reserved.
  * Copyright (C) 2015 Apple Inc. All rights reserved.
@@ -39,7 +39,7 @@ struct SVGPathStringBuilder {
 };
 
 static_assert(sizeof(WebCore::FloatPoint) == 8);
-static_assert(sizeof(SVGPathStringBuilder) == 48);
+static_assert(sizeof(SVGPathStringBuilder) == 32);
 static_assert(alignof(SVGPathStringBuilder) == 8);
 static_assert(offsetof(SVGPathStringBuilder, vtable) == 0);
 static_assert(offsetof(SVGPathStringBuilder, stringBuilder) == 8);

@@ -107,7 +107,7 @@ std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool sp
     request.target.splitWaveGroups = split;
     const auto result = ShaderRecompiler::Recompile(request);
     *groups = result.groupMultiplier;
-    return Fnv(std::span<const std::uint32_t>(result.spirv.data(), result.spirv.size()));
+    return Fnv(result.spirv.Words());
 }
 
 bool SplitApplies(const AgcDriver::VulkanDevice& device) {

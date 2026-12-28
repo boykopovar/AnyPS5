@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -26,6 +27,8 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -40,6 +43,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -65,6 +69,7 @@ constexpr std::uint32_t Format8Sint = 6;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Format16Uint = 11;
 constexpr std::uint32_t Format32Uint = 20;
+constexpr std::uint32_t Format32Sint = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t TypeCube = 11;
@@ -114,18 +119,24 @@ constexpr std::size_t ParallelAtlasOffset = 0x840000;
 constexpr std::size_t ParallelStencilOffset = 0x860000;
 constexpr std::size_t ParallelStencilPlaneOffset = 0x880000;
 constexpr std::size_t ParallelD16Offset = 0x8a0000;
-constexpr std::size_t AliasOffset = 0x900000;
+constexpr std::size_t EpochExitOffset = 0x8c0000;
+constexpr std::size_t EpochSurfaceOffset = 0x8e0000;
+constexpr std::size_t EpochUnrelatedOffset = 0x900000;
+constexpr std::size_t EpochRetiredOffset = 0x910000;
+constexpr std::size_t EpochPerUseOffset = 0x940000;
+constexpr std::size_t AliasOffset = 0x980000;
+constexpr std::size_t RewrittenArrayOffset = 0x9c0000;
 constexpr float DrawnDepth = 0.25f;
 constexpr float DrawnD16Depth = 0.2f;
 constexpr std::uint32_t DrawnD16Bits = 13107;
 
 constexpr std::array<std::uint32_t, 3> LoadDims{1u, 3u, 5u};
 
-std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
+std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim, std::uint32_t channel = 0u) {
     return {
         0x7e02020d,
         0x7e04020c,                        // v_mov_b32 v2, s12 (slice or face)
-        0xf0001100u | (dim << 3u),         // image_load v3, v[0:2], s[4:11] dmask:0x1 unorm, dim 2D / CUBE / 2D_ARRAY
+        0xf0001000u | (0x100u << channel) | (dim << 3u),
         0x00010300,
         0xbf8c3f70,                        // s_waitcnt vmcnt(0)
         0x34080082,                        // v_lshlrev_b32 v4, 2, v0
@@ -140,6 +151,44 @@ std::array<std::uint32_t, 11> LoadCode(std::uint32_t dim) {
 alignas(256) std::array<std::uint32_t, 11> Load2D = LoadCode(LoadDims[0]);
 alignas(256) std::array<std::uint32_t, 11> LoadCube = LoadCode(LoadDims[1]);
 alignas(256) std::array<std::uint32_t, 11> LoadArray = LoadCode(LoadDims[2]);
+alignas(256) std::array<std::uint32_t, 11> Load2DGreen = LoadCode(LoadDims[0], 1u);
+alignas(256) std::array<std::uint32_t, 11> Load2DBlue = LoadCode(LoadDims[0], 2u);
+alignas(256) std::array<std::uint32_t, 11> Load2DAlpha = LoadCode(LoadDims[0], 3u);
+
+enum class Gather { None, LevelZero, BorderAtLevel };
+
+struct alignas(256) GatherProgram {
+    std::array<std::uint32_t, 11> words;
+};
+
+GatherProgram GatherCode(Gather gather, std::uint32_t channel) {
+    constexpr std::uint32_t movHalf = 0x7e0002f0u;
+    constexpr std::uint32_t movMinusHalf = 0x7e0002f1u;
+    constexpr std::uint32_t gatherLevelZero = 0xf11c0008u;
+    constexpr std::uint32_t gatherAtLevel = 0xf1100008u;
+    const bool border = gather == Gather::BorderAtLevel;
+    const auto move = border ? movMinusHalf : movHalf;
+    return {{
+        move | (1u << 17u),
+        move | (2u << 17u),
+        0x7e060280,
+        (border ? gatherAtLevel : gatherLevelZero) | (0x100u << channel),
+        0x00610301,
+        0xbf8c3f70,
+        0x34080082,
+        0xe0701000,
+        0x80000304,
+        0xbf810000,
+        0xbf810000,
+    }};
+}
+
+std::array<GatherProgram, 4> GatherPrograms(Gather gather) {
+    return {GatherCode(gather, 0u), GatherCode(gather, 1u), GatherCode(gather, 2u), GatherCode(gather, 3u)};
+}
+
+std::array<GatherProgram, 4> LevelZeroGathers = GatherPrograms(Gather::LevelZero);
+std::array<GatherProgram, 4> BorderGathers = GatherPrograms(Gather::BorderAtLevel);
 
 alignas(256) std::array<std::byte, 320 * 320 * 4> Pixels{};
 
@@ -196,7 +245,17 @@ struct Shape {
     std::uint32_t lastArray;
     std::uint32_t swizzle;
     std::uint32_t baseArray = 0;
+    std::uint32_t select = 0xfacu;
+    std::uint32_t channel = 0;
+    Gather gather = Gather::None;
+    std::uint32_t borderColor = 0;
 };
+
+const std::array<std::uint32_t, 11>& LoadProgram(const Shape& shape, bool shaderImage2D) {
+    if (shape.gather != Gather::None) return (shape.gather == Gather::BorderAtLevel ? BorderGathers : LevelZeroGathers).at(shape.channel).words;
+    if (shape.channel != 0u) return *std::array{&Load2D, &Load2DGreen, &Load2DBlue, &Load2DAlpha}.at(shape.channel);
+    return shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+}
 
 std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& shape) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
@@ -204,7 +263,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& sh
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (shape.format << 20u) | (((shape.width - 1u) & 3u) << 30u),
         ((shape.width - 1u) >> 2u) | ((shape.height - 1u) << 14u),
-        0xfacu | (shape.swizzle << 20u) | (shape.type << 28u),
+        shape.select | (shape.swizzle << 20u) | (shape.type << 28u),
         shape.lastArray | (shape.baseArray << 16u),
         0u, 0u, 0u,
     };
@@ -218,7 +277,9 @@ std::uint32_t Bits(float value) {
 
 // Draws a full-target triangle at depth `z` into the depth surface at `address`, which makes the driver create the
 // surface (the base slice a later plane copy reads from the surface instead of from guest memory).
-void DrawTriangle(AgcDriver::VulkanDevice& device, VkExtent2D extent, float z, const std::optional<AgcDriver::Graphics::ColorTarget>& color, std::optional<AgcDriver::Graphics::DepthTarget> depth, std::optional<std::uint8_t> stencilValue = std::nullopt, bool waitIdle = true) {
+alignas(256) constexpr std::array<std::uint32_t, 4> NullPixelCode{0x7e0002f2u, 0xf8001890u, 0x00000000u, 0xbf810000u};
+
+void DrawTriangle(AgcDriver::VulkanDevice& device, VkExtent2D extent, float z, const std::optional<AgcDriver::Graphics::ColorTarget>& color, std::optional<AgcDriver::Graphics::DepthTarget> depth, std::optional<std::uint8_t> stencilValue = std::nullopt, bool waitIdle = true, bool depthWrite = true) {
     static std::deque<std::vector<std::array<float, 4>>> vertexData;
     vertexData.push_back({{-1.0f, -1.0f, z, 1.0f}, {3.0f, -1.0f, z, 1.0f}, {-1.0f, 3.0f, z, 1.0f}});
     const auto& vertices = vertexData.back();
@@ -244,9 +305,10 @@ void DrawTriangle(AgcDriver::VulkanDevice& device, VkExtent2D extent, float z, c
     pixelInfo.targetOutputMode[0] = color.has_value() ? 9u : 0u;
     pixelInfo.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(4, 0u);
-    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(PixelCode.data()), std::as_bytes(std::span(PixelCode))}}};
+    const auto pixelCode = color.has_value() ? std::span<const std::uint32_t>(PixelCode) : std::span<const std::uint32_t>(NullPixelCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(pixelCode.data()), std::as_bytes(pixelCode)}}};
     ShaderRecompiler::RecompileRequest fragmentRequest{
-        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(PixelCode.data()), PixelCode, 0, {}},
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(pixelCode.data()), pixelCode, 0, {}},
         {32, 0, pixelUserData, std::nullopt, pixelInfo, std::nullopt, pixelMemory},
         target,
         PixelPushLayout(vertexPush, target)
@@ -268,7 +330,7 @@ void DrawTriangle(AgcDriver::VulkanDevice& device, VkExtent2D extent, float z, c
     }
     state.depth = depth;
     state.depthTest = depth.has_value();
-    state.depthWrite = depth.has_value();
+    state.depthWrite = depth.has_value() && depthWrite;
     state.depthCompare = VK_COMPARE_OP_ALWAYS;
     if (stencilValue.has_value()) {
         state.stencilTest = true;
@@ -290,12 +352,12 @@ void DrawTriangle(AgcDriver::VulkanDevice& device, VkExtent2D extent, float z, c
     if (waitIdle) device.WaitIdle();
 }
 
-void DrawDepth(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2D extent, VkFormat format, float z, std::uint32_t swizzle = 0, std::uint64_t stencilAddress = 0, std::optional<std::uint8_t> stencilValue = std::nullopt, bool depthOnly = false, bool waitIdle = true) {
+void DrawDepth(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2D extent, VkFormat format, float z, std::uint32_t swizzle = 0, std::uint64_t stencilAddress = 0, std::optional<std::uint8_t> stencilValue = std::nullopt, bool depthOnly = false, bool waitIdle = true, bool write = true) {
     std::optional<AgcDriver::Graphics::ColorTarget> color;
     if (!depthOnly) color = AgcDriver::Graphics::ColorTarget{reinterpret_cast<std::uintptr_t>(Pixels.data()), extent, VK_FORMAT_R8G8B8A8_UNORM, AgcDriver::Graphics::ColorTargetLayout(extent.width, extent.height, AgcDriver::Graphics::ColorTileMode::Linear).Bytes(), 0xe4u};
     AgcDriver::Graphics::DepthTarget depth{address, stencilAddress, extent, format, 1.0f, 0};
     depth.depthSwizzle = swizzle;
-    DrawTriangle(device, extent, z, color, depth, stencilValue, waitIdle);
+    DrawTriangle(device, extent, z, color, depth, stencilValue, waitIdle, write);
 }
 
 void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2D extent) {
@@ -306,8 +368,8 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
     DrawTriangle(device, extent, 0.0f, color, std::nullopt);
 }
 
-ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false, bool useCache = false) {
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
     auto texture = TextureDescriptor(texels, shape);
@@ -320,6 +382,7 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     userData[12] = slice;
     userData[13] = row;
+    userData[15] = shape.borderColor << 30u;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(std::span(code))}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -328,19 +391,19 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
         device.Target(),
         {0, 0, 0, 128}
     };
-    request.useCache = false;
+    request.useCache = useCache;
     return ShaderRecompiler::Recompile(request);
 }
 
 void DispatchLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, const Shape& shape, std::span<std::uint32_t> output, bool shaderImage2D = false) {
-    const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
+    const auto& code = LoadProgram(shape, shaderImage2D);
     std::fill(output.begin(), output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
-void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0) {
-    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row);
+void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, bool useCache = false) {
+    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row, 0, false, useCache);
     DispatchLoad(device, result, shape, output, shaderImage2D);
 }
 
@@ -378,10 +441,11 @@ void ReusedArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     const Shape shape{Format32Float, 128, 128, Type2DArray, 2, Swizzle64KbZX};
     const auto first = CompileLoad(device, base, shape, 0, output);
     const auto second = CompileLoad(device, base, shape, 1, output);
-    const auto before = AgcDriver::Graphics::SharedResourceCache().Size();
+    auto& cache = AgcDriver::Graphics::SharedResourceCache();
+    cache.Clear();
     DispatchLoad(device, first, shape, output);
     Expect(output, Bits(DrawnDepth), "reused D32 array slice 0");
-    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(AgcDriver::Graphics::SharedResourceCache().Size() > before, "a dispatch over a depth plane copy did not enter the resource cache");
+    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(cache.Size() != 0, "a dispatch over a depth plane copy did not enter the resource cache");
     DispatchLoad(device, second, shape, output);
     Expect(output, Bits(0.5f), "reused D32 array slice 1");
     DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f);
@@ -529,6 +593,52 @@ void GuestDepthBitsCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std:
     }
 }
 
+void DepthBitsSelectCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    constexpr std::uint32_t selectX = 4;
+    constexpr std::uint32_t borderClamp = 6u | (6u << 3u);
+    constexpr std::uint32_t borderColors = 3;
+    constexpr std::uint32_t opaqueWhite = 2;
+    constexpr std::uint32_t stored = 0x12345678u;
+    constexpr std::uint32_t negative = 0x80800001u;
+    auto* guest = block.At(GuestDepthBitsOffset);
+    auto* negativeGuest = block.At(GuestDepthBitsOffset + SliceBytes);
+    auto* drawn = block.At(DepthBitsOffset);
+    FillSlice(guest, SliceBytes, stored, 4u);
+    FillSlice(negativeGuest, SliceBytes, negative, 4u);
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(drawn), {256, 128}, VK_FORMAT_D16_UNORM, DrawnD16Depth);
+    struct Source {
+        std::uint8_t* texels;
+        Shape shape;
+        std::uint32_t value;
+    };
+    const std::array<Source, 4> sources{{
+        {guest, {Format32Uint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {guest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, stored},
+        {negativeGuest, {Format32Sint, 128, 128, Type2D, 0, Swizzle64KbZX}, negative},
+        {drawn, {Format16Uint, 256, 128, Type2D, 0, Swizzle64KbZX}, DrawnD16Bits},
+    }};
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> selects{{{selectX, selectX, selectX, selectX}, {1u, 1u, selectX, 0u}, {0u, selectX, 0u, 1u}}};
+    for (const auto& source : sources) {
+        for (const auto& select : selects) {
+            for (std::uint32_t access = 0; access < 3u * select.size(); ++access) {
+                const auto channel = access % static_cast<std::uint32_t>(select.size());
+                const auto gather = std::array{Gather::None, Gather::LevelZero, Gather::BorderAtLevel}.at(access / select.size());
+                const bool border = gather == Gather::BorderAtLevel;
+                auto shape = source.shape;
+                shape.select = select[0] | (select[1] << 3u) | (select[2] << 6u) | (select[3] << 9u);
+                shape.channel = channel;
+                shape.gather = gather;
+                shape.borderColor = border ? channel % borderColors : 0u;
+                const auto texel = border ? (shape.borderColor == opaqueWhite ? 1u : 0u) : source.value;
+                Load(device, source.texels, shape, border ? borderClamp : 0u, output);
+                char what[96];
+                std::snprintf(what, sizeof(what), "depth-bits %s of format %u, DST_SEL 0x%03x, channel %u", border ? "border gather" : gather == Gather::LevelZero ? "gather" : "load", shape.format, shape.select, channel);
+                Expect(output, select[channel] == selectX ? texel : select[channel], what);
+            }
+        }
+    }
+}
+
 void SampleClearedDepthMetadataWithoutFill(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
     constexpr VkExtent2D extent{128, 128};
     auto* texels = block.At(ReloadOffset + 0x10000u);
@@ -637,6 +747,33 @@ bool GuestWriteAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& block,
     return true;
 }
 
+bool GuestWriteUnderArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    auto* base = block.At(RewrittenArrayOffset);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, 2u * SliceBytes)) {
+        std::puts("guest memory has no write watch: the guest write under a sampled depth array is not checked");
+        return false;
+    }
+    const auto swizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    const Shape shape{Format32Float, 128, 128, Type2DArray, 1, Swizzle64KbZX};
+    const auto expect = [&](float first, float second, const std::string& when) {
+        Load(device, base, shape, 0, output);
+        Expect(output, Bits(first), "D32 array slice 0 " + when);
+        Load(device, base, shape, 1, output);
+        Expect(output, Bits(second), "D32 array slice 1 " + when);
+    };
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, swizzle);
+    DrawDepth(device, address + SliceBytes, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.5f, swizzle);
+    expect(DrawnDepth, 0.5f, "after both slices were drawn");
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    expect(0.75f, 0.5f, "after the guest wrote slice 0");
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.875f), 4u);
+    expect(0.75f, 0.875f, "after the guest wrote slice 1");
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f, swizzle);
+    expect(0.625f, 0.875f, "after slice 0 was drawn over the guest write");
+    return true;
+}
+
 void ExpectMemory(const std::uint8_t* base, std::uint64_t bytes, float expected, const std::string& what) {
     for (std::uint64_t offset = 0; offset < bytes; offset += 4u) {
         std::uint32_t bits = 0;
@@ -679,6 +816,284 @@ bool AliasedStoreAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& bloc
     Load(device, base, shape, 0, output);
     Expect(output, Bits(DrawnDepth), "D32 plane sampled after a GPU write recorded after its draw completed");
     return true;
+}
+
+bool EpochExitPlaneCase(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    using AgcDriver::Graphics::ShaderResources;
+    auto* base = block.At(EpochExitOffset);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base));
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (context.hostImportAlignment == 0) {
+        std::puts("host imports unavailable: a depth plane drawn under a buffer read in place is not checked against the epoch exit");
+        return false;
+    }
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, static_cast<std::uint32_t>(SliceBytes), 0x31000000u};
+    binding.bufferWritten = {false};
+    binding.bufferRead = {true};
+    program.bindings.push_back(binding);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
+    const auto unrelated = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block.At(EpochUnrelatedOffset)));
+    DrawDepth(device, unrelated, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "depth plane epoch exit: epoch proofs are off");
+    Require(AgcDriver::Graphics::DepthPlanesStale(), "depth plane epoch exit: the draw away from the buffer left no stale plane");
+    Require(AgcDriver::Graphics::DepthPlanesStaleOver(unrelated + 4u, 4u), "depth plane epoch exit: a range inside the stale plane was not reported stale");
+    Require(!AgcDriver::Graphics::DepthPlanesStaleOver(unrelated + 4u, 0u), "depth plane epoch exit: an empty range inside a stale plane was reported stale");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    const auto reads = resources->InPlaceReads();
+    const bool inPlace = std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return range.first <= address && range.second >= address + SliceBytes; });
+    if (!resources->Reusable() || !inPlace) {
+        std::puts("the plane's buffer was not read in place from its import in a reusable build: the depth plane epoch exit is not checked");
+        return false;
+    }
+    Require(resources->Revalidate(shader), "depth plane epoch exit: the buffer build did not prove current");
+    const auto reusesBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool unrelatedExit = resources->Revalidate(shader) && AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != reusesBefore;
+    const bool unrelatedStale = AgcDriver::Graphics::DepthPlanesStale();
+    std::printf("depth plane epoch exit: with a stale plane outside the buffer (%s), an unchanged buffer build %s the exit\n", unrelatedStale ? "still stale" : "stored", unrelatedExit ? "took" : "did not take");
+    Require(unrelatedStale, "depth plane epoch exit: proving the buffer build stored a plane outside the buffer");
+    Require(unrelatedExit != noFastRevalidate, "depth plane epoch exit: an unchanged buffer build did not take the epoch exit while only a plane outside the buffer was stale, or took it with APS5_NO_FAST_REVALIDATE set");
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
+    const bool stale = AgcDriver::Graphics::DepthPlanesStaleOver(address, SliceBytes);
+    Require(stale, "depth plane epoch exit: the draw over the buffer did not leave the buffer's plane stale");
+    const auto exitBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool proved = resources->Revalidate(shader);
+    const bool exited = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != exitBefore;
+    const bool left = !AgcDriver::Graphics::FlushDepthPlanes(address, SliceBytes).empty();
+    std::printf("depth plane epoch exit: a draw over the buffer %s its plane stale; the next proof %s the exit and %s, leaving the plane %s\n", stale ? "left" : "did not leave", exited ? "took" : "did not take", proved ? "proved current" : "refused", left ? "unstored" : "stored");
+    Require(!proved || !left, "depth plane epoch exit: a reused buffer build read guest memory a depth surface had not stored to");
+    Require(resources->Revalidate(shader), "depth plane epoch exit: the buffer build did not prove current after its plane was stored");
+    const auto storedBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    Require(AgcDriver::Graphics::DepthPlanesStale() && resources->Revalidate(shader) && (AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != storedBefore) != noFastRevalidate, "depth plane epoch exit: the stored buffer build did not take the exit while only a plane outside the buffer was stale, or took it with APS5_NO_FAST_REVALIDATE set");
+    const auto surfacesBefore = AgcDriver::Graphics::DepthSurfacesSerial();
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, 0.5f, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true);
+    const bool kept = AgcDriver::Graphics::DepthSurfacesSerial() == surfacesBefore;
+    Require(kept, "depth plane epoch exit: the second draw over the buffer replaced its depth surface");
+    Require(AgcDriver::Graphics::DepthPlanesStaleOver(address, SliceBytes), "depth plane epoch exit: the second draw over the buffer did not leave the buffer's plane stale");
+    const auto redrawBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool reproved = resources->Revalidate(shader);
+    const bool reexited = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != redrawBefore;
+    const bool releft = !AgcDriver::Graphics::FlushDepthPlanes(address, SliceBytes).empty();
+    std::printf("depth plane epoch exit: a second draw over the buffer %s its depth surface; the next proof %s the exit and %s, leaving the plane %s\n", kept ? "kept" : "replaced", reexited ? "took" : "did not take", reproved ? "proved current" : "refused", releft ? "unstored" : "stored");
+    Require(!reproved || !releft, "depth plane epoch exit: a reused buffer build read guest memory its kept depth surface had not stored to");
+    resources.reset();
+    return true;
+}
+
+void ImportGuestBlockByUnrelatedLoad(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    Load(device, block.At(ReloadOffset), {Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX}, 0, output);
+}
+
+void EpochExitSurfaceCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    auto* base = block.At(EpochSurfaceOffset);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base));
+    const Shape shape{Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX};
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ImportGuestBlockByUnrelatedLoad(device, block, output);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "depth surface epoch exit: epoch proofs are off");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable(), "depth surface epoch exit: the plane sampling build is not reusable");
+    Require(resources->Revalidate(shader), "depth surface epoch exit: the sampling build did not prove current");
+    const auto reusesBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(shader) && AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != reusesBefore, "depth surface epoch exit: an unchanged sampling build did not take the epoch exit");
+    const auto surfacesBefore = AgcDriver::Graphics::DepthSurfacesSerial();
+    const auto proofBefore = AgcDriver::GuestMemory::ProofSerial();
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true, true, false);
+    const bool created = AgcDriver::Graphics::DepthSurfacesSerial() != surfacesBefore;
+    const bool broke = AgcDriver::GuestMemory::ProofSerial() != proofBefore;
+    const bool stale = AgcDriver::Graphics::DepthPlanesStaleOver(address, SliceBytes);
+    const auto exitBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool proved = resources->Revalidate(shader);
+    const bool exited = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != exitBefore;
+    AgcDriver::GuestMemory::BreakProofs();
+    const bool fullProved = resources->Revalidate(shader);
+    std::printf("depth surface epoch exit: a depth-tested draw without depth writes %s a surface over the sampled plane (proof serial %s, planes %s); the next proof %s the exit and %s, the full proof %s\n", created ? "created" : "did not create", broke ? "moved" : "kept", stale ? "stale" : "stored", exited ? "took" : "did not take", proved ? "proved current" : "refused", fullProved ? "proved current" : "refused");
+    Require(created, "depth surface epoch exit: the draw did not create a depth surface over the sampled plane");
+    Require(!broke && !stale, "depth surface epoch exit: the draw moved an input other than the surface serial, so the case does not isolate it");
+    Require(!exited, "depth surface epoch exit: the exit was taken after a depth surface was created over the sampled plane");
+    Require(!proved || fullProved, "depth surface epoch exit: the exit reused a sampling build the full proof refuses after a depth surface was created over its plane");
+    resources.reset();
+    Load(device, base, shape, 0, output);
+    Expect(output, Bits(0.75f), "depth surface epoch exit: the plane under a surface no draw wrote");
+}
+
+void EpochExitRetiredSurfaceCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    auto* base = block.At(EpochRetiredOffset);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base));
+    const Shape shape{Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX};
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX), 0, std::nullopt, true, true, false);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(base, shape));
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "retired depth surface epoch exit: epoch proofs are off");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable() && resources->SampledTextures().size() == 1, "retired depth surface epoch exit: the plane sampling build is not reusable");
+    const auto bound = resources->SampledTextures().front();
+    Require(AgcDriver::Graphics::DepthSurfaceHolds(context, resource, bound.get()), "retired depth surface epoch exit: the sampling build does not sample the depth surface, so the case tests nothing");
+    Require(resources->Revalidate(shader), "retired depth surface epoch exit: the sampling build did not prove current");
+    const auto reusesBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(shader) && AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != reusesBefore, "retired depth surface epoch exit: an unchanged sampling build did not take the epoch exit");
+    const auto epochBefore = AgcDriver::GuestMemory::CollectEpoch();
+    const auto proofBefore = AgcDriver::GuestMemory::ProofSerial();
+    const auto pendingBefore = AgcDriver::Graphics::StorageTexture::PendingSerial();
+    AgcDriver::Graphics::RetireDepthSurfaces(context.device, address, SliceBytes);
+    const bool retired = !AgcDriver::Graphics::DepthSurfaceAt(address) && !AgcDriver::Graphics::DepthSurfaceHolds(context, resource, bound.get());
+    const bool broke = AgcDriver::GuestMemory::CollectEpoch() != epochBefore || AgcDriver::GuestMemory::ProofSerial() != proofBefore || AgcDriver::Graphics::StorageTexture::PendingSerial() != pendingBefore;
+    const auto exitBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool proved = resources->Revalidate(shader);
+    const bool exited = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != exitBefore;
+    AgcDriver::GuestMemory::BreakProofs();
+    const bool fullProved = resources->Revalidate(shader);
+    std::printf("retired depth surface epoch exit: retiring the sampled surface %s it (epoch, proof and pending serials %s); the next proof %s the exit and %s, the full proof %s\n", retired ? "retired" : "did not retire", broke ? "moved" : "kept", exited ? "took" : "did not take", proved ? "proved current" : "refused", fullProved ? "proved current" : "refused");
+    Require(retired, "retired depth surface epoch exit: the retire left the surface serving the sampled plane");
+    Require(!broke, "retired depth surface epoch exit: the retire moved the epoch, proof or pending serial, so the case tests nothing");
+    Require(!fullProved, "retired depth surface epoch exit: the full proof kept a build sampling a retired surface, so the case tests nothing");
+    Require(!exited && !proved, "retired depth surface epoch exit: the exit reused a sampling build bound to a depth surface its own thread retired in the same collect epoch");
+    resources.reset();
+}
+
+void EpochExitRetiringRangeCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    constexpr std::size_t otherBytes = 65536;
+    auto* base = block.At(EpochSurfaceOffset);
+    const Shape shape{Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX};
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ImportGuestBlockByUnrelatedLoad(device, block, output);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestBlock other(otherBytes, false);
+    std::jthread mutation;
+    std::atomic<bool> mutationFailed{false};
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "retiring range epoch exit: epoch proofs are off");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable(), "retiring range epoch exit: the sampling build is not reusable");
+    Require(resources->Revalidate(shader), "retiring range epoch exit: the sampling build did not prove current");
+    const auto exits = [&] {
+        const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+        Require(resources->Revalidate(shader), "retiring range epoch exit: an unchanged sampling build was refused");
+        return AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != before;
+    };
+    Require(exits(), "retiring range epoch exit: an unchanged sampling build did not take the epoch exit");
+    auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(reinterpret_cast<std::uintptr_t>(other.At(0)), otherBytes);
+    Require(pin != nullptr, "retiring range epoch exit: cannot pin the range a mutation waits for");
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    mutation = std::jthread([&] {
+        try {
+            GuestAllocations::Mutation().RequireUnpinned(other.At(0), otherBytes);
+        } catch (...) {
+            mutationFailed.store(true);
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!GuestAllocations::GuestAllocationsRetiring_nid_no_patch() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "retiring range epoch exit: a mutation waiting for a pinned range did not mark it retiring");
+    const bool exited = exits();
+    const bool advanced = GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation;
+    pin.reset();
+    gpu.unlock();
+    mutation.join();
+    gpu.lock();
+    Require(!mutationFailed.load(), "retiring range epoch exit: the mutation waiting for a pinned range failed");
+    Require(!advanced, "retiring range epoch exit: the allocation generation moved while the range was retiring, so the case tests nothing");
+    Require(!exited, "retiring range epoch exit: the exit was taken while a range was retiring");
+    Require(resources->Revalidate(shader), "retiring range epoch exit: the sampling build was refused after an unrelated mutation ended");
+    Require(exits(), "retiring range epoch exit: the exit was not taken again after a proof that followed the mutation");
+}
+
+void EpochExitAuditCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    auto* base = block.At(EpochSurfaceOffset);
+    const Shape shape{Format32Float, 128, 128, Type2D, 0, Swizzle64KbZX};
+    FillSlice(base, SliceBytes, Bits(0.75f), 4u);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ImportGuestBlockByUnrelatedLoad(device, block, output);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "audit epoch exit: epoch proofs are off");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable(), "audit epoch exit: the sampling build is not reusable");
+    Require(resources->Revalidate(shader), "audit epoch exit: the sampling build did not prove current");
+    const auto reuses = [] { return AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum(); };
+    ShaderResources::ProofReport report{};
+    auto reusesBefore = reuses();
+    Require(resources->Revalidate(shader, &report) && reuses() != reusesBefore && !report.audited, "audit epoch exit: an unchanged build did not take the exit before its audit was due");
+    resources->AgeLastFullWalkForTest(std::chrono::hours(1));
+    const auto proofBefore = AgcDriver::GuestMemory::ProofSerial();
+    reusesBefore = reuses();
+    const bool proved = resources->Revalidate(shader, &report);
+    const bool exited = reuses() != reusesBefore;
+    std::printf("audit epoch exit: a requested audit past its interval %s the exit; the proof %s and %s\n", exited ? "took" : "did not take", proved ? "held" : "was refused", report.audited ? "counted as the audit" : "did not count as the audit");
+    Require(proofBefore == AgcDriver::GuestMemory::ProofSerial(), "audit epoch exit: the audit moved the proof serial, so the case tests nothing");
+    Require(proved && !exited && report.path == ShaderResources::ProofPath::Full, "audit epoch exit: a requested audit past its interval was skipped by the epoch exit");
+    reusesBefore = reuses();
+    Require(resources->Revalidate(shader, &report) && reuses() != reusesBefore && !report.audited, "audit epoch exit: the audit did not refresh the interval, so the next use did not take the exit");
+}
+
+void EpochExitPerUseCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    using AgcDriver::Graphics::ShaderResources;
+    auto* base = block.At(EpochPerUseOffset);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(base));
+    const Shape shape{Format32Float, 128, 128, Type2DArray, 2, Swizzle64KbZX};
+    DrawDepth(device, address, {128, 128}, VK_FORMAT_D32_SFLOAT, DrawnDepth);
+    FillSlice(base + SliceBytes, SliceBytes, Bits(0.5f), 4u);
+    FillSlice(base + 2u * SliceBytes, SliceBytes, Bits(0.75f), 4u);
+    const auto program = CompileLoad(device, base, shape, 0, output);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::MarkProofThread();
+    Require(ShaderResources::EpochProofs(), "per-use epoch exit: epoch proofs are off");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, 3u * SliceBytes));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    const auto& sampled = resources->SampledTextures();
+    const bool perUse = std::any_of(sampled.begin(), sampled.end(), [](const auto& texture) { return texture != nullptr && texture->RefreshedPerUse(); });
+    Require(resources->Reusable() && perUse, "per-use epoch exit: the array sampling build is not a reusable build over a texture remade per use, so the case tests nothing");
+    Require(resources->Revalidate(shader), "per-use epoch exit: the sampling build did not prove current");
+    const auto inputs = [] { return std::array<std::uint64_t, 6>{AgcDriver::GuestMemory::CollectEpoch(), AgcDriver::GuestMemory::ProofSerial(), AgcDriver::Graphics::StorageTexture::PendingSerial(), ShaderResources::TextureReleases(), AgcDriver::GuestMemory::UnwatchSerial(), AgcDriver::Graphics::DepthSurfacesSerial()}; };
+    const auto before = inputs();
+    const auto reusesBefore = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
+    const bool proved = resources->Revalidate(shader);
+    const bool exited = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != reusesBefore;
+    const bool kept = inputs() == before;
+    const bool stale = AgcDriver::Graphics::DepthPlanesStaleOver(address, 3u * SliceBytes);
+    std::printf("per-use epoch exit: epoch proofs on, exit inputs %s, planes %s: an unchanged build over a texture remade per use %s the exit (resource proofs reused %llu) and %s\n", kept ? "kept" : "moved", stale ? "stale" : "stored", exited ? "took" : "did not take", static_cast<unsigned long long>(AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() - reusesBefore), proved ? "proved current" : "refused");
+    Require(kept && !stale, "per-use epoch exit: the second proof saw a moved exit input or a stale plane, so the case tests nothing");
+    Require(proved, "per-use epoch exit: the unchanged sampling build did not prove current");
+    Require(!exited, "per-use epoch exit: a build over a texture remade per use took the epoch exit, which does not remake it");
+    resources.reset();
+    Load(device, base, shape, 0, output);
+    Expect(output, Bits(DrawnDepth), "per-use epoch exit: the drawn slice sampled after the proofs");
 }
 
 void FirstSliceCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
@@ -794,12 +1209,19 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     }
     const Shape shape{Format32Float, extent.width, extent.height, Type2DArray, 2, Swizzle64KbZX};
     const auto sample = [&](std::size_t copy) {
-        Load(device, bases[copy], shape, 2, output);
+        Load(device, bases[copy], shape, 2, output, false, 0, true);
         Expect(output, Bits(expected[copy]), "D32 2D array " + std::to_string(copy) + " slice 2");
     };
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
     sample(0);
+    std::weak_ptr<AgcDriver::Graphics::Texture> evictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[0], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the sampled depth plane copy is not held by both the copy cache and the resource cache");
+        evictedCopy = texture;
+    }
     sample(1);
     sample(0);
     sample(1);
@@ -807,15 +1229,33 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     Require(kept == 2, std::to_string(kept) + " depth plane copies were kept after two copies over the 1 MiB budget were sampled in one present, expected both");
     const auto pair = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(pair > budget && pair <= 2u * budget, "the two copies sampled in one present hold " + std::to_string(pair) + " bytes, the case needs more than the 1 MiB budget and no more than twice it");
+    {
+        const auto locked = evictedCopy.lock();
+        Require(locked != nullptr && !locked->Released(), "a depth plane copy still within twice the budget was marked released");
+    }
     sample(2);
     const auto capped = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(capped <= 2u * budget, "the depth plane copies sampled in one present hold " + std::to_string(capped) + " bytes in " + std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " copies, more than twice the 1 MiB budget");
     Require(AgcDriver::Graphics::DepthPlaneCopyCount() == 2, std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " depth plane copies were kept after a third copy took the ones sampled in one present past twice the budget, expected the two most recently used");
+    Require(evictedCopy.expired(), "an evicted depth plane copy stayed alive in the resource cache instead of releasing its image");
+    std::weak_ptr<AgcDriver::Graphics::Texture> hitEvictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[2], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the third depth plane copy is not held by both the copy cache and the resource cache");
+        hitEvictedCopy = texture;
+    }
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
+    const auto cachedBeforeHit = AgcDriver::Graphics::SharedResourceCache().Size();
+    AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
     sample(1);
+    const auto hitCounts = AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
+    Require(hitCounts.held == 1 && hitCounts.changed == 0, "the cache-hit depth plane eviction check did not reuse the cached resource set (" + std::to_string(hitCounts.held) + " held, " + std::to_string(hitCounts.changed) + " changed)");
     const auto left = AgcDriver::Graphics::DepthPlaneCopyCount();
     Require(left == 1, std::to_string(left) + " depth plane copies were kept two presents after the other copy was last sampled, expected only the newest");
+    Require(hitEvictedCopy.expired(), "a depth plane copy evicted during a resource cache hit stayed alive in the resource cache");
+    Require(AgcDriver::Graphics::SharedResourceCache().Size() < cachedBeforeHit, "the resource cache did not drop the entry holding the depth plane copy evicted on a cache hit");
 }
 
 void ExpectRefusal(AgcDriver::VulkanDevice& device, GuestBlock& block, std::size_t offset, const Shape& shape, std::uint32_t baseArray, const std::string& expected, const std::string& what) {
@@ -950,6 +1390,46 @@ int main(int argc, char** argv) {
         GuestBlock block;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        const std::span<std::uint32_t> epochOutput(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-plane") {
+            if (!EpochExitPlaneCase(*device, block)) return VulkanTestSkipped;
+            std::puts("depth plane epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit") {
+            const bool planeChecked = EpochExitPlaneCase(*device, block);
+            EpochExitSurfaceCase(*device, block, epochOutput);
+            if (AgcDriver::Graphics::EpochProofCountsProfiled()) AgcDriver::Graphics::ReportEpochProofCounts();
+            if (!planeChecked) return VulkanTestSkipped;
+            std::puts("depth plane epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-surface") {
+            EpochExitSurfaceCase(*device, block, std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads));
+            std::puts("depth surface epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-retired") {
+            EpochExitRetiredSurfaceCase(*device, block, std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads));
+            std::puts("retired depth surface epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-retiring") {
+            EpochExitRetiringRangeCase(*device, block, epochOutput);
+            std::puts("retiring range epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-audit") {
+            EpochExitAuditCase(*device, block, epochOutput);
+            std::puts("audit epoch exit tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--epoch-exit-per-use") {
+            EpochExitSurfaceCase(*device, block, epochOutput);
+            EpochExitPerUseCase(*device, block, epochOutput);
+            std::puts("per-use epoch exit tests passed");
+            return 0;
+        }
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
         if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
             SampleExpandedDepthMetadata(*device, block, output);
@@ -985,7 +1465,11 @@ int main(int argc, char** argv) {
         present();
         GuestDepthBitsCase(*device, block, output);
         present();
+        DepthBitsSelectCase(*device, block, output);
+        present();
         const bool guestWriteChecked = GuestWriteAfterDrawCase(*device, block, output);
+        present();
+        const bool arrayWriteChecked = GuestWriteUnderArrayCase(*device, block, output);
         present();
         const bool aliasedStoreChecked = AliasedStoreAfterDrawCase(*device, block, output);
         present();
@@ -1012,8 +1496,8 @@ int main(int argc, char** argv) {
             FrameCopiesCase(*device, block, output);
         }
         ParallelAtlasCase(*device, block, output);
-        if (requireWriteWatch && !(guestWriteChecked && aliasedStoreChecked)) {
-            std::puts("skipped, the host has no write watch over guest memory, which the guest write and aliased store cases after a draw need");
+        if (requireWriteWatch && !(guestWriteChecked && arrayWriteChecked && aliasedStoreChecked)) {
+            std::puts("skipped, the host has no write watch over guest memory, which the guest write, array write and aliased store cases after a draw need");
             return VulkanTestSkipped;
         }
         std::puts("depth plane sampling tests passed");
