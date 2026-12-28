@@ -140,6 +140,8 @@ bool IndirectDrawsDisabled() {
     return value;
 }
 
+constexpr std::uint32_t MultiStartIndexEnable = 1u << 28u;
+
 // An SH register an indirect draw packet may name for the CP's patch: the sentinel 0x280 (write
 // nowhere) or a user-data register of the vertex-side stage banks (0x8c.. for the vertex / geometry
 // programs, 0x10c.. for the local / hull programs).
@@ -489,17 +491,19 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require(drawLocation(packet[2] & 0xffffu) && drawLocation(packet[3] & 0xffffu) && drawLocation(packet[2] >> 16u), "invalid indirect draw register location");
             require((packet[4] & ~0x20u) == 0u, "unsupported indirect draw initiator");
             break;
-        case 0x2c: case 0x38:
+        case 0x2c: case 0x38: {
             graphics();
             size(10);
             require((packet[1] & 3u) == 0, "misaligned indirect draw offset");
-            require((packet[2] >> 16u) == 0 && (packet[3] >> 16u) == 0, "start-index location semantics are not implemented");
-            require(drawLocation(packet[2]) && drawLocation(packet[3]) && drawLocation(packet[4] & 0xffffu), "invalid indirect draw register location");
-            require((packet[4] & ~(0xffffu | (1u << 30u) | (1u << 31u))) == 0, "indirect multi-draw control bits are not implemented");
+            const bool startIndex = opcode == 0x38 && !ShaderRecompiler::GcnGuestShaders();
+            require((startIndex || (packet[2] >> 16u) == 0) && (packet[3] >> 16u) == 0, "start-index location semantics are not implemented");
+            require(drawLocation(packet[2] & 0xffffu) && drawLocation(packet[2] >> 16u) && drawLocation(packet[3]) && drawLocation(packet[4] & 0xffffu), "invalid indirect draw register location");
+            require((packet[4] & ~(0xffffu | (startIndex ? MultiStartIndexEnable : 0u) | (1u << 30u) | (1u << 31u))) == 0, "indirect multi-draw control bits are not implemented");
             if ((packet[4] & (1u << 30u)) != 0) require((packet[6] & 3u) == 0 && address(packet[6], packet[7]) != 0 && packet[7] <= 0xffffu, "invalid indirect draw count address");
             require(packet[5] <= 1 || ((packet[8] & 3u) == 0 && packet[8] >= (opcode == 0x2c ? 16u : 20u)), "invalid indirect draw stride");
             require((packet[9] & ~0x20u) == (opcode == 0x2c ? 2u : 0u), "unsupported indirect draw initiator");
             break;
+        }
         case 0x15: size(5); if ((packet[4] & ~0xa06eu) != 0x1u || (packet[4] & 0x22u) == 0x22u) throw std::runtime_error("dispatch modifiers 0x" + ToHex(packet[4]) + " are not implemented"); break;
         case 0x16:
             require(packet.size() == 3 || packet.size() == 4, "invalid indirect dispatch size");
@@ -1075,7 +1079,7 @@ DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const 
     indirect.drawIndexLocation = multi ? location(packet[4] & 0xffffu) : 0x280u;
     indirect.drawIndexEnabled = multi && (packet[4] >> 31u) != 0;
     indirect.startIndexLocation = location(packet[2] >> 16u);
-    indirect.startIndexEnabled = opcode == 0x25u && (packet[3] & (1u << 28u)) != 0;
+    indirect.startIndexEnabled = (opcode == 0x25u && (packet[3] & (1u << 28u)) != 0) || (opcode == 0x38u && (packet[4] & MultiStartIndexEnable) != 0);
     indirect.indxOffset = 0;
     require(indirect.RangeBytes() <= std::numeric_limits<std::uint64_t>::max() - indirect.arguments, "indirect draw record range overflow");
     // The counts are unknown here (the CP takes them from the record; NUM_INSTANCES is ignored).
