@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/BorrowedCalendar.hpp"
 #include "prx/libSceIcu/CalendarBackend.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -27,9 +28,12 @@ constexpr std::int32_t InitialTextCapacity = 256;
 
 struct CalendarSlot {
     void* handle;
+    const bool borrowed;
     std::mutex mutex;
-    explicit CalendarSlot(void* calendar) : handle(calendar) {}
-    ~CalendarSlot() { Backend::Close(handle); }
+    explicit CalendarSlot(void* calendar, bool ownedElsewhere = false) : handle(calendar), borrowed(ownedElsewhere) {}
+    ~CalendarSlot() {
+        if (!borrowed) Backend::Close(handle);
+    }
 };
 
 struct LockedCalendar {
@@ -109,23 +113,25 @@ void RequireHostZone(const char* caller) {
     if (!Backend::UseHostZone(present ? setting.c_str() : nullptr)) NotImplemented_nid_no_patch(caller);
 }
 
+std::shared_ptr<CalendarSlot> Find(const void* calendar) {
+    const std::lock_guard lock(g_calendarsMutex);
+    const auto found = g_calendars.find(calendar);
+    return found == g_calendars.end() ? nullptr : found->second;
+}
+
 LockedCalendar Acquire(const UCalendar* calendar, const char* caller) {
     if (!calendar) GuestFault_nid_no_patch(caller);
-    std::shared_ptr<CalendarSlot> slot;
-    {
-        const std::lock_guard lock(g_calendarsMutex);
-        const auto found = g_calendars.find(calendar);
-        if (found != g_calendars.end()) slot = found->second;
-    }
+    auto slot = Find(calendar);
     if (!slot) NotImplemented_nid_no_patch(caller);
     std::unique_lock lock(slot->mutex);
+    if (!slot->handle) NotImplemented_nid_no_patch(caller);
     return {std::move(slot), std::move(lock)};
 }
 
-std::shared_ptr<CalendarSlot> Unregister(const void* calendar) {
+std::shared_ptr<CalendarSlot> Unregister(const void* calendar, bool borrowed = false) {
     const std::lock_guard lock(g_calendarsMutex);
     const auto found = g_calendars.find(calendar);
-    if (found == g_calendars.end()) return nullptr;
+    if (found == g_calendars.end() || found->second->borrowed != borrowed) return nullptr;
     auto slot = std::move(found->second);
     g_calendars.erase(found);
     return slot;
@@ -197,6 +203,24 @@ UEnumeration* OpenZoneEnumeration(std::int32_t zoneType, const char* region, con
     return PublishEnumeration(enumeration, status, incoming, outgoing, caller);
 }
 
+}
+
+void Icu::ShareBorrowedCalendar(const void* calendar) {
+    auto slot = std::make_shared<CalendarSlot>(const_cast<void*>(calendar), true);
+    const std::lock_guard lock(g_calendarsMutex);
+    g_calendars.try_emplace(calendar, std::move(slot));
+}
+
+std::unique_lock<std::mutex> Icu::LockBorrowedCalendar(const void* calendar) {
+    const auto slot = Find(calendar);
+    return slot ? std::unique_lock(slot->mutex) : std::unique_lock<std::mutex>();
+}
+
+void Icu::RetireBorrowedCalendar(const void* calendar) {
+    const auto slot = Unregister(calendar, true);
+    if (!slot) return;
+    const std::lock_guard lock(slot->mutex);
+    slot->handle = nullptr;
 }
 
 extern "C" {

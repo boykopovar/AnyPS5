@@ -1,4 +1,5 @@
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 
 #include "SDL_keyboard.h"
@@ -7,8 +8,17 @@
 void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     ModalDialogInputKind kind;
     switch (event.type) {
+        case SDL_TEXTEDITING:
+        case SDL_TEXTEDITING_EXT:
+        case SDL_TEXTINPUT:
+            textInput.HandleEvent(event, windowId);
+            return;
         case SDL_KEYDOWN:
             if (event.key.windowID != windowId) return;
+            if (ImeCapturesKeyboard_nid_postfix()) {
+                textInput.HandleEvent(event, windowId);
+                return;
+            }
             switch (event.key.keysym.scancode) {
                 case SDL_SCANCODE_LEFT:
                 case SDL_SCANCODE_UP:

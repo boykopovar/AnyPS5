@@ -1,4 +1,5 @@
 // Derived from Source/WTF/wtf/URLParser.cpp@e12a212a531aeddc11259e8515671cf5188e038d
+// Derived from Source/WTF/wtf/URLParser.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
 /*
  * Copyright (C) 2016-2020 Apple Inc. All rights reserved.
  *
@@ -80,6 +81,8 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlHelpers.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -1250,7 +1253,18 @@ template<typename CharacterType> ALWAYS_INLINE static bool isInUserInfoEncodeSet
 template<typename CharacterType> ALWAYS_INLINE static bool isPercentOrNonASCII(CharacterType character) { return !isASCII(character) || character == '%'; }
 template<typename CharacterType> ALWAYS_INLINE static bool isSlashQuestionOrHash(CharacterType character) { return character <= '\\' && characterClassTable[character] & SlashQuestionOrHash; }
 template<typename CharacterType> ALWAYS_INLINE static bool isValidSchemeCharacter(CharacterType character) { return character <= 'z' && characterClassTable[character] & ValidScheme; }
-template<typename CharacterType> ALWAYS_INLINE static bool isForbiddenHostCodePoint(CharacterType character) { return character <= '|' && characterClassTable[character] & ForbiddenHost; }
+template<typename CharacterType> ALWAYS_INLINE static bool isForbiddenHostCodePoint(CharacterType character, WebKitVersion version, bool urlIsSpecial)
+{
+    if (character > 0x7F)
+        return false;
+    if (version == WebKitVersion::V610 && character == '|')
+        return false;
+    if (isC0Control(character) || character == 0x7F) {
+        if (version == WebKitVersion::V613 || (version == WebKitVersion::V616 && urlIsSpecial))
+            return true;
+    }
+    return characterClassTable[character] & ForbiddenHost;
+}
 ALWAYS_INLINE static bool shouldPercentEncodeQueryByte(uint8_t byte, const bool& urlIsSpecial)
 {
     if (characterClassTable[byte] & QueryPercent)
@@ -1953,6 +1967,7 @@ void URLParser::parse(const CharacterType* input, const unsigned length, const U
     m_url = { };
 
     Vector<UChar, 256> queryBuffer;
+    const bool encodesFragmentDelimiters = !ProgramBuiltBefore(0x05000000);
 
     unsigned endIndex = length;
     while (UNLIKELY(endIndex && isC0ControlOrSpace(input[endIndex - 1]))) {
@@ -2618,7 +2633,10 @@ void URLParser::parse(const CharacterType* input, const unsigned length, const U
             break;
         case State::Fragment:
             URL_PARSER_LOG("State Fragment");
-            utf8PercentEncode<isInFragmentEncodeSet>(c);
+            if (encodesFragmentDelimiters)
+                utf8PercentEncode<isInFragmentEncodeSet>(c);
+            else
+                utf8PercentEncode<isInSimpleEncodeSet>(c);
             ++c;
             break;
         }
@@ -3386,8 +3404,9 @@ template<typename CharacterType> Optional<URLParser::LCharBuffer> URLParser::dom
 
 bool URLParser::hasForbiddenHostCodePoint(const URLParser::LCharBuffer& asciiDomain)
 {
+    const auto version = ProgramWebKitVersion();
     for (size_t i = 0; i < asciiDomain.size(); ++i) {
-        if (isForbiddenHostCodePoint(asciiDomain[i]))
+        if (isForbiddenHostCodePoint(asciiDomain[i], version, true))
             return true;
     }
     return false;
@@ -3463,9 +3482,41 @@ bool URLParser::startsWithXNDashDash(CodePointIterator<CharacterType> iterator)
     return true;
 }
 
+static bool dnsNameEndsInNumber(StringView name)
+{
+    auto containsOctalDecimalOrHexNumber = [](StringView segment) {
+        const auto segmentLength = segment.length();
+        if (!segmentLength)
+            return false;
+        auto firstCodeUnit = segment[0];
+        if (LIKELY(!isASCIIDigit(firstCodeUnit)))
+            return false;
+        if (segmentLength == 1)
+            return true;
+        auto secondCodeUnit = segment[1];
+        if ((secondCodeUnit == 'x' || secondCodeUnit == 'X') && firstCodeUnit == '0')
+            return segment.substring(2).find([](UChar character) { return !isASCIIHexDigit(character); }) == notFound;
+        return segment.find([](UChar character) { return !isASCIIDigit(character); }) == notFound;
+    };
+
+    auto lastDotLocation = name.reverseFind('.');
+    if (lastDotLocation == notFound)
+        return containsOctalDecimalOrHexNumber(name);
+    if (lastDotLocation == name.length() - 1) {
+        name = name.left(static_cast<unsigned>(lastDotLocation));
+        lastDotLocation = name.reverseFind('.');
+    }
+    return containsOctalDecimalOrHexNumber(lastDotLocation == notFound ? name : name.substring(static_cast<unsigned>(lastDotLocation) + 1));
+}
+
 template<typename CharacterType>
 bool URLParser::parseHostAndPort(CodePointIterator<CharacterType> iterator)
 {
+    const auto version = ProgramWebKitVersion();
+    const auto hostIsInvalidDNSName = [&] {
+        const auto hostStart = m_url.hostStart();
+        return version != WebKitVersion::V610 && dnsNameEndsInNumber(parsedDataView(hostStart, m_url.m_hostEnd - hostStart));
+    };
     if (iterator.atEnd())
         return false;
     if (*iterator == ':')
@@ -3500,7 +3551,7 @@ bool URLParser::parseHostAndPort(CodePointIterator<CharacterType> iterator)
             }
             if (*iterator == ':')
                 break;
-            if (UNLIKELY(isForbiddenHostCodePoint(*iterator) && *iterator != '%'))
+            if (UNLIKELY(isForbiddenHostCodePoint(*iterator, version, false) && *iterator != '%'))
                 return false;
             utf8PercentEncode<isInSimpleEncodeSet>(iterator);
         }
@@ -3519,7 +3570,7 @@ bool URLParser::parseHostAndPort(CodePointIterator<CharacterType> iterator)
                 continue;
             if (*iterator == ':')
                 break;
-            if (isForbiddenHostCodePoint(*iterator))
+            if (isForbiddenHostCodePoint(*iterator, version, true))
                 return false;
         }
         auto address = parseIPv4Host(hostIterator, CodePointIterator<CharacterType>(hostIterator, iterator));
@@ -3544,6 +3595,8 @@ bool URLParser::parseHostAndPort(CodePointIterator<CharacterType> iterator)
             appendToASCIIBuffer(toASCIILower(*hostIterator));
         }
         m_url.m_hostEnd = currentPosition(iterator);
+        if (UNLIKELY(hostIsInvalidDNSName()))
+            return false;
         if (!hostIterator.atEnd())
             return parsePort(hostIterator);
         unsigned portLength = currentPosition(iterator) - m_url.m_hostEnd;
@@ -3600,6 +3653,8 @@ bool URLParser::parseHostAndPort(CodePointIterator<CharacterType> iterator)
 
     appendToASCIIBuffer(asciiDomainCharacters, asciiDomainValue.size());
     m_url.m_hostEnd = currentPosition(iterator);
+    if (UNLIKELY(hostIsInvalidDNSName()))
+        return false;
     if (!iterator.atEnd())
         return parsePort(iterator);
     m_url.m_portLength = 0;
