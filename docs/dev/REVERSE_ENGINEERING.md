@@ -192,7 +192,9 @@ compare exactly. A change from `1` to `1.0` changes the parsed type and still co
 
 ### Turning an AudioOut capture into a test
 
-For a single signed 16-bit stereo stream (format 1), record Init, Open, Output and Close in
+The generator accepts a single signed 16-bit stereo stream (format 1). For a successful
+`sceAudioOutOpen`, the fourth argument (grain) must be between 1 and 8192 inclusive.
+Record Init, Open, Output and Close in
 `audio.jsonl`. Tag the successful Open result with `$handle` and reuse that tag for Output and
 Close. Use a tagged `$pointer` for a sample buffer or `null` for a null argument.
 
