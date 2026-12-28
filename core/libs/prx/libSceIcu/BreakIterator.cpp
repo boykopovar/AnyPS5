@@ -5,6 +5,10 @@
 #include "unicode/ubrk.h"
 #include "unicode/uenum.h"
 #include "unicode/uloc.h"
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <vector>
 
 #undef ubrk_open
 #undef ubrk_close
@@ -183,6 +187,61 @@ std::int8_t APS5_VABI ubrk_isBoundary(void* iterator, std::int32_t offset) {
 std::int32_t APS5_VABI ubrk_getRuleStatus(void* iterator) {
     if (!iterator) GuestFault_nid_no_patch(__func__);
     return ubrk_getRuleStatus_78(static_cast<UBreakIterator*>(iterator));
+}
+
+std::int32_t APS5_VABI ubrk_getRuleStatusVec_nid_postfix(void* iterator, std::int32_t* values, std::int32_t capacity, std::int32_t* error) {
+    if (!iterator || !error) GuestFault_nid_no_patch(__func__);
+    if (*error > 0) return 0;
+    auto* handle = static_cast<UBreakIterator*>(iterator);
+    UErrorCode status = U_ZERO_ERROR;
+    const auto count = ubrk_getRuleStatusVec(handle, nullptr, 0, &status);
+    std::vector<std::int32_t> copy(static_cast<std::size_t>(count));
+    status = static_cast<UErrorCode>(*error);
+    ubrk_getRuleStatusVec(handle, copy.data(), count, &status);
+    const auto stored = std::clamp(capacity, 0, count);
+    if (stored > 0) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(values, copy.data(), static_cast<std::size_t>(stored) * sizeof(std::int32_t));
+        errno = savedErrno;
+        if (!copied) NotImplemented_nid_no_patch(__func__);
+    }
+    *error = count > capacity ? U_BUFFER_OVERFLOW_ERROR : status;
+    return count;
+}
+
+const char* APS5_VABI ubrk_getLocaleByType_nid_postfix(const void* iterator, std::int32_t type, std::int32_t* error) {
+    if (!error) GuestFault_nid_no_patch(__func__);
+    if (*error > 0) return nullptr;
+    if (!iterator || (type != ULOC_ACTUAL_LOCALE && type != ULOC_VALID_LOCALE)) {
+        *error = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    auto status = static_cast<UErrorCode>(*error);
+    const auto* result = ubrk_getLocaleByType(static_cast<const UBreakIterator*>(iterator), static_cast<ULocDataLocaleType>(type), &status);
+    *error = status;
+    return result;
+}
+
+void* APS5_VABI ubrk_safeClone_nid_postfix(const void* iterator, void*, std::int32_t* bufferSize, std::int32_t* error) {
+    if (!error || *error > 0) return nullptr;
+    if (!iterator) {
+        *error = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    if (bufferSize) {
+        const std::int32_t required = 1;
+        std::int32_t size = 0;
+        const int savedErrno = errno;
+        const bool exchanged = GuestCopyIn_nid_no_patch(&size, bufferSize, sizeof(size)) &&
+                               GuestCopyOut_nid_no_patch(bufferSize, &required, sizeof(required));
+        errno = savedErrno;
+        if (!exchanged) NotImplemented_nid_no_patch(__func__);
+        if (size == 0) return nullptr;
+    }
+    UErrorCode status = U_ZERO_ERROR;
+    auto* clone = ubrk_clone(static_cast<const UBreakIterator*>(iterator), &status);
+    *error = clone ? U_SAFECLONE_ALLOCATED_WARNING : U_MEMORY_ALLOCATION_ERROR;
+    return clone;
 }
 
 std::int32_t APS5_VABI ubrk_countAvailable() {

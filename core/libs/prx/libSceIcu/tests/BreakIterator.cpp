@@ -311,6 +311,112 @@ void UTextInput() {
     u_cleanup_nid_postfix();
 }
 
+void RuleStatusVector() {
+    Context = "rule status vector";
+    void* iterator = Open(1);
+    const std::u16string text = u"ab 12";
+    std::int32_t status = 0;
+    ubrk_setText(iterator, text.data(), static_cast<std::int32_t>(text.size()), &status);
+    for (const std::int32_t expected : {200, 0, 100}) {
+        ubrk_next(iterator);
+        std::array<std::int32_t, 3> values = {-7, -7, -7};
+        status = 0;
+        Equal(ubrk_getRuleStatusVec_nid_postfix(iterator, values.data(), 3, &status), 1, "count");
+        Equal(status, 0, "status");
+        Equal(values[0], expected, "value");
+        Equal(values[0], ubrk_getRuleStatus(iterator), "same as the single status");
+        Equal(values[1], -7, "past the count");
+        status = -124;
+        Equal(ubrk_getRuleStatusVec_nid_postfix(iterator, values.data(), 1, &status), 1, "exact capacity");
+        Equal(status, -124, "warning kept");
+        for (const std::int32_t capacity : {0, -1}) {
+            status = 0;
+            Equal(ubrk_getRuleStatusVec_nid_postfix(iterator, nullptr, capacity, &status), 1, "preflight count");
+            Equal(status, 15, "preflight status");
+        }
+        status = 7;
+        values[0] = -7;
+        Equal(ubrk_getRuleStatusVec_nid_postfix(iterator, values.data(), 3, &status), 0, "preexisting failure");
+        Equal(status, 7, "failure kept");
+        Equal(values[0], -7, "failure writes nothing");
+    }
+    std::int32_t value = 0;
+    Expect(Faults([&] { ubrk_getRuleStatusVec_nid_postfix(nullptr, &value, 1, &status); }), "null iterator");
+    Expect(Faults([&] { ubrk_getRuleStatusVec_nid_postfix(iterator, &value, 1, nullptr); }), "null status");
+    ubrk_close(iterator);
+}
+
+void Locales() {
+    Context = "locale by type";
+    void* iterator = Open(1, "en_US");
+    void* japanese = Open(2, "ja_JP");
+    std::int32_t status = 0;
+    Expect(ubrk_getLocaleByType_nid_postfix(iterator, 0, &status) == std::string("root"), "actual root");
+    Expect(ubrk_getLocaleByType_nid_postfix(iterator, 1, &status) == std::string("en_US"), "valid en_US");
+    Expect(ubrk_getLocaleByType_nid_postfix(japanese, 0, &status) == std::string("ja"), "actual ja");
+    Expect(ubrk_getLocaleByType_nid_postfix(japanese, 1, &status) == std::string("ja"), "valid ja");
+    Equal(status, 0, "status");
+    for (const std::int32_t type : {-1, 2, 3}) {
+        status = 0;
+        Expect(!ubrk_getLocaleByType_nid_postfix(iterator, type, &status), "other type");
+        Equal(status, 1, "other type status");
+    }
+    status = 0;
+    Expect(!ubrk_getLocaleByType_nid_postfix(nullptr, 0, &status), "null iterator");
+    Equal(status, 1, "null iterator status");
+    status = 7;
+    Expect(!ubrk_getLocaleByType_nid_postfix(iterator, 0, &status), "preexisting failure");
+    Expect(!ubrk_getLocaleByType_nid_postfix(nullptr, 0, &status), "null iterator after failure");
+    Equal(status, 7, "failure kept");
+    Expect(Faults([&] { ubrk_getLocaleByType_nid_postfix(iterator, 0, nullptr); }), "null status");
+    ubrk_close(japanese);
+    ubrk_close(iterator);
+}
+
+void Cloning() {
+    Context = "safe clone";
+    void* iterator = Open(1, "en_US");
+    const std::u16string text = u"ab 12 cd";
+    std::int32_t status = 0;
+    ubrk_setText(iterator, text.data(), static_cast<std::int32_t>(text.size()), &status);
+    ubrk_next(iterator);
+    void* clone = ubrk_safeClone_nid_postfix(iterator, nullptr, nullptr, &status);
+    Expect(clone && clone != iterator, "clone");
+    Equal(status, -126, "allocated warning");
+    Equal(ubrk_current(clone), 2, "clone position");
+    Equal(ubrk_getRuleStatus(clone), 200, "clone rule status");
+    Equal(ubrk_next(clone), 3, "clone advances");
+    Equal(ubrk_current(iterator), 2, "source stays");
+    ubrk_close(iterator);
+    Equal(ubrk_next(clone), 5, "clone outlives the source");
+    status = 0;
+    Expect(ubrk_getLocaleByType_nid_postfix(clone, 1, &status) == std::string("en_US"), "clone locale");
+
+    std::int32_t size = 0;
+    char stack[64];
+    Expect(!ubrk_safeClone_nid_postfix(clone, stack, &size, &status), "preflight");
+    Equal(size, 1, "preflight size");
+    Equal(status, 0, "preflight status");
+    size = 64;
+    void* second = ubrk_safeClone_nid_postfix(clone, stack, &size, &status);
+    Expect(second && second != static_cast<void*>(stack), "clone with a buffer");
+    Equal(size, 1, "clone size");
+    Equal(status, -126, "clone with a buffer status");
+    Equal(ubrk_current(second), 5, "second clone position");
+    ubrk_close(second);
+
+    size = 64;
+    status = 0;
+    Expect(!ubrk_safeClone_nid_postfix(nullptr, nullptr, &size, &status), "null iterator");
+    Equal(status, 1, "null iterator status");
+    status = 7;
+    Expect(!ubrk_safeClone_nid_postfix(clone, nullptr, &size, &status), "preexisting failure");
+    Equal(status, 7, "failure kept");
+    Equal(size, 64, "size kept");
+    Expect(!ubrk_safeClone_nid_postfix(clone, nullptr, &size, nullptr), "null status");
+    ubrk_close(clone);
+}
+
 void Unicode(std::int32_t type) {
     const char* files[] = {"GraphemeBreakTest.txt", "WordBreakTest.txt", "LineBreakTest.txt", "SentenceBreakTest.txt"};
     std::ifstream input(std::string(ANYPS5_ICU_BREAK_TEST_DATA) + "/" + files[type]);
@@ -531,6 +637,9 @@ int main(int argc, char** argv) {
         ChunkedInput();
         SourceExamples();
         Api();
+        RuleStatusVector();
+        Locales();
+        Cloning();
         GuestDefault();
     }
 }
