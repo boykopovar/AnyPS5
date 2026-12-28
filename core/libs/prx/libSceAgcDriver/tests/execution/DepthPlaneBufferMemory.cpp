@@ -125,7 +125,7 @@ void CheckVerticesLeftPlane(AgcDriver::VulkanDevice& device, const Surface& else
     auto* block = holdVertices();
     const auto address = reinterpret_cast<std::uintptr_t>(block);
     const auto color = reinterpret_cast<std::uintptr_t>(AllocateWatched(Block));
-    const Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, elsewhere.swizzle};
+    const Surface depth{address, reinterpret_cast<std::uintptr_t>(AllocateWatched(Block)), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, elsewhere.swizzle};
     const Surface stencil{reinterpret_cast<std::uintptr_t>(AllocateWatched(Block)), address, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, elsewhere.swizzle};
     auto inside = Compile(device, block);
     auto outside = Compile(device, holdVertices());
@@ -152,8 +152,13 @@ void CheckVerticesLeftPlane(AgcDriver::VulkanDevice& device, const Surface& else
         std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
         AgcDriver::Graphics::Draw(context, state(place == OldVertices::InRecipeDepth ? depth : elsewhere, {.depthWrite = true}), triangles, DepthFastClearHarness::Stages(device, inside), {}, &recipe);
         Require(recipe != nullptr, "the draw that reads its vertices in place did not produce a recipe");
+        if (place == OldVertices::InRecipeDepth) static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(depth.stencil, Block));
         if (place == OldVertices::InRecipeDepth) Require(AgcDriver::Graphics::DrawWithRecipe(context, state(depth, Quarter), triangles, DepthFastClearHarness::Stages(device, outside), {}, *recipe).recorded, "a recipe refused a draw whose vertices left the depth plane");
         else AgcDriver::Graphics::Draw(context, place == OldVertices::InStencil ? state(stencil, Reference) : state(depth, Quarter), triangles, DepthFastClearHarness::Stages(device, outside));
+    }
+    if (place != OldVertices::InDepth) {
+        const bool stencilDrawn = place == OldVertices::InStencil;
+        Require(AgcDriver::Graphics::FlushDepthPlanes(stencilDrawn ? stencil.depth : depth.stencil, Block).empty(), stencilDrawn ? "a repeated draw that writes only stencil left a depth plane to store" : "a draw from a recipe that writes only depth left a stencil plane to store");
     }
     device.WaitIdle();
     Draw(device, Compile(device, block), elsewhere, {.depthTest = false});
