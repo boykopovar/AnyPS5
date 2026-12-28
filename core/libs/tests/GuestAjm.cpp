@@ -2057,6 +2057,36 @@ std::uint32_t CreateOpus(std::uint32_t context, std::uint64_t encoding = 0) {
     return instance;
 }
 
+void TestOpusDecodeSingle(std::uint32_t context) {
+    const auto reference = CreateOpus(context);
+    const auto single = CreateOpus(context);
+    constexpr std::size_t packetSamples = 960 * 2;
+    std::array<std::int16_t, 4 * packetSamples> expected{};
+    DecodeSideband whole{};
+    RunDecode(context, reference, OPUS_STEREO, sizeof(OPUS_STEREO), expected.data(), sizeof(expected), whole);
+    Require(whole.result == 0 && whole.inputConsumed == sizeof(OPUS_STEREO) && whole.outputWritten == sizeof(expected));
+
+    std::size_t offset = 0;
+    for (std::size_t packet = 0; packet < 4; ++packet) {
+        Require(offset + 2 <= sizeof(OPUS_STEREO));
+        const std::size_t bytes = 2 + (OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u));
+        Require(offset + bytes <= sizeof(OPUS_STEREO));
+        std::array<std::uint8_t, 0x40> batch{};
+        std::array<std::int16_t, 2 * packetSamples> pcm{};
+        AjmBatchInfo info{};
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, single, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, pcm.data(), sizeof(pcm), &decoded) == 0);
+        Submit(context, info);
+        Require(decoded.result == 0 && decoded.inputConsumed == static_cast<std::int32_t>(bytes));
+        Require(decoded.outputWritten == packetSamples * sizeof(std::int16_t) && decoded.totalDecodedSamples == (packet + 1) * 960);
+        Require(std::equal(pcm.begin(), pcm.begin() + packetSamples, expected.begin() + packet * packetSamples));
+        offset += bytes;
+    }
+    Require(offset == sizeof(OPUS_STEREO));
+    Require(sceAjmInstanceDestroy(context, single) == 0 && sceAjmInstanceDestroy(context, reference) == 0);
+}
+
 void TestOpusIntegerOutput(std::uint32_t context) {
     const auto s16 = CreateOpus(context, 0);
     const auto s32 = CreateOpus(context, 1);
@@ -4299,6 +4329,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, false);
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
+    TestOpusDecodeSingle(context);
     TestOpusIntegerOutput(context);
     TestOpusPacketDuration(context);
     TestDecodeSingle(context);

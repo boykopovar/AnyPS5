@@ -1710,7 +1710,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             pcmOutputs.Emit(pcm.data(), fits);
             instance.opusPending.insert(instance.opusPending.end(), pcm.begin() + static_cast<std::ptrdiff_t>(fits), pcm.end());
         }
-        if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        if ((job.console || job.kind == JobKind::RunSingleFrame || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
