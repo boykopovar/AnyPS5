@@ -1134,6 +1134,8 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 
         EmitFrame(instance, pcmOutputs, pcm.data(), frameSamples, channels, sampleBytes);
         if (job.console && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        const bool nativeGapless = !job.console && (job.flags & RUN_MULTIPLE_FRAMES) != 0 && instance.gapless.totalSamples != 0;
+        if (measured && nativeGapless && consumed == input.size() && instance.frameInSuperframe == framesInSuperframe && pcmOutputs.Room() >= frameSamples * channels * sampleBytes) break;
     }
 
     if (TraceEnabled()) {
@@ -1633,9 +1635,11 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             throw;
         }
         dropWritten();
+        if (pcmOutputs.produced == 0 && !input.empty()) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
     }
     while (consumed < input.size() && instance.opusPending.empty()) {
-        if (frames != 0 && pcmOutputs.Room() < frameBytes) break;
+        const bool progressed = frames != 0 || pcmOutputs.produced != 0;
+        if (progressed && pcmOutputs.Room() < frameBytes) break;
         if (input.size() - consumed < 2) {
             result |= AJM_RESULT_PARTIAL_INPUT;
             break;
@@ -1659,7 +1663,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             break;
         }
         if (pcmOutputs.Room() < frameBytes) {
-            if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+            result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
         if (instance.opusLayoutPending) OpenOpusFromPacket(instance, data, bytes);

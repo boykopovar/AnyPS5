@@ -169,6 +169,8 @@ def main(arguments=None):
         result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames)
     except FrameWindowError as error:
         parser.error(str(error))
+    if sys.stdout is None:
+        return 0
     output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
     try:
         sys.stdout.write(output)
