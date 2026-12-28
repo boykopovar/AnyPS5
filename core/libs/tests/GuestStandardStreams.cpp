@@ -1139,7 +1139,7 @@ int main(int argc, char** argv) {
     CheckSetvbufInvalidMode();
     CheckSetvbufSizeLimits();
     CheckDescriptorAccessModes();
-    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
+    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 3);
     CheckFlushWhileReading();
     CheckSeekDropsPushback();
     CheckReopenForgetsPushback();

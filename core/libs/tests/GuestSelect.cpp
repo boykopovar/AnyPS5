@@ -264,6 +264,40 @@ static void ClosesDuringAWait() {
     }
 }
 
+static void StreamsThatNeverConnected() {
+    for (const int family : {2, 28}) {
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0 && stream < GuestDescriptorLimit);
+        GuestDescriptorSet read{}, write{}, except{};
+        Require(SelectAll(stream, read, write, except, {0, 0}) == 0);
+        Require(!read.Has(stream) && !write.Has(stream) && !except.Has(stream));
+        const auto start = std::chrono::steady_clock::now();
+        Require(SelectAll(stream, read, write, except, {0, 50000}) == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(40));
+        write = {};
+        write.Add(stream);
+        const KernelTimespec wait{0, 20000000};
+        Require(pselect_nid_postfix(stream + 1, nullptr, write.words.data(), nullptr, &wait, nullptr) == 0 && !write.Has(stream));
+        Require(close_nid_postfix(stream) == 0);
+    }
+    const int listener = socket_nid_postfix(2, 1, 0);
+    const int client = socket_nid_postfix(2, 1, 0);
+    Require(listener >= 0 && client >= 0 && client < GuestDescriptorLimit);
+    std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 1) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    std::thread connector([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(connect_nid_postfix(client, address.data(), address.size()) == 0);
+    });
+    GuestDescriptorSet read{}, write{}, except{};
+    Require(SelectAll(client, read, write, except, {5, 0}) == 1);
+    Require(!read.Has(client) && write.Has(client) && !except.Has(client));
+    connector.join();
+    Require(close_nid_postfix(client) == 0 && close_nid_postfix(listener) == 0);
+}
+
 int main() {
     Require(RaiseProcessPriority());
     BadPointersFault();
@@ -554,4 +588,5 @@ int main() {
     SelectInsideASocketCloseFailsWithEbadf();
 #endif
     ReusedDescriptorNumberIsSelectedFresh();
+    StreamsThatNeverConnected();
 }

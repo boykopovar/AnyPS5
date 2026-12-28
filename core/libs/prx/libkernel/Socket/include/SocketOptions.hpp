@@ -27,6 +27,7 @@ struct SocketOptionState {
     LingerValue udpLinger;
 #endif
     int reportedError = 0;
+    int keptError = 0;
     bool nonblocking = false;
     bool noSignal = false;
     std::int64_t sendTimeout = 0;

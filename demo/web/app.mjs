@@ -228,7 +228,7 @@ function localizedError(render) {
 function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
-  const message = [messageText(errorState.message), ...errorState.appended].join("\n");
+  const message = [messageText(errorState.message), ...errorState.appended.map(messageText)].join("\n");
   const { context, progress } = errorState;
   const phase = progress ? progressPhase(progress) : context.phase;
   const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
@@ -259,6 +259,7 @@ async function fail(value, { keepInspection = false, patchError = false, input }
   if (failing) return;
   failing = true;
   errorState = {
+    worker,
     message: value,
     patchError,
     appended: [],
@@ -337,9 +338,13 @@ async function onMessage({ data }, currentWorker) {
         $("log").textContent = logs.join("\n");
         return;
       }
-      progressState = data;
+      const file = [data.appName, data.input].filter(Boolean).join(" · ");
+      const count = selectedInputs.length;
+      progressState = !file && count > 1
+        ? { ...data, fileKey: "batchArchiveName", fileValues: { count } }
+        : data;
       renderProgress();
-      $("current-file").textContent = [data.appName, data.input].filter(Boolean).join(" · ");
+      if (!progressState.fileKey) $("current-file").textContent = file || selectedInputs[0]?.name || "";
       if (Number.isFinite(data.total) && data.total > 0) {
         const percent = Math.min(100, Math.floor(data.completed / data.total * 100));
         $("progress").value = percent;
@@ -695,10 +700,20 @@ $("convert").onclick = async () => {
       const parent = await window.showDirectoryPicker({ mode: "readwrite" });
       if (currentWorker !== worker) return;
       const name = await outputFolderName(stem, target);
-      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker);
+      const discard = async transaction => {
+        try { await transaction.discard(); }
+        catch (error) {
+          if (errorState?.worker !== currentWorker || $("error").hidden) return;
+          const message = error instanceof Error ? error.message : String(error);
+          errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
+          errorState.renderedLocale = null;
+          renderError();
+        }
+      };
+      const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker, discard);
       if (!transaction) return;
       if (currentWorker !== worker) {
-        await transaction.discard();
+        await discard(transaction);
         return;
       }
       outputTransaction = transaction;
@@ -713,7 +728,7 @@ $("convert").onclick = async () => {
     if (preparingOutput && error.name !== "AbortError") {
       await fail(error, { keepInspection: true });
     } else if (error.name === "AbortError") {
-      progressState = null;
+      clearProgress();
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;

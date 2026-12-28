@@ -138,11 +138,12 @@ def summarize(samples, max_spread_pct):
     values = [sample["fps"] for sample in samples]
     if not values:
         raise ValueError("no FPS samples were collected")
-    median = statistics.median(values)
-    spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
     decimal_values = [Fraction(str(value)) for value in values]
+    decimal_median = statistics.median(decimal_values)
+    median = float(decimal_median)
+    spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
     spread = max(decimal_values) - min(decimal_values)
-    if not median or spread * 100 > statistics.median(decimal_values) * Fraction(str(max_spread_pct)):
+    if not median or spread * 100 > decimal_median * Fraction(str(max_spread_pct)):
         raise ValueError(f"measurement spread {spread_pct:.2f}% exceeds the {max_spread_pct:.2f}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
