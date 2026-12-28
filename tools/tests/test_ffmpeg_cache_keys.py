@@ -4,9 +4,32 @@ from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 KEY = re.compile(r"^\s*key: (ffmpeg-.*?)\s*$", re.M)
+STEPS = re.compile(r"(?ms)^      - .*?(?=^      - |\Z)")
 
 
 class FfmpegCacheKeyTests(unittest.TestCase):
+    def cache_pair(self, text):
+        steps = STEPS.findall(text)
+        restore = next((step for step in steps if re.search(r"^      - id: ffmpeg-cache\s*$", step, re.M)), None)
+        save = next((step for step in steps if "actions/cache/save@" in step and "ffmpeg-cache.outputs.cache-hit" in step), None)
+        self.assertIsNotNone(restore, "FFmpeg cache restore step is missing")
+        self.assertIsNotNone(save, "FFmpeg cache save step is missing")
+        return restore, save
+
+    def assert_matching_save(self, text):
+        restore, save = self.cache_pair(text)
+        restore_path = re.search(r"^          path: (.+)$", restore, re.M)
+        save_path = re.search(r"^          path: (.+)$", save, re.M)
+        restore_id = re.search(r"^      - id: (\S+)$", restore, re.M)
+        save_key = re.search(r"^          key: (.+)$", save, re.M)
+        save_condition = re.search(r"^      - if: (.+)$", save, re.M)
+        for field, value in (("restore path", restore_path), ("save path", save_path), ("restore ID", restore_id),
+                             ("save key", save_key), ("save condition", save_condition)):
+            self.assertIsNotNone(value, f"FFmpeg cache {field} is missing")
+        self.assertEqual(save_path[1], restore_path[1])
+        self.assertEqual(save_key[1], f"${{{{ steps.{restore_id[1]}.outputs.cache-primary-key }}}}")
+        self.assertEqual(save_condition[1], f"steps.{restore_id[1]}.outputs.cache-hit != 'true'")
+
     def keys(self, name):
         text = (REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8")
         return KEY.findall(text)
@@ -23,6 +46,11 @@ class FfmpegCacheKeyTests(unittest.TestCase):
 
     def test_the_two_toolchains_never_share_an_ffmpeg_cache_entry(self):
         self.assertNotEqual(self.keys("build.yml")[0], self.keys("windows-msys2.yml")[0])
+
+    def test_each_ffmpeg_cache_save_matches_its_restore(self):
+        for name in ("build.yml", "windows-msys2.yml"):
+            with self.subTest(workflow=name):
+                self.assert_matching_save((REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8"))
 
 
 class CcacheKeyTests(unittest.TestCase):
