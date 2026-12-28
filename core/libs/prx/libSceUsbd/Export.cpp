@@ -321,6 +321,28 @@ bool ValidTimeout(const UsbdTimeval* timeout) {
     return timeout == nullptr || (timeout->seconds >= 0 && timeout->seconds <= INT_MAX && timeout->microseconds >= 0 && timeout->microseconds < 1000000);
 }
 
+constexpr std::size_t TransferHeaderBytes = offsetof(UsbdTransfer, isoPacketDescriptors);
+
+UsbdTransfer LoadTransferHeader(const UsbdTransfer* transfer, const char* function) {
+    UsbdTransfer copy{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&copy, transfer, TransferHeaderBytes);
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error(std::string(function) + ": unreadable transfer");
+    return copy;
+}
+
+void StoreTransferHeader(UsbdTransfer* transfer, const UsbdTransfer& copy, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(transfer, &copy, TransferHeaderBytes);
+    errno = savedErrno;
+    if (!copied) throw std::runtime_error(std::string(function) + ": unwritable transfer");
+}
+
+std::uint8_t* IsoPacketDescriptorsAt(UsbdTransfer* transfer) {
+    return reinterpret_cast<std::uint8_t*>(transfer) + TransferHeaderBytes;
+}
+
 const UsbdTimeval* CopyGuestTimeout(const UsbdTimeval* timeout, UsbdTimeval& copy, const char* function) {
     if (timeout == nullptr) return nullptr;
     if (!GuestCopyIn_nid_no_patch(&copy, timeout, sizeof(copy))) throw std::runtime_error(std::string(function) + ": an unreadable timeout has no known result");
@@ -619,26 +641,30 @@ void APS5_VABI sceUsbdFreeTransfer(UsbdTransfer* transfer) {
 
 void APS5_VABI sceUsbdFillInterruptTransfer(UsbdTransfer* transfer, void* deviceHandle, std::uint8_t endpoint, std::uint8_t* buffer, std::int32_t length, UsbdTransferCallback callback, void* userData, std::uint32_t timeout) {
     RequireAllocatedTransfer(transfer, __func__);
-    transfer->deviceHandle = deviceHandle;
-    transfer->endpoint = endpoint;
-    transfer->type = TRANSFER_TYPE_INTERRUPT;
-    transfer->timeout = timeout;
-    transfer->buffer = buffer;
-    transfer->length = length;
-    transfer->userData = userData;
-    transfer->callback = callback;
+    auto local = LoadTransferHeader(transfer, __func__);
+    local.deviceHandle = deviceHandle;
+    local.endpoint = endpoint;
+    local.type = TRANSFER_TYPE_INTERRUPT;
+    local.timeout = timeout;
+    local.buffer = buffer;
+    local.length = length;
+    local.userData = userData;
+    local.callback = callback;
+    StoreTransferHeader(transfer, local, __func__);
 }
 
 void APS5_VABI sceUsbdFillBulkTransfer(UsbdTransfer* transfer, void* deviceHandle, std::uint8_t endpoint, std::uint8_t* buffer, std::int32_t length, UsbdTransferCallback callback, void* userData, std::uint32_t timeout) {
     RequireAllocatedTransfer(transfer, __func__);
-    transfer->deviceHandle = deviceHandle;
-    transfer->endpoint = endpoint;
-    transfer->type = TRANSFER_TYPE_BULK;
-    transfer->timeout = timeout;
-    transfer->buffer = buffer;
-    transfer->length = length;
-    transfer->userData = userData;
-    transfer->callback = callback;
+    auto local = LoadTransferHeader(transfer, __func__);
+    local.deviceHandle = deviceHandle;
+    local.endpoint = endpoint;
+    local.type = TRANSFER_TYPE_BULK;
+    local.timeout = timeout;
+    local.buffer = buffer;
+    local.length = length;
+    local.userData = userData;
+    local.callback = callback;
+    StoreTransferHeader(transfer, local, __func__);
 }
 
 void APS5_VABI sceUsbdFillIsoTransfer(UsbdTransfer* transfer, void* deviceHandle, std::uint8_t endpoint, std::uint8_t* buffer, std::int32_t length, std::int32_t numIsoPackets, UsbdTransferCallback callback, void* userData, std::uint32_t timeout) {
@@ -648,15 +674,17 @@ void APS5_VABI sceUsbdFillIsoTransfer(UsbdTransfer* transfer, void* deviceHandle
         RequireAllocatedTransfer(state, transfer, __func__);
         if (numIsoPackets > IsoCapacity(state, transfer)) throw std::runtime_error(std::string(__func__) + ": the iso packet count is larger than the transfer was allocated for");
     }
-    transfer->deviceHandle = deviceHandle;
-    transfer->endpoint = endpoint;
-    transfer->type = TRANSFER_TYPE_ISOCHRONOUS;
-    transfer->timeout = timeout;
-    transfer->buffer = buffer;
-    transfer->length = length;
-    transfer->numIsoPackets = numIsoPackets;
-    transfer->userData = userData;
-    transfer->callback = callback;
+    auto local = LoadTransferHeader(transfer, __func__);
+    local.deviceHandle = deviceHandle;
+    local.endpoint = endpoint;
+    local.type = TRANSFER_TYPE_ISOCHRONOUS;
+    local.timeout = timeout;
+    local.buffer = buffer;
+    local.length = length;
+    local.numIsoPackets = numIsoPackets;
+    local.userData = userData;
+    local.callback = callback;
+    StoreTransferHeader(transfer, local, __func__);
 }
 
 void APS5_VABI sceUsbdFillControlSetup(std::uint8_t* buffer, std::uint8_t requestType, std::uint8_t request, std::uint16_t value, std::uint16_t index, std::uint16_t length) {
@@ -669,35 +697,63 @@ void APS5_VABI sceUsbdFillControlSetup(std::uint8_t* buffer, std::uint8_t reques
 void APS5_VABI sceUsbdFillControlTransfer(UsbdTransfer* transfer, void* deviceHandle, std::uint8_t* buffer, UsbdTransferCallback callback, void* userData, std::uint32_t timeout) {
     RequireAllocatedTransfer(transfer, __func__);
     std::uint8_t dataLength[2] = {};
-    if (buffer != nullptr && !GuestCopyIn_nid_no_patch(dataLength, buffer + 6, sizeof(dataLength))) throw std::runtime_error(std::string(__func__) + ": unreadable setup");
-    transfer->deviceHandle = deviceHandle;
-    transfer->endpoint = 0;
-    transfer->type = TRANSFER_TYPE_CONTROL;
-    transfer->timeout = timeout;
-    transfer->buffer = buffer;
-    transfer->length = buffer != nullptr ? CONTROL_SETUP_SIZE + (dataLength[0] | dataLength[1] << 8) : 0;
-    transfer->userData = userData;
-    transfer->callback = callback;
+    if (buffer != nullptr) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(dataLength, buffer + 6, sizeof(dataLength));
+        errno = savedErrno;
+        if (!copied) throw std::runtime_error(std::string(__func__) + ": unreadable setup");
+    }
+    auto local = LoadTransferHeader(transfer, __func__);
+    local.deviceHandle = deviceHandle;
+    local.endpoint = 0;
+    local.type = TRANSFER_TYPE_CONTROL;
+    local.timeout = timeout;
+    local.buffer = buffer;
+    local.length = buffer != nullptr ? CONTROL_SETUP_SIZE + (dataLength[0] | dataLength[1] << 8) : 0;
+    local.userData = userData;
+    local.callback = callback;
+    StoreTransferHeader(transfer, local, __func__);
 }
 
 std::uint8_t* APS5_VABI sceUsbdControlTransferGetData(UsbdTransfer* transfer) {
     RequireAllocatedTransfer(transfer, __func__);
-    return transfer->buffer != nullptr ? transfer->buffer + CONTROL_SETUP_SIZE : nullptr;
+    const auto local = LoadTransferHeader(transfer, __func__);
+    return local.buffer != nullptr ? local.buffer + CONTROL_SETUP_SIZE : nullptr;
 }
 
 std::uint8_t* APS5_VABI sceUsbdControlTransferGetSetup(UsbdTransfer* transfer) {
     RequireAllocatedTransfer(transfer, __func__);
-    return transfer->buffer;
+    const auto local = LoadTransferHeader(transfer, __func__);
+    return local.buffer;
 }
 
 void APS5_VABI sceUsbdSetIsoPacketLengths(UsbdTransfer* transfer, std::uint32_t length) {
+    std::int32_t capacity = 0;
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
         RequireAllocatedTransfer(state, transfer, __func__);
-        if (transfer->numIsoPackets > IsoCapacity(state, transfer)) throw std::runtime_error(std::string(__func__) + ": the iso packet count is larger than the transfer was allocated for");
+        capacity = IsoCapacity(state, transfer);
     }
-    for (std::int32_t packet = 0; packet < transfer->numIsoPackets; ++packet) transfer->isoPacketDescriptors[packet].length = length;
+    const auto local = LoadTransferHeader(transfer, __func__);
+    if (local.numIsoPackets > capacity) throw std::runtime_error(std::string(__func__) + ": the iso packet count is larger than the transfer was allocated for");
+    if (local.numIsoPackets <= 0) return;
+    std::vector<UsbdIsoPacketDescriptor> packets(static_cast<std::size_t>(local.numIsoPackets));
+    const std::size_t bytes = packets.size() * sizeof(UsbdIsoPacketDescriptor);
+    auto* descriptors = IsoPacketDescriptorsAt(transfer);
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(packets.data(), descriptors, bytes);
+        errno = savedErrno;
+        if (!copied) throw std::runtime_error(std::string(__func__) + ": unreadable iso packet descriptors");
+    }
+    for (auto& packet : packets) packet.length = length;
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(descriptors, packets.data(), bytes);
+        errno = savedErrno;
+        if (!copied) throw std::runtime_error(std::string(__func__) + ": unwritable iso packet descriptors");
+    }
 }
 
 std::uint8_t* APS5_VABI sceUsbdGetIsoPacketBuffer(UsbdTransfer* transfer, std::uint32_t packet) {
@@ -708,11 +764,20 @@ std::uint8_t* APS5_VABI sceUsbdGetIsoPacketBuffer(UsbdTransfer* transfer, std::u
         RequireAllocatedTransfer(state, transfer, __func__);
         capacity = IsoCapacity(state, transfer);
     }
-    if (transfer->numIsoPackets < 0 || transfer->numIsoPackets > capacity || packet >= static_cast<std::uint32_t>(transfer->numIsoPackets) || transfer->buffer == nullptr) return nullptr;
+    const auto local = LoadTransferHeader(transfer, __func__);
+    if (local.numIsoPackets < 0 || local.numIsoPackets > capacity || packet >= static_cast<std::uint32_t>(local.numIsoPackets) || local.buffer == nullptr || local.length < 0) return nullptr;
+    const std::size_t needed = static_cast<std::size_t>(packet) + 1;
+    std::vector<UsbdIsoPacketDescriptor> packets(needed);
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(packets.data(), IsoPacketDescriptorsAt(transfer), needed * sizeof(UsbdIsoPacketDescriptor));
+        errno = savedErrno;
+        if (!copied) throw std::runtime_error(std::string(__func__) + ": unreadable iso packet descriptors");
+    }
     std::uint64_t offset = 0;
-    for (std::uint32_t index = 0; index < packet; ++index) offset += transfer->isoPacketDescriptors[index].length;
-    if (transfer->length < 0 || offset + transfer->isoPacketDescriptors[packet].length > static_cast<std::uint64_t>(transfer->length)) return nullptr;
-    return transfer->buffer + offset;
+    for (std::uint32_t index = 0; index < packet; ++index) offset += packets[index].length;
+    if (offset + packets[packet].length > static_cast<std::uint64_t>(local.length)) return nullptr;
+    return local.buffer + offset;
 }
 
 std::int32_t APS5_VABI sceUsbdBulkTransfer(void* deviceHandle, std::uint8_t endpoint, std::uint8_t* data, std::int32_t length, std::int32_t* transferred, std::uint32_t timeout) {

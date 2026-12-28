@@ -34,10 +34,11 @@ using PipelineInputTarget = std::vector<std::pair<std::string, std::uint64_t>>;
 inline constexpr std::uint32_t PipelineInputsMagic = 0x4e495041u;
 inline constexpr std::uint32_t PipelineInputsFormat = 4u;
 inline constexpr std::uint32_t PipelineInputsMinimumFormat = 3u;
-inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
+inline constexpr std::uint32_t PipelineInputsRecordVersion = 2u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 
 inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
+inline constexpr std::uint32_t PipelineInputsMinimumRecipeVersion = 23u;
 
 enum class PipelineInputKind : std::uint32_t {
     Request = 1,
@@ -311,7 +312,7 @@ bool UpgradePipelineInputs(const std::filesystem::path& path);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe);
 [[nodiscard]] PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe);
-[[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe);
+[[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe, std::uint32_t recipeVersion = PipelineInputsRecipeVersion);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest = {},

@@ -28,9 +28,10 @@ namespace {
 struct TargetFlag {
     const char* name;
     bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
 };
 
-constexpr std::array<TargetFlag, 17> targetFlags{{
+constexpr std::array<TargetFlag, 18> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -40,6 +41,7 @@ constexpr std::array<TargetFlag, 17> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
@@ -50,9 +52,14 @@ constexpr std::array<TargetFlag, 17> targetFlags{{
     {"allowBdaLookupUnroll", &ShaderRecompiler::SpirvTarget::allowBdaLookupUnroll},
 }};
 
+constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
+    {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
+    {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle},
+}};
+
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
 constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* InlineNanRepairsName = "inlineNanRepairs";
 constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
 constexpr const char* ConvertedSamplesName = "convertedSamples";
 constexpr const char* LayerRowSamplesName = "layerRowSamples";
@@ -76,7 +83,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 23u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;
@@ -1473,7 +1480,9 @@ PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarge
     fields.emplace_back(BindlessImagesName, target.bindlessImages ? 1u : 0u);
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
     fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
-    if (target.inlineNanRepairs) fields.emplace_back(InlineNanRepairsName, 1u);
+    for (const auto& flag : optionalTargetFlags) {
+        if (target.*flag.member) fields.emplace_back(flag.name, 1u);
+    }
     return fields;
 }
 
@@ -1487,7 +1496,8 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         return found == recorded.end() ? std::nullopt : std::optional(found->second);
     };
     for (const auto& [name, ignored] : recorded) {
-        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == InlineNanRepairsName;
+        const auto named = [&](const TargetFlag& flag) { return name == flag.name; };
+        const bool known = std::ranges::any_of(targetFlags, named) || std::ranges::any_of(optionalTargetFlags, named) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
         if (!known) return "incompatible: unknown target field " + name;
     }
     if (const auto heap = value(BindlessImagesName); heap) {
@@ -1496,18 +1506,20 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
     }
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
-        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
-        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
-        target.*flag.member = *recordedValue == 1u;
+        if (!recordedValue && !flag.offWhenAbsent) return std::string("incompatible: input missing: target ") + flag.name;
+        if (recordedValue.value_or(0u) > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue.value_or(0u) == 1u;
     }
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
         const auto recordedValue = value(storageReadFormatNames[index]);
         if (!recordedValue) return std::string("incompatible: input missing: target ") + storageReadFormatNames[index];
         target.storageReadFormats[index] = *recordedValue;
     }
-    const auto inlineNanRepairs = value(InlineNanRepairsName);
-    if (inlineNanRepairs && *inlineNanRepairs > 1u) return std::string("unreadable: malformed target ") + InlineNanRepairsName;
-    target.inlineNanRepairs = inlineNanRepairs.value_or(0u) == 1u;
+    for (const auto& flag : optionalTargetFlags) {
+        const auto recordedValue = value(flag.name).value_or(0u);
+        if (recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue == 1u;
+    }
     const auto gcn = value(GcnGuestShadersName);
     if (!gcn) return std::string("incompatible: input missing: target ") + GcnGuestShadersName;
     if (*gcn > 1u) return std::string("unreadable: malformed target ") + GcnGuestShadersName;
@@ -1612,7 +1624,7 @@ PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
     return hashId(EncodePipelineInputRecipeKey(std::move(decoded)), 0x5049475243ull);
 }
 
-PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
+PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe, std::uint32_t recipeVersion) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint64_t>(stages.size()));
     for (const auto& stage : stages) {
@@ -1624,7 +1636,7 @@ PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stag
     if (std::ranges::any_of(stages, &PipelineInputStage::Substituted)) {
         for (const auto& stage : stages) bytes.Raw(static_cast<std::uint32_t>(stage.substitution));
     }
-    bytes.Raw(PipelineInputsRecipeVersion).Span(canonicalRecipe);
+    bytes.Raw(recipeVersion).Span(canonicalRecipe);
     return hashId(bytes.out, 0x5049475000000002ull);
 }
 
@@ -1743,10 +1755,10 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 graphics.id = id;
                 if (!decodeStages(at(fields, PipelineInputField::Stages), graphics.stages)) return badRecord("unreadable: malformed graphics stages");
                 if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
-                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
+                if (graphics.recipeFormat < PipelineInputsMinimumRecipeVersion || graphics.recipeFormat > PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
                 const auto recipe = at(fields, PipelineInputField::Recipe);
                 GraphicsPipelineRecipe decoded;
-                if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
+                if (!DecodeGraphicsPipelineRecipe(recipe, decoded) || (graphics.recipeFormat < PipelineInputsRecipeVersion && !decoded.state.countsSamples)) return badRecord("unreadable: malformed graphics recipe");
                 const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
                     [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
                         return input.stage == stage.stage && input.output == stage.identity &&
@@ -1754,9 +1766,12 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                     });
                 if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
                 for (auto& stage : decoded.stages) stage.identity = {};
-                if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
+                const auto canonicalRecipe = EncodeGraphicsPipelineRecipe(decoded);
+                if (GraphicsPipelineInputId(graphics.stages, canonicalRecipe, graphics.recipeFormat) != id)
                     return badRecord("unreadable: graphics input id mismatch");
-                if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
+                graphics.id = GraphicsPipelineInputId(graphics.stages, canonicalRecipe);
+                graphics.recipeFormat = PipelineInputsRecipeVersion;
+                if (!seenGraphics.emplace(graphics.id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
                 if (!hold(heldGraphicsBytes(graphics))) return badRecord(holdLimitReason);

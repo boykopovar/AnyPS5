@@ -16,7 +16,6 @@
 namespace ShaderRecompiler {
 
 [[nodiscard]] bool DeclaresAtomicLockTable(std::span<const std::uint32_t> words);
-[[nodiscard]] bool DeclaresSampleCounter(std::span<const std::uint32_t> words);
 
 struct CompiledVariant {
     BindingLayout layout;
@@ -24,7 +23,6 @@ struct CompiledVariant {
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
     std::optional<bool> atomicLockTable;
-    std::optional<bool> sampleCounter;
 };
 
 }

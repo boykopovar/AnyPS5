@@ -186,7 +186,7 @@ public:
     bool Open(Manager* owner, const Counters& limit, std::uint32_t runQueue, const char* name);
     void Abandon();
     int WaitAndClose(std::uint32_t index);
-    void Advance();
+    void Advance(bool publisherCanRun = false);
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
@@ -305,15 +305,27 @@ static_assert(sizeof(Manager) <= StateEnd - StateOffset);
 
 thread_local Manager* currentWorker = nullptr;
 
-void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun = true) {
+void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun) {
     manager.workEpoch.fetch_add(1, std::memory_order_release);
     const std::uint32_t available = invocations - (publisherCanRun && currentWorker == &manager ? 1u : 0u);
     manager.wakeTokens += std::min(available, manager.sleepingWorkers - manager.wakeTokens);
     if (manager.wakeTokens != 0) manager.work.notify_all();
 }
 
-Manager*& Implementation(void* self) {
-    return *static_cast<Manager**>(self);
+Manager* LoadImplementation(const void* self, const char* function) {
+    Manager* manager = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&manager, self, sizeof(manager));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return manager;
+}
+
+void StoreImplementation(void* self, Manager* manager, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(self, &manager, sizeof(manager));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 Item* TakeNode(Manager& manager) {
@@ -399,7 +411,7 @@ void Sequence::RemoveWait(Item* item) {
     }
 }
 
-void Sequence::Advance() {
+void Sequence::Advance(bool publisherCanRun) {
     while (cursor != nullptr) {
         Item& item = *cursor;
         if (item.type == ItemType::Dispatch) {
@@ -417,7 +429,8 @@ void Sequence::Advance() {
             cursor = item.next;
             manager->runQueues[priority].Push(&item);
             manager->pendingInvocations -= item.cpu.count;
-            WakeWorkers(*manager, item.cpu.count);
+            WakeWorkers(*manager, item.cpu.count, publisherCanRun);
+            publisherCanRun = false;
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
@@ -486,7 +499,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     completed.invocations += invocations;
     ++completed.dispatches;
     --outstanding;
-    if (outstanding == 0) Advance();
+    if (outstanding == 0) Advance(true);
 }
 
 void Sequence::CancelWaits() {
@@ -1013,8 +1026,8 @@ void DestroyManager(Manager* manager) {
     std::destroy_at(manager);
 }
 
-int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t workers, std::uint32_t sequences, std::uint32_t computeSequences, std::uint64_t computeQueueMask, const ConfigParams* config, bool unified) {
-    if (Implementation(self) != nullptr) return ManagerAlreadyInitialized;
+int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t workers, std::uint32_t sequences, std::uint32_t computeSequences, std::uint64_t computeQueueMask, const ConfigParams* config, bool unified, const char* function) {
+    if (LoadImplementation(self, function) != nullptr) return ManagerAlreadyInitialized;
     if (memory == nullptr) return ManagerNullMemory;
     const auto base = reinterpret_cast<std::uint64_t>(memory);
     if ((base & 0xff) != 0) return ManagerMisalignedMemory;
@@ -1027,10 +1040,13 @@ int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t worke
     if (size < StateOffset) return ManagerMemoryTooSmall;
     if (size < StateEnd) throw std::runtime_error("sce::Job::JobManager::initialize: a memory block smaller than 0x2d8 bytes is not supported");
     {
-        const GuestArena::HostWrite destination(memory, StateEnd);
-        std::memset(static_cast<std::uint8_t*>(memory) + StateOffset, 0, StateEnd - StateOffset);
+        const std::array<std::uint8_t, StateEnd - StateOffset> zeros{};
         const BlockHeader header{0x4d4a, static_cast<std::uint16_t>(StateOffset), 0x05000001, static_cast<std::uint32_t>(size), 0};
-        std::memcpy(memory, &header, sizeof(header));
+        const int savedErrno = errno;
+        const bool zeroed = GuestCopyOut_nid_no_patch(static_cast<std::uint8_t*>(memory) + StateOffset, zeros.data(), zeros.size());
+        const bool wroteHeader = zeroed && GuestCopyOut_nid_no_patch(memory, &header, sizeof(header));
+        errno = savedErrno;
+        if (!wroteHeader) GuestFault_nid_no_patch(function);
     }
     ConfigParams localConfig{};
     if (config != nullptr) {
@@ -1051,8 +1067,17 @@ int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t worke
     const std::uint32_t handlerPriority = ownHandlerSettings ? settings.computePriority : 0x100;
     const std::uint32_t handlerAffinity = ownHandlerSettings ? settings.computeAffinity : 0x1fff;
     if (computeSequences != 0 && (handlerPriority < 0x100 || handlerPriority > 0x2ff || handlerAffinity == 0 || handlerAffinity > 0x1fff)) return ManagerInvalidArgument;
+    StoreImplementation(self, nullptr, function);
     const GuestArena::HostWrite stateMemory(memory, static_cast<std::size_t>(layout.stateEnd - base));
     const GuestArena::HostWrite nodeMemory(reinterpret_cast<void*>(layout.pool), layout.nodes * sizeof(Item));
+    {
+        const int savedErrno = errno;
+        const bool writable = stateMemory.Open() && nodeMemory.Open() &&
+                              GuestWritable_nid_no_patch(memory, static_cast<std::size_t>(layout.stateEnd - base)) &&
+                              GuestWritable_nid_no_patch(reinterpret_cast<void*>(layout.pool), layout.nodes * sizeof(Item));
+        errno = savedErrno;
+        if (!writable) GuestFault_nid_no_patch(function);
+    }
     Manager* manager = std::construct_at(reinterpret_cast<Manager*>(base + StateOffset));
     manager->stateBegin = memory;
     manager->stateBytes = static_cast<std::size_t>(layout.stateEnd - base);
@@ -1091,12 +1116,12 @@ int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t worke
         try {
             StopManager(*manager);
         } catch (...) {
-            Implementation(self) = owner.release();
+            StoreImplementation(self, owner.release(), function);
             throw;
         }
         throw;
     }
-    Implementation(self) = owner.release();
+    StoreImplementation(self, owner.release(), function);
     const int result = _sceUlobjmgrRegisterObject_nid_postfix(base, 0x21, &manager->objectId);
     std::uint32_t crc = 0;
     for (std::uint32_t byte = 0; byte < sizeof(base); ++byte) {
@@ -1107,8 +1132,8 @@ int Initialize(void* self, void* memory, std::uint64_t size, std::uint32_t worke
     return result;
 }
 
-ISequenceFactory* FactoryFor(void* self, std::uint32_t priority, bool unified) {
-    Manager* manager = Implementation(self);
+ISequenceFactory* FactoryFor(void* self, std::uint32_t priority, bool unified, const char* function) {
+    Manager* manager = LoadImplementation(self, function);
     if (manager == nullptr) return nullptr;
     priority &= 0xffff;
     if (priority > 1) throw std::runtime_error("sce::Job::JobManager: sequence factory priority " + std::to_string(priority) + " does not exist");
@@ -1120,15 +1145,15 @@ ISequenceFactory* FactoryFor(void* self, std::uint32_t priority, bool unified) {
 extern "C" {
 
 void APS5_VABI _ZN3sce3Job10JobManagerC1Ev(void* self) {
-    Implementation(self) = nullptr;
+    StoreImplementation(self, nullptr, __func__);
 }
 
 void APS5_VABI _ZN3sce3Job10JobManagerC2Ev(void* self) {
-    Implementation(self) = nullptr;
+    StoreImplementation(self, nullptr, __func__);
 }
 
 void APS5_VABI _ZN3sce3Job10JobManagerD1Ev(void* self) {
-    if (Implementation(self) != nullptr) {
+    if (LoadImplementation(self, __func__) != nullptr) {
         static_cast<void>(_ZN3sce3Job10JobManager8shutdownEv(self));
     }
 }
@@ -1176,15 +1201,15 @@ std::uint64_t APS5_VABI _ZN3sce3Job10JobManager27calculateRequiredMemorySizeEPKN
 }
 
 int APS5_VABI _ZN3sce3Job10JobManager10initializeEPvmjjjmPKNS1_12ConfigParamsE(void* self, void* memory, std::uint64_t memorySize, std::uint32_t workers, std::uint32_t sequences, std::uint32_t computeSequences, std::uint64_t computeQueueMask, const ConfigParams* config) {
-    return Initialize(self, memory, memorySize, workers, sequences, computeSequences, computeQueueMask, config, true);
+    return Initialize(self, memory, memorySize, workers, sequences, computeSequences, computeQueueMask, config, true, __func__);
 }
 
 int APS5_VABI _ZN3sce3Job10JobManager10initializeEPvmjjPKNS1_12ConfigParamsE(void* self, void* memory, std::uint64_t memorySize, std::uint32_t workers, std::uint32_t sequences, const ConfigParams* config) {
-    return Initialize(self, memory, memorySize, workers, sequences, 0, 0, config, false);
+    return Initialize(self, memory, memorySize, workers, sequences, 0, 0, config, false, __func__);
 }
 
 int APS5_VABI _ZN3sce3Job10JobManager8shutdownEv(void* self) {
-    Manager* manager = Implementation(self);
+    Manager* manager = LoadImplementation(self, __func__);
     if (manager == nullptr) return ManagerNotInitialized;
     if (currentWorker == manager) throw std::runtime_error("sce::Job::JobManager::shutdown: a worker cannot join itself");
     {
@@ -1193,21 +1218,21 @@ int APS5_VABI _ZN3sce3Job10JobManager8shutdownEv(void* self) {
     }
     StopManager(*manager);
     static_cast<void>(_sceUlobjmgrUnregisterObject_nid_postfix(manager->objectId));
-    Implementation(self) = nullptr;
+    StoreImplementation(self, nullptr, __func__);
     DestroyManager(manager);
     return 0;
 }
 
 ISequenceFactory* APS5_VABI _ZN3sce3Job10JobManager27getSequenceFactoryInterfaceENS1_8PriorityE(void* self, std::uint32_t priority) {
-    return FactoryFor(self, priority, false);
+    return FactoryFor(self, priority, false, __func__);
 }
 
 ISequenceFactory* APS5_VABI _ZN3sce3Job10JobManager34getUnifiedSequenceFactoryInterfaceENS1_8PriorityE(void* self, std::uint32_t priority) {
-    return FactoryFor(self, priority, true);
+    return FactoryFor(self, priority, true, __func__);
 }
 
 int APS5_VABI _ZN3sce3Job10JobManager24setPersistentThreadCountEj(void* self, std::uint32_t count) {
-    Manager* manager = Implementation(self);
+    Manager* manager = LoadImplementation(self, __func__);
     if (manager == nullptr) return ManagerNotInitialized;
     if (count > manager->workerCount) return ManagerInvalidArgument;
     const std::lock_guard guard(manager->lock);

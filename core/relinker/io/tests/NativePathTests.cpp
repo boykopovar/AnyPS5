@@ -37,6 +37,21 @@ void Conversions() {
 }
 
 void FileAccess(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    const auto root = directory.root_name().native();
+    if (root.size() == 2 && root[1] == L':') {
+        const auto missing = directory / "missing" / "output.bin";
+        for (const auto* prefix : {L"\\\\?\\", L"\\\\.\\"}) {
+            Require(Io::WeaklyCanonicalPath(missing) == Io::WeaklyCanonicalPath(prefix + missing.native()),
+                    "Windows path prefix changed the destination of a missing file");
+        }
+        for (const auto* suffix : {L".", L" "}) {
+            const std::filesystem::path literal(L"\\\\?\\" + missing.native() + suffix);
+            Require(Io::NormalizePath(literal) == literal, "Extended path lost a literal trailing character");
+            Require(Io::WeaklyCanonicalPath(literal).filename() == literal.filename(), "Missing filename was normalized");
+        }
+    }
+#endif
     const auto original = directory / Io::NativePath("caf\xc3\xa9-\xe6\x97\xa5\xe6\x9c\xac.bin");
     const auto originalPath = Io::Utf8Path(original);
     const std::vector<std::uint8_t> expected{0, 1, 10, 13, 127, 128, 255};
