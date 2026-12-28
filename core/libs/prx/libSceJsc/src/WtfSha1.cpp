@@ -87,7 +87,6 @@
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
-#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -266,11 +265,37 @@ void WriteGuestBytes(void* destination, const void* source, std::size_t bytes, c
     if (!copied) throw std::invalid_argument(message);
 }
 
-void EnsureEncoderCapacity(PersistenceEncoder& encoder, const std::uint8_t* guestInlineBuffer, std::size_t additional) {
+struct EncoderGrowthGuard {
+    const PersistenceAllocator* allocator = nullptr;
+    std::uint8_t* oldBuffer = nullptr;
+    std::uint8_t* newBuffer = nullptr;
+    EncoderGrowthGuard() = default;
+    EncoderGrowthGuard(const EncoderGrowthGuard&) = delete;
+    EncoderGrowthGuard& operator=(const EncoderGrowthGuard&) = delete;
+    EncoderGrowthGuard(EncoderGrowthGuard&& other) noexcept
+        : allocator(other.allocator), oldBuffer(other.oldBuffer), newBuffer(other.newBuffer) {
+        other.allocator = nullptr;
+        other.oldBuffer = nullptr;
+        other.newBuffer = nullptr;
+    }
+    ~EncoderGrowthGuard() {
+        if (allocator && newBuffer) allocator->deallocate(newBuffer);
+    }
+    void Commit() {
+        newBuffer = nullptr;
+        if (allocator && oldBuffer) {
+            auto* release = oldBuffer;
+            oldBuffer = nullptr;
+            allocator->deallocate(release);
+        }
+    }
+};
+
+EncoderGrowthGuard EnsureEncoderCapacity(PersistenceEncoder& encoder, const std::uint8_t* guestInlineBuffer, std::size_t additional) {
     if (encoder.size > std::numeric_limits<unsigned>::max() - additional)
         throw std::length_error("WTF::Persistence::Coder<SHA1::Digest>::encode: buffer size overflow");
     const std::size_t required = static_cast<std::size_t>(encoder.size) + additional;
-    if (required <= encoder.capacity) return;
+    if (required <= encoder.capacity) return {};
     const auto* allocator = registeredPersistenceAllocator.load(std::memory_order_acquire);
     if (!allocator || !allocator->allocate || !allocator->deallocate)
         throw std::runtime_error("WTF::Persistence::Coder<SHA1::Digest>::encode: buffer growth requires libSceNKWebKit fastMalloc");
@@ -279,15 +304,14 @@ void EnsureEncoderCapacity(PersistenceEncoder& encoder, const std::uint8_t* gues
     const std::size_t nextCapacity = std::min(maxUnsigned, std::max(doubled, required));
     auto* nextBuffer = static_cast<std::uint8_t*>(allocator->allocate(nextCapacity));
     if (!nextBuffer) throw std::bad_alloc();
-    try {
-        ReadGuestBytes(nextBuffer, encoder.buffer, encoder.size, "WTF::Persistence::Coder<SHA1::Digest>::encode: unreadable encoder buffer");
-    } catch (...) {
-        allocator->deallocate(nextBuffer);
-        throw;
-    }
-    if (encoder.buffer != guestInlineBuffer) allocator->deallocate(encoder.buffer);
+    EncoderGrowthGuard guard;
+    guard.allocator = allocator;
+    guard.oldBuffer = encoder.buffer != guestInlineBuffer ? encoder.buffer : nullptr;
+    guard.newBuffer = nextBuffer;
+    ReadGuestBytes(nextBuffer, encoder.buffer, encoder.size, "WTF::Persistence::Coder<SHA1::Digest>::encode: unreadable encoder buffer");
     encoder.buffer = nextBuffer;
     encoder.capacity = static_cast<unsigned>(nextCapacity);
+    return guard;
 }
 
 constexpr unsigned BoolSalt = 3;
@@ -408,12 +432,14 @@ void APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7Encoder
     auto local = ReadGuest(encoder, name + ": unreadable encoder");
     if (local.sha1.cursor >= BlockSize)
         throw std::invalid_argument(name + ": buffer cursor out of range");
+    const auto* guestInlineBuffer = reinterpret_cast<const std::uint8_t*>(encoder) + offsetof(PersistenceEncoder, inlineBuffer);
     if (!local.buffer || local.size > local.capacity)
         throw std::invalid_argument(name + ": invalid encoder buffer state");
     const auto value = ReadGuest(digest, name + ": unreadable digest");
     WriteGuest(encoder, local, name + ": unwritable encoder");
-    const auto* guestInlineBuffer = reinterpret_cast<const std::uint8_t*>(encoder) + offsetof(PersistenceEncoder, inlineBuffer);
-    EnsureEncoderCapacity(local, guestInlineBuffer, value.size());
+    auto growth = EnsureEncoderCapacity(local, guestInlineBuffer, value.size());
+    if (local.buffer == guestInlineBuffer && local.capacity > sizeof(local.inlineBuffer))
+        throw std::invalid_argument(name + ": invalid encoder buffer state");
     const unsigned typeSalt = 101;
     AddBytes(local.sha1, reinterpret_cast<const std::uint8_t*>(&typeSalt), sizeof(typeSalt));
     AddBytes(local.sha1, value.data(), value.size());
@@ -424,6 +450,7 @@ void APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7Encoder
     }
     local.size += static_cast<unsigned>(value.size());
     WriteGuest(encoder, local, name + ": unwritable encoder");
+    growth.Commit();
 }
 
 Jsc::WtfAbi::OptionalCString* APS5_VABI _ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(
