@@ -232,6 +232,11 @@ void TestInvalid() {
     RequireThrows<std::invalid_argument>([&] { Copy(nullptr, &source.ios); });
     RequireThrows<std::invalid_argument>([] { _ZNSt3__18ios_base7copyfmtERKS0__nid_postfix(nullptr, nullptr); });
     Require(unchanged());
+    GuardedBuffer truncated;
+    auto* const partial = truncated.At<GuestLocale::LibcxxIosBase>(1);
+    std::memcpy(partial, &source.ios.base, sizeof(*partial));
+    RequireThrows<std::invalid_argument>([&] { Copy(&target.ios, partial); });
+    Require(unchanged());
 
     GuardedBuffer guarded;
     auto* const integers = guarded.At<std::int64_t>(1);

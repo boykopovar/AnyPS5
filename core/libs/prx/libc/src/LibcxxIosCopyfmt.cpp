@@ -150,9 +150,11 @@ void* APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEE7copyfmtERKS3__nid_pos
     auto* const target = static_cast<BasicIos*>(self);
     const auto* const source = static_cast<const BasicIos*>(other);
     Notify(&target->base, EraseEvent);
+    auto* const tie = Read(&source->tie);
+    const auto fill = Read(&source->fill);
     CopyFormat(&target->base, &source->base);
-    Write(&target->tie, Read(&source->tie));
-    Write(&target->fill, Read(&source->fill));
+    Write(&target->tie, tie);
+    Write(&target->fill, fill);
     Notify(&target->base, CopyFormatEvent);
     Write(&target->base.exceptions, Read(&source->base.exceptions));
     _ZNSt3__18ios_base5clearEj_nid_postfix(self, Read(&target->base.state));
