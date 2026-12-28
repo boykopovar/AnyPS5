@@ -22,10 +22,13 @@ async function load(release, options = {}) {
       if (url.startsWith("https:")) return options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
       if (options.noBody) return new Response(null, { status: 204 });
       const contents = options.contents ?? bytes;
-      if (options.readerChunks) {
+      if (options.readerChunks || options.readerFailure) {
         let index = 0;
         return { ok: true, body: { getReader() { return {
-          async read() { return index < options.readerChunks.length ? { value: options.readerChunks[index++], done: false } : { done: true }; },
+          async read() {
+            if (options.readerFailure) throw options.readerFailure;
+            return index < options.readerChunks.length ? { value: options.readerChunks[index++], done: false } : { done: true };
+          },
           async cancel() { options.readerStats.cancelled = true; },
           releaseLock() { options.readerStats.released = true; }
         }; } } };
@@ -85,11 +88,16 @@ const rejectedFetch = await load(valid("linux"), { fetchFailure: new TypeError("
 await rejectedFetch.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
 await rejectedFetch.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
 assert.equal(rejectedFetch.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
-const rejectedStream = await load(valid("linux"), { streamFailure: new TypeError("stream disconnected"), Archive: networkArchive, native: { Convert() { return { ok: true }; } } });
+const streamReaderStats = { cancelled: false, released: false };
+const rejectedStream = await load(valid("linux"), {
+  readerChunks: [], readerFailure: new TypeError("stream disconnected"), readerStats: streamReaderStats,
+  Archive: networkArchive, native: { Convert() { return { ok: true }; } }
+});
 await rejectedStream.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
 await rejectedStream.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
 assert.equal(rejectedStream.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
-assert.equal(rejectedStream.cancelled(), true);
+assert.equal(streamReaderStats.cancelled, true);
+assert.equal(streamReaderStats.released, true);
 const localConverterTypeError = await load(valid("linux"), {
   Archive: networkArchive,
   loadRelinkerFailure: new TypeError("converter module failed to load")
