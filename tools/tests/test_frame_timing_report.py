@@ -335,6 +335,17 @@ class FrameTimingReportTest(unittest.TestCase):
                 frame_timing_report.main([str(path), '--budget-ms', '0'])
             self.assertEqual(status.exception.code, 2)
             self.assertIn('positive decimal number of milliseconds', error.getvalue())
+    def test_cli_rejects_stage_times_that_overflow_to_infinity(self):
+        huge = frame(1016.0, [('Driver.Draw.total', '(10,' + '9' * 400 + '.000,1.000)')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]) + huge, encoding='utf-8')
+            with contextlib.redirect_stderr(io.StringIO()) as error, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                frame_timing_report.main([str(path), '--json'])
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('line 3: Driver.Draw.total time is outside the finite numeric range', error.getvalue())
+            self.assertEqual(output.getvalue(), '')
 
     def test_cli_skips_unterminated_last_record(self):
         complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])

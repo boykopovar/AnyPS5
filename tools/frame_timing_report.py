@@ -161,10 +161,13 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         if outlier_limit:
             record_outlier(outliers, outlier_limit, line_number, line, offset, metrics)
         for name, count, total, maximum, size in metrics:
+            total_ms, max_ms = float(total), float(maximum)
+            if not math.isfinite(total_ms) or not math.isfinite(max_ms):
+                raise ValueError(f'line {line_number}: {name} time is outside the finite numeric range')
             stage = stages.setdefault(name, {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0})
             stage['count'] += int(count)
-            stage['total_ms'] += float(total)
-            stage['max_ms'] = max(stage['max_ms'], float(maximum))
+            stage['total_ms'] += total_ms
+            stage['max_ms'] = max(stage['max_ms'], max_ms)
             stage['bytes'] += int(size or 0)
     rows = []
     for name, stage in stages.items():
@@ -176,6 +179,9 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
             'max_ms': stage['max_ms'],
             'bytes': stage['bytes'],
         })
+    for row in rows:
+        if not all(math.isfinite(row[key]) for key in ('ms_per_frame', 'calls_per_frame', 'us_per_call', 'max_ms')):
+            raise ValueError(f"stage {row['stage']} rates are outside the finite numeric range")
     rows.sort(key=lambda row: (-row['ms_per_frame'], row['stage']))
     report = {'frames': frames, 'stages': rows}
     if output_handle is not None:
