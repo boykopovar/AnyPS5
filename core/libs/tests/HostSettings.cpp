@@ -72,6 +72,8 @@ void ChecksParse() {
     Rejects("no name", "=1\n", 1, "expected NAME=value");
     Rejects("no value", "ANYPS5_UPSCALE=\n", 1, "ANYPS5_UPSCALE has no value");
     Rejects("only a comment as value", "ANYPS5_UPSCALE= # fsr\n", 1, "ANYPS5_UPSCALE has no value");
+    Rejects("NUL in a value", "ANYPS5_FULLSCREEN=1\nANYPS5_ASPECT=stretch\0junk\n"sv, 2, "the line contains a NUL byte");
+    Rejects("NUL in a comment", "# a\0b\n"sv, 1, "the line contains a NUL byte");
     Rejects("UTF-16 little endian", "\xFF\xFE" "A\0N\0"sv, 1, "save the file as UTF-8");
     Rejects("UTF-16 big endian", "\xFE\xFF" "\0A\0N"sv, 1, "save the file as UTF-8");
 }

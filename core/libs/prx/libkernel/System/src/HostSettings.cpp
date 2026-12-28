@@ -44,6 +44,7 @@ std::vector<Setting> Parse(std::istream& input, const std::string& source) {
             if (line.starts_with("\xFF\xFE") || line.starts_with("\xFE\xFF")) fail("save the file as UTF-8");
             if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         }
+        if (line.find('\0') != std::string::npos) fail("the line contains a NUL byte");
         const std::string_view text = Trim(std::string_view(line).substr(0, line.find_first_of("#;")));
         if (text.empty()) continue;
         const auto separator = text.find('=');
