@@ -71,8 +71,8 @@ bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packe
 }
 
 void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words, const SegmentCopyStart& copied) {
-    const auto* copiedFrom = copied.source != nullptr ? copied.source->data() : target;
-    const bool same = submission.commands.size() - start == words && std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), copiedFrom);
+    const auto copy = std::span<const std::uint32_t>(submission.commands).subspan(start);
+    const bool same = copy.size() == words && (copied.source != nullptr ? std::ranges::equal(copy, *copied.source) : GuestMemory::GuestBytesEqual(target, copy.data(), copy.size_bytes()));
     const bool lowered = !same && copied.source != nullptr && submission.loweredPackets != copied.lowered;
     if (!same && !lowered) return;
     submission.indirectSegments.insert(submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(copied.segments), Submission::IndirectSegment{start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words), submission.commands.size() - start, lowered ? copied.source : nullptr});
