@@ -296,14 +296,9 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteU32(std::bit_cast<std::uint32_t>(info.depthExportMin));
         writer.WriteU32(std::bit_cast<std::uint32_t>(info.depthExportMax));
     }
-    if (info.objectPrimitiveId) {
-        writer.WriteBool(info.objectPrimitiveId);
-        writer.WriteU32(info.objectPrimitiveIdOutput);
-        writer.WriteU32(info.writtenColorExports);
-    }
 }
 
-ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version, bool objectPrimitiveId) {
+ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
     ShaderPixelStageInfo info{};
     info.interpolatorCount = reader.ReadU32();
     for (std::uint32_t& value : info.interpolatorSettings) {
@@ -418,11 +413,6 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version, bool o
     if (version >= 49u && info.depthExportEnable) {
         info.depthExportMin = std::bit_cast<float>(reader.ReadU32());
         info.depthExportMax = std::bit_cast<float>(reader.ReadU32());
-    }
-    if (objectPrimitiveId) {
-        info.objectPrimitiveId = reader.ReadBool();
-        info.objectPrimitiveIdOutput = reader.ReadU32();
-        info.writtenColorExports = reader.ReadU32();
     }
     if (version < 5u) {
         const auto input = [](PixelInput value, bool present) { return present ? PixelInputBit(value) : 0u; };
@@ -620,7 +610,7 @@ void writeGuestContext(Writer& writer, const GuestContext& context) {
     }
 }
 
-GuestContext readGuestContext(Reader& reader, DeserializedRequest& result, std::uint32_t version, bool objectPrimitiveId) {
+GuestContext readGuestContext(Reader& reader, DeserializedRequest& result, std::uint32_t version) {
     GuestContext context{};
     context.waveSize = reader.ReadU32();
     context.userDataBaseRegister = reader.ReadU32();
@@ -631,7 +621,7 @@ GuestContext readGuestContext(Reader& reader, DeserializedRequest& result, std::
         context.compute = result.compute;
     }
     if (reader.ReadBool()) {
-        result.pixel = readPixelInfo(reader, version, objectPrimitiveId);
+        result.pixel = readPixelInfo(reader, version);
         context.pixel = result.pixel;
     }
     if (reader.ReadBool()) {
@@ -877,8 +867,6 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && (graphicsState || PipelineSpecialization::RuntimeDescriptorFields(true));
     writer.WriteU32(0x41505335u);
-    const bool objectPrimitiveId = request.context.pixel.has_value() && request.context.pixel->objectPrimitiveId;
-    const bool objectFields = objectPrimitiveId && !graphicsFieldsBase;
     const bool extended = !graphicsFieldsBase && !request.context.splitState.empty();
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
     const bool gcnOption = request.gcnGuestShaders.has_value();
@@ -887,9 +875,9 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
     const bool lifted = !graphicsFieldsBase && !request.context.liftedOffsets.empty();
     const auto fields = RequestFields();
     const auto fieldCount = static_cast<std::uint32_t>(std::ranges::count_if(fields, [&](const RequestFieldEntry& entry) { return entry.field->present(request); }));
-    const bool listed = fieldCount != 0u && !objectFields;
-    const bool numberedForm = listed || extended || lifted || sharedInt64Atomics || coupledDenorms || objectFields;
-    writer.WriteU32(objectFields ? ObjectPrimitiveIdRequestVersion : listed ? FieldListRequestVersion : lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const bool listed = fieldCount != 0u;
+    const bool numberedForm = listed || extended || lifted || sharedInt64Atomics || coupledDenorms;
+    writer.WriteU32(listed ? FieldListRequestVersion : lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -969,8 +957,8 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
     if (numberedForm) writer.WriteBool(sharedInt64Atomics);
-    if (listed || extended || lifted || coupledDenorms || objectFields) writer.WriteBool(coupledDenorms);
-    if (listed || lifted || objectFields) writer.WriteU32Span(request.context.liftedOffsets);
+    if (listed || extended || lifted || coupledDenorms) writer.WriteBool(coupledDenorms);
+    if (listed || lifted) writer.WriteU32Span(request.context.liftedOffsets);
     if (listed) {
         writer.WriteBool(graphicsState);
         if (graphicsState) {
@@ -1007,7 +995,7 @@ std::string serializeGraphicsFields(const RecompileRequest& request, std::uint32
     std::string replaced;
     Writer version(replaced);
     version.WriteU32(signature);
-    version.WriteU32(request.context.pixel.has_value() && request.context.pixel->objectPrimitiveId ? GraphicsFieldsObjectPrimitiveIdRequestVersion : GraphicsFieldsRequestVersion);
+    version.WriteU32(GraphicsFieldsRequestVersion);
     buffer.replace(0u, replaced.size(), replaced);
     Writer writer(buffer);
     writer.WriteU8(!request.gcnGuestShaders.has_value() ? 0u : *request.gcnGuestShaders ? 2u : 1u);
@@ -1055,15 +1043,14 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto stored = reader.ReadU32();
-    const bool graphicsFields = stored == GraphicsFieldsRequestVersion || stored == GraphicsFieldsObjectPrimitiveIdRequestVersion;
+    const bool graphicsFields = stored == GraphicsFieldsRequestVersion;
     const auto version = graphicsFields ? GraphicsFieldsBaseVersion : stored;
-    const bool objectPrimitiveId = stored == ObjectPrimitiveIdRequestVersion || stored == GraphicsFieldsObjectPrimitiveIdRequestVersion;
     const bool listed = version == FieldListRequestVersion;
-    const bool numberedForm = listed || version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion || version == ObjectPrimitiveIdRequestVersion;
+    const bool numberedForm = listed || version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion;
     if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
-    result.request.context = readGuestContext(reader, result, version, objectPrimitiveId);
+    result.request.context = readGuestContext(reader, result, version);
     result.request.target = readSpirvTarget(reader, result);
     result.request.layout = readBindingLayout(reader);
     if (reader.ReadBool()) {
@@ -1138,7 +1125,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
-        if (!listed && version != 95u && version != LiftedOffsetsRequestVersion && version != ObjectPrimitiveIdRequestVersion && !graphicsFields && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
+        if (!listed && version != 95u && version != LiftedOffsetsRequestVersion && !graphicsFields && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
@@ -1173,12 +1160,12 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.descriptorLimits = limits;
     }
     if (numberedForm) result.request.target.sharedInt64Atomics = reader.ReadBool();
-    if (listed || version == 95u || version == LiftedOffsetsRequestVersion || version == ObjectPrimitiveIdRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
+    if (listed || version == 95u || version == LiftedOffsetsRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
     if (version == CoupledDenormsRequestVersion) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written coupled denormals flag is clear");
         result.request.target.coupledF16F64Denorms = true;
     }
-    if (listed || version == LiftedOffsetsRequestVersion || version == ObjectPrimitiveIdRequestVersion) {
+    if (listed || version == LiftedOffsetsRequestVersion) {
         result.liftedOffsets = reader.ReadU32Vector();
         result.request.context.liftedOffsets = result.liftedOffsets;
     }

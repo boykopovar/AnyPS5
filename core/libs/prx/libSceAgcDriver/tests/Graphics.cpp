@@ -21589,8 +21589,6 @@ void ObjectPrimitiveIdTests() {
 
     const ShaderRecompiler::RequestSerializer serializer;
     const auto serialized = serializer.Serialize(request);
-    const auto serializedVersion = ShaderRecompiler::RequestSerializer::Version(serialized);
-    Require(serializedVersion == ShaderRecompiler::ObjectPrimitiveIdRequestVersion || serializedVersion == ShaderRecompiler::GraphicsFieldsObjectPrimitiveIdRequestVersion, "an object and primitive ID request did not use its serialization version");
     const auto back = serializer.Deserialize(serialized);
     Require(back.request.context.pixel && back.request.context.pixel->objectPrimitiveId && back.request.context.pixel->objectPrimitiveIdOutput == 1u && back.request.context.pixel->writtenColorExports == pixel.writtenColorExports, "the object and primitive ID request did not survive serialization");
 }
