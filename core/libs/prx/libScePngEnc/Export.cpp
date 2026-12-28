@@ -115,23 +115,34 @@ int APS5_VABI scePngEncCreate(const PngEncCreateParam* param, void* memoryAddres
     const std::uint32_t requiredSize = workMemorySize(local);
     if (memorySize < requiredSize) return PNG_ENC_ERROR_INVALID_SIZE;
     if (!handle) return PNG_ENC_ERROR_INVALID_ADDR;
-    const std::uintptr_t aligned = (reinterpret_cast<std::uintptr_t>(memoryAddress) + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
-    if (!CanCopyOut(handle, sizeof(void*))) {
+    const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
+    if (address > std::numeric_limits<std::uintptr_t>::max() - (HANDLE_ALIGNMENT - 1)) {
         return PNG_ENC_ERROR_INVALID_ADDR;
     }
+    const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    auto* ctx = reinterpret_cast<PngEncContext*>(aligned);
+    if (!CanCopyOut(handle, sizeof(void*)) || !CanCopyOut(ctx, sizeof(PngEncContext))) {
+        return PNG_ENC_ERROR_INVALID_ADDR;
+    }
+    PngEncContext prevCtx{};
+    const bool hadPrevCtx = GuestCopyIn_nid_no_patch(&prevCtx, ctx, sizeof(prevCtx));
     PngEncContext localCtx{};
-    localCtx.self = reinterpret_cast<PngEncContext*>(aligned);
+    localCtx.self = ctx;
     localCtx.size = sizeof(PngEncCreateParam);
     localCtx.maxImageWidth = (local.max_image_width + 7) & ~std::uint32_t{7};
     localCtx.maxFilterNumber = local.max_filter_number;
     localCtx.scratchSize = requiredSize - 112;
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &localCtx, sizeof(localCtx))) {
+    const auto rollbackCtx = [ctx, hadPrevCtx, &prevCtx] {
+        const PngEncContext cleared{};
+        const PngEncContext& restore = hadPrevCtx ? prevCtx : cleared;
+        GuestCopyOut_nid_no_patch(ctx, &restore, sizeof(restore));
+    };
+    if (!GuestCopyOut_nid_no_patch(ctx, &localCtx, sizeof(localCtx))) {
+        rollbackCtx();
         return PNG_ENC_ERROR_INVALID_ADDR;
     }
-    auto* ctx = reinterpret_cast<PngEncContext*>(aligned);
     if (!GuestCopyOut_nid_no_patch(handle, &ctx, sizeof(ctx))) {
-        PngEncContext cleared{};
-        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        rollbackCtx();
         return PNG_ENC_ERROR_INVALID_ADDR;
     }
     return 0;

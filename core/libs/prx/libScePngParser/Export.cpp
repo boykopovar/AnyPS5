@@ -99,6 +99,13 @@ std::string ReadGuestString(const void* object) {
     }
     if (header.data == nullptr)
         NotImplemented_nid_no_patch(kReadName);
+    if (header.size > 0) {
+        const int savedErrno = errno;
+        const bool readable = GuestReadable_nid_no_patch(header.data, header.size);
+        errno = savedErrno;
+        if (!readable)
+            throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
+    }
     std::string text(header.size, '\0');
     if (!CopyIn(text.data(), header.data, text.size()))
         throw std::invalid_argument("MBQfjtzRyh0: unreadable path text");
@@ -400,14 +407,12 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() {
 }
 
 int APS5_VABI libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(const void* config) {
-    if (config == nullptr)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
+    if (config == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::byte, kConfigSize> copy{};
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(copy.data(), config, copy.size());
     errno = savedErrno;
-    if (!copied)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
+    if (!copied) GuestFault_nid_no_patch(__func__);
     const std::lock_guard<std::mutex> lock(g_configMutex);
     g_config = copy;
     g_configCopy = copy;

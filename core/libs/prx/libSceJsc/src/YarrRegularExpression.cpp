@@ -516,15 +516,17 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
         StringImpl* ptr;
         ~NextStringGuard() noexcept { if (ptr) allocator->deallocate(ptr); }
     } nextGuard{allocator, next};
+    const bool isLastReference = originalImpl.refCount == 2;
     const std::uint32_t updatedRefCount = originalImpl.refCount > 2 ? originalImpl.refCount - 2 : 0;
-    if (!CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), updatedRefCount))
+    if (!isLastReference && !CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), updatedRefCount))
         throw std::invalid_argument("JSC::Yarr::replace: unwritable source string");
     const StringReference updatedRef{next};
     if (!CopyOut(string, updatedRef)) {
-        (void)CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), originalImpl.refCount);
+        if (!isLastReference) (void)CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), originalImpl.refCount);
         throw std::invalid_argument("JSC::Yarr::replace: unwritable string reference");
     }
     nextGuard.ptr = nullptr;
+    if (isLastReference) static_cast<void>(Jsc::WtfAbi::String(stringRef.impl));
 }
 
 }

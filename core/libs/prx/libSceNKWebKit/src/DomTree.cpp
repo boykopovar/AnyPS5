@@ -436,6 +436,21 @@ TNode* AllocateNode(Document* document, void* vtable, std::uint32_t flags) {
     return node;
 }
 
+Element* AllocateElement(Document& document, ElementName name, std::uint32_t flags) {
+    switch (name) {
+    case ElementName::HTML_template_:
+        return AllocateNode<HTMLTemplateElement>(&document, VirtualTableFor<TemplateElementClass>(), flags);
+    case ElementName::HTML_input:
+        return AllocateNode<HTMLInputElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    case ElementName::HTML_audio:
+        return AllocateNode<HTMLMediaElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    case ElementName::HTML_video:
+        return AllocateNode<HTMLVideoElement>(&document, VirtualTableFor<ElementClass>(), flags);
+    default:
+        return AllocateNode<Element>(&document, VirtualTableFor<ElementClass>(), flags);
+    }
+}
+
 StringImpl* LeakRef(String string) {
     return std::exchange(string.impl, nullptr);
 }
@@ -1031,9 +1046,7 @@ Ref<Element> CreateElement(Document& document, const Name& name) {
     default:
         break;
     }
-    Element* element = elementName == ElementName::HTML_template_
-        ? AllocateNode<HTMLTemplateElement>(&document, VirtualTableFor<TemplateElementClass>(), flags)
-        : AllocateNode<Element>(&document, VirtualTableFor<ElementClass>(), flags);
+    Element* element = AllocateElement(document, elementName, flags);
     element->tagName = Name(name).Leak();
     if (isUpgradeCandidate) element->rareDataWithBitfields = RareDataCustomElementUndefined;
     return Ref<Element>::Adopt(element);

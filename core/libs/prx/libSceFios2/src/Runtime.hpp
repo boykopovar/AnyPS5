@@ -67,6 +67,7 @@ bool CancelOp(SceFiosOp op);
 bool OpIsCancelled(SceFiosOp op);
 bool QueryOp(SceFiosOp op, std::int64_t& request, std::int64_t& actual, std::int64_t& offset);
 bool OpError(SceFiosOp op, std::int32_t& error);
+bool OpErrorAndPath(SceFiosOp op, std::int32_t& error, std::string& path);
 std::int32_t SetOpBuffer(SceFiosOp op, void* buffer);
 void SetOpPriority(SceFiosOp op, std::int32_t priority);
 const SceFiosOpAttr* OpAttr(SceFiosOp op);
