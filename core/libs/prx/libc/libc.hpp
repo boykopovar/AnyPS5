@@ -20,4 +20,5 @@
 #include "prx/libc/include/LibcxxIosCopyfmt.hpp"
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
 #include "prx/libc/include/LibcxxOstringstreamVtable.hpp"
+#include "prx/libc/include/LibcxxWideStreams.hpp"
 #include "prx/libc/include/LibcxxStreamVtables.hpp"

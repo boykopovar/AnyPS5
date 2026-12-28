@@ -3,6 +3,7 @@
 #include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include "prx/libc/include/LibcxxStringstream.hpp"
+#include "prx/libc/include/LibcxxWideStreams.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstring>
 #include <stdexcept>
@@ -295,6 +296,23 @@ extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS
     reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
     "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", 0, 1,
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
+const LibcException::TypeRecord libcxxWideIosType_nid_no_patch {
+    SingleVtable(), "NSt3__19basic_iosIwNS_11char_traitsIwEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__18ios_baseE_nid_postfix),
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIwNS_11char_traitsIwEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_istreamIwNS_11char_traitsIwEEEE", 0, 1,
+    {{&libcxxWideIosType_nid_no_patch, PublicVirtualBase}},
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIwNS_11char_traitsIwEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_ostreamIwNS_11char_traitsIwEEEE", 0, 1,
+    {{&libcxxWideIosType_nid_no_patch, PublicVirtualBase}},
 };
 
 extern const LibcException::TypeRecord libcxxStandardOutputBufferType_nid_no_patch {
