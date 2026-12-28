@@ -284,6 +284,15 @@ void ResidentBudgets() {
     check("APS5_RESIDENT_BUDGET_MIB=1", "1", MiB);
     check("APS5_RESIDENT_BUDGET_MIB=384", "384", 384 * MiB);
     check("APS5_RESIDENT_BUDGET_MIB=65536 on 16 GiB", "65536", 64 * GiB);
+    check("APS5_RESIDENT_BUDGET_MIB=12abc", "12abc", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=1.5", "1.5", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=-1", "-1", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=+384", "+384", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB with a leading space", " 384", 256 * MiB);
+    check("the largest APS5_RESIDENT_BUDGET_MIB that fits 64 bits in bytes", "17592186044415", 17592186044415u * MiB);
+    check("the first APS5_RESIDENT_BUDGET_MIB past 64 bits in bytes", "17592186044416", 256 * MiB);
+    check("the second APS5_RESIDENT_BUDGET_MIB past 64 bits in bytes", "17592186044417", 256 * MiB);
+    check("an APS5_RESIDENT_BUDGET_MIB past 64 bits", "18446744073709551616", 256 * MiB);
 }
 
 void ClassificationEdges() {
