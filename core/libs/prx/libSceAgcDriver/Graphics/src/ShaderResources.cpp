@@ -3473,6 +3473,7 @@ struct ReusedTableElement {
     std::uint32_t representative = NoRepresentative;
     bool partner = false;
     bool compared = false;
+    bool shareable = true;
 };
 
 struct ReusedTable {
@@ -3606,18 +3607,17 @@ struct PatchElement {
     bool present = false;
     bool carry = false;
     bool firstLayer = false;
+    bool shareable = true;
     std::shared_ptr<Texture> locked;
 };
 
 struct PatchDonor {
-    bool shareable = true;
     std::uint64_t pendingSerial = 0;
     std::vector<PatchElement> elements;
 };
 
 PatchDonor BuildNearDonor(const ReusedTable& best, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
     PatchDonor donor;
-    donor.shareable = best.shareable && best.state == state;
     donor.pendingSerial = best.pendingSerial;
     donor.elements.resize(binding.count);
     const auto words = binding.guestDescriptor.data();
@@ -3639,6 +3639,7 @@ PatchDonor BuildNearDonor(const ReusedTable& best, const ShaderRecompiler::Descr
         carried.resource = entry.resource;
         carried.guestBytes = entry.guestBytes;
         carried.firstLayer = entry.firstLayer;
+        carried.shareable = entry.shareable;
         carried.query = query;
         carried.present = true;
     }
@@ -3669,6 +3670,7 @@ PatchDonor FindNearTable(VkDevice device, const ShaderRecompiler::DescriptorBind
     if (previous != nullptr && compatible(*previous)) {
         best = previous;
         bestMatches = matches(*previous);
+        if (bestMatches == binding.count) return BuildNearDonor(*best, binding, state);
     }
     for (auto& holder : cache.tables) {
         auto& table = *holder;
@@ -3678,6 +3680,7 @@ PatchDonor FindNearTable(VkDevice device, const ShaderRecompiler::DescriptorBind
         if (matched <= bestMatches) continue;
         best = &table;
         bestMatches = matched;
+        if (bestMatches == binding.count) break;
     }
     if (best == nullptr || bestMatches < 2u) return {};
     return BuildNearDonor(*best, binding, state);
@@ -9313,7 +9316,7 @@ void ShaderResources::resolveImageTables() {
         }
         std::vector<PatchElement> carried;
         bool patchUsed = false;
-        if (reusable && !storageTable && TablePatchEnabled()) {
+        if (reusable && item != nullptr && !storageTable && TablePatchEnabled()) {
             auto donor = FindNearTable(context.device, binding, buildEpoch, state, reused.get());
             if (!donor.elements.empty()) {
                 if (StorageTexture::PendingSerial() != donor.pendingSerial) {
@@ -9398,7 +9401,6 @@ void ShaderResources::resolveImageTables() {
                 }
                 if (!aborted && any) {
                     carried = std::move(donor.elements);
-                    fresh.shareable = donor.shareable;
                     patchUsed = true;
                 }
             }
@@ -9471,22 +9473,26 @@ void ShaderResources::resolveImageTables() {
             }
             if (!carried.empty() && element < carried.size() && carried[element].carry) {
                 auto& patch = carried[element];
+                auto texture = patch.locked;
                 const auto message = bind(element, words, std::move(patch.locked), patch.resource, patch.guestBytes, patch.firstLayer);
-                if (!message.empty()) {
-                    recordRejected(element, message);
-                    counters.elementsBuilt.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
                 if (reusable) {
                     ReusedTableElement kept;
                     kept.key = patch.key;
-                    kept.texture = textures.back();
+                    kept.texture = texture;
                     kept.resource = patch.resource;
                     kept.guestBytes = patch.guestBytes;
                     kept.firstLayer = patch.firstLayer;
+                    kept.shareable = patch.shareable;
                     record(element) = std::move(kept);
                     fresh.queries.push_back(patch.query);
                     fresh.ranges.emplace_back(patch.resource.baseAddress, patch.resource.baseAddress + patch.guestBytes);
+                    fresh.shareable &= patch.shareable;
+                }
+                if (!message.empty()) {
+                    fresh.bound[element] = message;
+                    unresolvedLiveTableEntry |= needsSource(element);
+                } else if (!RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
+                    logLookup({texture.get(), patch.resource, patch.guestBytes, DccKeys::Uncompressed, patch.query.generation, nullptr});
                 }
                 counters.elementsCarried.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -9568,9 +9574,10 @@ void ShaderResources::resolveImageTables() {
                 const auto* looked = log.empty() ? nullptr : &log.back();
                 if (looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                    record(element).shareable = looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
-                    fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
+                    fresh.shareable &= record(element).shareable;
                 } else if (compareSkip && looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && sampled.guestBytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes) {
                     ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}, true};
                     compared.compared = true;
@@ -9590,7 +9597,7 @@ void ShaderResources::resolveImageTables() {
         if (patchUsed) counters.tablesPatched.fetch_add(1, std::memory_order_relaxed);
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return (!element.live || element.compared) && !element.partner; });
-        if (reusable && anyKept && CurrentTableState() == state) {
+        if (reusable && anyKept && CurrentTableState() == state && !GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) {
             const auto serial = StorageTexture::PendingSerial();
             if (!StorageTexture::AnyPendingOverlaps(fresh.ranges) && StorageTexture::PendingSerial() == serial) {
                 fresh.device = context.device;
