@@ -186,7 +186,14 @@ def render(report, recipe=None):
     if run.get("exitCode") is not None:
         result += f" (exit code {number_text(run['exitCode'])})"
     lines.append(f"Result: {result}")
-    lines.append(f"Progress: {text(run.get('stage'))} after {number_text(run.get('seconds'))} seconds")
+    stage = text(run.get("stage"))
+    milestone = {"loads": "loaded", "starts": "started", "first-draw": "firstDraw", "presents": "firstPresent"}.get(run.get("stage"))
+    reached = run.get("milestones", {}).get(milestone) if coverage.get("milestones") and milestone else None
+    runtime = f"{number_text(run.get('seconds'))} seconds" if is_finite_number(run.get("seconds")) and run["seconds"] >= 0 else "unknown"
+    if is_finite_number(reached) and reached >= 0:
+        lines.append(f"Progress: {stage} at {number_text(reached)} seconds; total runtime {runtime}")
+    else:
+        lines.append(f"Progress: {stage}; total runtime {runtime}")
 
     frames = run.get("framesPresented")
     if coverage.get("milestones"):

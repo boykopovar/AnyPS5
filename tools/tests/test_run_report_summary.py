@@ -72,7 +72,7 @@ class RunReportSummaryTests(unittest.TestCase):
         summary = render(self.report("stop-missing-function.json"))
         self.assertIn("Game: Example Game (PPSA12345)", summary)
         self.assertIn("Result: abort (exit code 134)", summary)
-        self.assertIn("Progress: first-draw after 48.9 seconds", summary)
+        self.assertIn("Progress: first-draw at 21.7 seconds; total runtime 48.9 seconds", summary)
         self.assertIn("libSceNpTrophy::sceNpTrophyCreateContext (1 call)", summary)
         self.assertIn("This summary uses only the fields present in the local run report; it does not upload data.", summary)
 
@@ -229,6 +229,14 @@ class RunReportSummaryTests(unittest.TestCase):
                 report["shaders"]["unsupported"][0]["modifiers"] = modifiers
                 with self.assertRaisesRegex(ValueError, "shaders.unsupported.modifiers"):
                     render(report)
+    def test_progress_separates_milestone_time_from_total_runtime(self):
+        report = self.report("stop-none.json")
+        self.assertIn("Progress: presents at 9.3 seconds; total runtime 312.4 seconds", render(report))
+        report["coverage"]["milestones"] = False
+        self.assertIn("Progress: presents; total runtime 312.4 seconds", render(report))
+        report["coverage"]["milestones"] = True
+        report["run"]["milestones"]["firstPresent"] = -1
+        self.assertIn("Progress: presents; total runtime 312.4 seconds", render(report))
 
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):
@@ -279,7 +287,7 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("\x1b", summary)
         self.assertNotIn("Injected line", summary)
         self.assertIn("exit code unknown", summary)
-        self.assertIn("after unknown seconds", summary)
+        self.assertIn("total runtime unknown", summary)
         self.assertIn("unknown GiB RAM", summary)
         self.assertIn("Shaders: unknown compiled", summary)
 
@@ -463,7 +471,7 @@ class RunReportSummaryTests(unittest.TestCase):
                 report["truncated"]["unsupported"] = non_finite
                 summary = render(report)
                 self.assertIn("Result: clean (exit code unknown)", summary)
-                self.assertIn("Progress: presents after unknown seconds", summary)
+                self.assertIn("Progress: presents at 9.3 seconds; total runtime unknown", summary)
                 self.assertIn("Rendering: 12580 frames, average FPS unavailable", summary)
                 self.assertIn("unknown GiB RAM", summary)
                 self.assertIn("Missing functions: unknown calls across 1 function", summary)
@@ -518,7 +526,7 @@ class RunReportSummaryTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Result: clean (exit code unknown)", result.stdout)
-        self.assertIn("Progress: presents after unknown seconds", result.stdout)
+        self.assertIn("Progress: presents at 9.3 seconds; total runtime unknown", result.stdout)
         self.assertIn("Rendering: 12580 frames, average FPS unavailable", result.stdout)
         self.assertIn("unknown GiB RAM", result.stdout)
         self.assertIn("Missing functions: unknown calls across 2 functions", result.stdout)
@@ -544,7 +552,7 @@ class RunReportSummaryTests(unittest.TestCase):
         ]
         summary = render(report)
         self.assertIn(f"Result: clean (exit code {huge})", summary)
-        self.assertIn(f"Progress: presents after {huge} seconds", summary)
+        self.assertIn(f"Progress: presents at 9.3 seconds; total runtime {huge} seconds", summary)
         self.assertIn(f"Rendering: {huge} frames, {huge}.00 average FPS", summary)
         self.assertIn(f"{huge} GiB RAM", summary)
         self.assertIn(f"Missing functions: {huge * 2} calls across 2 functions", summary)
