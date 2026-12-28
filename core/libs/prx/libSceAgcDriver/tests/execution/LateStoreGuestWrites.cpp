@@ -226,12 +226,96 @@ std::string CheckRefresh(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, co
     return {};
 }
 
+std::atomic<std::uint64_t> writtenDuringStore{0};
+std::atomic<std::uint64_t> takenBackDuringStore{0};
+std::array<std::uint8_t, ReadBytes> bytesBeforeStore{};
+
+void WriteDuringStore(std::uint64_t, std::size_t) {
+    if (const auto address = writtenDuringStore.exchange(0)) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), GuestByte, ReadBytes);
+}
+
+void TakeBackDuringStore(std::uint64_t, std::size_t) {
+    if (const auto address = takenBackDuringStore.exchange(0)) std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), bytesBeforeStore.data(), ReadBytes);
+}
+
+enum class TakenBack { Never, BehindTheBytes, BeforeTheRest };
+
+struct LateWrite {
+    const char* name;
+    void (*setHook)(void (*)(std::uint64_t, std::size_t));
+    bool storedBefore;
+    TakenBack takenBack;
+};
+
+constexpr LateWrite LateWrites[] = {
+    {"during its round trip", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::Never},
+    {"behind its bytes", &StorageTexture::SetStoreSettleHookForTest, false, TakenBack::Never},
+    {"during its round trip, taken back behind its bytes", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::BehindTheBytes},
+    {"during its round trip, taken back before the rest is stored", &StorageTexture::SetStoreRoundTripHookForTest, false, TakenBack::BeforeTheRest},
+    {"during the round trip of a second one, taken back before the rest is stored", &StorageTexture::SetStoreRoundTripHookForTest, true, TakenBack::BeforeTheRest},
+};
+
+std::string CheckLateWrite(AgcDriver::VulkanDevice& device, CaseBlocks& blocks, const Shape& shape, const LateWrite& late) {
+    const std::string name = std::string("guest write to the block a partial store names, ") + late.name + ": " + shape.name;
+    std::memset(blocks.reused.Data(), 0, RegionBytes);
+    auto* named = blocks.reused.Data() + shape.offset;
+    const auto image = blocks.reused.Address() + shape.offset;
+    if (late.storedBefore) {
+        StoreImage(device, image, shape);
+        StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+        device.WaitIdle();
+    }
+    StoreImage(device, image, shape, RewriteCode);
+    device.WaitIdle();
+    std::memcpy(bytesBeforeStore.data(), named, ReadBytes);
+    writtenDuringStore.store(image);
+    late.setHook(&WriteDuringStore);
+    if (late.takenBack == TakenBack::BehindTheBytes) {
+        takenBackDuringStore.store(image);
+        StorageTexture::SetStoreSettleHookForTest(&TakeBackDuringStore);
+    }
+    StorageTexture::FlushPendingForGpuAccess(image, ReadBytes, "test");
+    late.setHook(nullptr);
+    StorageTexture::SetStoreSettleHookForTest(nullptr);
+    device.WaitIdle();
+    if (writtenDuringStore.exchange(0) != 0) return name + ": the store made no round trip through the CPU";
+    if (StorageTexture::FindPending(image, SurfaceBytes) == nullptr) return name + ": the store left no part of the image pending";
+    std::array<std::uint8_t, ReadBytes> guest{};
+    guest.fill(GuestByte);
+    if (late.takenBack == TakenBack::BehindTheBytes) guest = bytesBeforeStore;
+    if (std::memcmp(named, guest.data(), ReadBytes) != 0) return name + ": the store overwrote the write";
+    if (late.takenBack == TakenBack::BeforeTheRest) {
+        guest.fill(0);
+        std::memcpy(named, guest.data(), ReadBytes);
+        StorageTexture::FlushPending(image, SurfaceBytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    watchedImage.store(image);
+    unchangedRefreshes.store(0);
+    StoreImage(device, image, shape);
+    device.WaitIdle();
+    watchedImage.store(0);
+    if (unchangedRefreshes.load() != 0) return name + ": the image kept its old contents";
+    StorageTexture::FlushPending(image, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    if (std::memcmp(named, &WrittenTexel, sizeof(WrittenTexel)) != 0 || std::memcmp(named + sizeof(WrittenTexel), guest.data() + sizeof(WrittenTexel), ReadBytes - sizeof(WrittenTexel)) != 0) return name + ": the write is gone after the image was written and stored again";
+    return {};
+}
+
 std::size_t CheckRefreshes(AgcDriver::VulkanDevice& device, std::vector<std::unique_ptr<CaseBlocks>>& cases) {
     std::size_t failed = 0;
     StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
     for (const auto& shape : {Linear, TiledOffBlock}) {
         for (const bool guestWrites : {false, true}) {
             const auto failure = CheckRefresh(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, guestWrites);
+            if (failure.empty()) continue;
+            ++failed;
+            std::cerr << failure << "\n";
+        }
+    }
+    for (const auto& shape : {Linear, TiledOffBlock}) {
+        for (const auto& late : LateWrites) {
+            const auto failure = CheckLateWrite(device, *cases.emplace_back(std::make_unique<CaseBlocks>()), shape, late);
             if (failure.empty()) continue;
             ++failed;
             std::cerr << failure << "\n";
