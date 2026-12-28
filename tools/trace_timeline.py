@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import zlib
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import chain, islice
 from pathlib import Path
 
@@ -128,11 +129,18 @@ def page(svg_text, title, notes):
 def nonnegative_number(value):
     try:
         number = float(value)
-    except ValueError:
+        milliseconds = Decimal(value)
+    except (ValueError, InvalidOperation):
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    if not math.isfinite(number) or not 0 <= number < 1e300:
+    if not math.isfinite(number) or milliseconds < 0 or number >= 1e300:
         raise argparse.ArgumentTypeError("must be a non-negative number below 1e300")
-    return number
+    return milliseconds
+
+
+def microseconds(milliseconds):
+    with localcontext() as context:
+        context.prec = len(milliseconds.as_tuple().digits)
+        return float(milliseconds.scaleb(3))
 
 
 def positive_integer(value):
@@ -185,14 +193,14 @@ def main(arguments=None):
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("trace", type=Path, help="aps5-trace-*.json.gz or .json")
     parser.add_argument("-o", "--output", type=Path, help="HTML file to write (default: the trace name with .html)")
-    parser.add_argument("--from-ms", type=nonnegative_number, default=0.0, help="start of the window, in ms from the trace start")
+    parser.add_argument("--from-ms", type=nonnegative_number, default=Decimal(0), help="start of the window, in ms from the trace start")
     parser.add_argument("--to-ms", type=nonnegative_number, help="end of the window, in ms (default: the end of the trace)")
     parser.add_argument("--thread", action="append", default=[], metavar="NAME", help="draw only threads with this name; repeat to select several")
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
     trace = trace_digest.load_trace(options.trace, include_batches=False)
-    start_us = options.from_ms * 1000.0
+    start_us = microseconds(options.from_ms)
     if options.to_ms is None:
         end_us = max(chain(
             (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
@@ -201,7 +209,7 @@ def main(arguments=None):
             (ts for _, ts, _ in trace.losses),
         ), default=0.0)
     else:
-        end_us = options.to_ms * 1000.0
+        end_us = microseconds(options.to_ms)
     if options.thread:
         trace.select_threads(options.thread)
     if end_us < start_us:

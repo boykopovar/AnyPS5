@@ -54,6 +54,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
@@ -665,7 +666,13 @@ bool IsPeerDescriptor(int s) {
     return it != g_socks.end() && IsPeerSocket(it->second);
 }
 
+struct LookupGeneration {
+    std::uint64_t identity = 0;
+    std::uint64_t aborts = 0;
+};
+
 struct Resolver {
+    std::uint64_t identity = 0;
     int error = 0;
     int running = 0;
     std::uint64_t aborts = 0;
@@ -675,6 +682,7 @@ struct Resolver {
     bool hangup = false;
 };
 FlatSortedMap<int, Resolver> g_resolvers;
+std::uint64_t g_nextResolverIdentity = 1;
 FlatSortedMap<int, FlatSortedMap<int, std::uint64_t>> g_epoll_resolvers_reported;
 int g_next_epoll = 0x4000;
 int g_next_pool = 1;
@@ -872,33 +880,33 @@ int set_kernel_timeout(int descriptor, int optname, const void* value, std::uint
     return 0;
 }
 
-int begin_lookup(int rid, bool Resolver::*preservedAbort, std::uint64_t& generation) {
+int begin_lookup(int rid, bool Resolver::*preservedAbort, LookupGeneration& generation) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
     if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+    generation = {resolver->second.identity, resolver->second.aborts};
     if (std::exchange(resolver->second.*preservedAbort, false)) {
         resolver->second.error = NET_ERROR_BASE | NET_EINTR;
         return fail(NET_EINTR);
     }
     ++resolver->second.running;
-    generation = resolver->second.aborts;
     return 0;
 }
 
-int end_lookup(int rid, std::uint64_t generation, int error) {
+int end_lookup(int rid, LookupGeneration generation, int error) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
-    if (resolver == g_resolvers.end()) return error;
+    if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
     --resolver->second.running;
-    if (resolver->second.aborts != generation) error = fail(NET_EINTR);
+    if (resolver->second.aborts != generation.aborts) error = fail(NET_EINTR);
     resolver->second.error = error;
     return error;
 }
 
-int complete_async_lookup(int rid, int error) {
+int complete_async_lookup(int rid, LookupGeneration generation, int error) {
     std::lock_guard lk(g_mutex);
     const auto resolver = g_resolvers.find(rid);
-    if (resolver == g_resolvers.end()) return error;
+    if (resolver == g_resolvers.end() || resolver->second.identity != generation.identity) return error;
     resolver->second.error = error;
     resolver->second.hangup = error == (NET_ERROR_BASE | NET_EINTR);
     ++resolver->second.completions;
@@ -4131,7 +4139,7 @@ int APS5_VABI sceNetResolverCreate(const char* name, int memid, int flags) {
     int id = NET_RESOLVER_ID_FIRST;
     for (auto it = g_resolvers.lower_bound(id); it != g_resolvers.end() && it->first == id; ++it) ++id;
     if (id >= NET_RESOLVER_ID_END) throw std::runtime_error("sceNetResolverCreate: more than " + std::to_string(NET_RESOLVER_ID_END - NET_RESOLVER_ID_FIRST) + " live resolvers are not implemented");
-    g_resolvers[id] = {};
+    g_resolvers[id] = Resolver{g_nextResolverIdentity++};
     return id;
 }
 
@@ -4179,7 +4187,7 @@ HostLookup resolve_host_delivering(std::string hostname, int family) {
     const auto task = std::make_shared<std::packaged_task<HostLookup()>>([hostname = std::move(hostname), family] { return resolve_host(hostname, family); });
     auto found = task->get_future();
     try {
-        std::thread([task] { (*task)(); }).detach();
+        Libc::StartDetachedHostThread([task] { (*task)(); });
     } catch (const std::system_error&) {
         (*task)();
     }
@@ -4190,9 +4198,9 @@ HostLookup resolve_host_delivering(std::string hostname, int family) {
 #endif
 }
 
-int lookup_host(int rid, const char* hostname, const char* func, int family, std::vector<std::array<std::uint8_t, 16>>& addresses) {
+int lookup_host(int rid, const char* hostname, const char* func, int family, LookupGeneration& generation,
+    std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (!initialize_sockets()) return fail(5);
-    std::uint64_t generation = 0;
     if (const int error = begin_lookup(rid, &Resolver::abort_ntoa, generation)) return error;
     std::string guestHostname;
     if (const int error = CopyGuestString_nid_no_patch(hostname, NI_MAXHOST, guestHostname))
@@ -4224,9 +4232,9 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
     return end_lookup(rid, generation, 0);
 }
 
-int lookup_ipv4(int rid, const char* hostname, const char* func, std::vector<std::uint32_t>& addresses) {
+int lookup_ipv4(int rid, const char* hostname, const char* func, LookupGeneration& generation, std::vector<std::uint32_t>& addresses) {
     std::vector<std::array<std::uint8_t, 16>> found;
-    if (const int error = lookup_host(rid, hostname, func, AF_INET, found)) return error;
+    if (const int error = lookup_host(rid, hostname, func, AF_INET, generation, found)) return error;
     for (const auto& address : found) {
         std::uint32_t value = 0;
         std::memcpy(&value, address.data(), sizeof(value));
@@ -4241,9 +4249,10 @@ int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr,
         return fail(NET_EINVAL);
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::uint32_t> addresses;
-    int error = lookup_ipv4(rid, hostname, __func__, addresses);
+    LookupGeneration generation;
+    int error = lookup_ipv4(rid, hostname, __func__, generation, addresses);
     if (error == 0 && !GuestCopyOut_nid_no_patch(addr, addresses.data(), sizeof(addresses[0]))) error = fail(NET_EFAULT);
-    return (flags & NET_RESOLVER_ASYNC) != 0 ? complete_async_lookup(rid, error) : error;
+    return (flags & NET_RESOLVER_ASYNC) != 0 ? complete_async_lookup(rid, generation, error) : error;
 }
 
 int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
@@ -4252,7 +4261,8 @@ int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr
     if (flags != 0) throw std::runtime_error("sceNetResolverStartNtoa6: flags " + std::to_string(flags) + " are not supported");
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::array<std::uint8_t, 16>> addresses;
-    if (const int error = lookup_host(rid, hostname, __func__, AF_INET6, addresses)) return error;
+    LookupGeneration generation;
+    if (const int error = lookup_host(rid, hostname, __func__, AF_INET6, generation, addresses)) return error;
     return GuestCopyOut_nid_no_patch(addr, addresses.front().data(), addresses.front().size()) ? 0 : fail(NET_EFAULT);
 }
 
@@ -4276,7 +4286,8 @@ int lookup_records(int rid, const char* hostname, NetResolverInfo* info, int fla
     if (!hostname || !info) return fail(NET_EINVAL);
     if (flags != 0 && is_address_literal(hostname)) throw std::runtime_error(std::string(func) + ": an IP address literal with flags " + std::to_string(flags) + " is not supported");
     std::vector<std::uint32_t> addresses;
-    if (const int error = lookup_ipv4(rid, hostname, func, addresses)) return error;
+    LookupGeneration generation;
+    if (const int error = lookup_ipv4(rid, hostname, func, generation, addresses)) return error;
     NetResolverInfo output{};
     output.count = static_cast<std::int32_t>(std::min(addresses.size(), std::size(output.records)));
     output.count4 = output.count;
@@ -4303,7 +4314,7 @@ int APS5_VABI sceNetResolverStartNtoaMultipleRecordsEx(int rid, const char* host
 
 int reverse_lookup(int rid, const sockaddr* address, NativeLength addressLength, char* hostname, int len, const char* func) {
     if (!initialize_sockets()) return fail(5);
-    std::uint64_t generation = 0;
+    LookupGeneration generation;
     if (const int error = begin_lookup(rid, &Resolver::abort_aton, generation)) return error;
     std::array<char, NI_MAXHOST> name{};
     const auto capacity = std::min<std::size_t>(static_cast<std::size_t>(len), name.size());
@@ -4344,10 +4355,17 @@ int APS5_VABI sceNetResolverStartAton6(int rid, const void* addr, char* hostname
 
 int APS5_VABI sceNetResolverGetError(int rid, int* status) {
     if (!status) return fail(NET_EINVAL);
-    std::lock_guard lk(g_mutex);
-    const auto resolver = g_resolvers.find(rid);
-    if (resolver == g_resolvers.end()) return fail(NET_EBADF);
-    if (!GuestCopyOut_nid_no_patch(status, &resolver->second.error, sizeof(*status))) return fail(NET_EFAULT);
+    int error = 0;
+    {
+        std::lock_guard lk(g_mutex);
+        const auto resolver = g_resolvers.find(rid);
+        if (resolver == g_resolvers.end()) return fail(NET_EBADF);
+        error = resolver->second.error;
+    }
+    if (!GuestWritable_nid_no_patch(status, sizeof(error)) ||
+        !GuestCopyOut_nid_no_patch(status, &error, sizeof(error))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
@@ -4619,7 +4637,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
     auto resolveRes = std::make_shared<ResolveResult>();
     int sockType = state->socketType;
     std::string portStr = std::to_string(port);
-    std::thread([resolveRes, hostStr, portStr, sockType, state]() {
+    Libc::StartDetachedHostThread([resolveRes, hostStr, portStr, sockType, state]() {
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
@@ -4639,7 +4657,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         }
         if (freeNow && list != nullptr) freeaddrinfo(list);
         state->cv.notify_all();
-    }).detach();
+    });
     {
         std::unique_lock lk(state->mutex);
         state->cv.wait(lk, [&]() {

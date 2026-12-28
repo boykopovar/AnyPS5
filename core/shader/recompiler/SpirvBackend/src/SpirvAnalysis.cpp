@@ -578,6 +578,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             case IrOpcode::ImageQueryLod:
                 requirements.computeDerivatives = true;
                 break;
+            case IrOpcode::ImageSampleRaw:
+                requirements.computeDerivatives |= program.Resources().stage == IrShaderStage::Compute && !SampleExplicitLod(program, program.Resources().memoryInfo.at(inst->Flags<MemoryFlags>().index));
+                break;
             case IrOpcode::ImageGatherRaw:
                 requirements.imageGatherExtended = true;
                 break;

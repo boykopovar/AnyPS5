@@ -611,6 +611,18 @@ static void TestPcmCallbackSetup() {
     }
 }
 
+static int APS5_VABI EnablePeakMeters(Ngs2UserFxProcessContext* context) {
+    const auto enable = [](uintptr_t voice, std::uint32_t id) {
+        Ngs2VoicePeakMeterParam peak{{sizeof(peak), 0, id}, 1, 0};
+        Require(sceNgs2VoiceControl(voice, &peak.header) == SCE_NGS2_OK);
+        peak.detect_type = 3;
+        Require(sceNgs2VoiceControl(voice, &peak.header) == SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE);
+    };
+    enable(context->user_data0, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER);
+    enable(context->user_data1, SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER);
+    return SCE_NGS2_OK;
+}
+
 static void TestPeakMeter() {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
@@ -662,6 +674,16 @@ static void TestPeakMeter() {
     peak.detect_type = 3;
     peak.header = {sizeof(peak), 0, SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER};
     Require(sceNgs2VoiceControl(submixer, &peak.header) == SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE);
+
+    peak.detect_type = 0;
+    Control(sampler, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER, peak);
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX, Ngs2SubmixerVoiceUserFxParam{{}, EnablePeakMeters, sampler, submixer, 0});
+    for (const float expected : {0.0f, 0.5f}) {
+        render();
+        Require(sceNgs2VoiceGetState(sampler, &samplerState.voice_state, sizeof(samplerState)) == SCE_NGS2_OK);
+        Require(sceNgs2VoiceGetState(submixer, &submixerState.voice_state, sizeof(submixerState)) == SCE_NGS2_OK);
+        Require(samplerState.peak_height == expected && submixerState.peak_height == expected);
+    }
 
     Ngs2SubmixerRackOption invalid{};
     invalid.rack_option.size = sizeof(invalid);

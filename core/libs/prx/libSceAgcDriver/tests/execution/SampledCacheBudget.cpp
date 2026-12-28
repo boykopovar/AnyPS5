@@ -66,6 +66,7 @@ using TestSupport::FetchTexels;
 
 constexpr std::uint32_t Side = 256;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t FormatBc5UNorm = 177;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -2172,7 +2173,7 @@ bool TestSampledBudgetPressure(Context context, bool zeroReread) {
     const auto* memoryTypes = context.memory.memoryTypes;
     const auto count = std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES);
     if (std::none_of(memoryTypes, memoryTypes + count, [&](const auto& type) { return type.heapIndex == *heap && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0; })) {
-        std::puts("skipped, sampled pressure reclaim requires a dedicated device heap");
+        std::puts("skipped, the device has no non-host-visible memory type on the largest device-local heap");
         return false;
     }
     const auto findBuffer = [&](std::uint64_t bytes, bool retained = false) {
@@ -2305,6 +2306,14 @@ void requireOnHeap(const std::shared_ptr<StorageTexture>& image, std::uint32_t h
     if (image->MemoryHeap() != heap) throw PlacementSkip{"skipped, the device placed the " + which + " outside the heap the storage budget reads"};
 }
 
+void ReportStoragePlacementSkip(const Context& context) {
+    if (context.memory.memoryHeapCount == 1 && (context.memory.memoryHeaps[0].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+        std::puts("skipped, the device has no separate host heap for storage images");
+    } else {
+        std::puts("skipped, the device placed no storage image in a host heap");
+    }
+}
+
 bool TestStorageBudgetHeap(Context context) {
     const auto heap = LargestDeviceLocalHeap(context.BudgetMemory());
     Require(heap.has_value(), "the storage heap fixture needs a device-local heap");
@@ -2319,7 +2328,7 @@ bool TestStorageBudgetHeap(Context context) {
     Require(host != nullptr && host->Cached(), "the fixture did not cache a storage image while the device-local heap was full");
     const auto hostHeap = host->MemoryHeap();
     if (!hostHeap || *hostHeap == *heap || (context.memory.memoryHeaps[*hostHeap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     storageHeapProbe.full = false;
@@ -2410,7 +2419,7 @@ bool TestStorageBudgetCachedHost(Context context) {
     reportStorageHeapFull(context, true);
     const auto hostAddress = block.Surface(0);
     if (!cachedHostStorage(context, hostAddress, heap)) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     reportStorageHeapFull(context, false);
@@ -2438,7 +2447,7 @@ bool TestStorageBudgetForcedHost(Context context) {
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
     const auto oldest = cachedHostStorage(context, addresses[0], heap);
     if (!oldest) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     const auto each = oldest->lock()->BudgetBytes();
@@ -2599,7 +2608,7 @@ bool TestStorageEntriesHost(Context context) {
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
     const auto oldest = cachedHostStorage(context, addresses[0], heap);
     if (!oldest) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     const auto each = oldest->lock()->BudgetBytes();
@@ -3274,6 +3283,19 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
         const auto added = std::make_unique<WatchedSurface>(context);
         Require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations, "adding a guest allocation did not move the allocation generation");
         dropped(surfaces[3]->Address(), "a guest allocation was added");
+    }
+    if (mode == "lookup-memo-proofs-unorm-view") {
+        ClearCachedTextures(context.device);
+        Recorder::CountPresent();
+        const auto words = Descriptor(surfaces[0]->Address(), Side, Format8888Srgb);
+        const auto srgb = CachedSampledTexture(context, words);
+        Require(srgb != nullptr && CachedSampledTexture(context, words) == srgb, "the second sRGB lookup of an unchanged descriptor returned another texture");
+        const auto before = FullSampledLookups();
+        const auto unorm = CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true);
+        Require(unorm != nullptr && unorm != srgb, "a UNORM view lookup of an sRGB descriptor returned the sRGB texture");
+        Require(FullSampledLookups() != before, "a UNORM view lookup of an sRGB descriptor was served from the memo of the sRGB lookup");
+        Require(CachedSampledTexture(context, words) == srgb, "the sRGB lookup after a UNORM view lookup returned another texture");
+        Require(CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true) == unorm, "the second UNORM view lookup returned another texture");
     }
     if (mode == "lookup-memo-proofs-import") {
         if (context.hostImportAlignment != 0) {

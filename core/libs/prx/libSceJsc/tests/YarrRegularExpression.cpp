@@ -2,7 +2,6 @@
 #include "prx/libSceJsc/libSceJsc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -10,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -40,6 +38,8 @@ const auto SearchRev = &_ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6Strin
 const auto IsValid = &_ZNK3JSC4Yarr17RegularExpression7isValidEv;
 const auto ReplaceIn = &_ZN3JSC4Yarr7replaceERN3WTF6StringERKNS0_17RegularExpressionERKS2_;
 const auto Release = &JscRegularExpressionRelease_nid_no_patch;
+
+constexpr unsigned OwnershipSubstring = 2;
 
 std::set<void*> live;
 
@@ -100,21 +100,15 @@ std::u16string Widen(const std::string& text) {
 }
 
 StringImpl* NewText(const std::string& text) {
-    constexpr auto charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
-    void* storage = TestAllocate(std::max<std::size_t>(sizeof(StringImpl), charactersOffset + text.size()));
-    auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
-    auto* impl = new (storage) StringImpl{2, static_cast<unsigned>(text.size()), characters, Jsc::WtfAbi::StringImplFlag8Bit};
-    std::memcpy(characters, text.data(), text.size());
-    return impl;
+    return _ZN3WTF10StringImpl6createEPKh(reinterpret_cast<const unsigned char*>(text.c_str())).Release();
 }
 
-StringImpl* NewText(const std::u16string& text) {
-    constexpr auto charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
-    void* storage = TestAllocate(std::max<std::size_t>(sizeof(StringImpl), charactersOffset + text.size() * 2));
-    auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
-    auto* impl = new (storage) StringImpl{2, static_cast<unsigned>(text.size()), characters, 0};
-    std::memcpy(characters, text.data(), text.size() * 2);
-    return impl;
+StringImpl* NewWideText(const std::string& latin1) {
+    return _ZN3WTF6String23make16BitFrom8BitSourceEPKhm(reinterpret_cast<const unsigned char*>(latin1.data()), latin1.size()).Release();
+}
+
+void Drop(StringImpl* impl) {
+    const Jsc::WtfAbi::String last(impl);
 }
 
 void FreeText(StringImpl* impl) {
@@ -415,14 +409,11 @@ void TestReplace() {
     {
         Expression expression("a");
         StringReference text{NewText(std::string("abcabc"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("X"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
-        Require(text.impl != original && original->refCount == 0 && live.count(original) == 1);
         Require(text.impl->refCount == 2 && text.impl->length == 6);
         Require((text.impl->hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) != 0);
         Require(ReadText(text) == u"XbcXbc");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
@@ -433,36 +424,30 @@ void TestReplace() {
         const Text replacement(std::string("X"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(text.impl == original && live.size() == allocations && original->refCount == 2);
-        FreeText(original);
+        Drop(original);
     }
     {
         Expression expression("a");
         StringReference text{NewText(std::string("a"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("$&x\\n"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"$&x\\n");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a*");
         StringReference text{NewText(std::string("ba"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("-"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"-ba");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a*");
         StringReference text{NewText(std::string("aa"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("-"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"-");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
@@ -472,89 +457,73 @@ void TestReplace() {
         const Text replacement(std::string(""));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(text.impl == original && original->refCount == 2 && ReadText(text) == u"ba");
-        FreeText(original);
+        Drop(original);
     }
     {
         Expression expression("a");
         StringReference text{NewText(std::string("a"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("aa"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"aa");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("^a");
         StringReference text{NewText(std::string("aa"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string(""));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("\\ba");
         StringReference text{NewText(std::string("aa"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("-"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"--");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("(?:b|^a)", 0, 1, 0);
         StringReference text{NewText(std::string("ba"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string("\n"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"\n\n");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a");
         StringReference text{NewText(std::string("abcabc"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string(""));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(ReadText(text) == u"bcbc");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a");
         StringReference text{NewText(std::string("a"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::string(""));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(text.impl->length == 0 && text.impl->refCount == 2 && ReadText(text).empty());
         Require((text.impl->hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) != 0);
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a");
         StringReference text{NewText(std::string("a"))};
-        StringImpl* const original = text.impl;
         const Text replacement(std::u16string(u"\u00e9"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require((text.impl->hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) == 0);
         Require(ReadText(text) == u"\u00e9");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
         Expression expression("a");
-        StringReference text{NewText(std::u16string(u"a\u00e9"))};
-        StringImpl* const original = text.impl;
+        StringReference text{NewWideText("a\xe9")};
         const Text replacement(std::string("Z"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require((text.impl->hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) == 0);
         Require(ReadText(text) == u"Z\u00e9");
-        FreeText(original);
         FreeText(text.impl);
     }
     {
@@ -568,7 +537,7 @@ void TestReplace() {
         Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &none, &replacement.reference); }));
         Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &expression.value, nullptr); }));
         Require(text.impl == original && original->refCount == 2);
-        FreeText(original);
+        Drop(original);
         StringReference empty{};
         ReplaceIn(&empty, &expression.value, &replacement.reference);
         Require(empty.impl == nullptr);
@@ -581,7 +550,7 @@ void TestReplace() {
         const Text replacement(std::string("X"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
         Require(text.impl == original && original->refCount == 2);
-        FreeText(original);
+        Drop(original);
     }
     {
         Expression expression("a");
@@ -590,9 +559,9 @@ void TestReplace() {
         original->refCount = 4;
         const Text replacement(std::string("XY"));
         ReplaceIn(&text, &expression.value, &replacement.reference);
-        Require(text.impl != original && original->refCount == 2 && live.count(original) == 1);
+        Require(text.impl != original && original->refCount == 2 && ReadText({original}) == u"a");
         Require(ReadText(text) == u"XY");
-        FreeText(original);
+        Drop(original);
         FreeText(text.impl);
     }
     {
@@ -600,11 +569,27 @@ void TestReplace() {
         Expression expression("a");
         StringReference text{NewText(std::string("a"))};
         StringImpl* const original = text.impl;
+        const std::size_t allocations = live.size();
         const Text replacement(std::string("X"));
         Require(Throws<std::runtime_error>([&] { ReplaceIn(&text, &expression.value, &replacement.reference); }));
-        Require(text.impl == original && original->refCount == 2 && live.size() == 2);
-        FreeText(original);
+        Require(text.impl == original && original->refCount == 2 && live.size() == allocations);
+        Drop(original);
         RegisterPersistenceAllocator_nid_no_patch(&allocator);
+    }
+    {
+        Expression expression("a");
+        const Jsc::WtfAbi::String base(NewText("abcabc"));
+        StringReference text{NewText("room for the view of a string")};
+        text.impl->length = 3;
+        text.impl->data = base.impl->data;
+        text.impl->hashAndFlags = Jsc::WtfAbi::StringImplFlag8Bit | OwnershipSubstring;
+        std::memcpy(text.impl + 1, &base.impl, sizeof(base.impl));
+        base.impl->refCount += 2;
+        const Text replacement(std::string("X"));
+        ReplaceIn(&text, &expression.value, &replacement.reference);
+        Require(ReadText(text) == u"Xbc" && text.impl->refCount == 2);
+        Require(base.impl->refCount == 2 && ReadText({base.impl}) == u"abcabc");
+        FreeText(text.impl);
     }
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     Require(live.empty());
@@ -713,7 +698,7 @@ void TestGuardedPointers() {
     Require(Throws<std::invalid_argument>([&] { ReplaceIn(&text, &valid.value, &guardDataRef); }));
     Require(Throws<std::invalid_argument>([&] { ReplaceIn(&guardDataRef, &valid.value, &replacement.reference); }));
     Require(text.impl == original && original->refCount == 2);
-    FreeText(original);
+    Drop(original);
 
     Require(Throws<std::invalid_argument>([&] { Release(guardPriv); }));
     Require(Throws<std::invalid_argument>([&] { Release(&forgedPriv); }));
