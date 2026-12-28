@@ -1378,6 +1378,27 @@ static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t larg
 }
 #endif
 
+static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::size_t size, FileStream* stream, std::FILE* native, int previousError) {
+    std::vector<char> scratch(std::min<std::size_t>(bytes, 0x10000));
+    std::size_t total = 0;
+    while (total < bytes) {
+        std::size_t chunk = std::min(scratch.size(), bytes - total);
+#ifdef _WIN32
+        chunk = std::min(chunk, stream->LargestRead(bytes));
+#endif
+        const auto got = std::fread(scratch.data(), 1, chunk, native);
+        if (got != 0) {
+            if (!GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got)) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            total += got;
+        }
+        if (got < chunk) break;
+    }
+    return total / size;
+}
+
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
@@ -1389,9 +1410,10 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     if (!buffer) GuestFault_nid_no_patch("fread_nid_postfix");
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
-    const GuestArena::HostWrite destination(buffer, bytes);
-    if (!destination.Open() || !GuestWritable_nid_no_patch(buffer, 1)) GuestFault_nid_no_patch("fread_nid_postfix");
+    const bool wholeWritable = GuestWritable_nid_no_patch(buffer, bytes);
     if (stream->IsRandomDevice()) {
+        const GuestArena::HostWrite destination(buffer, bytes);
+        if (!destination.Open() || !GuestWritable_nid_no_patch(buffer, bytes)) GuestFault_nid_no_patch("fread_nid_postfix");
         HostEntropy_nid_no_patch(buffer, bytes);
         stream->SyncStatus();
         return count;
@@ -1399,14 +1421,21 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     const int previousError = errno;
     errno = 0;
     if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+    std::size_t result;
+    if (wholeWritable) {
+        const GuestArena::HostWrite destination(buffer, bytes);
+        if (!destination.Open()) GuestFault_nid_no_patch("fread_nid_postfix");
 #ifdef _WIN32
-    const auto largest = stream->LargestRead(bytes);
-    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
-        return ReadInParts(static_cast<char*>(buffer) + done, bytes - done, largest, handle);
-    }) / size;
+        const auto largest = stream->LargestRead(bytes);
+        result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+            return ReadInParts(static_cast<char*>(buffer) + done, bytes - done, largest, handle);
+        }) / size;
 #else
-    const auto result = std::fread(buffer, size, count, handle);
+        result = std::fread(buffer, size, count, handle);
 #endif
+    } else {
+        result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError);
+    }
     const int nativeError = errno;
     stream->SyncStatus();
     if (nativeError != 0) errno = GuestErrnoFromHost_nid_no_patch(nativeError);

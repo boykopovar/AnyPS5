@@ -108,8 +108,6 @@ static void CheckTransferPages(const std::string& base) {
     const bool trappedWritten = written == TransferPage;
     ProtectTransferPage(pages, true);
     if (!trappedWritten) Require(fwrite_nid_postfix(pages, 1, TransferPage, stream) == TransferPage);
-    bool shortRead = true;
-#ifndef _WIN32
     std::memset(pages, 0, TransferPage);
     ProtectTransferPage(pages + TransferPage, false);
     Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
@@ -118,8 +116,7 @@ static void CheckTransferPages(const std::string& base) {
         taken = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
     } catch (const std::runtime_error&) {
     }
-    shortRead = taken == TransferPage && pages[0] == 'q' && pages[TransferPage - 1] == 'q';
-#endif
+    const bool shortRead = taken == TransferPage && pages[0] == 'q' && pages[TransferPage - 1] == 'q';
     Require(fclose_nid_postfix(stream) == 0);
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
