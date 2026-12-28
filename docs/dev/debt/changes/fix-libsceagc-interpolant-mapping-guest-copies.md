@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcUpdateInterpolantMapping_0100]
+
+- [sceAgcCreateInterpolantMapping, sceAgcUpdateInterpolantMapping and their _0100 and _10000 forms](../../../core/libs/prx/libSceAgc/Shader/src/InterpolantMapping.cpp) (libSceAgc) - a PS5 (firmware 11.60, payload process, one run; a title process may differ) raised SIGSEGV for null and 0x10 as `regs` that is written, as `gs` or `ps` that is read, and for a null semantic table with a count of 1; all of these fault here. A `ps` without input semantics leaves `gs` unread, an update then writes nothing and accepts a null `regs`, and a create accepts a null `ps` and writes the identity mapping, as here. With 33 input semantics the console wrote 33 registers; here more than 32 throw, because the hardware has 32 such registers. A read-only `regs` was not measured and faults. When `regs` cannot be written, the shaders are already resolved, except in the `_0100` update, which resolves none. A `regs` that is only partly writable was not measured; its first part can be written before the fault.
