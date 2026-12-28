@@ -102,6 +102,19 @@ void TestJavaScriptTypes(const Program& program) {
     Expect(!isWideJavaScript(u"\u0174ext/javascript"), program, "isSupportedJavaScriptMIMEType with 16 bits", "U+0174");
 }
 
+void TestWideStringsWithControlCharacters(const Program& program) {
+    const auto wide = [](std::string_view type) {
+        const std::string odd = WithControlCharacters(type);
+        const std::u16string text(odd.begin(), odd.end());
+        return _ZN3WTF10StringImpl6createEPKDsj(text.data(), static_cast<unsigned>(text.size()));
+    };
+    constexpr const char* question = "a 16-bit string with control characters";
+    Expect(IsJavaScript(wide("text/javascript")) != program.isWebKit610, program, question, "text/javascript");
+    Expect(_ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(wide("text/calendar")) == program.isWebKit610, program, question, "text/calendar");
+    Expect(_ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(wide("application/pdf")) != program.isWebKit610, program, question, "application/pdf");
+    Expect(_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(wide("model/usd")) != program.isWebKit610, program, question, "model/usd");
+}
+
 void TestOtherLists(const Program& program) {
     for (const std::string_view type : unsupportedTextTypes) {
         Expect(!CanShow(type) && !CanShow(InCapitals(type)), program, "canShowMIMEType", type);
@@ -123,6 +136,7 @@ int main() {
     for (const Program& program : programs) {
         ProgramSdkVersion::Set(program.sdkVersion);
         TestJavaScriptTypes(program);
+        TestWideStringsWithControlCharacters(program);
         TestOtherLists(program);
     }
     return failures != 0;
