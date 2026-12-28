@@ -920,6 +920,58 @@ std::shared_ptr<OwnedImage> MakeProbeImage(const Context& context, VkFormat form
     return owned;
 }
 
+bool ProbeDepthStencilCopy(const Context& context, VkFormat format) {
+    constexpr VkExtent3D extent{2, 1, 1};
+    constexpr auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    const auto source = MakeProbeImage(context, format, extent, 1, usage);
+    const auto destination = MakeProbeImage(context, format, extent, 1, usage);
+    constexpr std::size_t stencilOffset = extent.width * sizeof(float);
+    Buffer output(context, stencilOffset + extent.width, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CommandBatch batch(context);
+    const auto commands = batch.Handle();
+    constexpr VkImageSubresourceRange both{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    const auto clear = [&](VkImage image, VkClearDepthStencilValue value) {
+        const VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, both};
+        context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        context.Function<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage")(commands, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &both);
+    };
+    clear(source->image, {1.0f, 1u});
+    clear(destination->image, {0.0f, 0u});
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    constexpr VkImageSubresourceLayers depth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+    constexpr VkImageSubresourceLayers stencil{VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+    constexpr VkImageCopy copies[]{{depth, {}, depth, {}, {1, 1, 1}}, {stencil, {1, 0, 0}, stencil, {1, 0, 0}, {1, 1, 1}}};
+    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL, 2, copies);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    constexpr VkBufferImageCopy reads[]{{0, 0, 0, depth, {}, extent}, {stencilOffset, 0, 0, stencil, {}, extent}};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, destination->image, VK_IMAGE_LAYOUT_GENERAL, output.Handle(), 2, reads);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    output.Invalidate();
+    const auto bytes = output.Bytes();
+    const auto stride = format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u;
+    const auto significant = format == VK_FORMAT_D24_UNORM_S8_UINT ? 3u : stride;
+    const auto zero = [](std::byte value) { return value == std::byte{}; };
+    const bool depthOnly = !std::ranges::all_of(bytes.first(significant), zero) && bytes[stencilOffset] == std::byte{0};
+    const bool stencilOnly = std::ranges::all_of(bytes.subspan(stride, significant), zero) && bytes[stencilOffset + 1] == std::byte{1};
+    return depthOnly && stencilOnly;
+}
+
+auto& depthStencilCopyProbes() {
+    static auto* probes = new std::map<std::pair<VkDevice, VkFormat>, bool>();
+    return *probes;
+}
+
+bool DirectAspectCopy(const Context& context, VkFormat format, std::uint32_t samples) {
+    if (samples != 1 || !HasStencil(format) || format == VK_FORMAT_S8_UINT) return true;
+    const std::pair key{context.device, format};
+    auto& probes = depthStencilCopyProbes();
+    if (const auto found = probes.find(key); found != probes.end()) return found->second;
+    const bool works = ProbeDepthStencilCopy(context, format);
+    probes.emplace(key, works);
+    return works;
+}
+
 bool ProbeStencilShadowCopy(const Context& context, VkFormat format, std::uint32_t samples) {
     if (context.detiler == nullptr) return false;
     if (auto* recorder = RecorderFor(context)) recorder->Sync();
@@ -1654,6 +1706,7 @@ public:
     }
 
     void CopyAspectFrom(const DepthSurface& source, VkImageAspectFlagBits aspect) {
+        const bool direct = DirectAspectCopy(context, hostFormat, target.samples);
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && source.depthUnstored) {
             unstoredDepthMemory = depthUnstored ? std::min(unstoredDepthMemory, source.unstoredDepthMemory) : source.unstoredDepthMemory;
             latestUnstoredDepthMemory = depthUnstored ? std::max(latestUnstoredDepthMemory, source.latestUnstoredDepthMemory) : source.latestUnstoredDepthMemory;
@@ -1673,10 +1726,23 @@ public:
         region.srcSubresource = {static_cast<VkImageAspectFlags>(aspect), 0, source.layer, 1};
         region.dstSubresource = {static_cast<VkImageAspectFlags>(aspect), 0, layer, 1};
         region.extent = {target.extent.width, target.extent.height, 1};
-        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        if (direct) {
+            context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        } else {
+            const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+            auto& staging = stencil ? stencilPlane.staging : depthPlane.staging;
+            const auto bytes = static_cast<std::size_t>(region.extent.width) * region.extent.height * (stencil ? 1u : hostFormat == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u);
+            ensureDeviceBuffer(staging, context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, recorder, batch.get());
+            if (recorder) recorder->Keep(staging, staging->Size());
+            VkBufferImageCopy copy{0, 0, 0, region.srcSubresource, {}, region.extent};
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, staging->Handle(), 1, &copy);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            copy.imageSubresource = region.dstSubresource;
+            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging->Handle(), image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, all);
         if (batch) batch->SubmitAndWait();
-        else Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+        else Recorder::CountBarriers(Recorder::CommandClass::Draw, direct ? 2 : 3);
     }
 
     bool Holds(const Texture* texture) const {
@@ -7655,6 +7721,7 @@ void ClearDepthSurfaces(VkDevice device) {
     std::erase_if(layeredDepths(), [&](const auto& group) { return group->context.device == device; });
     std::erase_if(depthOwners(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(stencilOwners(), [&](const auto& entry) { return entry.first.first == device; });
+    std::erase_if(depthStencilCopyProbes(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(surfaces(), [&](const auto& surface) { return surface->context.device == device; });
     std::erase_if(expandWrites(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });

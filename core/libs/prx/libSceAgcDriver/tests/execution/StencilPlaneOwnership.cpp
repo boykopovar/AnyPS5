@@ -13,6 +13,7 @@
 #include <cstring>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -118,8 +119,9 @@ struct CopyFailureProbe {
     ~CopyFailureProbe() { active = nullptr; }
 
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
-        if (active != nullptr && active->failNext && std::strcmp(name, "vkCmdCopyImage") == 0) {
+        if (active != nullptr && active->failNext && (std::strcmp(name, "vkCmdCopyImage") == 0 || std::strcmp(name, "vkCmdCopyBufferToImage") == 0)) {
             active->failNext = false;
+            active->command = name;
             ++active->refused;
             return nullptr;
         }
@@ -130,6 +132,7 @@ struct CopyFailureProbe {
     inline static PFN_vkGetDeviceProcAddr fallback = nullptr;
     PFN_vkGetDeviceProcAddr original;
     bool failNext = false;
+    std::string command;
     unsigned refused = 0;
 };
 
@@ -146,19 +149,19 @@ void CopyFailure(Fixture& fixture) {
         std::vector<std::byte> before(Block);
         AgcDriver::GuestMemory::ReadCommittedUnsynced(fixture.Stencil(), before);
         Require(!std::ranges::all_of(before, [](std::byte byte) { return byte == std::byte{203}; }), "the source stencil was published before the failed handoff");
-        const auto nativeCopy = probe.original(context.device, "vkCmdCopyImage");
-        Require(nativeCopy != nullptr, "the native image copy callback is unavailable");
         probe.failNext = true;
         bool rejected = false;
         try {
             static_cast<void>(AgcDriver::Graphics::DepthSurfaceViewWithStencilWriteIntent(context, target, false, true, false));
         } catch (const std::runtime_error& error) {
-            rejected = std::string_view(error.what()) == "AGC graphics: missing Vulkan function: vkCmdCopyImage";
+            rejected = error.what() == "AGC graphics: missing Vulkan function: " + probe.command;
         }
         probe.failNext = false;
         Require(rejected && probe.refused == 1u, "the stencil inheritance copy did not reach its injected resolver failure");
-        Require(context.deviceProc(context.device, "vkCmdCopyImage") == nativeCopy, "the native image copy callback was not restored after the failure");
-        std::printf("stencil copy failure injected=%u source=203 previous destination=37\n", probe.refused);
+        const auto nativeCopy = probe.original(context.device, probe.command.c_str());
+        Require(nativeCopy != nullptr, "the native image copy callback is unavailable");
+        Require(context.deviceProc(context.device, probe.command.c_str()) == nativeCopy, "the native image copy callback was not restored after the failure");
+        std::printf("stencil copy failure injected=%u source=203 previous destination=37 command=%s\n", probe.refused, probe.command.c_str());
         fixture.device.WaitIdle();
         fixture.CheckStencil(203u);
         Require(fixture.Draw(destination, Fixture::Options(203u, false)) == Texels, "stencil inheritance did not recover after its copy failed");
