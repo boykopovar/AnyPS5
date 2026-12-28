@@ -685,11 +685,12 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   info->protection = (best->readable ? 1 : 0) | (best->writable ? 2 : 0) | (!best->releasable ? 4 : 0);
   int recorded = 0;
   if (GuestProtection(std::max<uintptr_t>(address, info->start), &recorded)) info->protection = recorded;
+  const bool mapKnown = GuestMapRange(std::max<uintptr_t>(address, info->start), &info->start, &info->end, &info->protection);
   std::uintptr_t directStart = 0;
   std::uintptr_t directEnd = 0;
   std::uint64_t physicalOffset = 0;
   int memoryType = 0;
-  const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
+  const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType, mapKnown ? info->start : 0, mapKnown ? info->end : 0);
   info->is_direct = direct ? 1u : 0u;
   const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
   info->is_pooled = pooled ? 1u : 0u;
@@ -833,7 +834,7 @@ int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end) {
 }
 
 int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
- if (!size) return SCE_KERNEL_ERROR_EINVAL;
+ if (!size) GuestFault_nid_no_patch(__func__);
  const size_t configured = _configuredFlexibleSize();
  const size_t images = GuestImageSegmentBytes_nid_no_patch();
  std::lock_guard lock(g_flexibleLock);
@@ -843,9 +844,9 @@ int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
 }
 
 int APS5_VABI sceKernelConfiguredFlexibleMemorySize(size_t* size) {
- if (!size) return SCE_KERNEL_ERROR_EINVAL;
+ if (!size) GuestFault_nid_no_patch(__func__);
  const size_t configured = _configuredFlexibleSize();
- if (!GuestCopyOut_nid_no_patch(size, &configured, sizeof(configured))) return SCE_KERNEL_ERROR_EFAULT;
+ if (!GuestCopyOut_nid_no_patch(size, &configured, sizeof(configured))) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
@@ -915,11 +916,14 @@ int APS5_VABI sceKernelGetTraceMemoryStats(std::uint64_t* first, std::uint64_t* 
 }
 
 int APS5_VABI sceKernelGetPrtAperture(int index, void** addr, size_t* len) {
- if (index < 0 || index >= PRT_APERTURE_COUNT || !addr || !len) return SCE_KERNEL_ERROR_EINVAL;
+ if (index < 0 || index >= PRT_APERTURE_COUNT) {
+  *__error_nid_postfix() = EINVAL;
+  return SCE_KERNEL_ERROR_EINVAL;
+ }
  std::lock_guard lock(g_prtLock);
  if (!GuestCopyOut_nid_no_patch(addr, &g_prtApertures[index].address, sizeof(void*)) ||
      !GuestCopyOut_nid_no_patch(len, &g_prtApertures[index].length, sizeof(size_t)))
-  return SCE_KERNEL_ERROR_EFAULT;
+  GuestFault_nid_no_patch(__func__);
  return 0;
 }
 

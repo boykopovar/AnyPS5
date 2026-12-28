@@ -718,16 +718,21 @@ class Main(unittest.TestCase):
     def test_changed_python_wrapper_matches_its_absolute_source_path(self):
         root = Path(self.temporary.name).resolve()
         script = "core/libs/prx/libc/tests/GuestLibcxxVerboseAbort.py"
+        absolute = (root / script).as_posix()
+        other = (root / "other" / Path(script).name).as_posix()
         tests = [
-            {"name": "guest_libcxx", "command": ["python", (root / script).as_posix(), "/b/guest_libcxx_tests"]},
-            {"name": "same_filename", "command": ["python", (root / "other" / Path(script).name).as_posix()]},
+            {"name": "guest_libcxx", "command": ["python", absolute, "/b/guest_libcxx_tests"]},
+            {"name": "same_filename", "command": ["python", other]},
+            {"name": "cmake_wrapper", "command": ["cmake", "-DSERVER=" + absolute, "-P", "run.cmake"]},
+            {"name": "other_wrapper", "command": ["cmake", "-DSERVER=" + other, "-P", "run.cmake"]},
+            {"name": "relative_wrapper", "command": ["cmake", "-DSERVER=" + script, "-P", "run.cmake"]},
             {"name": "guest_pad", "command": ["/b/guest_pad_tests"]},
         ]
         changes = [script, "core/libs/tests/Guest.cpp", "tools/Guest.py"]
         wrappers = build_changed_guest_tests.changed_python_wrappers(root, changes)
         self.assertEqual(wrappers, {root / script})
         with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
-            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1])
+            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1, 3])
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
                          and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")
@@ -1058,6 +1063,30 @@ int main(int argc, char **argv) {
         self.assertNotIn("libs", flattened)
         self.assertIn("guest_pad_tests", flattened)
         self.assertTrue([cmd for cmd in calls if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd])
+
+    def test_changed_product_library_selects_runtime_loaders(self):
+        source = "core/libs/prx/libc/src/specifics/windows/CrashReport.cpp"
+        libc = self.target("libc", "SHARED_LIBRARY", source)
+        libc["artifacts"] = [{"path": "libs/unpatched/libc.prx"}]
+        pad = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        pad["artifacts"] = [{"path": "libs/unpatched/libScePad.prx"}]
+        loader = self.target("windows_crash_text_tests", source="core/libs/tests/WindowsCrashText.cpp")
+        ordered = self.target("ordered_tests")
+        for target in (loader, ordered):
+            target["dependencies"] = [{"id": "libc"}]
+        build = self.fixture([libc, pad, loader, ordered])
+        program = (build / "tests/windows_crash_text_tests.exe").as_posix()
+        library = (build / "libs/unpatched/libc.prx").as_posix()
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test("windows_crash_text" "{program}" "{library}")\n'
+            f'add_test("windows_crash_in_page" "{program}" "{library}" "in-page")\n'
+            f'add_test("pad" "{program}" "{build.as_posix()}/libs/unpatched/libScePad.prx")\n'
+            f'add_test("ordered" "{build.as_posix()}/tests/ordered_tests.exe")\n', encoding="utf-8")
+        root, targets = build_changed_guest_tests.host_only.read_reply(build.resolve())
+        self.assertEqual(build_changed_guest_tests.core_lib_test_targets(root, targets, [source]), [])
+        cases, required = build_changed_guest_tests.shared_library_test_inputs(build, root, targets, [source])
+        self.assertEqual(cases, {"windows_crash_text", "windows_crash_in_page"})
+        self.assertEqual(required, {"libc", "windows_crash_text_tests"})
 
     def test_a_product_source_change_builds_only_its_owning_library(self):
         product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")

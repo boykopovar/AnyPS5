@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -20,6 +21,15 @@ from guest_import_fixtures import executable
 
 CASES = ("memory", "owned_state", "concurrent_wait", "validation", "dispatch", "ordering", "nested", "limits", "node_pool", "priority", "shutdown", "worker_policy", "worker_wake", "worker_wait", "worker_count", "worker_spin")
 PARITY_CASES = tuple(case for case in CASES if case not in ("node_pool", "worker_wait"))
+
+
+def host_cases():
+    cmake = ROOT / "core/libs/prx/libSceJobManager/CMakeLists.txt"
+    lists = re.findall(r"^\s*foreach\s*\(\s*testCase\s+IN\s+ITEMS\s+([a-z0-9_\s]+)\)", cmake.read_text(encoding="utf-8"), re.MULTILINE)
+    registered = lists[0].split() if len(lists) == 1 else []
+    if not set(CASES).issubset(registered) or len(set(registered)) != len(registered):
+        raise ValueError(f"Cannot determine the CPU JobManager cases from {cmake}")
+    return CASES + tuple(case for case in registered if case not in CASES)
 
 
 def resolve_cli_path(path):
@@ -139,7 +149,7 @@ def run(args, directory):
         write_stdout(json.dumps(results[-1]) + "\n")
     summary = {"provider": "host" if args.host else "guest", "module_sha256": module_hash,
                "selection": getattr(args, "suite", None) or "custom",
-               "excluded_cases": [case for case in CASES if case not in args.cases], "cases": results}
+               "excluded_cases": [case for case in args.available if case not in args.cases], "cases": results}
     (directory / "results.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0 if all(result["status"] == "passed" for result in results) else 1
 
@@ -182,14 +192,30 @@ def main():
     parser.add_argument("--relinker", type=Path, required=True)
     parser.add_argument("--toolchain", type=Path, help="Directory containing the matching compiler runtime DLLs (required on Windows)")
     parser.add_argument("--output", type=Path, help="New directory for staged modules, per-case logs and results.json; defaults to a temporary directory")
+    registration_error = None
+    try:
+        registered = host_cases()
+    except (OSError, ValueError) as error:
+        registered = CASES
+        registration_error = str(error)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--cases", nargs="+", choices=CASES)
-    selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case (default); parity excludes original-module node_pool and worker_wait stalls with host kernel services")
+    selection.add_argument("--cases", nargs="+", choices=registered,
+                           help="Host-only cases: " + ", ".join(case for case in registered if case not in CASES))
+    selection.add_argument("--suite", choices=("all", "parity"), help="all runs every case for the provider (default); parity runs shared cases except node_pool and worker_wait")
     parser.add_argument("--timeout", type=float, default=20)
     args = parser.parse_args()
+    if args.host and registration_error is not None:
+        if args.cases is None and args.suite != "parity":
+            parser.error(registration_error)
+        print(f"{registration_error}. Reporting exclusions for shared cases only.", file=sys.stderr)
+    args.available = registered if args.host else CASES
     if args.cases is None:
         args.suite = args.suite or "all"
-        args.cases = list(PARITY_CASES if args.suite == "parity" else CASES)
+        args.cases = list(PARITY_CASES if args.suite == "parity" else args.available)
+    else:
+        for case in args.cases:
+            if case not in args.available:
+                parser.error(f"{case} requires --host")
     if sys.platform not in ("win32", "linux"):
         parser.error("The reference adapter supports Windows and Linux")
     if sys.platform == "win32" and args.toolchain is None:

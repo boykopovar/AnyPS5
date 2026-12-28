@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+CLOSED_WORKFLOW = WORKFLOW.with_name("build-closed-pr.yml")
 
 HARNESS = r"""
 console.error("eligibility: harness-start", process.pid, process.version);
@@ -271,6 +272,14 @@ class ConcurrencyGroupTests(unittest.TestCase):
 
     def test_pushes_are_never_cancelled_by_a_later_push(self):
         self.assertEqual(self.workflow_line("cancel-in-progress:"), "cancel-in-progress: ${{ github.event_name != 'push' }}")
+
+    def test_closing_a_pull_request_cancels_its_build_without_a_runner(self):
+        self.assertIn("${{ github.event.pull_request.number ||", self.workflow_line("group: build-${{ github.event_name }}-"))
+        text = CLOSED_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("  pull_request_target:\n    branches: [main]\n    types: [closed]\n", text)
+        self.assertIn("concurrency:\n  group: build-pull_request-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", text)
+        self.assertIn("    if: false\n", text)
+        self.assertNotIn("uses:", text)
 
 
 class TestGraphCacheTests(unittest.TestCase):
