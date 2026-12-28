@@ -116,16 +116,16 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
         } catch (const std::exception&) {
         }
     };
-    const auto referencesNew = [&] {
-        std::uintptr_t current = previous.dataAddress;
+    const auto pointerIsPrevious = [&] {
+        std::uintptr_t current = 0;
         try {
             if (!GuestCopyIn_nid_no_patch(&current, reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, dataAddress),
                                           sizeof(current)))
-                return true;
+                return false;
         } catch (const std::exception&) {
-            return true;
+            return false;
         }
-        return current == newDataAddress;
+        return current == previous.dataAddress;
     };
     try {
         if (!storeField(offsetof(StringStorage, dataAddress), newDataAddress) ||
@@ -133,7 +133,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             throw std::invalid_argument("libc++ wide string growth: unwritable string");
     } catch (...) {
         restorePrevious();
-        if (referencesNew()) data.release();
+        if (!pointerIsPrevious()) data.release();
         throw;
     }
     if (heapBacked) {
@@ -141,7 +141,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             _ZdlPv_nid_postfix(oldData);
         } catch (...) {
             restorePrevious();
-            if (referencesNew()) data.release();
+            if (!pointerIsPrevious()) data.release();
             throw;
         }
     }
