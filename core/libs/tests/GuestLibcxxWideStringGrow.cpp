@@ -132,6 +132,66 @@ void UnreadableFlagWriteHook(std::uintptr_t address, std::size_t) {
 #endif
 }
 
+void BlockPage(void* page) {
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(page, 4096, PAGE_NOACCESS, &oldProtect);
+#else
+    mprotect(page, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_NONE);
+#endif
+}
+
+std::uintptr_t refusedRestoreDescriptor = 0;
+void* refusedFlagPage = nullptr;
+void* refusedPointerPage = nullptr;
+bool refusedFlagDone = false;
+bool refusedPointerSeen = false;
+bool refusedPointerDone = false;
+
+void RefusedRestoreHook(std::uintptr_t address, std::size_t) {
+    if (address == refusedRestoreDescriptor + 16) {
+        if (!refusedPointerSeen) {
+            refusedPointerSeen = true;
+            return;
+        }
+        if (refusedPointerDone) return;
+        refusedPointerDone = true;
+        ProtectPage(refusedPointerPage);
+        return;
+    }
+    if (address != refusedRestoreDescriptor) return;
+    if (!snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(refusedRestoreDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+    }
+    if (refusedFlagDone) return;
+    refusedFlagDone = true;
+    BlockPage(refusedFlagPage);
+}
+
+std::uintptr_t secondPointerDescriptor = 0;
+void* secondPointerPage = nullptr;
+bool secondPointerSeen = false;
+bool secondPointerProtected = false;
+
+void SecondPointerWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == secondPointerDescriptor && !snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(secondPointerDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+        return;
+    }
+    if (address != secondPointerDescriptor + 16) return;
+    if (!secondPointerSeen) {
+        secondPointerSeen = true;
+        return;
+    }
+    if (secondPointerProtected) return;
+    secondPointerProtected = true;
+    ProtectPage(secondPointerPage);
+}
+
 void TestReadOnlyDescriptor() {
     alignas(8) static constexpr Representation readOnly{2, 0x41};
     auto* const descriptor = const_cast<Character*>(readOnly.data());
@@ -484,6 +544,123 @@ void TestUnreadableFlagString() {
 #endif
 }
 
+void TestPinRefusedPointerRestore() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* const characters = static_cast<Character*>(_Znwm_nid_postfix(24 * sizeof(Character)));
+    for (std::size_t index = 0; index < 24; ++index) characters[index] = static_cast<Character>(0x600 + index);
+    const LongString before{25, 20, characters};
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, &before, sizeof(before));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    secondPointerDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    secondPointerPage = bytes + pageSize;
+    secondPointerSeen = false;
+    secondPointerProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    {
+        const auto pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(characters), false);
+        Require(pin != nullptr);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(SecondPointerWriteHook);
+        bool rejected = false;
+        try {
+            _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+                descriptor, 23, 30, 20, 0, 0, 4);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(rejected);
+    }
+    Require(snapshotTaken && snapshotDataAddress != 0 && secondPointerProtected);
+    std::uint64_t flag = 0;
+    std::memcpy(&flag, descriptor, sizeof(flag));
+    Require(flag == (56 | 1));
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x600 + index));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+    _ZdlPv_nid_postfix(characters);
+}
+
+void TestUnreadableFlagFreed() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    Representation storage{};
+    storage[0] = 20;
+    storage[1] = 0x4142;
+    storage[2] = 0x4344;
+    storage[3] = 0x4546;
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, storage.data(), sizeof(storage));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    refusedRestoreDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    refusedFlagPage = bytes;
+    refusedPointerPage = bytes + pageSize;
+    refusedFlagDone = false;
+    refusedPointerSeen = false;
+    refusedPointerDone = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RefusedRestoreHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 45, 10, 0, 0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    UnblockPage(bytes);
+    UnblockPage(bytes + pageSize);
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != 0 && refusedFlagDone && refusedPointerDone);
+    Require(std::memcmp(descriptor, expected.data(), 8) == 0);
+    std::uintptr_t pointerField = 0;
+    std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
+    Require(pointerField == snapshotDataAddress);
+    Require(!IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
 }
 
 int main() {
@@ -496,5 +673,7 @@ int main() {
     TestMisalignedDescriptor();
     TestProtectedShortString();
     TestUnreadableFlagString();
+    TestPinRefusedPointerRestore();
+    TestUnreadableFlagFreed();
     return 0;
 }

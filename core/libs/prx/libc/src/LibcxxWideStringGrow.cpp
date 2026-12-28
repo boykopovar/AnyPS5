@@ -121,9 +121,27 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             restored = false;
         }
         if (!restored && flagPublished && !flagIsPrevious()) return;
+        bool pointerRestored = false;
         try {
-            storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
+            pointerRestored = storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
         } catch (const std::exception&) {
+            pointerRestored = false;
+        }
+        if (restored && !pointerRestored) {
+            std::uintptr_t current = 0;
+            bool readable = false;
+            try {
+                readable = GuestCopyIn_nid_no_patch(&current,
+                    reinterpret_cast<unsigned char*>(self) + offsetof(StringStorage, dataAddress), sizeof(current));
+            } catch (const std::exception&) {
+                readable = false;
+            }
+            if (readable && current == newDataAddress) {
+                try {
+                    storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+                } catch (const std::exception&) {
+                }
+            }
         }
     };
     const auto replacementReferenced = [&] {
@@ -136,7 +154,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
             return true;
         }
         if (current == newDataAddress)
-            return !((previous.allocationAndFlag & LongFlag) == 0 && flagIsPrevious());
+            return !((previous.allocationAndFlag & LongFlag) == 0 && (!flagPublished || flagIsPrevious()));
         return current != previous.dataAddress;
     };
     try {
