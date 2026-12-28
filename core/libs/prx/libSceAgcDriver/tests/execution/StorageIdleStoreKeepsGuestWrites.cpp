@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -182,8 +183,9 @@ struct Shape {
 constexpr Shape Tiled{Width, Height, 0x09u};
 constexpr Shape Linear{96, 120, 0x01u};
 
-void Produce(GuestSurface& surface, const Shape& shape = Tiled) {
+void Produce(GuestSurface& surface, const Shape& shape = Tiled, const std::function<void()>& beforeDispatch = {}) {
     std::memset(surface.Data(), 0, SurfaceBytes);
+    if (beforeDispatch) beforeDispatch();
     const auto address = surface.Address();
     const std::array<std::uint32_t, 14> data{
         static_cast<std::uint32_t>(address >> 8u),
@@ -310,6 +312,55 @@ void WriteIntoUnchangedUnit(GuestSurface& surface, std::span<const std::byte> pr
         Require(lost == 0 && changed == 0, "idle store guest writes: the store of an unchanged image touched guest memory");
         RequireRefreshUploads(surface, name, "idle store guest writes: the image counted a guest write into a unit it did not change as already in it");
     }
+}
+
+void SetCpuWritable(GuestSurface& surface, std::size_t offset, std::size_t bytes, bool writable) {
+    GuestAllocations::Mutation mutation;
+    mutation.Protect(surface.Data() + offset, bytes, true, writable, true, true, [&] {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(surface.Data() + offset, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0, "idle store guest writes: cannot change the protection of the guest surface");
+#else
+        Require(GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(surface.Data() + offset, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0, "idle store guest writes: cannot change the protection of the guest surface");
+#endif
+    });
+}
+
+struct ReadOnlySpan {
+    const char* name;
+    std::size_t offset;
+    std::size_t bytes;
+};
+
+void StoreBesideReadOnlyMemory(GuestSurface& surface, std::span<const std::byte> produced, const ReadOnlySpan& readOnly) {
+    const auto lost = [&](std::span<const std::byte> bytes, bool inside) {
+        std::size_t count = 0;
+        for (std::size_t at = 0; at < SurfaceBytes; ++at) count += (at >= readOnly.offset && at < readOnly.offset + readOnly.bytes) == inside && bytes[at] != produced[at] ? 1u : 0u;
+        return count;
+    };
+    std::vector<std::byte> stored(SurfaceBytes);
+    std::vector<std::byte> held(SurfaceBytes);
+    Produce(surface, Tiled, [&] { SetCpuWritable(surface, readOnly.offset, readOnly.bytes, false); });
+    IdleStore();
+    AgcDriver::GuestMemory::Read(surface.Address(), stored);
+    const auto reused = RefreshAfterGuestWrite(surface).reused;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
+        Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
+        image->SetWriteBackObserver([&](std::uint64_t address, std::span<const std::byte> bytes) {
+            std::memcpy(held.data() + (address - surface.Address()), bytes.data(), bytes.size());
+        });
+        image->MarkDirty();
+        StorageTexture::FlushAllPending("idle");
+        const bool observed = image->AwaitWriteBackSnapshot();
+        image->SetWriteBackObserver({});
+        Require(observed, "idle store guest writes: the second store of the image was not observed");
+    }
+    SetCpuWritable(surface, readOnly.offset, readOnly.bytes, true);
+    std::printf("idle store guest writes: %s read-only for the CPU: the store left %zu of its bytes and %zu other bytes out of guest memory, the next use reused the image: %s, the image lost %zu bytes there and %zu elsewhere\n", readOnly.name, lost(stored, true), lost(stored, false), reused ? "yes" : "no", lost(held, true), lost(held, false));
+    Require(lost(stored, true) != 0 && lost(stored, false) == 0, "idle store guest writes: a store beside read-only memory did not store exactly the writable memory");
+    Require(reused && lost(held, true) == 0 && lost(held, false) == 0, "idle store guest writes: the image lost its results over read-only memory");
 }
 
 struct WrittenPage {
@@ -913,6 +964,8 @@ int main(int argc, char** argv) {
 
         WriteTwiceAroundSnapshot(surface, produced);
         WriteIntoUnchangedUnit(surface, produced);
+        StoreBesideReadOnlyMemory(surface, produced, {"a page", UnitBytes + 0x3000, 0x1000});
+        StoreBesideReadOnlyMemory(surface, produced, {"a unit", UnitBytes, UnitBytes});
         WriteBesideImageBeforeSnapshot(surface, {"", 0, 0});
         WriteBesideImageBeforeSnapshot(surface, {" and to the page before its last", 0x1000, GuestPattern});
         WriteBesideImageBeforeSnapshot(surface, {" and of the old value to a page of its first unit", UnitBytes, 0});
