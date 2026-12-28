@@ -100,6 +100,8 @@ struct Options {
     bool coldPipelines = false;
     bool gpuTime = false;
     std::filesystem::path gpuPasses;
+    std::filesystem::path passBytes;
+    std::filesystem::path against;
 };
 
 class Frames {
@@ -1637,7 +1639,7 @@ struct Replay {
 
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
-                         "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--gpu-passes <dir>] [--dump <address>:<bytes>:<file>]...\n"
+                         "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--gpu-passes <dir> [--pass-bytes <file> | --against <file>]] [--dump <address>:<bytes>:<file>]...\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -2097,6 +2099,8 @@ int run(const Options& options) {
     Replay replay{options, reader};
     replay.skipped = std::move(skipped);
     if (!options.gpuPasses.empty()) replay.recorder = new AgcDriver::PassRecorder(options.gpuPasses, gpuRanges(reader, replay.skipped));
+    if (!options.passBytes.empty()) replay.recorder->SendTo(AgcDriver::PassStream::Writer(options.passBytes));
+    if (!options.against.empty()) replay.recorder->CompareWith(AgcDriver::PassStream::Reader(options.against));
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
     }
@@ -2152,6 +2156,12 @@ int run(const Options& options) {
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
+        if (options.repeat > 1) {
+            const auto seconds = [](Clock::time_point time) { return std::chrono::duration<double>(time.time_since_epoch()).count(); };
+            std::array<char, 128> line{};
+            std::snprintf(line.data(), line.size(), "[frame-replay] pass %zu ran from %.3f to %.3f\n", pass + 1, seconds(replay.startedAt), seconds(replay.endedAt));
+            AgcDriverProfileLine_nid_postfix(line.data());
+        }
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
         measured.work = workSince(workStart);
@@ -2316,11 +2326,15 @@ int main(int argc, char** argv) {
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (argument == "--gpu-passes" && index + 1 < count) options.gpuPasses = paths[++index];
+        else if (argument == "--pass-bytes" && index + 1 < count) options.passBytes = paths[++index];
+        else if (argument == "--against" && index + 1 < count) options.against = paths[++index];
         else if (!argument.starts_with("-") && options.directory.empty()) options.directory = paths[index];
         else return usage();
     }
     if (options.directory.empty()) return usage();
     if (!options.gpuPasses.empty() && (options.repeat != 1 || !options.pace)) return usage();
+    if (options.gpuPasses.empty() && (!options.passBytes.empty() || !options.against.empty())) return usage();
+    if (!options.passBytes.empty() && !options.against.empty()) return usage();
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;
     ColdDriverCacheGuard coldDriverCache;

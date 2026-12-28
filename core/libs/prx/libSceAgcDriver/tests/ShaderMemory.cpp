@@ -50,6 +50,7 @@
 #include <set>
 #include <string_view>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -120,8 +121,8 @@ void operator delete(void* allocation, const std::nothrow_t&) noexcept {
 namespace {
 
 ShaderRecompiler::SpirvTarget BufferTarget() {
-    static constexpr std::array<std::uint32_t, 6> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
-    static constexpr std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    static constexpr std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityImageGatherExtended, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance, spv::CapabilityComputeDerivativeGroupLinearKHR};
+    static constexpr std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_compute_shader_derivatives"};
     ShaderRecompiler::SpirvTarget target{};
     target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     target.supportedCapabilities = capabilities;
@@ -899,7 +900,7 @@ void verifyLayoutPairVariant(const ShaderRecompiler::SourceHandle& paired, const
         return p.location == q.location && p.sourceLocation == q.sourceLocation && p.flat == q.flat && p.perVertex == q.perVertex && p.custom == q.custom && p.flatP10 == q.flatP10;
     };
     require(a.vertexInputPatches == b.vertexInputPatches && a.memoryOffsetDword == b.memoryOffsetDword && a.shaderDataDwords == b.shaderDataDwords && a.imageMetadataDword == b.imageMetadataDword && a.runtimeImageCount == b.runtimeImageCount && a.runtimeImageResources == b.runtimeImageResources && a.registrationModule == b.registrationModule && a.bdaAbiVersion == b.bdaAbiVersion && a.runtimeAbiVersion == b.runtimeAbiVersion, "layout pair: the artifact's bindings or ABI differ from an isolated compile");
-    require(a.vertexInputs == b.vertexInputs && a.vertexOffsetSgpr == b.vertexOffsetSgpr && a.instanceOffsetSgpr == b.instanceOffsetSgpr && a.vertexOffsetShared == b.vertexOffsetShared && a.instanceOffsetShared == b.instanceOffsetShared && a.vertexOffsetConflict == b.vertexOffsetConflict && a.instanceOffsetConflict == b.instanceOffsetConflict && a.hostSubgroupSize == b.hostSubgroupSize, "layout pair: the artifact's vertex interface differs from an isolated compile");
+    require(a.vertexInputs == b.vertexInputs && a.vertexOffsetSgpr == b.vertexOffsetSgpr && a.instanceOffsetSgpr == b.instanceOffsetSgpr && a.vertexOffsetShared == b.vertexOffsetShared && a.instanceOffsetShared == b.instanceOffsetShared && a.observesVertexIndex == b.observesVertexIndex && a.vertexOffsetConflict == b.vertexOffsetConflict && a.instanceOffsetConflict == b.instanceOffsetConflict && a.hostSubgroupSize == b.hostSubgroupSize, "layout pair: the artifact's vertex interface differs from an isolated compile");
     require(a.parameterExports == b.parameterExports && std::ranges::equal(a.fragmentParameters, b.fragmentParameters, sameParameter) && a.barycentricEmulation.active == b.barycentricEmulation.active && a.barycentricEmulation.smooth == b.barycentricEmulation.smooth && a.barycentricEmulation.linear == b.barycentricEmulation.linear, "layout pair: the artifact's fragment interface differs from an isolated compile");
     const auto& x = left.info;
     const auto& y = right.info;
@@ -5754,6 +5755,13 @@ void verifyTableEdgeStore() {
     std::cout << "table edge store passed\n";
 }
 
+void TestMergedImageTableRanges() {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges ranges{{0x3000u, 16u}, {0x1010u, 16u}, {0x1000u, 16u}, {0x3000u, 16u}, {0x1008u, 4u}, {0x1030u, 8u}, {0u, 0x10000u}};
+    ShaderRecompiler::ResourceMaterializer::MergeRanges(ranges);
+    require(ranges == Ranges{{0u, 0x10000u}, {0x1000u, 32u}, {0x1030u, 8u}, {0x3000u, 16u}}, "image table ranges: repeated, contained and adjacent ranges were not merged, or a null base absorbed the ranges after it");
+}
+
 void verifySharedImageTableResolution() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -8182,6 +8190,9 @@ bool TableTouched(const std::vector<ShaderRecompiler::MemoryRegion>& regions, co
 
 void verifyScalarAddressRule() {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
+    require(Abi::ScalarBufferDword(19u, 1u, 64u) == 16u && Abi::ScalarBufferDword(7u, 5u, 64u) == 8u && Abi::ScalarBufferDword(8u, 4u, 64u) == 12u, "scalar buffer rule: the offset and immediate are not dword-aligned on their own");
+    require(Abi::ScalarBufferDword(0xfffffffcu, 3u, 0x100000000ull) == 0xfffffffcu && !Abi::ScalarBufferDword(0xfffffffcu, 4u, 0x100000000ull).has_value(), "scalar buffer rule: a carry past 2^32 is wrong");
+    require(Abi::ScalarBufferRecords(3u, 16u, 1u, 16u) == 1u && Abi::ScalarBufferRecords(7u, 16u, 5u, 40u) == 2u, "scalar buffer rule: the record count does not start at the aligned parts");
     require(Abi::ScalarAddressDword(0x1000u, 0x23u, 0x41u) == 0x1060u && Abi::ScalarAddressDword(0x1001u, 0x20u, 0u) == 0x1021u, "scalar address rule: the offset and immediate are not dword-aligned on their own");
     require(Abi::ScalarAddressDword(0x1000u, 0x20u, 0xfffffff0u) == 0x1010u && !Abi::ScalarAddressDword(0x8u, 0x4u, 0xfffffff0u).has_value(), "scalar address rule: a negative immediate is wrong");
     require(!Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x10u, 0u).has_value() && !Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x8u, 0x8u).has_value() && Abi::ScalarAddressDword(0xfffffffffffffff0ull, 0x8u, 0x4u) == 0xfffffffffffffffcull, "scalar address rule: a carry past 2^64 is wrong");
@@ -9272,6 +9283,47 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+}
+
+void* lowGcnMemory(std::size_t bytes) {
+    constexpr std::uint64_t GcnBufferBaseLimit = 1ull << 44u;
+#ifdef ANYPS5_ENABLE_ASAN
+    constexpr std::uintptr_t LowAddressHint = 0x60000000;
+#else
+    constexpr std::uintptr_t LowAddressHint = std::uintptr_t{1} << 40u;
+#endif
+#ifdef _WIN32
+    void* block = VirtualAlloc(reinterpret_cast<void*>(LowAddressHint), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (block == nullptr) block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = mmap(reinterpret_cast<void*>(LowAddressHint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (block == MAP_FAILED) block = nullptr;
+#endif
+    require(block != nullptr && reinterpret_cast<std::uintptr_t>(block) + bytes <= GcnBufferBaseLimit, "bindless GCN heap lowering: cannot allocate the image table below the 44-bit GCN buffer base limit");
+    return block;
+}
+
+void verifyBindlessGcnHeapLowering() {
+    using namespace ShaderRecompiler;
+    const std::vector<std::uint32_t> code{0xc0820100u, 0xc0840104u, 0xc0860108u, 0xc08e010cu, 0x7e200500u, 0x8f108510u, 0xc2ca0410u, 0xf09c0f00u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    const GuestShaderMode gcn(true);
+    struct Memory {
+        alignas(4096) TableTexture texture;
+        alignas(4096) TableGuest guest;
+    };
+    auto* const memory = new (lowGcnMemory(sizeof(Memory))) Memory;
+    auto& texture = memory->texture;
+    auto& guest = memory->guest;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data())) >> 8u;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (10u << 20u), 0x0000c003u, 0x90800facu, 0x00006000u, 0u, 0u, 0u});
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(code, userData);
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "bindless GCN heap lowering: the image table of a GCN shader was not lowered to the bindless heap");
+    require(TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "bindless GCN heap lowering: bindless lowering kept an ImageTable binding");
+    std::cout << "Bindless GCN heap lowering passed\n";
 }
 
 void verifyMeshRuntimeImageAddress() {
@@ -11899,7 +11951,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQV0AAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQV4AAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -13795,7 +13847,8 @@ void verifyUnnormalizedSamplers() {
     const auto program = [](std::uint32_t mimg) {
         return std::vector<std::uint32_t>{0x7e020280u, 0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, mimg, 0x00400801u, 0xe0700000u, 0x80030800u, 0xbf810000u};
     };
-    const std::array<std::uint32_t, 3> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod)};
+    const std::array<std::uint32_t, 4> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod), static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR)};
+    std::array<std::string_view, 1> extensions{"SPV_KHR_compute_shader_derivatives"};
     std::uint64_t nextAddress = 0x40000u;
     const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false, bool nullDescriptor = false) {
         RecompileRequest request{};
@@ -13808,6 +13861,7 @@ void verifyUnnormalizedSamplers() {
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = 32;
         request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
         request.target.fragmentShaderBarycentricEnabled = false;
         request.target.nonConstantImageOffsets = offsets;
         request.target.nullDescriptor = nullDescriptor;
@@ -13860,6 +13914,25 @@ void verifyUnnormalizedSamplers() {
         }
         require(samples != 0u, "unnormalized samplers: the SPIR-V does not sample");
     };
+    const auto sampleMasks = [](std::span<const std::uint32_t> words, std::uint32_t opcode = spv::OpImageSampleExplicitLod) {
+        std::vector<std::uint32_t> masks;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
+            if ((words[cursor] & 0xffffu) == opcode) {
+                require(count >= 5u, "unnormalized texel offsets: truncated sample instruction");
+                const auto mask = count > 5u ? words[cursor + 5] : 0u;
+                if (count > 5u) {
+                    const std::uint32_t singleOperands = spv::ImageOperandsBiasMask | spv::ImageOperandsLodMask | spv::ImageOperandsConstOffsetMask | spv::ImageOperandsOffsetMask | spv::ImageOperandsMinLodMask;
+                    const auto operandCount = static_cast<std::uint32_t>(std::popcount(mask & singleOperands)) + ((mask & spv::ImageOperandsGradMask) != 0u ? 2u : 0u);
+                    require((mask & ~(singleOperands | spv::ImageOperandsGradMask)) == 0u && count == 6u + operandCount, "unnormalized texel offsets: sample mask does not match its operands");
+                }
+                masks.push_back(mask);
+            }
+            cursor += count;
+        }
+        return masks;
+    };
 
     const auto lz = program(0xf09c0f08u);
     const auto accepted = recompile(lz, userData(unnormalized), 0x40000u);
@@ -13869,12 +13942,57 @@ void verifyUnnormalizedSamplers() {
     require(proven(plain, false), "unnormalized samplers: a normalized S# was flagged");
     require(plain.variantId == accepted.variantId && plain.spirv == accepted.spirv, "unnormalized samplers: the unnormalized S# compiled another variant");
 
-    for (const std::uint32_t mimg : {0xf0900f08u, 0xf0800f08u, 0xf0940f08u, 0xf0840f08u, 0xf0880f08u}) {
-        const auto result = recompile(program(mimg), userData(unnormalized));
+    for (const std::uint32_t mimg : {0xf0900f08u, 0xf0800f08u, 0xf0940f08u, 0xf0840f08u, 0xf0880f08u, 0xf0980f08u}) {
+        const auto address = nextAddress += 0x1000u;
+        const auto result = recompile(program(mimg), userData(unnormalized), address);
         require(proven(result, true), "unnormalized samplers: a compute image_sample_l, image_sample, image_sample_b, image_sample_cl or image_sample_d was not flagged");
         auditSpirv(result.spirv.Words());
         require(scaledProven(result, mimg != 0xf0880f08u), "unnormalized samplers: the scaled-unormalized flag disagreed with the instruction");
         require(spirvHas(result.spirv.Words(), spv::OpImageQuerySizeLod) == (mimg != 0xf0880f08u), "unnormalized samplers: an explicit-LOD unnormalized sample did not query the sampled level's extent");
+        if (mimg == 0xf0900f08u || mimg == 0xf0880f08u) continue;
+        const auto normalizedResult = recompile(program(mimg), userData(normalized), address);
+        require(proven(normalizedResult, false) && normalizedResult.variantId == result.variantId && normalizedResult.PipelineVariantId() != result.PipelineVariantId(), "unnormalized samplers: a normalized compute sample did not get its own specialization of the shared artifact");
+        if (mimg == 0xf0980f08u) {
+            require(sampleMasks(normalizedResult.spirv.Words()) == std::vector<std::uint32_t>{spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask}, "unnormalized samplers: a normalized zero-bias clamp lost its minimum-LOD gradients");
+            const auto implicitMasks = sampleMasks(normalizedResult.spirv.Words(), spv::OpImageSampleImplicitLod);
+            require(implicitMasks.empty() || implicitMasks == std::vector<std::uint32_t>{spv::ImageOperandsBiasMask | spv::ImageOperandsMinLodMask}, "unnormalized samplers: a normalized biased clamp lost its bias or minimum LOD");
+            continue;
+        }
+        const bool clamp = mimg == 0xf0840f08u;
+        const auto opcode = clamp ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
+        const auto mask = mimg == 0xf0940f08u ? spv::ImageOperandsBiasMask : clamp ? spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask : spv::ImageOperandsMaskNone;
+        require(sampleMasks(normalizedResult.spirv.Words(), opcode) == std::vector<std::uint32_t>{mask} && sampleMasks(normalizedResult.spirv.Words(), clamp ? spv::OpImageSampleImplicitLod : spv::OpImageSampleExplicitLod).empty(), "unnormalized samplers: a normalized compute sample lost its LOD operands or minimum-LOD gradients");
+    }
+
+    for (const auto extension : {"SPV_NV_compute_shader_derivatives", "SPV_KHR_compute_shader_derivatives"}) {
+        extensions.front() = extension;
+        const auto result = recompile(program(0xf0800f08u), userData(normalized));
+        const auto& words = result.spirv.Words();
+        std::set<std::string> declared;
+        bool implicitSample = false;
+        bool linearGroup = false;
+        bool linearCapability = false;
+        for (std::size_t cursor = 5u; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0u && count <= words.size() - cursor, "compute derivatives: truncated SPIR-V");
+            const auto opcode = words[cursor] & 0xffffu;
+            if (opcode == spv::OpExtension) {
+                const auto* first = reinterpret_cast<const char*>(words.data() + cursor + 1u);
+                const auto* last = first + (count - 1u) * sizeof(std::uint32_t);
+                const auto* end = std::find(first, last, '\0');
+                require(end != last, "compute derivatives: unterminated extension");
+                declared.emplace(first, end);
+            }
+            implicitSample |= opcode == spv::OpImageSampleImplicitLod;
+            linearGroup |= opcode == spv::OpExecutionMode && count >= 3u && words[cursor + 2u] == spv::ExecutionModeDerivativeGroupLinearKHR;
+            linearCapability |= opcode == spv::OpCapability && count == 2u && words[cursor + 1u] == spv::CapabilityComputeDerivativeGroupLinearKHR;
+            cursor += count;
+        }
+        require(implicitSample && linearGroup, "compute derivatives: the selected extension lost implicit sampling or its linear group");
+        require(linearCapability, "compute derivatives: the linear-derivative capability was not declared");
+        require(declared.contains(extension), "compute derivatives: the selected extension was not declared");
+        const auto other = std::string_view(extension) == "SPV_NV_compute_shader_derivatives" ? "SPV_KHR_compute_shader_derivatives" : "SPV_NV_compute_shader_derivatives";
+        require(!declared.contains(other), "compute derivatives: an unadvertised extension was declared");
     }
 
     const std::array<std::uint32_t, 4> scaledSampler{0x00008036u, 0x00fff000u, 0x05000000u, 0u};
@@ -13890,7 +14008,7 @@ void verifyUnnormalizedSamplers() {
     reject(0xf0bc0f08u, imageData(unnormalized, Type2D, Format32Float, 0u), "unnormalized guest sampler is used with depth comparison, which is not implemented", "unnormalized samplers: image_sample_c_lz was accepted");
     reject(0xf11c0108u, userData(unnormalized), "unnormalized guest sampler is used by a gather, which is not implemented", "unnormalized samplers: image_gather4_lz was accepted");
     reject(0xf1800308u, userData(unnormalized), "unnormalized guest sampler is used by image_get_lod, which is not implemented", "unnormalized samplers: image_get_lod was accepted");
-    reject(0xf0800f09u, userData(unnormalized), "unnormalized guest sampler is used by an image_sample_*_a variant, which is not implemented", "unnormalized samplers: image_sample_a was accepted");
+    reject(0xf0800f09u, userData(unnormalized), "unnormalized guest sampler is used by an implicit-LOD sample, which is not implemented", "unnormalized samplers: implicit image_sample_a was accepted");
     const auto reservedDword3 = [&](std::uint32_t mimg) {
         auto code = program(mimg);
         const std::array<std::uint32_t, 4> computed{0x7d8a0080u, 0x870bff6au, 0x000000ffu, 0x8f0b8c0bu};
@@ -13987,16 +14105,6 @@ void verifyUnnormalizedSamplers() {
         };
         return !coordinates.empty() && std::ranges::all_of(coordinates, folded);
     };
-    const auto sampleMasks = [](std::span<const std::uint32_t> words) {
-        std::vector<std::uint32_t> masks;
-        for (std::size_t cursor = 5; cursor < words.size();) {
-            const auto count = words[cursor] >> 16u;
-            require(count != 0 && count <= words.size() - cursor, "unnormalized texel offsets: truncated SPIR-V instruction");
-            if ((words[cursor] & 0xffffu) == spv::OpImageSampleExplicitLod && count > 5u) masks.push_back(words[cursor + 5]);
-            cursor += count;
-        }
-        return masks;
-    };
     for (const std::uint32_t source : {0xffu, 0x100u}) {
         const auto oneD = recompile(offsetProgram(0xf0dc0f00u, source, 0x3du), imageData(unnormalized, Type1D, Format8888UNorm, 0u));
         require(proven(oneD, true), "unnormalized texel offsets: a 1D image_sample_lz_o through an unnormalized S# was not flagged");
@@ -14022,8 +14130,12 @@ void verifyUnnormalizedSamplers() {
         }
         expectFailure([&] { static_cast<void>(recompile(computed, userData(normalized))); }, "normalized guest sampler is used with a texel offset that is not a constant", "unnormalized texel offsets: a normalized computed offset was accepted without maintenance8");
         expectFailure([&] { static_cast<void>(recompile(computed, imageData(unnormalized, Type2D, Format11_11_10UInt, 0u))); }, "takes only images an unnormalized S# can sample", "unnormalized texel offsets: a computed offset sampled a converted image without maintenance8");
-        const auto masks = sampleMasks(recompile(computed, userData(normalized), 0u, true).spirv.Words());
-        require(!masks.empty() && std::ranges::all_of(masks, [](std::uint32_t mask) { return (mask & spv::ImageOperandsOffsetMask) != 0u; }), "unnormalized texel offsets: a normalized computed offset lost its Offset operand");
+        const auto normalizedResult = recompile(computed, userData(normalized), 0u, true);
+        const bool clamp = mimg == 0xf0c40f08u;
+        const bool explicitLod = mimg == 0xf0dc0f08u || mimg == 0xf0d00f08u || clamp;
+        const auto opcode = explicitLod ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
+        const auto lodMask = clamp ? spv::ImageOperandsGradMask | spv::ImageOperandsMinLodMask : explicitLod ? spv::ImageOperandsLodMask : mimg == 0xf0d40f08u ? spv::ImageOperandsBiasMask : spv::ImageOperandsMaskNone;
+        require(sampleMasks(normalizedResult.spirv.Words(), opcode) == std::vector<std::uint32_t>{lodMask | spv::ImageOperandsOffsetMask} && sampleMasks(normalizedResult.spirv.Words(), explicitLod ? spv::OpImageSampleImplicitLod : spv::OpImageSampleExplicitLod).empty(), "unnormalized texel offsets: a normalized computed offset lost its sample opcode or operands");
     }
     const auto offsetOperands = [](std::span<const std::uint32_t> words) {
         std::uint32_t accesses = 0u;
@@ -14239,6 +14351,36 @@ void verifyScaledAndSliceFilteredSamplers() {
     require((valueOf(PipelineSpecialization::VolumeFilterBase + 1u) & VolumeFilter::NearestSlice) != 0u && valueOf(PipelineSpecialization::VolumeFilterBase) == 0u, "scaled and slice filtered samplers: only the 3D image's sampler has to filter slices");
 }
 
+void verifyGatheredHalfBorderSampler() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    const auto clampWord = [&](std::uint32_t uses, std::uint32_t word0) {
+        SamplerResource sampler{};
+        sampler.uses = uses;
+        ShaderInfo info;
+        info.images = {plane};
+        info.samplers = {sampler};
+        info.sampledPairs.push_back({0u, 0u, 0u});
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+        ResourceSnapshot snapshot;
+        snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}};
+        snapshot.samplers = {DescriptorValue{{word0, 0x00fff000u, 0x04000000u, 0u}, 4u}};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+        allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u}});
+        DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+        return allocation.bindings.back().guestDescriptor.at(0);
+    };
+    require(clampWord(SamplerUseExplicitLod, 0x124u) == 0x124u, "half border sampler: a sampler that no gather uses was changed");
+    require(clampWord(SamplerUseGather, 0x124u) == 0x136u, "half border sampler: a gather does not keep the border on X and Y");
+    require(clampWord(SamplerUseGather | SamplerUseExplicitLod, 0x124u) == 0x136u, "half border sampler: a sampler shared by a sample and a gather does not keep the border");
+    require(clampWord(SamplerUseGather, 0x114u) == 0x116u && clampWord(SamplerUseGather, 0x0a2u) == 0x0b2u, "half border sampler: a gather changed an axis that is not in mode 4");
+}
+
 void verifyNullVolumeUnnormalizedSampler() {
     using namespace ShaderRecompiler;
     ImageResource volume{};
@@ -14369,6 +14511,22 @@ void verifyUnusedUnnormalizedSampler() {
     require(atBaseLevel(implicitUse) == std::vector<bool>{false}, "unnormalized samplers: an image read through an S# with a point mip filter was flagged as exact at its base level");
     snapshot.samplers[0].dwords[1] = 0x00fff000u;
     snapshot.samplers[0].dwords[2] = 0x05500000u;
+    const auto scaledIn = [&](ShaderInfo shader, IrShaderStage stage) {
+        shader.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(shader.images[0])};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors = {{DescriptorBindingForImage(shader.images[0]), {0u}}, {DescriptorBindingKind::Samplers, {0u}}};
+        const std::array<std::uint8_t, 8> exports{};
+        DescriptorBindingBuilder{}.Populate(allocation, shader, stage, 0u, snapshot, {}, exports);
+        return allocation.bindings.at(0).imageUnnormalizedScaled.at(0) && allocation.bindings.at(1).samplerScaledUnnormalized.at(0);
+    };
+    auto mixedUse = implicitUse;
+    mixedUse.samplers[0].uses = SamplerUseImplicitLod | SamplerUseExplicitLod | SamplerUseNonZeroLod;
+    auto gradientUse = mixedUse;
+    gradientUse.samplers[0].uses |= SamplerUseGradient;
+    require(scaledIn(selectedLod, IrShaderStage::Compute) && scaledIn(selectedLod, IrShaderStage::Pixel), "scaled unnormalized: an image read at a selected LOD was not flagged scaled");
+    require(scaledIn(implicitUse, IrShaderStage::Compute) && scaledIn(mixedUse, IrShaderStage::Compute), "scaled unnormalized: a compute image_sample was not flagged scaled");
+    require(!scaledIn(implicitUse, IrShaderStage::Pixel) && !scaledIn(mixedUse, IrShaderStage::Pixel), "scaled unnormalized: an implicit-LOD pixel sample was flagged scaled");
+    require(!scaledIn(gradientUse, IrShaderStage::Compute), "scaled unnormalized: a sample with derivatives was flagged scaled");
     snapshot.samplers[0].dwords[0] = 0x00000092u;
     const auto normalized = populate(info);
     require(normalized[0].imageUnnormalized == std::vector<bool>{false} && normalized[1].samplerUnnormalized == std::vector<bool>{false}, "unnormalized samplers: a normalized S# was flagged");
@@ -16472,7 +16630,7 @@ void verifyGcnTableImageConversion() {
         const auto fault = resolved.map.at(bad + Abi::ImageRecordFlags);
         require((fault & Abi::PoisonFlag) != 0u, "GCN table image conversion: raw GCN descriptor in PS5 mode was not poisoned");
         const auto& poison = resolved.poison.at(fault & ~Abi::PoisonFlag);
-        require(poison.reason == Abi::PoisonReason::NumericClass, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on numeric class");
+        require(poison.reason == Abi::PoisonReason::Conversion, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on the converted scaled format it reads as");
     }
 }
 
@@ -17944,6 +18102,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
+            TestMergedImageTableRanges();
             verifySharedImageTableResolution();
             verifySharedDecodeMemo();
             verifyColumnDecodeMemo();
@@ -18105,6 +18264,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyBindlessGcnHeapLowering();
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18246,6 +18406,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyBindlessGcnHeapLowering();
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
@@ -18287,6 +18448,7 @@ int main(int argc, char** argv) {
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
         verifyScaledAndSliceFilteredSamplers();
+        verifyGatheredHalfBorderSampler();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();

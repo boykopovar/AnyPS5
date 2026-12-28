@@ -1838,6 +1838,75 @@ void converterRosettaScalarCompare() {
     require(intel.Reports.empty() && intel.Bytes == file, "The Intel target moved a scalar compare");
 }
 
+void rosettaScalarResults() {
+    const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto match = [&](const Bytes& bytes, const Bytes& following) { return rosetta->Match(bytes.data(), bytes.size(), {}, following); };
+    const auto join = [](Bytes first, const Bytes& second) { first.insert(first.end(), second.begin(), second.end()); return first; };
+    const Bytes reload = {0xC5, 0xF8, 0x28, 0x07};
+    const Bytes root = {0xC5, 0xF2, 0x51, 0xC1};
+    for (const Bytes& result : {root, Bytes{0xC5, 0xF3, 0x51, 0xC1}, Bytes{0xC5, 0xF2, 0x5A, 0xC1}, Bytes{0xC5, 0xF3, 0x5A, 0xC1}, Bytes{0xC4, 0xE3, 0x71, 0x0A, 0xC1, 0x09}, Bytes{0xC4, 0xE3, 0x71, 0x0B, 0xC1, 0x09},
+                                Bytes{0xF3, 0x0F, 0x51, 0xC1}, Bytes{0xF2, 0x0F, 0x51, 0xC1}, Bytes{0xF3, 0x0F, 0x5A, 0xC1}, Bytes{0xF2, 0x0F, 0x5A, 0xC1}, Bytes{0x66, 0x0F, 0x3A, 0x0A, 0xC1, 0x09}, Bytes{0x66, 0x0F, 0x3A, 0x0B, 0xC1, 0x09}}) {
+        const auto moved = match(result, reload);
+        require(moved && moved->Lowering == Codegen::Amd64OnlyLowering::Trampoline && moved->Optional && moved->PlacedLast && moved->InstructionName == "scalar result", "A scalar result before a load of its register was not lowered through an optional stub");
+        require(moved->ReturnBranchOffset == result.size() && std::equal(result.begin(), result.end(), moved->StubBody.begin()) && moved->Relocations.empty(), "The scalar result stub does not run the instruction unchanged");
+        require(!match(result, {}) && !match(result, Bytes{0xC3}), "A scalar result without a load after it was moved");
+        require(!Codegen::MakeAmd64OnlyInstructionMatcher()->Match(result.data(), result.size(), {}, reload), "A scalar result was moved for an Intel host");
+    }
+    const Bytes store = {0xC5, 0xFA, 0x11, 0x07};
+    for (const Bytes& missed : {Bytes{0xC5, 0xFC, 0x10, 0x07}, Bytes{0xC5, 0xF9, 0x28, 0x07}, Bytes{0xC5, 0xF9, 0x6F, 0x07}, Bytes{0xC5, 0xFA, 0x6F, 0x07}, Bytes{0xC5, 0xFB, 0xF0, 0x07}, Bytes{0xC4, 0xE2, 0x79, 0x2A, 0x07},
+                                Bytes{0x0F, 0x12, 0xC1}, Bytes{0xC5, 0xF0, 0x12, 0xC1}, Bytes{0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x00}, Bytes{0x0F, 0xAE, 0x0F}, Bytes{0x0F, 0xAE, 0x2F}})
+        require(match(root, join(join(store, missed), {0xC3})).has_value(), "A write that Rosetta does not see left the scalar result before it in place");
+    for (const Bytes& harmless : {Bytes{0xC5, 0xF8, 0x28, 0x0F}, Bytes{0x0F, 0x28, 0x07}, join({0xC5, 0xFA, 0x10, 0x07}, reload), join({0xC5, 0xF2, 0x58, 0xC1}, reload), join({0xEB, 0x00}, reload), join({0x74, 0x00}, reload), join({0xE8, 0x00, 0x00, 0x00, 0x00}, reload)})
+        require(!match(root, join(join(store, harmless), {0xC3})), "A scalar result that no later load can hide was moved");
+    require(match(root, Bytes(128, 0x90)).has_value(), "A scalar result with an undecided block was left in place");
+    require(match({0xC5, 0x72, 0x51, 0xE1}, {0xC5, 0x78, 0x28, 0x27}) && !match({0xC5, 0x72, 0x51, 0xE1}, {0xC5, 0xF8, 0x28, 0x27, 0xC3}), "The load after a scalar result in XMM12 was not matched by its whole register number");
+    require(!match({0x65, 0xC5, 0xF2, 0x51, 0x07}, reload), "A scalar result read through GS was moved away from the macOS writer");
+    const auto rip = match({0xC5, 0xF2, 0x51, 0x05, 0x00, 0x01, 0x00, 0x00}, reload);
+    require(rip && rip->Relocations.size() == 1 && rip->Relocations[0].DisplacementOffset == 4 && rip->Relocations[0].InstructionEnd == 8 && rip->Relocations[0].SiteTarget == 8 + 0x100, "A RIP-relative scalar result was not relocated from its place in the site");
+}
+
+void converterRosettaScalarResults() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto convert = [&](const Bytes& text) {
+        Bytes file(0x300, 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const Bytes text = {0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFA, 0x11, 0x07, 0xC5, 0xF8, 0x28, 0x47, 0x10, 0xC5, 0xEA, 0x59, 0xC0, 0xC3};
+    const auto moved = convert(text);
+    require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Offset == 0x200 && moved.Trampolines[0].Length == 8 && std::equal(text.begin(), text.begin() + 8, moved.Trampolines[0].Body.begin()), "A four-byte scalar result did not move with its neighbour");
+    const auto shared = convert({0x75, 0x0C, 0xC5, 0xF2, 0x51, 0xC9, 0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFC, 0x11, 0x17, 0xC5, 0xF8, 0x28, 0x07, 0xC5, 0xF8, 0x28, 0x0F, 0xC3});
+    require(shared.Trampolines.size() == 1 && shared.Trampolines[0].Offset == 0x206 && shared.Trampolines[0].Length == 8, "A scalar result took the neighbour that a 256-bit store needs for its jump");
+    const auto absorbed = convert({0xC5, 0xFC, 0x11, 0x0F, 0xC4, 0xE3, 0x71, 0x0A, 0xC1, 0x09, 0xC5, 0xF8, 0x28, 0x07, 0xC3});
+    require(absorbed.Trampolines.size() == 1 && absorbed.Trampolines[0].Offset == 0x200 && absorbed.Trampolines[0].Length == 10, "A scalar result that already moved into the stub of a 256-bit store got a second stub");
+    Bytes file(0x300, 0xCC);
+    std::copy(text.begin(), text.end(), file.begin() + 0x200);
+    const auto address = moved.Trampolines[0].Address;
+    for (const Domain::CodeRange& patch : {Domain::CodeRange{address + 4, address + 8}, Domain::CodeRange{address + 7, address + 9}, Domain::CodeRange{address - 1, address + 1}}) {
+        const auto patched = converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {patch});
+        require(patched.Trampolines.empty() && patched.KeptCount == 1 && patched.Bytes == file && patched.Reports.size() == 1 && patched.Reports[0].CoveredByPatch, "A scalar result took bytes that a patch covers");
+        require(Codegen::DescribeKept(patched.Reports[0], "sce_module/a.prx") == "Intel substitution: sce_module/a.prx: scalar result at 0x200 (4 bytes) kept: a patch covers its site\n", "A scalar result kept for a patch does not name the patch");
+    }
+    require(converter->Convert(file, {segmentHeader(text.size())}, {}, {}, {{address - 4, address}, {address + 8, address + 12}}).Trampolines.size() == 1, "A patch beside the site of a scalar result kept it in place");
+    const auto taken = convert({0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9});
+    require(taken.Trampolines.size() == 1 && taken.Trampolines[0].Length == 7 && taken.KeptCount == 0 && taken.Reports.size() == 1 && taken.Reports[0].InstructionName == "scalar result", "An RDTSCP that moved with a scalar result is still reported as kept");
+    const auto several = convert({0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x07, 0xF3, 0x0F, 0x51, 0xC1, 0x0F, 0x01, 0xF9, 0xC5, 0xF8, 0x28, 0x07, 0x75, 0x03, 0x0F, 0x01, 0xF9, 0xC3});
+    require(several.Trampolines.size() == 2 && several.KeptCount == 1 && several.Reports.size() == 3 && several.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && several.Reports[0].Offset == 0x21C && !several.Reports[0].CoveredByPatch, "Only the RDTSCP that stays in place must be reported as kept");
+    require(Codegen::DescribeKept(several.Reports[0]) == "Intel substitution: RDTSCP at 0x21c (3 bytes) kept: no room for a jump\n", "A kept RDTSCP is not explained by the missing room");
+
+    const Bytes wideStore = {0xC5, 0xFC, 0x11, 0x0F, 0xC5, 0xF9, 0x6F, 0xD3};
+    Bytes both = wideStore;
+    both.insert(both.end(), text.begin(), text.end());
+    Bytes image(0x400, 0xCC);
+    std::copy(both.begin(), both.end(), image.begin() + 0x200);
+    std::copy(both.begin(), both.end(), image.begin() + 0x300);
+    const auto size = static_cast<std::uint64_t>(both.size());
+    const auto segments = converter->Convert(image, {segmentHeader(size), {1, 5, 0x300, 0x2000, 0, size, size, 16}});
+    std::vector<std::uint64_t> order;
+    for (const auto& site : segments.Trampolines) order.push_back(site.Offset);
+    require(order == std::vector<std::uint64_t>{0x200, 0x300, 0x208, 0x308}, "A scalar result stub was placed before a stub of a later segment");
+}
+
 void reciprocalOperands() {
     const auto vex2 = Codegen::DecodeReciprocal(Bytes{0xC5, 0xF8, 0x52, 0xD5}.data(), 4);
     require(vex2 && vex2->Operation == Codegen::ReciprocalOperation::ReciprocalSquareRoot && vex2->Destination == 2 && vex2->Source == 5, "VEX2 VRSQRTPS was not decoded");
@@ -2817,6 +2886,42 @@ void scalarCompareExecution() {
     munmap(code, 4096);
 }
 
+void scalarResultExecution() {
+    const Bytes text = {0xC5, 0xF2, 0x51, 0xC1, 0xC5, 0xFA, 0x11, 0x07, 0xC5, 0xF8, 0x28, 0x47, 0x10, 0xC5, 0xEA, 0x59, 0xC0, 0xC3};
+    if (!hostExecutesAvx("scalar result execution, the host does not execute AVX")) return;
+    Bytes file(0x300, 0xCC);
+    std::copy(text.begin(), text.end(), file.begin() + 0x200);
+    const auto result = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta)->Convert(file, {segmentHeader(text.size())});
+    Bytes image(result.Bytes.begin() + 0x200, result.Bytes.end());
+    for (const auto& site : result.Trampolines) {
+        const auto at = static_cast<std::size_t>(site.Offset - 0x200);
+        const auto stub = image.size();
+        image.insert(image.end(), site.Body.begin(), site.Body.end());
+        image[at] = 0xE9;
+        write(image, at + 1, static_cast<std::int32_t>(stub - at - 5));
+        write(image, stub + site.ReturnBranchOffset + 1, static_cast<std::int32_t>(at + site.Length - stub - site.ReturnBranchOffset - 5));
+    }
+    void* code = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED, "cannot map executable memory for the stub");
+    std::memcpy(code, image.data(), image.size());
+    alignas(16) float memory[8] = {0.0f, 0.0f, 0.0f, 0.0f, 100.0f, 1.0f, 2.0f, 3.0f};
+    const float squared = 9.0f;
+    const float scale = 4.0f;
+    float product = 0.0f;
+    asm volatile(
+        "movss %[squared], %%xmm1\n\t"
+        "movss %[scale], %%xmm2\n\t"
+        "sub $128, %%rsp\n\t"
+        "call *%[code]\n\t"
+        "add $128, %%rsp\n\t"
+        "movss %%xmm0, %[product]\n\t"
+        : [product] "=m"(product)
+        : [squared] "m"(squared), [scale] "m"(scale), [code] "r"(code), "D"(memory)
+        : "memory", "cc", "xmm0", "xmm1", "xmm2");
+    munmap(code, 4096);
+    require(product == 400.0f, "A scalar read after a full load saw the square root that the load replaced");
+}
+
 void rdpidExecution() {
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const Bytes site = {0xF3, 0x0F, 0xC7, 0xF8};
@@ -2949,6 +3054,7 @@ void rdtscpExecution() {}
 void wideStoreExecution() {}
 void wideStoreMaterializedExecution() {}
 void scalarCompareExecution() {}
+void scalarResultExecution() {}
 void rdpidExecution() {}
 void rdseedExecution() {}
 void clwbExecution() {}
@@ -3383,10 +3489,13 @@ int main() {
         converterRosettaScalarCompare();
         rosettaLegacyScalarCompares();
         converterRosettaLegacyScalarCompare();
+        rosettaScalarResults();
+        converterRosettaScalarResults();
         rdtscpExecution();
         wideStoreExecution();
         wideStoreMaterializedExecution();
         scalarCompareExecution();
+        scalarResultExecution();
         rdpidExecution();
         rdseedExecution();
         clwbExecution();
