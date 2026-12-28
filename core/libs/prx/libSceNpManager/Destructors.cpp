@@ -106,11 +106,13 @@ void APS5_VABI _ZN3sce2np8NpTicket5ClearEv(void* self) {
     if (!GuestWritable_nid_no_patch(dataField, sizeof(ticket.data)) || !GuestWritable_nid_no_patch(sizeField, sizeof(ticket.size))) {
         return;
     }
+    const int savedErrno = errno;
     ReleaseTicket(ticket);
     void* const clearedData = nullptr;
     const std::size_t clearedSize = 0;
     GuestCopyOut_nid_no_patch(dataField, &clearedData, sizeof(clearedData));
     GuestCopyOut_nid_no_patch(sizeField, &clearedSize, sizeof(clearedSize));
+    errno = savedErrno;
 }
 
 }

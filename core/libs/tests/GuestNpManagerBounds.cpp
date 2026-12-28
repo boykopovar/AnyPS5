@@ -405,6 +405,7 @@ void APS5_VABI ReleaseTicketData(void* pointer, void* context) {
     auto* record = static_cast<TicketReleaseRecord*>(context);
     record->pointer = pointer;
     record->calls += 1;
+    errno = 99;
 }
 
 void TestTicketClearWritableAndReadOnly() {
