@@ -96,6 +96,16 @@ class CaptureEnvironment(unittest.TestCase):
                 self.assertTrue(child.keys().isdisjoint(removed))
                 self.assertEqual(child["APS5_PAD_REPLAY"], "scene.pad")
 
+    def test_bda_write_statistics_switch_is_removed_even_when_zero(self):
+        base = {"APS5_BDA_WRITE_STATS": "0", "APS5_BDA_EXECUTION_TRACE": "1"}
+        recipe = {"aps5_bda_write_stats": "1"}
+        environment, removed = performance_capture.clean_environment(base, recipe, ".", "seconds", (30, 10))
+        self.assertEqual(set(removed), {"APS5_BDA_WRITE_STATS", "aps5_bda_write_stats"})
+        self.assertNotIn("APS5_BDA_WRITE_STATS", environment)
+        self.assertNotIn("aps5_bda_write_stats", environment)
+        self.assertEqual(environment["APS5_BDA_EXECUTION_TRACE"], "1")
+        self.assertTrue(performance_capture.instrumentation_name("aps5_bda_write_stats"))
+
     def test_logging_overrides_are_removed_from_inherited_and_recipe_settings(self):
         base = {"APS5_LOG_SYNC": "0", "APS5_SAVEDATA_TRACE": "1"}
         recipe = {"aps5_log_timestamps": "1", "aps5_log_sync": "1"}
