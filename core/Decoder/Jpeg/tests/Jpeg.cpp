@@ -54,6 +54,65 @@ static int Difference(std::uint8_t left, std::uint8_t right) {
 
 struct FrameInfo { int components; std::uint8_t sampling; };
 
+struct RestartInfo { std::uint16_t interval; std::size_t markers; };
+
+static RestartInfo ReadRestartInfo(const std::vector<std::uint8_t>& jpeg) {
+    std::uint16_t interval = 0;
+    std::size_t markers = 0;
+    std::size_t offset = 2;
+    bool inScan = false;
+    while (offset + 1 < jpeg.size()) {
+        if (inScan) {
+            if (jpeg[offset] != 0xFF) {
+                ++offset;
+                continue;
+            }
+            const std::size_t markerOffset = offset++;
+            while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+            Require(offset < jpeg.size());
+            const std::uint8_t marker = jpeg[offset++];
+            if (marker == 0x00) continue;
+            if (marker >= 0xD0 && marker <= 0xD7) {
+                ++markers;
+                continue;
+            }
+            inScan = false;
+            offset = markerOffset;
+            continue;
+        }
+
+        Require(jpeg[offset++] == 0xFF);
+        while (offset < jpeg.size() && jpeg[offset] == 0xFF) ++offset;
+        Require(offset < jpeg.size());
+        const std::uint8_t marker = jpeg[offset++];
+        if (marker == 0xD9) break;
+        Require(offset + 1 < jpeg.size());
+        const std::size_t length = (static_cast<std::size_t>(jpeg[offset]) << 8) | jpeg[offset + 1];
+        Require(length >= 2 && offset + length <= jpeg.size());
+        if (marker == 0xDD) {
+            Require(length == 4);
+            interval = static_cast<std::uint16_t>((jpeg[offset + 2] << 8) | jpeg[offset + 3]);
+        }
+        inScan = marker == 0xDA;
+        offset += length;
+    }
+    return {interval, markers};
+}
+
+static void RequireRestartConfiguration(const std::vector<std::uint8_t>& jpeg, std::uint32_t interval,
+                                        std::size_t markerCount, bool planar) {
+    Require(IsJpeg(jpeg));
+    const RestartInfo restart = ReadRestartInfo(jpeg);
+    Require(restart.interval == interval && restart.markers == markerCount);
+    if (planar) {
+        const auto decoded = Decoder::Jpeg::DecodePlanarYuv(jpeg, 1);
+        Require(decoded && decoded->width == 32 && decoded->height == 48 && decoded->components == 3);
+    } else {
+        const auto decoded = Decoder::Jpeg::Decode(jpeg);
+        Require(decoded && decoded->width == 32 && decoded->height == 48 && decoded->channels == 3);
+    }
+}
+
 static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
     std::size_t offset = 2;
     while (offset + 3 < jpeg.size()) {
@@ -247,6 +306,32 @@ int main() {
     Require(ThrowsInvalidArgument([&] { Decoder::Jpeg::Encode(rgb, width, height, 3, 90, Decoder::Jpeg::Sampling::Yuv444, 1, 1); }));
     Require(ThrowsInvalidArgument([&] { Decoder::Jpeg::Encode(rgb, width, height, 3, 90, Decoder::Jpeg::Sampling::Yuv444, 0x10000, 0); }));
     Require(ThrowsInvalidArgument([&] { Decoder::Jpeg::Encode(rgb, width, height, 3, 90, Decoder::Jpeg::Sampling::Yuv444, 0, 0x10000); }));
+
+    constexpr std::uint32_t restartWidth = 32;
+    constexpr std::uint32_t restartHeight = 48;
+    std::vector<std::uint8_t> restartRgb(restartWidth * restartHeight * 3);
+    for (std::uint32_t y = 0; y < restartHeight; ++y) {
+        for (std::uint32_t x = 0; x < restartWidth; ++x) {
+            std::uint8_t* pixel = &restartRgb[(y * restartWidth + x) * 3];
+            pixel[0] = static_cast<std::uint8_t>(x * 7);
+            pixel[1] = static_cast<std::uint8_t>(y * 5);
+            pixel[2] = static_cast<std::uint8_t>(x * 3 + y * 2);
+        }
+    }
+    std::vector<std::uint8_t> restartYuv(restartWidth * restartHeight * 3 / 2);
+    for (std::size_t i = 0; i < restartYuv.size(); ++i) restartYuv[i] = static_cast<std::uint8_t>(i * 13);
+    for (const bool oneRowInterval : {true, false}) {
+        const std::uint32_t interval = oneRowInterval ? 2 : 1;
+        const std::size_t markerCount = oneRowInterval ? 2 : 5;
+        const auto packed = Decoder::Jpeg::Encode(restartRgb, restartWidth, restartHeight, 3, 90,
+                                                   Decoder::Jpeg::Sampling::Yuv420, oneRowInterval ? 0 : 1,
+                                                   oneRowInterval ? 1 : 0);
+        const auto planar = Decoder::Jpeg::EncodePlanarYuv(restartYuv, restartWidth, restartHeight, 90,
+                                                           Decoder::Jpeg::Sampling::Yuv420,
+                                                           oneRowInterval ? 0 : 1, oneRowInterval ? 1 : 0);
+        RequireRestartConfiguration(packed, interval, markerCount, false);
+        RequireRestartConfiguration(planar, interval, markerCount, true);
+    }
 
     Require(!Decoder::Jpeg::Decode({}).has_value());
     const std::vector<std::uint8_t> garbage{1, 2, 3, 4, 5, 6, 7, 8};
