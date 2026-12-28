@@ -103,7 +103,7 @@ public:
             checkElement(*element);
         }
         if (Dom::UnsupportedStateOf(document).hasUncertainFormAction) stop(u"a form action that may be insecure");
-        if (hasForm && hasControl) stop(u"the element form");
+        if (hasForm && hasControl && ProgramWebKitVersion() != WebKitVersion::V613) stop(u"the element form");
     }
 
 private:

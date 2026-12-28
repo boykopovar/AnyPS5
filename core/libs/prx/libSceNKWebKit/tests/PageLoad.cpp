@@ -672,10 +672,6 @@ void TestDocumentsThatStop() {
         {"<video><track kind=metadata default src=x></video>", "the element track"},
         {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
         {"<input type=IMAGE src=x>", "the element input"},
-        {"<form><input></form>", "the element form"},
-        {"<form><button></button></form>", "the element form"},
-        {"<form><textarea></textarea></form>", "the element form"},
-        {"<select></select><form></form>", "the element form"},
         {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
         {"<p onanything=x>", "the attribute onanything"},
@@ -733,6 +729,9 @@ void TestDocumentsThatNeedNothing() {
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
         "<form><input type=hidden><p></form>",
+        "<form><input></form>",
+        "<form action=x method=post><input autofocus required><input type=password><button>a</button><select><option>b</select><textarea>c</textarea></form>",
+        "<select></select><form id=a></form><input form=a>",
     };
     for (const auto* html : documents) {
         Scene scene(html);
@@ -778,6 +777,16 @@ void TestNeedsThatDifferByVersion() {
             load();
             scene.Turn();
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
+        }
+    }
+}
+
+void TestFormControlsOutsideWebKit613() {
+    for (const std::uint32_t version : {0x05500000, 0x09000000}) {
+        const ProgramOf program(version);
+        for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
+            Scene scene(html);
+            ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with the element form not implemented", __LINE__);
         }
     }
 }
@@ -836,7 +845,7 @@ void TestInsecureFormActions() {
         const ProgramOf program(version);
         for (const auto& form : forms) {
             const bool hasControl = std::string_view(form.html).find("<input") != std::string_view::npos;
-            if (hasControl) continue;
+            if (hasControl && version != 0x08600000) continue;
             Scene scene(form.html);
             const auto load = [&] { scene.Load((std::string(form.html) + "<title>yes</title>").c_str(), form.address); };
             if (form.security == Uncertain) {
@@ -1715,6 +1724,24 @@ void TestInsecureContentOfAPage() {
             ExpectEvents(EventsOfParsing(scene), isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
         }
     }
+}
+
+void TestFormAProgramCanRead() {
+    const ProgramOf program(0x06000000);
+    Scene scene("the form of a loaded page");
+    scene.Load("<form id=form action=x><label id=label for=name>n</label><input id=name size=7><select id=list><option>a<option>b</select><textarea id=text>c</textarea></form>");
+    scene.Turn();
+    Require(AllDocuments().size() == 1);
+    const auto& scope = AllDocuments().front()->scope;
+    const auto elementNamed = [&](const char16_t* id) {
+        const auto name = NKWebKit::WtfAbi::MakeString(id);
+        return _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF6StringE(&scope, &name);
+    };
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore15HTMLFormElement6actionEv(elementNamed(u"form")).impl, "https://example.test/x"));
+    Require(_ZNK7WebCore16HTMLLabelElement7controlEv(elementNamed(u"label")).Get() == elementNamed(u"name"));
+    Require(_ZNK7WebCore16HTMLInputElement4sizeEv(elementNamed(u"name")) == 7);
+    Require(_ZNK7WebCore17HTMLSelectElement6lengthEv(elementNamed(u"list")) == 2);
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore19HTMLTextAreaElement12defaultValueEv(elementNamed(u"text")).impl, "c"));
 }
 
 void TestOriginOfALocalPage() {
@@ -3606,6 +3633,7 @@ int main() {
     TestTitles();
     TestDocumentsThatStop();
     TestNeedsThatDifferByVersion();
+    TestFormControlsOutsideWebKit613();
     TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
     TestData();
@@ -3627,6 +3655,7 @@ int main() {
     TestLoadsOfAClosedPage();
     TestDocumentsAProgramCanFind();
     TestInsecureContentOfAPage();
+    TestFormAProgramCanRead();
     TestOriginOfALocalPage();
     TestContentsOfPlainText();
     TestElementsThatExportsRead();
