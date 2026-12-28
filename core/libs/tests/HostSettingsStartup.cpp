@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -16,7 +17,10 @@
 #include <string_view>
 #include <system_error>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#else
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -168,16 +172,37 @@ void Expect(const ChildResult& result, int code, std::string_view text) {
     Require(result.error.find(text) != std::string::npos, "the child did not print \"" + std::string(text) + "\": " + result.error);
 }
 
+bool DisplayUnavailable(const std::exception& error) {
+    const std::string_view what = error.what();
+    return dynamic_cast<const AgcDriver::VulkanUnavailable*>(&error) != nullptr ||
+           what.starts_with("Vulkan: no Vulkan 1.1") || what.starts_with("Vulkan loader: ") ||
+           what.starts_with("SDL_InitSubSystem(VIDEO) failed: ") || what.find("Vulkan support") != std::string_view::npos ||
+           (what.starts_with("DisplayWindow: ") && what.find("Vulkan") != std::string_view::npos);
+}
+
+int Skip(const char* reason) {
+    std::fprintf(stderr, "skipped, no display or Vulkan device: %s\n", reason);
+    return Skipped;
+}
+
 int Child(std::string_view expected) {
     if (expected == "stretch" || expected == "keep") return AgcDriver::PresentationStretches_nid_postfix() == (expected == "stretch") ? 0 : 10;
     VideoOutTestEnvironment environment;
+    const bool requireDisplay = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
+#ifdef _WIN32
+    if (!requireDisplay) {
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return Skip(SDL_GetError());
+        SDL_Window* probe = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 64, 64, SDL_WINDOW_VULKAN);
+        if (probe == nullptr) return Skip(SDL_GetError());
+        SDL_DestroyWindow(probe);
+    }
+#endif
     int handle = 0;
     try {
         handle = sceVideoOutOpen(255, 0, 0, nullptr);
     } catch (const std::runtime_error& error) {
-        if (std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr) throw;
-        std::fprintf(stderr, "skipped, no display or Vulkan device: %s\n", error.what());
-        return Skipped;
+        if (requireDisplay || !DisplayUnavailable(error)) throw;
+        return Skip(error.what());
     }
     VideoOutOutputStatus status{};
     const bool read = handle > 0 && sceVideoOutGetOutputStatus(handle, &status) == 0;
