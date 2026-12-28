@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -50,6 +51,7 @@ PipelineSkips& pipelineSkips() {
 }
 
 void NotePipelineSkip(std::uint64_t address, std::size_t words) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
     auto& skips = pipelineSkips();
     std::lock_guard lock(skips.mutex);
     skips.any.store(true, std::memory_order_relaxed);
@@ -497,7 +499,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
-    if (SkippedShader(address) || RefusedDispatch(address)) return;
+    if (SkippedShader(address) || RefusedDispatch(address)) {
+        if (!resolvingAhead()) NoteResultWarning(ResultWarning::DispatchSkipped);
+        return;
+    }
     const std::array<std::uint32_t, 3> start{readUserData(queue.shader, computeStartX), readUserData(queue.shader, computeStartY), readUserData(queue.shader, computeStartZ)};
     if ((packet[4] & 0x4u) == 0 && start != std::array<std::uint32_t, 3>{}) {
         throw std::runtime_error("AGC driver: a dispatch from COMPUTE_START " + std::to_string(start[0]) + "," + std::to_string(start[1]) + "," + std::to_string(start[2]) + " with FORCE_START_AT_000 clear is not implemented");
@@ -1233,6 +1238,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
                     }
                     if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
+                    submitIfGpuIdle(*localDevice, true);
                     break;
                 }
                 if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, queueId, compiledCommit);
@@ -1268,7 +1274,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
     const auto keysFill = indirectArguments == 0 && !partialLastGroup ? MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute) : std::nullopt;
     const auto filledKeys = keysFill ? KeysFillMemo(keysFill->pattern, false, true) : std::nullopt;
-    if (keysFill) Graphics::RetireMultisampleColorTargetsOnFmaskWrite(keysFill->base, keysFill->bytes);
+    if (keysFill) {
+        Graphics::RetireMultisampleColorTargetsOnFmaskWrite(keysFill->base, keysFill->bytes);
+        Graphics::ClaimMultisampleColorTargetsUnderFill(keysFill->base, keysFill->bytes);
+    }
 
     std::optional<Graphics::DepthPlaneClear> depthPlaneClear;
     if (indirectArguments == 0 && !partialLastGroup) {

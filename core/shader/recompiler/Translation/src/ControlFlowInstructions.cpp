@@ -22,9 +22,9 @@ void TranslationContext::sSubvectorLoop(const RdnaInstruction& inst, bool begin)
     if (begin) {
         const IrU1 lowZero(ir.IEqual(execLo.Value(), zero.Value()));
         const IrU1 execZero(ir.IEqual(ir.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&execLo.Value(), &execHi.Value()}), zero.Value()));
-        const IrU32 entered(ir.Select(lowZero.Value(), execLo.Value(), execHi.Value()));
-        newCounter = IrU32(ir.Select(execZero.Value(), counter.Value(), entered.Value()));
-        newExecHi = IrU32(ir.Select(ir.LogicalOr(execZero.Value(), lowZero.Value()), execHi.Value(), zero.Value()));
+        const IrU32 lowZeroCounter(ir.Select(execZero.Value(), counter.Value(), execLo.Value()));
+        newCounter = IrU32(ir.Select(lowZero.Value(), lowZeroCounter.Value(), execHi.Value()));
+        newExecHi = IrU32(ir.Select(lowZero.Value(), execHi.Value(), zero.Value()));
         instructionBranchCondition = execZero;
     } else {
         const IrU1 highSet(ir.INotEqual(execHi.Value(), zero.Value()));

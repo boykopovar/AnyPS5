@@ -240,7 +240,7 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
     Prepare();
     Require(programs.continuation, "the loop caller's programs do not continue across dispatches");
     std::vector<const ShaderRecompiler::SplitTableCallProgram*> parts{&programs.entry};
-    for (const auto& callee : programs.callees) parts.push_back(&callee);
+    for (const auto& callee : programs.callees) parts.push_back(callee.get());
     parts.push_back(&programs.resume);
     std::vector<ShaderRecompiler::RecompileResult> results;
     for (std::size_t part = 0; part < parts.size(); ++part) {
@@ -311,14 +311,14 @@ bool SharesCallees(const std::vector<std::uint32_t>& code, const std::vector<Sha
     Require(split.has_value(), name + " cannot split: " + refusal);
     const auto programs = ShaderRecompiler::BuildSplitTableCallPrograms(program, calls[0], callees, *split, Vectors);
     bool shares = false;
-    for (const auto& part : programs.callees) shares = shares || std::ranges::find(part.code, code[3]) == part.code.end();
+    for (const auto& part : programs.callees) shares = shares || std::ranges::find(part->code, code[3]) == part->code.end();
     return shares;
 }
 
 void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool indirect, bool stuck = false, std::uint32_t (*expectedOf)(std::uint32_t) = Expected, bool gpuRounds = false, std::uint32_t threads = 0, bool fullExec = false, bool heap = false) {
     Prepare();
     std::vector<const ShaderRecompiler::SplitTableCallProgram*> parts{&programs.entry};
-    for (const auto& callee : programs.callees) parts.push_back(&callee);
+    for (const auto& callee : programs.callees) parts.push_back(callee.get());
     const bool repeats = !programs.repeat.code.empty();
     if (repeats) parts.push_back(&programs.repeat);
     parts.push_back(&programs.resume);
@@ -364,7 +364,7 @@ void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
         };
         const auto calleePart = [&](std::uint64_t address) {
             for (std::size_t index = 0; index < programs.callees.size(); ++index) {
-                const auto& plan = programs.callees[index].plan;
+                const auto& plan = programs.callees[index]->plan;
                 if (plan.size() >= 4u && (static_cast<std::uint64_t>(plan[2]) | static_cast<std::uint64_t>(plan[3]) << 32u) == address) return index + 1u;
             }
             Require(false, "a split lane calls a callee no part serves");
@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
             const auto programs = ShaderRecompiler::BuildSplitTableCallPrograms(program, calls[0], Callees(), *split, Vectors);
             RunSplit(*device, target, programs, false);
             RunSplit(*device, target, programs, true);
-            for (const auto& part : programs.callees) Require(std::ranges::find(part.code, caller[3]) == part.code.end(), "a split callee part replays the caller before its waterfall loop");
+            for (const auto& part : programs.callees) Require(std::ranges::find(part->code, caller[3]) == part->code.end(), "a split callee part replays the caller before its waterfall loop");
             const auto sibling = Caller(40u);
             const auto siblingProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(sibling);
             const auto siblingCalls = ShaderRecompiler::FindTableCalls(siblingProgram, swappc);
@@ -495,7 +495,7 @@ int main(int argc, char** argv) {
             Require(siblingSplit.has_value(), "the sibling caller cannot split: " + siblingRefusal);
             const auto siblingPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], Callees(), *siblingSplit, Vectors);
             Require(siblingPrograms.callees.size() == programs.callees.size(), "the sibling caller builds a different number of split callee parts");
-            for (std::size_t part = 0; part < programs.callees.size(); ++part) Require(siblingPrograms.callees[part].code == programs.callees[part].code && siblingPrograms.callees[part].plan == programs.callees[part].plan, "callers that differ outside the callee's registers build different split callee parts");
+            for (std::size_t part = 0; part < programs.callees.size(); ++part) Require(siblingPrograms.callees[part]->code == programs.callees[part]->code && siblingPrograms.callees[part]->plan == programs.callees[part]->plan, "callers that differ outside the callee's registers build different split callee parts");
             RunSplit(*device, target, siblingPrograms, false);
             const auto picker = Caller(40u, 5u);
             const auto pickerProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(picker);
@@ -504,7 +504,7 @@ int main(int argc, char** argv) {
             const auto pickerSplit = ShaderRecompiler::SplitTableCall(pickerProgram, pickerCalls[0], Callees(), Lanes, siblingRefusal);
             Require(pickerSplit.has_value(), "the caller that picks from v5 cannot split: " + siblingRefusal);
             const auto pickerPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(pickerProgram, pickerCalls[0], Callees(), *pickerSplit, Vectors);
-            for (std::size_t part = 0; part < programs.callees.size(); ++part) Require(pickerPrograms.callees[part].code == programs.callees[part].code && pickerPrograms.callees[part].plan == programs.callees[part].plan, "callers that pick from different registers build different split callee parts");
+            for (std::size_t part = 0; part < programs.callees.size(); ++part) Require(pickerPrograms.callees[part]->code == programs.callees[part]->code && pickerPrograms.callees[part]->plan == programs.callees[part]->plan, "callers that pick from different registers build different split callee parts");
             RunSplit(*device, target, pickerPrograms, false);
             RunSplit(*device, target, pickerPrograms, true);
             ThreadArguments = {Lanes * Groups - 5u, 1, 1, 0};
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
             Require(repeat.has_value(), "the waterfall caller cannot split with a repeating callee: " + repeatRefusal);
             const auto repeatPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(program, calls[0], RepeatCallees(), *repeat, Vectors);
             Require(!repeatPrograms.repeat.code.empty(), "a callee that writes the waterfall marker builds no repeat part");
-            Require(std::ranges::find(repeatPrograms.callees[2].code, caller[3]) == repeatPrograms.callees[2].code.end(), "a callee that writes the waterfall marker replays the caller");
+            Require(std::ranges::find(repeatPrograms.callees[2]->code, caller[3]) == repeatPrograms.callees[2]->code.end(), "a callee that writes the waterfall marker replays the caller");
             RunSplit(*device, target, repeatPrograms, false, false, ExpectedRepeat);
             RunSplit(*device, target, repeatPrograms, true, false, ExpectedRepeat);
             RunSplit(*device, target, repeatPrograms, false, false, ExpectedRepeat, true);
@@ -538,8 +538,8 @@ int main(int argc, char** argv) {
             Require(siblingRepeat.has_value(), "the sibling caller cannot split with a repeating callee: " + repeatRefusal);
             const auto siblingRepeatPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], RepeatCallees(), *siblingRepeat, Vectors);
             Require(siblingRepeatPrograms.repeat.code.empty(), "a caller whose marker the callee leaves alone builds a repeat part");
-            Require(siblingRepeatPrograms.callees[2].code == repeatPrograms.callees[2].code && siblingRepeatPrograms.callees[2].plan == repeatPrograms.callees[2].plan, "callers whose markers differ build different split callee parts");
-            for (std::size_t part = 0; part < 2u; ++part) Require(std::ranges::find(repeatPrograms.callees[part].code, caller[3]) != repeatPrograms.callees[part].code.end() && std::ranges::find(siblingRepeatPrograms.callees[part].code, caller[3]) == siblingRepeatPrograms.callees[part].code.end(), "a marker-free callee shares a part in a table whose callees write the marker");
+            Require(siblingRepeatPrograms.callees[2]->code == repeatPrograms.callees[2]->code && siblingRepeatPrograms.callees[2]->plan == repeatPrograms.callees[2]->plan, "callers whose markers differ build different split callee parts");
+            for (std::size_t part = 0; part < 2u; ++part) Require(std::ranges::find(repeatPrograms.callees[part]->code, caller[3]) != repeatPrograms.callees[part]->code.end() && std::ranges::find(siblingRepeatPrograms.callees[part]->code, caller[3]) == siblingRepeatPrograms.callees[part]->code.end(), "a marker-free callee shares a part in a table whose callees write the marker");
             const auto siblingMarker = ShaderRecompiler::SplitTableCall(siblingProgram, siblingCalls[0], SiblingRepeatCallees(), Lanes, repeatRefusal);
             Require(siblingMarker.has_value(), "the sibling caller cannot split with a callee that repeats on its marker: " + repeatRefusal);
             const auto siblingMarkerPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], SiblingRepeatCallees(), *siblingMarker, Vectors);
@@ -547,7 +547,7 @@ int main(int argc, char** argv) {
             RunSplit(*device, target, siblingMarkerPrograms, false, false, ExpectedRepeat);
             RunSplit(*device, target, siblingMarkerPrograms, true, false, ExpectedRepeat);
             const auto narrowPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], RepeatCallees(), *siblingRepeat, 44u);
-            Require(narrowPrograms.callees[2].code == repeatPrograms.callees[2].code && narrowPrograms.callees[2].plan == repeatPrograms.callees[2].plan, "a callee that touches VGPRs above the caller's allocation builds a part of its own");
+            Require(narrowPrograms.callees[2]->code == repeatPrograms.callees[2]->code && narrowPrograms.callees[2]->plan == repeatPrograms.callees[2]->plan, "a callee that touches VGPRs above the caller's allocation builds a part of its own");
             RunSplit(*device, target, narrowPrograms, false, false, ExpectedOnce);
             Require(SharesCallees(Caller(), Callees(), "the waterfall caller"), "the waterfall caller shares no split callee part");
             Require(!SharesCallees(Caller(48u, 0u, {0x7e000289u}), Callees(), "a caller that rewrites its pick register"), "a caller that rewrites its pick register after the pick shares a split callee part");
@@ -568,7 +568,7 @@ int main(int argc, char** argv) {
             const auto continuation = ShaderRecompiler::ContinueTableCall(loopProgram, loopCalls[0], Callees(), Vectors, loopRefusal);
             Require(continuation.has_value(), "the loop caller cannot continue: " + loopRefusal);
             const auto continued = ShaderRecompiler::BuildTableCallContinuation(loopProgram, loopCalls[0], Callees(), *continuation);
-            for (const auto& part : continued.callees) RequireChainBeforeCallee(part.code);
+            for (const auto& part : continued.callees) RequireChainBeforeCallee(part->code);
             RunContinued(*device, target, continued);
             RunContinued(*device, target, continued, true);
             std::printf("wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);

@@ -1,4 +1,6 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOrigin.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
 /*
  * Copyright (C) 2007-2018 Apple Inc. All rights reserved.
  *
@@ -28,6 +30,8 @@
  */
 
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOriginData.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
  /*
  * Copyright (C) 2011, 2015, 2023 Apple Inc. All rights reserved.
  *
@@ -101,10 +105,27 @@ struct OptionalBool {
     bool hasValue;
 };
 
+struct OptionalPort610 {
+    bool hasValue;
+    std::uint16_t value;
+};
+
+enum class StorageBlockingPolicy : std::uint8_t {
+    AllowAll,
+    BlockThirdParty,
+    BlockAll,
+};
+
 struct SecurityOriginTuple {
     WtfAbi::String protocol;
     WtfAbi::String host;
     OptionalPort port;
+};
+
+struct SecurityOriginTuple610 {
+    WtfAbi::String protocol;
+    WtfAbi::String host;
+    OptionalPort610 port;
 };
 
 struct OpaqueOriginIdentifier {
@@ -144,6 +165,38 @@ struct SecurityOrigin {
 
     void ref() const { refCount.fetch_add(1); }
     void deref() const;
+};
+
+struct SecurityOrigin613 {
+    mutable std::atomic<unsigned> refCount;
+    SecurityOriginTuple data;
+    WtfAbi::String domain;
+    WtfAbi::String filePath;
+    bool isUnique;
+    bool universalAccess;
+    bool domainWasSetInDOM;
+    bool canLoadLocalResources;
+    StorageBlockingPolicy storageBlockingPolicy;
+    bool enforcesFilePathSeparation;
+    bool needsStorageAccessFromFileURLsQuirk;
+    mutable OptionalBool isPotentiallyTrustworthy;
+    bool isLocal;
+};
+
+struct SecurityOrigin610 {
+    mutable std::atomic<unsigned> refCount;
+    SecurityOriginTuple610 data;
+    WtfAbi::String domain;
+    WtfAbi::String filePath;
+    bool isUnique;
+    bool universalAccess;
+    bool domainWasSetInDOM;
+    bool canLoadLocalResources;
+    std::uint32_t storageBlockingPolicy;
+    bool enforcesFilePathSeparation;
+    bool needsStorageAccessFromFileURLsQuirk;
+    bool isPotentiallyTrustworthy;
+    bool isLocal;
 };
 
 constexpr std::uint32_t kSecurityOriginTupleIndex = 0;
@@ -203,8 +256,40 @@ static_assert(offsetof(SecurityOrigin, needsStorageAccessFromFileURLsQuirk) == 6
 static_assert(offsetof(SecurityOrigin, isPotentiallyTrustworthy) == 61);
 static_assert(offsetof(SecurityOrigin, isLocal) == 63);
 static_assert(std::is_standard_layout_v<SecurityOrigin>);
+static_assert(sizeof(OptionalPort610) == 4);
+static_assert(offsetof(OptionalPort610, value) == 2);
+static_assert(sizeof(SecurityOriginTuple610) == 24);
+static_assert(offsetof(SecurityOriginTuple610, host) == 8);
+static_assert(offsetof(SecurityOriginTuple610, port) == 16);
+static_assert(sizeof(SecurityOrigin613) == 64);
+static_assert(offsetof(SecurityOrigin613, data) == 8);
+static_assert(offsetof(SecurityOrigin613, domain) == 32);
+static_assert(offsetof(SecurityOrigin613, filePath) == 40);
+static_assert(offsetof(SecurityOrigin613, isUnique) == 48);
+static_assert(offsetof(SecurityOrigin613, universalAccess) == 49);
+static_assert(offsetof(SecurityOrigin613, domainWasSetInDOM) == 50);
+static_assert(offsetof(SecurityOrigin613, canLoadLocalResources) == 51);
+static_assert(offsetof(SecurityOrigin613, storageBlockingPolicy) == 52);
+static_assert(offsetof(SecurityOrigin613, enforcesFilePathSeparation) == 53);
+static_assert(offsetof(SecurityOrigin613, needsStorageAccessFromFileURLsQuirk) == 54);
+static_assert(offsetof(SecurityOrigin613, isPotentiallyTrustworthy) == 55);
+static_assert(offsetof(SecurityOrigin613, isLocal) == 57);
+static_assert(sizeof(SecurityOrigin610) == 64);
+static_assert(offsetof(SecurityOrigin610, data) == 8);
+static_assert(offsetof(SecurityOrigin610, domain) == 32);
+static_assert(offsetof(SecurityOrigin610, filePath) == 40);
+static_assert(offsetof(SecurityOrigin610, isUnique) == 48);
+static_assert(offsetof(SecurityOrigin610, universalAccess) == 49);
+static_assert(offsetof(SecurityOrigin610, domainWasSetInDOM) == 50);
+static_assert(offsetof(SecurityOrigin610, canLoadLocalResources) == 51);
+static_assert(offsetof(SecurityOrigin610, storageBlockingPolicy) == 52);
+static_assert(offsetof(SecurityOrigin610, enforcesFilePathSeparation) == 56);
+static_assert(offsetof(SecurityOrigin610, needsStorageAccessFromFileURLsQuirk) == 57);
+static_assert(offsetof(SecurityOrigin610, isPotentiallyTrustworthy) == 58);
+static_assert(offsetof(SecurityOrigin610, isLocal) == 59);
 
 bool ShouldTreatURLSchemeAsNoAccess(const WtfAbi::StringImpl* scheme);
+bool ShouldTreatURLSchemeAsSecure(const WtfAbi::StringImpl* scheme);
 bool ShouldPartitionCacheForURLScheme(const WtfAbi::StringImpl* scheme);
 
 }  // namespace NKWebKit::WebCoreAbi

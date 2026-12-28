@@ -108,7 +108,7 @@ void CheckSplitPrograms() {
     const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x710000u), "entry");
-    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x730000u), "resume");
 }
 
@@ -161,7 +161,7 @@ void CheckLazyContinuationMatches() {
     for (std::size_t index = 0; index < callees.size(); ++index) {
         const auto name = "callee " + std::to_string(index);
         const auto lazy = BuildTableCallContinuationCallee(assigned, callees[index]);
-        CheckSamePart(lazy, eager.callees[index], name);
+        CheckSamePart(lazy, *eager.callees[index], name);
         if (index < 5u) CheckSplitModule(RecompileSplit(lazy, userData, 0x720000u + index * 0x1000u), name);
     }
     CheckSplitModule(RecompileSplit(assigned.entry, userData, 0x710000u), "continued entry");
@@ -273,7 +273,7 @@ void CheckMergedTableCalls() {
     Check(programs.continuation, "the merged calls built no continuation");
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x740000u), "merged entry");
-    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x770000u), "merged resume");
 }
 }

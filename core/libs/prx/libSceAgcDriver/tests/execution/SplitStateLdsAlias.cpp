@@ -132,7 +132,7 @@ void Run(AgcDriver::VulkanDevice& device) {
 
     Prepare();
     std::vector<ShaderRecompiler::RecompileResult> parts{CompilePart(programs.entry, PartAddress, target)};
-    for (const auto& callee : programs.callees) parts.push_back(CompilePart(callee, PartAddress + parts.size() * 0x1000u, target));
+    for (const auto& callee : programs.callees) parts.push_back(CompilePart(*callee, PartAddress + parts.size() * 0x1000u, target));
     parts.push_back(CompilePart(programs.resume, PartAddress + parts.size() * 0x1000u, target));
     std::vector<std::uint64_t> targets(parts.size(), 0u);
     for (std::size_t callee = 0; callee < Callees().size(); ++callee) targets[callee + 1u] = Callees()[callee].target;
