@@ -270,18 +270,20 @@ void InterleavedStreamsAcrossBufferLimit() {
     {
         HeldStream heldFirst(first);
         HeldStream heldSecond(second);
-        constexpr std::array payloadSizes{65535u, 65536u, 65537u};
-        for (std::size_t index = 0; index < payloadSizes.size(); ++index) {
+        constexpr std::array bufferSizes{65535u, 65536u, 65537u};
+        for (std::size_t index = 0; index < bufferSizes.size(); ++index) {
             const auto number = static_cast<int>(index);
             log.Defer(first, "first start %d\n", number);
-            expectedFirst += "first start " + std::to_string(number) + "\n";
-            const auto firstPayload = LargeLine(index, payloadSizes[index]);
+            const auto firstMarker = "first start " + std::to_string(number) + "\n";
+            expectedFirst += firstMarker;
+            const auto firstPayload = LargeLine(index, bufferSizes[index] - firstMarker.size());
             log.Write(first, firstPayload.data(), firstPayload.size());
             expectedFirst += firstPayload;
 
             log.Defer(second, "second middle %d\n", number);
-            expectedSecond += "second middle " + std::to_string(number) + "\n";
-            const auto secondPayload = LargeLine(index + payloadSizes.size(), payloadSizes[index]);
+            const auto secondMarker = "second middle " + std::to_string(number) + "\n";
+            expectedSecond += secondMarker;
+            const auto secondPayload = LargeLine(index + bufferSizes.size(), bufferSizes[index] - secondMarker.size());
             log.Write(second, secondPayload.data(), secondPayload.size());
             expectedSecond += secondPayload;
 
