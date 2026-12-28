@@ -14975,6 +14975,43 @@ void verifyFunctionLdsBound() {
                 "function LDS: repeated lane-affine loads must preserve each constant offset");
     }
 
+    const auto [subtracted, subtractedRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
+        auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
+        auto& scaled = emit(IrOpcode::IMul32, IrType::U32, {&lane, &constant(8u)});
+        auto& biased = emit(IrOpcode::IAdd32, IrType::U32, {&scaled, &constant(12u)});
+        auto& lowered = emit(IrOpcode::ISub32, IrType::U32, {&biased, &constant(4u)});
+        auto& equivalent = emit(IrOpcode::IAdd32, IrType::U32, {&scaled, &constant(8u)});
+        emit(IrOpcode::LoadSharedU32, IrType::U32, {&lowered, &active}, 0u);
+        emit(IrOpcode::LoadSharedU32, IrType::U32, {&equivalent, &active}, 0u);
+    });
+    {
+        std::vector<std::uint32_t> offsets;
+        for (const auto& [inst, address] : subtractedRequirements.functionLdsAddresses) offsets.push_back(address);
+        std::sort(offsets.begin(), offsets.end());
+        require(subtracted < FunctionLdsDwordLimit && offsets == std::vector<std::uint32_t>{8u, 8u},
+                "function LDS: subtracting a covered constant must preserve the affine lane base");
+    }
+
+    const auto [variableSubtrahend, variableSubtrahendRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
+        auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
+        auto& scaled = emit(IrOpcode::IMul32, IrType::U32, {&lane, &constant(8u)});
+        auto& biased = emit(IrOpcode::IAdd32, IrType::U32, {&scaled, &constant(12u)});
+        auto& lowered = emit(IrOpcode::ISub32, IrType::U32, {&biased, &lane});
+        emit(IrOpcode::LoadSharedU32, IrType::U32, {&lowered, &active}, 0u);
+    });
+    require(variableSubtrahend == FunctionLdsDwordLimit && variableSubtrahendRequirements.functionLdsAddresses.empty(),
+            "function LDS: a variable subtrahend must remain unbounded");
+
+    const auto [underflow, underflowRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
+        auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
+        auto& scaled = emit(IrOpcode::IMul32, IrType::U32, {&lane, &constant(8u)});
+        auto& biased = emit(IrOpcode::IAdd32, IrType::U32, {&scaled, &constant(4u)});
+        auto& lowered = emit(IrOpcode::ISub32, IrType::U32, {&biased, &constant(8u)});
+        emit(IrOpcode::LoadSharedU32, IrType::U32, {&lowered, &active}, 0u);
+    });
+    require(underflow == FunctionLdsDwordLimit && underflowRequirements.functionLdsAddresses.empty(),
+            "function LDS: a subtraction that can underflow must remain unbounded");
+
     const auto [mixed, mixedRequirements] = build([](IrProgram&, IrBlock&, auto& emit, auto& constant, IrValue& active) {
         auto& lane = emit(IrOpcode::LaneId, IrType::U32, {});
         auto& address = emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&lane, &constant(2u)});
