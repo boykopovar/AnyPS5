@@ -623,7 +623,7 @@ private:
         if (value->Opcode() == IrOpcode::ImageSampleExplicitLod) return true;
         if (value->Opcode() != IrOpcode::ImageSampleRaw && value->Opcode() != IrOpcode::ImageGatherRaw) return false;
         const auto index = value->Flags<MemoryFlags>().index;
-        return index < program.Resources().memoryInfo.size() && ImageSampleExplicitLod(program.Resources().memoryInfo[index].imageSampleFlags, program.Resources().stage);
+        return index < program.Resources().memoryInfo.size() && SampleExplicitLod(program, program.Resources().memoryInfo[index]);
     }
 
     bool ownBitShifted(const IrValue* user, std::size_t operand, std::vector<const IrValue*>& terminals) const {

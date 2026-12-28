@@ -30,10 +30,47 @@ def read_input(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def without_html_comments(text):
+    visible = []
+    position = 0
+    while True:
+        start = text.find("<!--", position)
+        if start == -1:
+            visible.append(text[position:])
+            return "".join(visible)
+        end = text.find("-->", start + 4)
+        if end == -1:
+            line = text.count("\n", 0, start) + 1
+            raise ValueError(f"unterminated HTML comment at line {line}")
+        visible.append(text[position:start])
+        comment = text[start:end + 3]
+        visible.append(" " + "\n" * comment.count("\n") + " ")
+        position = end + 3
+
+
 def tracker_rows(text):
     rows = {}
-    for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+    for line, raw in enumerate(without_html_comments(text).splitlines(), 1):
+        row = raw.strip()
+        cells = []
+        separators = []
+        start = 0
+        backslashes = 0
+        for index, character in enumerate(row):
+            if character == "\\":
+                backslashes += 1
+                continue
+            if character == "|" and backslashes % 2 == 0:
+                cells.append(row[start:index])
+                separators.append(index)
+                start = index + 1
+            backslashes = 0
+        cells.append(row[start:])
+        if separators and separators[0] == 0:
+            cells.pop(0)
+        if separators and separators[-1] == len(row) - 1:
+            cells.pop()
+        cells = [cell.strip() for cell in cells]
         if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
             raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):

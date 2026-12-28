@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,18 @@ void testStatePackets() {
     check(queue.indexType == 2u, "the index type written by register 0x243 after INDEX_TYPE differs");
 }
 
+void testGcnConfigRegisters() {
+    struct GcnGuest {
+        GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } gcn;
+    Stream stream;
+    stream.State(0x68, 0x8102, {0xabab0102u, 0xcdcd0103u});
+    stream.Run(0);
+    const auto queue = DriverTestAccess::Queue(0);
+    check(queue.context.at(0x102) == 0xabab0102u && queue.context.at(0x103) == 0xcdcd0103u, "a PS4 SET_CONFIG_REG did not write the context registers");
+}
+
 void testSkippedOpcodes() {
     alignas(64) static std::array<std::uint32_t, 4> context{0xa0a0a0a0u, 0xb0b0b0b0u, 0, 0};
     alignas(64) static std::array<std::uint32_t, 4> shader{0xc0c0c0c0u, 0xd0d0d0d0u, 0, 0};
@@ -192,6 +205,7 @@ void testRing() {
 int main() {
     try {
         testStatePackets();
+        testGcnConfigRegisters();
         testSkippedOpcodes();
         testPredicated();
         testRing();

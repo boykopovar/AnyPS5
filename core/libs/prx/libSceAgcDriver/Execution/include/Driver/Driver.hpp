@@ -91,6 +91,8 @@ public:
     void WaitDeviceIdle();
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait);
     void ResetReplayQueueState();
+    void SetPacketObserver(IPacketObserver* observer);
+    void FinishObservedWork(std::uint32_t queue);
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -180,6 +182,16 @@ private:
         RecaptureScope(const RecaptureScope&) = delete;
         RecaptureScope& operator=(const RecaptureScope&) = delete;
     };
+    class SpecializedSelectorsScope {
+    public:
+        SpecializedSelectorsScope();
+        ~SpecializedSelectorsScope();
+        SpecializedSelectorsScope(const SpecializedSelectorsScope&) = delete;
+        SpecializedSelectorsScope& operator=(const SpecializedSelectorsScope&) = delete;
+    private:
+        bool previous;
+    };
+    static bool& specializedImageSelectors();
     friend class SampledReadScope;
     friend struct PendingView;
     friend struct PacketTimer;
@@ -215,6 +227,7 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
     static void noteCensusCommands(Submission& submission);
     static QueueCensusSegment censusSegment(const Submission& submission);
     static void censusFailureReport() noexcept;
@@ -372,7 +385,7 @@ private:
     static void prebuildSkippedPipeline(const std::shared_ptr<VulkanDevice>& localDevice, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, std::uint64_t address);
     static void CloseSkippedCaptures();
     static ShaderMemory::PendingWrite prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
-    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups);
+    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups, std::span<const std::uint32_t> liftedOffsets);
     static std::uint64_t mixDispatchKey(std::uint64_t key, std::uint64_t value);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
@@ -415,7 +428,7 @@ private:
     void noteForeignWriter(std::uint64_t begin, std::uint64_t end, std::uint32_t queue);
     void noteDrawWriters(std::span<const Graphics::CompiledShader> stages, std::uint32_t queue);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> drawWriteRanges(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages);
-    void commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace = {}, std::uint64_t shape = 0, const Graphics::PreparedDraw* prepared = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt, bool allowIndexWait = false);
+    void commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace = {}, std::uint64_t shape = 0, const Graphics::PreparedDraw* prepared = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt, bool allowIndexWait = false, bool pipelineRequested = false);
     bool labelPacketQueues(std::span<const std::uint32_t> packet, std::uint32_t opcode);
     bool enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::optional<std::uint32_t> interrupt);
     bool copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint32_t queue);
@@ -505,6 +518,7 @@ private:
     static bool labelTryEachPacket();
     static std::chrono::microseconds labelFlushDeadline();
     static std::chrono::microseconds labelIdleDeadline();
+    static std::chrono::microseconds labelIdleFallbackDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
     static std::chrono::microseconds labelTrappedDeadline();
@@ -592,6 +606,7 @@ private:
 
     std::list<std::uint64_t> dispatchOrder;
     AgcDriver::Mutex dispatchCacheMutex;
+    AgcDriver::Mutex splitTableCallMutex;
     std::unordered_map<std::uint64_t, std::vector<DispatchDonor>> dispatchDonors;
     DispatchRelocationCounters dispatchRelocationCounters;
     std::uint64_t dispatchCacheHits = 0;
@@ -659,6 +674,7 @@ private:
     std::vector<std::shared_ptr<VulkanDevice>> replacedDevices;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     DeviceUseGate deviceReplacement;
+    std::atomic<IPacketObserver*> packetObserver{nullptr};
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;

@@ -207,7 +207,7 @@ namespace ShaderRecompiler
     }
 
     bool WaveSumUsable(const SpirvEmitterState& state) {
-        if (state.spannedWave || HostSubgroupSingleLane(state) || state.program.WaveSize() / state.laneCount > state.hostSubgroupSize) return false;
+        if (state.laneReadShuffle || state.spannedWave || HostSubgroupSingleLane(state) || state.program.WaveSize() / state.laneCount > state.hostSubgroupSize) return false;
         const auto supports = [&](spv::Capability capability) {
             return std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) != state.supportedCapabilities.end();
         };
