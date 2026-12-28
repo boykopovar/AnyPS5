@@ -15,6 +15,7 @@ import pr_labels
 
 TOOLS = Path(__file__).resolve().parent
 SIDES = ("main", "change")
+WINDOWS_SOURCE_LIMIT = 70
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 METRICS = (("Mean frame interval", lambda summary: summary["window"]["ms"] / summary["presents"]),
            ("p50 frame interval", lambda summary: summary["frame_ms"]["p50"]),
@@ -46,7 +47,10 @@ def resolve_commits(repo, remote, pull, candidate, baseline):
 
 
 def checkout(repo, root, commit):
-    source = root / f"source-{commit[:12]}"
+    source = root / commit[:12]
+    if os.name == "nt" and len(str(source)) > WINDOWS_SOURCE_LIMIT:
+        raise ValueError(f"{source} has {len(str(source))} characters and the build needs at most {WINDOWS_SOURCE_LIMIT} on Windows; "
+                         "use a shorter --out")
     if not source.exists():
         git(repo, "worktree", "add", "--detach", str(source), commit)
     if git(source, "rev-parse", "HEAD") != commit:
@@ -62,6 +66,7 @@ def checkout(repo, root, commit):
 def build(source, cmake_args):
     directory = source / "build"
     for command in (["cmake", "-S", str(source), "-B", str(directory), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                     "-DCMAKE_C_COMPILER=gcc", "-DCMAKE_CXX_COMPILER=g++", f"-DPython3_EXECUTABLE={Path(sys.executable).as_posix()}",
                      "-DBUILD_TESTING=OFF", *cmake_args],
                     ["cmake", "--build", str(directory), "--parallel"],
                     ["cmake", "--build", str(directory), "--target", "libs", "--parallel"]):

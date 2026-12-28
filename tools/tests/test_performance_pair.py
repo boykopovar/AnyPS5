@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import performance_pair
@@ -205,6 +206,27 @@ class Commits(unittest.TestCase):
         (source / "file").write_text("two\n")
         with self.assertRaisesRegex(ValueError, "local changes"):
             performance_pair.checkout(self.clone, root, commit)
+
+
+class Build(unittest.TestCase):
+    def test_long_source_path_is_rejected_on_windows(self):
+        commit = "a" * 40
+        for length, message in ((57, "stop"), (58, "71 characters.*shorter --out")):
+            root = Path("r" * length)
+            with (self.subTest(length=length), mock.patch.object(performance_pair, "os") as system,
+                  mock.patch.object(performance_pair, "git", side_effect=ValueError("stop")),
+                  self.assertRaisesRegex(ValueError, message)):
+                system.name = "nt"
+                performance_pair.checkout(Path("repo"), root, commit)
+
+    def test_cmake_arguments_follow_the_defaults(self):
+        with (mock.patch.object(performance_pair.subprocess, "run", return_value=mock.Mock(returncode=0)) as called,
+              contextlib.redirect_stdout(io.StringIO())):
+            performance_pair.build(Path("source"), ["-DCMAKE_CXX_COMPILER=clang++"])
+        configure = called.call_args_list[0].args[0]
+        self.assertEqual(configure[-1], "-DCMAKE_CXX_COMPILER=clang++")
+        self.assertIn("-DCMAKE_CXX_COMPILER=g++", configure)
+        self.assertEqual(called.call_args_list[2].args[0][-3:], ["--target", "libs", "--parallel"])
 
 
 class Arguments(unittest.TestCase):

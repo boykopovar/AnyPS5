@@ -232,7 +232,7 @@ selector per input.
 python tools/performance_pair.py PPSA00001 --games games --pull 1234 --trace-seconds 30:10 --seconds 120 --scene "Level and position, fixed camera, default settings" --out pair
 ```
 
-It builds and runs the code of the pull request, so review it first. The sources and builds stay under `--out` and are reused by the next run. Pass compiler settings with `--cmake-arg`. `--builds <main> <change>` uses two finished build directories instead.
+It builds and runs the code of the pull request, so review it first. The sources and builds stay under `--out` and are reused by the next run. The build uses the options from [BUILD.md](BUILD.md); add others with `--cmake-arg`. On Windows, use a short `--out` such as `C:\pair`: the full build path is limited to 260 characters. `--builds <main> <change>` uses two finished build directories instead.
 
 Each build is captured `--rounds` times (default 4) with the performance profile above, starting with main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. The tool stops when a capture is incomplete, ran another commit, had local changes, or differs from the first in its recorded configuration. `report.md` holds a table and one summary line of each build, and is meant to be pasted into the description. Attach `summaries.txt`, which holds every line, and the traces the tool lists. It also writes a digest of each trace. A row marked `overlap` does not show a difference. A row marked `separate` can still be chance: two equally fast builds give one in 33.3% of comparisons with two captures each, 10.0% with three and 2.9% with four.
 
