@@ -4100,12 +4100,13 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     servedIds.clear();
     for (const auto& shader : shaders) {
         if (!shader.program->bindlessHeap) continue;
+        std::vector<std::uint64_t> ids;
+        ids.reserve(shader.program->bindlessTables.size());
+        for (const auto& registration : shader.program->bindlessTables) ids.push_back(service.Register(registration));
         auto& entry = caches[shader.program];
         entry.service = &service;
         entry.tables.assign(shader.program->bindlessTables.begin(), shader.program->bindlessTables.end());
-        entry.ids.clear();
-        entry.ids.reserve(shader.program->bindlessTables.size());
-        for (const auto& registration : shader.program->bindlessTables) entry.ids.push_back(service.Register(registration));
+        entry.ids = std::move(ids);
         servedIds.insert(servedIds.end(), entry.ids.begin(), entry.ids.end());
     }
     service.Serve(servedIds, recorder);
