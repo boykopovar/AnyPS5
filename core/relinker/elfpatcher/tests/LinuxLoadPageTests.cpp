@@ -227,6 +227,53 @@ void EmptyIncongruentLoad() {
     RequireImage(output, source, headers, "empty segment whose offset differs within its page");
 }
 
+void FlaglessLoadOverlapsZeroFill() {
+    constexpr std::uint64_t overlap = 0x220;
+    for (const auto fileSize : {std::uint64_t{0x180}, std::uint64_t{0x700}}) {
+        auto source = Fixture(0x3000);
+        std::fill(source.begin() + 0x1000, source.begin() + 0x1400, std::uint8_t{0xAA});
+        std::fill_n(source.begin() + 0x1800, std::min(fileSize, overlap), std::uint8_t{0x55});
+        std::fill(source.begin() + 0x1800 + std::min(fileSize, overlap), source.begin() + 0x1800 + fileSize, std::uint8_t{0x77});
+        const std::vector<Domain::ProgramHeader> headers{
+            Load(0x400, 0x400, 0x10, 0x10, 5),
+            Load(0x1000, 0x1000, 0x400, 0xa20, 6),
+            Load(0x1800, 0x1800, fileSize, 0x700, 0),
+        };
+        const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+        auto expected = headers;
+        expected.back() = Load(0x1800 + overlap, 0x1800 + overlap, fileSize - std::min(fileSize, overlap), 0x700 - overlap, 0);
+        RequireImage(output, source, expected, "flagless load overlapping the preceding segment's zero fill");
+        OutputOffset(output, expected.back().MappedAddress);
+    }
+}
+
+void ZeroFillOverHeaderDataIsRefused() {
+    constexpr std::uint32_t tls = 7;
+    constexpr std::uint32_t ehFrame = 0x6474e550;
+    const auto refused = [](const std::uint32_t type, const std::uint64_t address, const std::uint64_t fileSize) {
+        auto source = Fixture(0x3000);
+        std::fill(source.begin() + 0x1800, source.begin() + 0x1f00, std::uint8_t{0x55});
+        const std::vector<Domain::ProgramHeader> headers{
+            Load(0x400, 0x400, 0x10, 0x10, 5),
+            Load(0x1000, 0x1000, 0x400, 0xa20, 6),
+            Load(0x1800, 0x1800, 0x700, 0x700, 0),
+            {type, 4, address, address, address, fileSize, 0x40, 0x10},
+        };
+        try {
+            (void)Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+        } catch (const Domain::RelinkerException& error) {
+            return std::string_view(error.what()).find("Overlapping PT_LOAD memory ranges") != std::string_view::npos;
+        }
+        return false;
+    };
+    for (const auto type : {tls, ehFrame}) {
+        Require(refused(type, 0x1900, 0x40), "zero fill covered the data of another header");
+        Require(refused(type, 0x17e0, 0x40), "zero fill covered the end of another header's data");
+        Require(!refused(type, 0x1a20, 0x40), "header data behind the zero fill was refused");
+    }
+    Require(!refused(tls, 0x1900, 0), "a header without file data was refused");
+}
+
 void DataBelowASegmentWithoutFileBytes() {
     auto source = Fixture(0x3000);
     std::fill(source.begin() + 0x1000, source.begin() + 0x1800, std::uint8_t{0xAA});
@@ -574,6 +621,8 @@ int main() {
         ZeroFillBelowTheNextSegment();
         DataAndZeroFillBelowTheNextSegment();
         ZeroFileBytesStayInPlace();
+        FlaglessLoadOverlapsZeroFill();
+        ZeroFillOverHeaderDataIsRefused();
         DataBelowASegmentWithoutFileBytes();
         ZeroFillBelowASegmentWithoutFileBytes();
         IncongruentSegmentWithoutFileBytes();
