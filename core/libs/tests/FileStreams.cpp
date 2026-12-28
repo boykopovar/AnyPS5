@@ -190,6 +190,41 @@ static void CheckReadOnlyShortReadFault(const std::string& base) {
     VirtualFree(pages, 0, MEM_RELEASE);
     std::filesystem::remove(path);
 }
+
+static void CheckTextModeShortRead(const std::string& base) {
+    const std::string path = base + ".text-mode-short-read";
+    constexpr std::size_t Prefix = 0x2000;
+    constexpr std::size_t RawBytes = 0x4000;
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr);
+        std::array<char, RawBytes> lines{};
+        for (std::size_t index = 0; index < lines.size(); index += 2) {
+            lines[index] = '\r';
+            lines[index + 1] = '\n';
+        }
+        Require(fwrite_nid_postfix(lines.data(), 1, lines.size(), writer) == lines.size());
+        Require(fclose_nid_postfix(writer) == 0);
+    }
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, RawBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previousProtection = 0;
+    Require(::VirtualProtect(pages + Prefix, RawBytes - Prefix, PAGE_NOACCESS, &previousProtection) != 0);
+    auto* text = std::fopen(path.c_str(), "rt");
+    Require(text != nullptr);
+    {
+        FileStream stream(text);
+        errno = 0;
+        const auto count = fread_nid_postfix(pages, 1, RawBytes, &stream);
+        Require(count == Prefix && errno == 0, "text-mode short read");
+        for (std::size_t index = 0; index < Prefix; ++index) Require(pages[index] == '\n', "text-mode short read content");
+    }
+    Require(std::fclose(text) == 0);
+    DWORD ignoredProtection = 0;
+    Require(::VirtualProtect(pages + Prefix, RawBytes - Prefix, PAGE_READWRITE, &ignoredProtection) != 0);
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::filesystem::remove(path);
+}
 #endif
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -3126,6 +3161,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     CheckUpdateShortRead(argv[1]);
     CheckReadOnlyShortReadFault(argv[1]);
+    CheckTextModeShortRead(argv[1]);
 #endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);

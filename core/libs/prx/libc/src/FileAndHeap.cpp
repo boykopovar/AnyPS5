@@ -1380,24 +1380,24 @@ static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t larg
 }
 #endif
 
-static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::size_t size, FileStream* stream, std::FILE* native, int previousError) {
-    std::vector<char> scratch(std::min<std::size_t>(bytes, 0x10000));
+static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::size_t size, FileStream* stream, std::FILE* native, int previousError, char* scratch, std::size_t scratchBytes) {
     std::size_t total = 0;
     while (total < bytes) {
-        std::size_t chunk = std::min(scratch.size(), bytes - total);
+        std::size_t chunk = std::min(scratchBytes, bytes - total);
 #ifdef _WIN32
         chunk = std::min(chunk, stream->LargestRead(bytes));
 #endif
-        const auto got = std::fread(scratch.data(), 1, chunk, native);
+        if (chunk == 0) break;
+        const auto got = std::fread(scratch, 1, chunk, native);
         if (got != 0) {
             bool copied = false;
 #ifdef _WIN32
             GuestArena::RetryWhileReplaced([&] {
-                copied = GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got);
+                copied = GuestCopyOut_nid_no_patch(buffer + total, scratch, got);
                 return !copied;
             });
 #else
-            copied = GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got);
+            copied = GuestCopyOut_nid_no_patch(buffer + total, scratch, got);
 #endif
             if (!copied) {
                 errno = previousError;
@@ -1452,6 +1452,62 @@ static bool WritableForHostTransfer(void* pointer, std::size_t bytes) {
         if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
     }
 }
+
+static bool TextModeStream(std::FILE* native) {
+    const int savedErrno = errno;
+    const int descriptor = ::_fileno(native);
+    if (descriptor < 0) { errno = savedErrno; return false; }
+    const int duplicate = ::_dup(descriptor);
+    if (duplicate < 0) { errno = savedErrno; return false; }
+    const int previous = ::_setmode(duplicate, _O_BINARY);
+    ::_close(duplicate);
+    errno = savedErrno;
+    return previous == _O_TEXT;
+}
+
+static std::optional<std::size_t> TextModeDeliverable(std::FILE* native, std::size_t request) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    const long flags = std::atomic_ref<long>(state->flags).load();
+    if ((flags & 0x0002) != 0) { errno = savedErrno; return std::nullopt; }
+    std::size_t produced = 0;
+    if (state->count > 0) produced = std::min(request, static_cast<std::size_t>(state->count));
+    if (produced >= request || (flags & 0x0008) != 0) { errno = savedErrno; return produced; }
+    const int descriptor = ::_fileno(native);
+    if (descriptor < 0) { errno = savedErrno; return std::nullopt; }
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    if (handle == INVALID_HANDLE_VALUE) { errno = savedErrno; return std::nullopt; }
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER saved{};
+    if (!::SetFilePointerEx(handle, zero, &saved, FILE_CURRENT)) { errno = savedErrno; return std::nullopt; }
+    unsigned char raw[4096];
+    bool ok = true;
+    bool stopped = false;
+    bool pendingCR = false;
+    while (produced < request && !stopped) {
+        DWORD got = 0;
+        if (!::ReadFile(handle, raw, sizeof(raw), &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        for (DWORD index = 0; index < got && produced < request; ++index) {
+            const unsigned char byte = raw[index];
+            if (pendingCR) {
+                pendingCR = false;
+                if (byte == '\n') { ++produced; continue; }
+                ++produced;
+                if (produced >= request) break;
+            }
+            if (byte == '\r') pendingCR = true;
+            else if (byte == 0x1A) { stopped = true; break; }
+            else ++produced;
+        }
+    }
+    if (!::SetFilePointerEx(handle, saved, nullptr, FILE_BEGIN)) ok = false;
+    if (!ok) { errno = savedErrno; return std::nullopt; }
+    if (pendingCR && produced < request) ++produced;
+    errno = savedErrno;
+    return produced;
+}
 #endif
 
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -1489,19 +1545,42 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     }
     if (!wholeWritable) {
         const auto fileSize = RegularFileSize(handle);
-        const auto position = stream->TellSeekable();
-        if (!fileSize || position < 0) {
+        if (!fileSize) {
             errno = previousError;
             GuestFault_nid_no_patch("fread_nid_postfix");
         }
-        const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
-        const auto deliverable = std::min(bytes, remaining);
+        std::size_t deliverable = 0;
+        if (TextModeStream(handle)) {
+            const auto available = TextModeDeliverable(handle, bytes);
+            if (!available) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            deliverable = *available;
+        } else {
+            const auto position = stream->TellSeekable();
+            if (position < 0) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
+            deliverable = std::min(bytes, remaining);
+        }
         if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
             errno = previousError;
             GuestFault_nid_no_patch("fread_nid_postfix");
         }
     }
 #endif
+    std::vector<char> scratch;
+    if (!wholeWritable) {
+        try {
+            scratch.resize(std::min<std::size_t>(bytes, 0x10000));
+        } catch (const std::bad_alloc&) {
+            errno = ENOMEM;
+            return 0;
+        }
+    }
     std::optional<GuestArena::HostWrite> destination;
     if (wholeWritable) {
         destination.emplace(buffer, bytes);
@@ -1523,7 +1602,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
-        result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError);
+        result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError, scratch.data(), scratch.size());
     }
     const int nativeError = errno;
     stream->SyncStatus();
