@@ -42,6 +42,7 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
     const int start = icon ? 120 : 28;
     const auto text = [&](std::string_view value, int x, int y, int size, std::uint32_t color) {
         auto points = ImeHostText::DecodeUtf8Lenient(value.data(), std::min<std::size_t>(value.size(), 256), false);
+        if (TrophyText(layout, points, x, y, size, color)) return;
         const auto capacity = [&](int step) { return static_cast<std::size_t>((480 - x) / (KeyboardMetrics::Advance * step)); };
         if (size > 2 && points.size() > capacity(size)) size = 2;
         if (points.size() > capacity(size)) {
@@ -59,7 +60,6 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
         }
     };
     constexpr std::array colors{0xffffffffu, 0xffe0cb9fu, 0xff4ab0ddu, 0xffcdbeb4u, 0xff5e8ac9u};
-    constexpr std::array grades{"", "PLATINUM ", "GOLD ", "SILVER ", "BRONZE "};
     const auto grade = unlock.grade >= 1 && unlock.grade <= NpTrophy2::GradeBronze ? unlock.grade : 0;
     const auto fallback = "Trophy " + std::to_string(unlock.trophyId);
     constexpr std::array cup{0x401, 0x5fd, 0x7ff, 0x3fe, 0x0f8, 0x070, 0x020, 0x020, 0x0f8};
@@ -68,9 +68,9 @@ OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent) {
             if (cup[y] & (1 << x)) rect(start + x * 3, 15 + y * 3, 3, 3, colors[grade]);
         }
     }
-    text(unlock.trophyName.empty() ? std::string_view(fallback) : unlock.trophyName, start + 44, 15, 3, 0xffffffff);
-    text(std::string(grades[grade]) + "TROPHY EARNED", start, 52, 2, colors[grade]);
-    text(unlock.gameTitle.empty() ? std::string_view(unlock.titleId) : unlock.gameTitle, start, 79, 2, 0xffc4b8b3);
+    text(unlock.trophyName.empty() ? std::string_view(fallback) : unlock.trophyName, start + 44, 15, 3, 0xfff5efeb);
+    text("Trophy earned!", start, 52, 2, 0xff928a87);
+    text(unlock.gameTitle.empty() ? std::string_view(unlock.titleId) : unlock.gameTitle, start, 79, 2, 0xff928a87);
     return layout;
 }
 

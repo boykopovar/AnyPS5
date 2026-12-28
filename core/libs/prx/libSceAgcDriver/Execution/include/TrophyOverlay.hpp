@@ -9,6 +9,7 @@
 namespace AgcDriver {
 
 OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent);
+bool TrophyText(OverlayLayout& layout, std::u32string_view points, int x, int y, int size, std::uint32_t color);
 
 class TrophyOverlay {
 public:
