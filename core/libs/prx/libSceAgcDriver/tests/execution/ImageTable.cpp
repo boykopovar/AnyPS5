@@ -420,6 +420,29 @@ alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordCode{
     0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 33> IndirectRecordUnalignedCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0x81128312u, 0xf4240b02u, 0x24000009u, 0xf40c0916u,
+    0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 33> IndirectRecordUnalignedKeyCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0x81108310u, 0xf4200444u, 0x20000001u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u,
+    0xfa000020u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u,
+    0xf09c0f08u, 0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr auto IndirectRecordNegativeKeyCode = [] {
+    auto code = IndirectRecordUnalignedKeyCode;
+    code[9] = 0x8110c410u;
+    code[11] = 0x20000000u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordBackCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u, 0xfa1fffe0u,
@@ -1379,6 +1402,48 @@ void RunMipmappedImageTableAnisoOverride(AgcDriver::VulkanDevice& device) {
     const auto clamped = RunDirectCode(device, tableCode, sampler, image);
     Require(Faulted(clamped) && Zeros(clamped) && clamped.log.find("anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing") != std::string::npos,
         "image table mipmapped ANISO_OVERRIDE: MAX_MIP clamped the image to one level but the table pair was not refused:\n" + clamped.log);
+}
+
+void RunImplicitTableSamples(AgcDriver::VulkanDevice& device) {
+    auto sampler = PointClamp;
+    sampler[1] = 0xfffu << 12u;
+    sampler[2] |= 1u << 26u;
+
+    Table = {};
+    Keys = {};
+    Srt = {};
+    alignas(4096) static std::array<std::uint8_t, 65536> texels{};
+    const auto image = FillMipMarks(texels, 0u, "image table implicit LOD");
+    const auto wide = [](auto code, std::uint32_t instruction) {
+        std::ranges::replace(code, 0x3c800000u, 0x3e000000u);
+        std::ranges::replace(code, 0xf4080900u, 0xf40c0900u);
+        std::ranges::replace(code, 0xf4280902u, 0xf42c0902u);
+        std::ranges::replace(code, 0xf09c8f08u, instruction);
+        return code;
+    };
+    constexpr std::uint32_t LevelZero = 0xf09c0f08u;
+    constexpr std::uint32_t Implicit = 0xf0800f08u;
+    alignas(256) const auto directLevelZero = wide(DirectCode, LevelZero);
+    alignas(256) const auto directImplicit = wide(DirectCode, Implicit);
+    alignas(256) const auto tableImage = wide(TableDirectSamplerCode, Implicit);
+    alignas(256) const auto tableSampler = wide(TableSamplerCode, Implicit);
+    const auto levelZero = RunDirectCode(device, directLevelZero, sampler, image);
+    Require(!Faulted(levelZero), "image table implicit LOD: the direct level-zero pair faulted:\n" + levelZero.log);
+    const auto expected = Group(levelZero, 0);
+    const auto direct = RunDirectCode(device, directImplicit, sampler, image);
+    Require(!Faulted(direct), "image table implicit LOD: the direct pair faulted:\n" + direct.log);
+    if (TargetHasCapability(device.Target(), spv::CapabilityComputeDerivativeGroupLinearKHR)) {
+        Require(Group(direct, 0) != expected, "image table implicit LOD: the direct pair did not leave level zero, so the coordinates do not tell the levels apart");
+    }
+
+    std::copy(image.begin(), image.end(), Table.begin() + 4);
+    const auto fromImageTable = RunDirectCode(device, tableImage, sampler, image);
+    Require(!Faulted(fromImageTable) && Group(fromImageTable, 0) == expected, "image table implicit LOD: a table image did not sample level zero:\n" + fromImageTable.log);
+
+    Table = {};
+    std::copy(sampler.begin(), sampler.end(), Table.begin());
+    const auto fromSamplerTable = RunDirectCode(device, tableSampler, sampler, image);
+    Require(!Faulted(fromSamplerTable) && Group(fromSamplerTable, 0) == expected, "image table implicit LOD: a table sampler did not sample level zero:\n" + fromSamplerTable.log);
 }
 
 void RunAnisoOverrideTests(AgcDriver::VulkanDevice& device) {
@@ -2361,6 +2426,17 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     Require(indirect.bindlessHeap || indirect.imageTableCount == 3u, "image table: T#s behind pointers in their records do not hold one element per distinct T# (" + std::to_string(indirect.imageTableCount) + ")");
     for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], std::string(names[2u - group]) + " texels of a T# behind a pointer in its record");
 
+    for (const auto& [code, what] : {std::pair{&IndirectRecordUnalignedCode, "a record pointer loaded"}, std::pair{&IndirectRecordUnalignedKeyCode, "a key loaded"}}) {
+        const auto unaligned = RunIndirectRecords(device, *code, 3);
+        Require(!Faulted(unaligned), std::string("image table: ") + what + " with an unaligned offset register and immediate faulted:\n" + unaligned.log);
+        for (std::uint32_t group = 0; group < 3; ++group) RequireRed(unaligned, group, Lanes, texels[2u - group], std::string("texels behind ") + what + " with an unaligned offset register and immediate");
+    }
+
+    const auto negative = RunIndirectRecords(device, IndirectRecordNegativeKeyCode, 3);
+    Require(!Faulted(negative), "image table: a key loaded through an offset register 4 bytes below its index faulted:\n" + negative.log);
+    constexpr std::array<std::uint32_t, 3> negativeKeys{0u, 2u, 1u};
+    for (std::uint32_t group = 0; group < 3; ++group) RequireRed(negative, group, Lanes, texels[negativeKeys[group]], "texels behind a key loaded through an offset register 4 bytes below its index");
+
     const auto entry = Indirect.data() + 16u;
     std::copy(floatImage.begin(), floatImage.end(), entry + 8u);
     const auto changed = RunIndirectRecords(device, IndirectRecordCode, 3);
@@ -2821,7 +2897,8 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     extra.assign(320u * 4u, 0u);
     for (std::uint32_t entry = 0; entry < 320u; ++entry) {
         std::copy(PointWrap.begin(), PointWrap.end(), extra.begin() + entry * 4u);
-        extra[entry * 4u + 2u] |= entry;
+        extra[entry * 4u + 1u] |= entry;
+        extra[entry * 4u + 2u] |= 1u << 26u;
     }
     const auto many = Buffer(extra.data(), static_cast<std::uint32_t>(extra.size() * sizeof(std::uint32_t)));
     std::copy(many.begin(), many.end(), records[0].begin() + 40u);
@@ -5572,6 +5649,7 @@ int main(int argc, char** argv) {
             RunTests(*device);
             RunBorderSwizzleTests(*device);
             RunAnisoOverrideTests(*device);
+            RunImplicitTableSamples(*device);
             RunReadTests(*device);
             RunOutsideSamplerTests(*device);
             RunIndirectThreadDimensionTests(*device);

@@ -1546,6 +1546,8 @@ struct FaultingMovie {
     std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
     std::atomic_bool fail = false;
     std::atomic_bool holdRead = false;
+    std::uint64_t holdFrom = 0;
+    bool failHeldChunk = false;
     std::atomic_bool reading = false;
     std::atomic_bool empty = false;
     std::atomic<unsigned> failedReads{0};
@@ -1553,9 +1555,9 @@ struct FaultingMovie {
 
 std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
     auto& source = *static_cast<FaultingMovie*>(object);
-    if (source.holdRead) {
+    if (source.holdRead && position >= source.holdFrom) {
         source.reading = true;
-        if (!WaitFor([&] { return !source.holdRead; })) {
+        if (!WaitFor([&] { return !source.holdRead; }) || source.failHeldChunk) {
             ++source.failedReads;
             return -1;
         }
@@ -1578,9 +1580,8 @@ std::int32_t APS5_VABI OpenFaultingMovie(void*, const char*) { return 0; }
 std::int32_t APS5_VABI CloseFaultingMovie(void*) { return 0; }
 std::uint64_t APS5_VABI FaultingMovieSize(void* object) { return static_cast<FaultingMovie*>(object)->bytes.size(); }
 
-void SeparateMovieChunks(FaultingMovie& movie) {
+void SeparateMovieChunks(FaultingMovie& movie, std::size_t split = 3068) {
     constexpr std::uint32_t gap = 128 * 1024;
-    constexpr std::size_t split = 3068;
     constexpr std::size_t mediaBox = 2942;
     const auto get = [&](std::size_t offset) {
         std::uint32_t value = 0;
@@ -1990,6 +1991,33 @@ void TestUnsyncedVideoKeepsUpWithAudio() {
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
+void TestEnableLoopAfterPausedEnd() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "paused end init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "paused end source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "paused end ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "paused end video failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "paused end sync failed");
+    Check(sceAvPlayerStart(player) == 0 && sceAvPlayerPause(player) == 0, "paused end start failed");
+    Check(sceAvPlayerJumpToTime(player, std::numeric_limits<std::uint64_t>::max()) == 0, "paused end jump failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete) && !sceAvPlayerIsActive(player); }), "paused movie did not finish");
+    Check(!events.Seen(EventStop), "paused movie stopped");
+    events.Clear();
+    Check(sceAvPlayerSetLooping(player, true) == 0, "paused end loop enable failed");
+    Check(sceAvPlayerJumpToTime(player, 0) == 0, "paused end rewind failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "paused end rewind missing");
+    Check(sceAvPlayerResume(player) == 0, "paused end resume failed");
+    for (int index = 0; index <= FrameCount; ++index) {
+        AvPlayerFrameInfoEx frame{};
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) || events.Seen(EventStop); }), "paused end frame missing");
+        Check(!events.Seen(EventStop) && FrameIndex(frame.timestamp) == index % FrameCount, "seek lost the loop setting");
+    }
+    Check(events.Count(EventWarning, LoopingBack) == 1, "paused end loop warning missing");
+    Check(sceAvPlayerClose(player) == 0, "paused end close failed");
+}
+
 void TestLoopWarningAtPlayback() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -2034,6 +2062,22 @@ void TestLoopWarningAtPlayback() {
     Check(sceAvPlayerStop(player) == 0, "loop timing restart stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing restart stop event missing");
     Check(events.Count(EventWarning, LoopingBack) <= 1, "restart delivered more than the end of file warning");
+    for (const int passes : {1, 2}) {
+        events.Clear();
+        Check(sceAvPlayerSetLooping(player, 1) == 0, "loop enable before start failed");
+        Check(sceAvPlayerStart(player) == 0, "loop cancellation start failed");
+        Check(WaitFor([&] { return events.Seen(EventPlay); }), "loop cancellation play missing");
+        events.Clear();
+        for (int index = 0; index < passes * FrameCount; ++index) {
+            if (index % FrameCount == 10) Check(sceAvPlayerSetLooping(player, 0) == 0, "loop cancellation failed");
+            if (passes == 2 && index == FrameCount - 1) Check(sceAvPlayerSetLooping(player, 1) == 0, "loop re-enable failed");
+            Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "cancelled loop lost a frame");
+            Check(FrameIndex(frame.timestamp) == index % FrameCount, "cancelled loop frame out of order");
+        }
+        Check(WaitFor([&] { return events.Seen(EventStop); }), "cancelled loop did not stop");
+        Check(!sceAvPlayerGetVideoDataEx(player, &frame), "cancelled loop delivered extra video");
+        Check(events.Count(EventWarning, LoopingBack) == passes, "unexpected cancelled loop warnings");
+    }
     Check(sceAvPlayerClose(player) == 0, "loop timing close failed");
 }
 
@@ -2795,12 +2839,39 @@ void WriteShortAudioMovie() {
     Check(static_cast<bool>(file), "cannot write the short audio movie");
 }
 
+struct RestartOnStop {
+    Events events;
+    FaultingMovie movie;
+    AvPlayerInternal* player = nullptr;
+    std::atomic<int> result = -1;
+    std::atomic_bool restart = true;
+    std::atomic_bool stoppedDuringRead = false;
+
+    ~RestartOnStop() {
+        if (!player) return;
+        restart = false;
+        movie.holdRead = false;
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        sceAvPlayerClose(player);
+    }
+};
+
+void APS5_VABI RestartAfterRead(void* object, std::int32_t id, std::int32_t source, void* data) {
+    auto& test = *static_cast<RestartOnStop*>(object);
+    OnEvent(&test.events, id, source, data);
+    if (id != EventStop || !test.restart.exchange(false)) return;
+    test.stoppedDuringRead = test.movie.holdRead.load();
+    test.result = sceAvPlayerStart(test.player);
+}
+
 void TestBufferedAudioEof() {
-    const auto open = [](Events& events, bool hold, FaultingMovie* movie = nullptr) {
+    const auto open = [](Events& events, bool hold, FaultingMovie* movie = nullptr, RestartOnStop* restart = nullptr) {
         AvPlayerInitData init = InitData(&events);
+        if (restart) init.event_replacement = {restart, RestartAfterRead};
         if (movie) init.file_replacement = {movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
         auto* player = sceAvPlayerInit(&init);
         Check(player != nullptr, "audio eof clock init failed");
+        if (restart) restart->player = player;
         Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio eof clock source failed");
         Check(WaitFor([&] { return events.Seen(EventReady); }), "audio eof clock ready missing");
         Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio eof clock audio failed");
@@ -2844,6 +2915,90 @@ void TestBufferedAudioEof() {
         return last;
     };
 
+    enum class PendingRead { Restart, Resume, Fail, Jump, JumpBeforePacket };
+    for (const auto mode : {PendingRead::Restart, PendingRead::Resume, PendingRead::Fail, PendingRead::Jump, PendingRead::JumpBeforePacket}) {
+        RestartOnStop test;
+        test.restart = mode == PendingRead::Restart;
+        const bool beforePacket = mode == PendingRead::JumpBeforePacket;
+        test.movie.holdFrom = beforePacket ? 0 : 128 * 1024;
+        test.movie.failHeldChunk = mode != PendingRead::Resume;
+        SeparateMovieChunks(test.movie, 4013);
+        auto* player = open(test.events, true, &test.movie, &test);
+        leaveFinalFrame(player, false);
+        test.movie.holdRead = true;
+        Check(sceAvPlayerSetLooping(player, true) == 0, "restart loop enable failed");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        Check(WaitFor([&] {
+            const auto queued = AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player);
+            return test.movie.reading && (beforePacket ? queued == 1 : queued > 1);
+        }), "read did not block at the requested loop boundary");
+        Check(sceAvPlayerSetLooping(player, false) == 0, "restart loop cancellation failed");
+        AvPlayerFrameInfo sound{};
+        if (mode == PendingRead::Jump || beforePacket) {
+            Check(sceAvPlayerJumpToTime(player, 0) == 0, "jump while read pending failed");
+            Check(sceAvPlayerSetLooping(player, true) == 0, "loop enable during jump failed");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return test.events.Seen(EventWarning, JumpComplete); }), "pending jump never completed");
+            Check(test.movie.failedReads == 1 && sceAvPlayerIsActive(player), "cancelled read interrupted the jump");
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "audio missing after jump");
+            auto previous = sound.timestamp;
+            Check(WaitFor([&] {
+                if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+                const bool wrapped = sound.timestamp < previous;
+                previous = sound.timestamp;
+                return wrapped;
+            }), "loop setting lost during jump");
+            Check(sceAvPlayerIsActive(player) && !test.events.Seen(EventStop) && test.events.Count(EventWarning, LoopingBack) == 1, "jump did not resume looping");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
+        if (mode == PendingRead::Fail) {
+            std::uint64_t last = 0;
+            Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &last), "missing original frame before read failure");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return AvPlayer::AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(player); }), "prefetched read error was not deferred");
+            Check(test.movie.failedReads == 1, "expected a single failed read");
+            Check(sceAvPlayerIsActive(player), "cancelled read stopped the current pass");
+            Check(sceAvPlayerSetLooping(player, true) == 0, "failed pass was not re-enabled");
+            Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }), "re-enabled loop lost the read error");
+            Check(!AvPlayer::AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(player), "read error remained pending");
+            std::uint64_t queued = 0;
+            Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == last, "original audio drained on error");
+            Check(sceAvPlayerPause(player) == OperationFailed && !test.events.Seen(EventStop), "read error became natural EOF");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
+        const auto last = pullFinal(player, sound);
+        const bool active = sceAvPlayerIsActive(player);
+        if (mode == PendingRead::Resume) {
+            Check(active && sceAvPlayerSetLooping(player, true) == 0, "pending loop was not re-enabled");
+            test.movie.holdRead = false;
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "pending loop never resumed");
+            Check(sound.timestamp < last && test.events.Count(EventWarning, LoopingBack) == 1, "resumed loop did not rewind once");
+            Check(!test.events.Seen(EventStop) && test.movie.failedReads == 0, "resumed loop stopped or timed out");
+            test.player = nullptr;
+            close(player);
+            continue;
+        }
+        test.movie.holdRead = false;
+        Check(WaitFor([&] { return test.events.Count(EventPlay) == 2; }), "restart play missing");
+        Check(test.result == 0 && test.movie.failedReads == 1, "restart missed the old read failure");
+        Check(sceAvPlayerIsActive(player), "old read failure stopped new playback");
+        test.events.Clear();
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) && sound.timestamp < last; }), "restart audio missing");
+        auto latest = sound.timestamp;
+        Check(WaitFor([&] {
+            if (sceAvPlayerGetAudioData(player, &sound)) latest = sound.timestamp;
+            return test.events.Seen(EventStop);
+        }), "restarted audio never finished");
+        Check(latest == last && test.events.Count(EventWarning, LoopingBack) == 1, "restarted audio ended early");
+        test.player = nullptr;
+        close(player);
+        Check(active && !test.stoppedDuringRead, "natural stop raced the outstanding read");
+    }
+
     {
         Events events;
         auto* player = open(events, true);
@@ -2883,8 +3038,24 @@ void TestBufferedAudioEof() {
         close(player);
     }
 
-    enum class Rewind { Cancel, CancelDuringRead, Empty, Failure };
-    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::Empty, Rewind::Failure}) {
+    {
+        Events events;
+        auto* player = open(events, true);
+        leaveFinalFrame(player, false);
+        Check(sceAvPlayerSetLooping(player, true) == 0, "pre-drain loop enable failed");
+        AvPlayerFrameInfo sound{};
+        const auto last = pullFinal(player, sound);
+        Check(sceAvPlayerCurrentTime(player) == last - 42, "audio clock rebased before drain");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0; }), "loop audio missing after drain");
+        Check(sceAvPlayerSetLooping(player, false) == 0, "post-drain loop cancellation failed");
+        const auto clock = sceAvPlayerCurrentTime(player);
+        close(player);
+        Check(clock == last, "cancelled loop missed the pre-drain audio timestamp");
+    }
+
+    enum class Rewind { Cancel, CancelDuringRead, CancelAfterPrefetch, Empty, Failure };
+    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::CancelAfterPrefetch, Rewind::Empty, Rewind::Failure}) {
         FaultingMovie movie;
         SeparateMovieChunks(movie);
         Events events;
@@ -2901,9 +3072,14 @@ void TestBufferedAudioEof() {
             Check(sceAvPlayerSetLooping(player, false) == 0, "in-flight cancellation failed");
             movie.holdRead = false;
         }
+        if (rewind == Rewind::CancelAfterPrefetch) {
+            Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1; }), "next audio pass was not queued");
+            Check(sceAvPlayerSetLooping(player, false) == 0, "prefetched loop cancellation failed");
+        }
         if (movie.empty || movie.fail) Check(WaitFor([&] { return movie.failedReads != 0; }, 1000), "rewind did not reach the replacement reader");
         AvPlayerFrameInfo sound{};
-        pullFinal(player, sound);
+        const auto last = pullFinal(player, sound);
+        if (rewind == Rewind::CancelAfterPrefetch) Check(sceAvPlayerCurrentTime(player) == last, "cancelled loop missed the final clock update");
         Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000), "late loop did not finish");
         Check(!sceAvPlayerGetAudioData(player, &sound), "late loop produced extra audio");
         Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
@@ -3006,7 +3182,7 @@ void TestLoopKeepsBufferedAudioGapless() {
     Check(allocations.blocks.empty(), "gapless loop allocations leaked");
 }
 
-void TestLoopKeepsTrailingVideoAfterShortAudio() {
+void TestLoopKeepsTrailingVideoAfterShortAudio(bool cancel) {
     WriteShortAudioMovie();
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -3022,6 +3198,34 @@ void TestLoopKeepsTrailingVideoAfterShortAudio() {
     AvPlayerFrameInfo sound{};
     std::uint64_t lastAudio = 0;
     std::uint64_t latestVideo = 0;
+    if (cancel) {
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+        Check(WaitFor([&] {
+            AvPlayerFrameInfoEx frame{};
+            sceAvPlayerGetVideoDataEx(player, &frame);
+            std::uint64_t next = 0;
+            if (!AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &next)) return false;
+            if (next < lastAudio) return true;
+            if (sceAvPlayerGetAudioData(player, &sound)) lastAudio = sound.timestamp;
+            return false;
+        }), "next pass did not buffer behind short audio");
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 700.0);
+        Check(sceAvPlayerSetLooping(player, false) == 0, "trailing video cancellation failed");
+        Check(sceAvPlayerCurrentTime(player) == 700, "cancelling the loop changed the trailing video clock");
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 1000.0);
+        Check(WaitFor([&] {
+            AvPlayerFrameInfoEx frame{};
+            if (sceAvPlayerGetVideoDataEx(player, &frame)) latestVideo = frame.timestamp;
+            Check(!sceAvPlayerGetAudioData(player, &sound), "cancelled audio wrapped");
+            return events.Seen(EventStop);
+        }), "cancelled movie did not stop");
+        Check(latestVideo >= 900, "cancelling the loop cut off the video");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "cancelled movie warning count");
+        Check(sceAvPlayerClose(player) == 0, "cancelled movie close failed");
+        std::lock_guard lock(allocations.mutex);
+        Check(allocations.blocks.empty(), "cancelled movie allocations leaked");
+        return;
+    }
     const auto audioWraps = [&] {
         if (!sceAvPlayerGetAudioData(player, &sound)) return false;
         const bool wrapped = sound.timestamp < lastAudio;
@@ -3336,6 +3540,7 @@ int main(int argc, char** argv) {
         Check(argc == 1, "unknown AvPlayer test arguments");
         WriteMovie();
         TestSourceTypePaths();
+        TestEnableLoopAfterPausedEnd();
         TestLoopWarningAtPlayback();
         TestAudioLoopWarningAtPlayback();
         TestLoopWarningSharedByStreams();
@@ -3372,7 +3577,8 @@ int main(int argc, char** argv) {
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
         TestLoopKeepsBufferedAudioGapless();
-        TestLoopKeepsTrailingVideoAfterShortAudio();
+        TestLoopKeepsTrailingVideoAfterShortAudio(false);
+        TestLoopKeepsTrailingVideoAfterShortAudio(true);
         {
             errno = 71;
             Check(sceAvPlayerInit(reinterpret_cast<AvPlayerInitData*>(static_cast<std::uintptr_t>(0x10))) == nullptr && errno == 71,

@@ -28,7 +28,6 @@
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
-#include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -583,7 +582,7 @@ void VideoOutDriver::Shutdown() {
 
 int VideoOutDriver::Open(int busType) {
     std::unique_lock lock(mutex);
-    const int handle = busType + 1;
+    const int handle = busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN ? VIDEO_OUT_HMD_HANDLE : busType + 1;
     std::shared_ptr<VideoOutConfig> previous;
     for (std::shared_ptr<VideoOutConfig> settled;; settled = previous) {
         {
@@ -1177,7 +1176,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     std::optional<PadInput> padInput;
     std::optional<MouseInput> mouseInput;
     std::optional<KeyboardInput> keyboardInput;
-    std::optional<ImeTextInput> imeTextInput;
     std::optional<DialogInput> dialogInput;
 #if APS5_ENABLE_TIMING_LOG
     std::unique_ptr<FrameTimingLog> timingLog;
@@ -1190,9 +1188,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             padInput.emplace();
             mouseInput.emplace();
             keyboardInput.emplace();
-            imeTextInput.emplace();
-            dialogInput.emplace();
-            imeTextInput->SetClipboardProvider(&readHostClipboard);
+            dialogInput.emplace(&readHostClipboard);
             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
         bool windowCloseSeen = false;
@@ -1224,7 +1220,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         mouseInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         mouseInput->SetPadOwnsMouse(padInput->MouseModeEnabled());
                         keyboardInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
-                        imeTextInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         if (hostPause) {
                             const auto change = hostPause->HandleEvent(event, SDL_GetWindowID(window.Handle()));
@@ -1339,7 +1334,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         padInput.reset();
         mouseInput.reset();
         keyboardInput.reset();
-        imeTextInput.reset();
+        dialogInput.reset();
         window.Destroy();
     });
 }

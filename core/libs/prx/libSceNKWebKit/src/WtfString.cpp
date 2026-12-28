@@ -71,6 +71,8 @@
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -1352,14 +1354,18 @@ bool APS5_VABI _ZN3WTF11portAllowedERKNS_3URLE(const URL* urlPtr) {
     auto port = URLPort(url);
     if (!port) return true;
     static constexpr std::uint16_t blockedPortList[] = {
-        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69,
-        77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123,
-        135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530,
-        531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719,
-        1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666,
-        6667, 6668, 6669, 6679, 6697, 10080
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 77,
+        79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135,
+        139, 143, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+        548, 556, 563, 587, 601, 636, 993, 995, 2049, 3659, 4045, 4190, 6000, 6665,
+        6666, 6667, 6668, 6669, 6679, 6697
     };
-    if (!std::binary_search(std::begin(blockedPortList), std::end(blockedPortList), *port)) return true;
+    static constexpr std::uint16_t portsBlockedFromSdk400[] = {5060, 5061};
+    static constexpr std::uint16_t portsBlockedFromWebKit613[] = {69, 137, 161, 554, 989, 990, 1719, 1720, 1723, 6566, 10080};
+    const auto contains = [&port](const auto& ports) { return std::binary_search(std::begin(ports), std::end(ports), *port); };
+    if (!contains(blockedPortList)
+        && !(contains(portsBlockedFromSdk400) && !NKWebKit::ProgramBuiltBefore(0x04000000))
+        && !(contains(portsBlockedFromWebKit613) && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610)) return true;
     if ((*port == 21 || *port == 22) && URLProtocol(url, {"ftp", 3, true})) return true;
     if (URLProtocol(url, {"file", 4, true})) return true;
     return false;
