@@ -83,7 +83,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 23u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;
@@ -1616,7 +1616,7 @@ PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
     return hashId(EncodePipelineInputRecipeKey(std::move(decoded)), 0x5049475243ull);
 }
 
-PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
+PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe, std::uint32_t recipeVersion) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint64_t>(stages.size()));
     for (const auto& stage : stages) {
@@ -1628,7 +1628,7 @@ PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stag
     if (std::ranges::any_of(stages, &PipelineInputStage::Substituted)) {
         for (const auto& stage : stages) bytes.Raw(static_cast<std::uint32_t>(stage.substitution));
     }
-    bytes.Raw(PipelineInputsRecipeVersion).Span(canonicalRecipe);
+    bytes.Raw(recipeVersion).Span(canonicalRecipe);
     return hashId(bytes.out, 0x5049475000000002ull);
 }
 
@@ -1747,10 +1747,10 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 graphics.id = id;
                 if (!decodeStages(at(fields, PipelineInputField::Stages), graphics.stages)) return badRecord("unreadable: malformed graphics stages");
                 if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
-                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
+                if (graphics.recipeFormat < PipelineInputsMinimumRecipeVersion || graphics.recipeFormat > PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
                 const auto recipe = at(fields, PipelineInputField::Recipe);
                 GraphicsPipelineRecipe decoded;
-                if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
+                if (!DecodeGraphicsPipelineRecipe(recipe, decoded) || (graphics.recipeFormat < PipelineInputsRecipeVersion && !decoded.state.countsSamples)) return badRecord("unreadable: malformed graphics recipe");
                 const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
                     [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
                         return input.stage == stage.stage && input.output == stage.identity &&
@@ -1758,9 +1758,12 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                     });
                 if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
                 for (auto& stage : decoded.stages) stage.identity = {};
-                if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
+                const auto canonicalRecipe = EncodeGraphicsPipelineRecipe(decoded);
+                if (GraphicsPipelineInputId(graphics.stages, canonicalRecipe, graphics.recipeFormat) != id)
                     return badRecord("unreadable: graphics input id mismatch");
-                if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
+                graphics.id = GraphicsPipelineInputId(graphics.stages, canonicalRecipe);
+                graphics.recipeFormat = PipelineInputsRecipeVersion;
+                if (!seenGraphics.emplace(graphics.id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
                 if (!hold(heldGraphicsBytes(graphics))) return badRecord(holdLimitReason);

@@ -1142,6 +1142,46 @@ void CheckPortableCarry(const std::filesystem::path& directory) {
 
 }
 
+void CheckRecipesBeforeCountingByte(const std::filesystem::path& root) {
+    using namespace ShaderRecompiler;
+    const auto file = root / "recipes-before-counting-byte";
+    GraphicsPipelineRecipe recipe{};
+    recipe.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}};
+    const auto recorded = [&](std::uint32_t version, bool countsSamples) {
+        PipelineInputGraphics graphics;
+        graphics.recipeFormat = version;
+        auto canonical = recipe;
+        canonical.state.countsSamples = countsSamples;
+        graphics.recipe = EncodeGraphicsPipelineRecipe(canonical);
+        graphics.stages.emplace_back().output = canonical.stages.front().identity;
+        canonical.stages.front().identity = {};
+        graphics.id = GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(canonical), version);
+        return graphics;
+    };
+    const auto older = recorded(PipelineInputsMinimumRecipeVersion, true);
+    const auto current = recorded(PipelineInputsRecipeVersion, true);
+    const auto uncounted = recorded(PipelineInputsRecipeVersion, false);
+    Require(older.id != current.id && older.recipe == current.recipe && uncounted.recipe != current.recipe, "the recipe versions are not told apart");
+    const std::array refs{PortableGraphicsStageRef{ShaderStage::Vertex, {5, 7}, 0}};
+    const auto portable = MakePortableGraphicsRecipe(recipe, refs);
+    auto firstVersion = EncodePortableGraphicsRecipe(portable);
+    std::memcpy(firstVersion.data() + sizeof(std::uint32_t), &PipelineInputsMinimumRecordVersion, sizeof(PipelineInputsMinimumRecordVersion));
+    RehashRecordHeader(firstVersion);
+    const std::array records{EncodePipelineInputGraphics(older), EncodePipelineInputGraphics(uncounted), firstVersion};
+    WriteRecords(file, records);
+    const auto contents = ReadPipelineInputs(file);
+    Require(contents.skipped.empty() && contents.graphics.size() == 2 && contents.graphics.front().id == current.id &&
+            contents.graphics.front().recipeFormat == PipelineInputsRecipeVersion && contents.graphics.back().id == uncounted.id &&
+            contents.portableGraphics.size() == 1 && contents.portableGraphics.front().id == portable.id,
+            "a recipe recorded before the counting byte was not read as a current one");
+    const std::array rejected{EncodePipelineInputGraphics(older), EncodePipelineInputGraphics(current), EncodePipelineInputGraphics(recorded(PipelineInputsMinimumRecipeVersion, false)),
+        EncodePipelineInputGraphics(recorded(PipelineInputsMinimumRecipeVersion - 1u, true)), EncodePipelineInputGraphics(recorded(PipelineInputsRecipeVersion + 1u, true))};
+    WriteRecords(file, rejected);
+    const auto refused = ReadPipelineInputs(file);
+    Require(refused.graphics.size() == 1 && refused.skipped.at("duplicate: record held twice") == 1 && refused.skipped.at("unreadable: malformed graphics recipe") == 1 &&
+            refused.skipped.at("incompatible: graphics recipe format") == 2, "an older recipe with a counting byte or an unknown recipe version was read");
+}
+
 void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
     using ShaderRecompiler::SpirvTarget;
     const auto field = [&](const PipelineInputTarget& fields) {
@@ -1386,6 +1426,7 @@ int main() try {
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle);
     CheckTargetRecordedBeforeFusedFma();
+    CheckRecipesBeforeCountingByte(root);
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);
     CheckPortableCarry(root);
