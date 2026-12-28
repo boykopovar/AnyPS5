@@ -609,7 +609,9 @@ private:
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            presentationClock.Rebase(static_cast<double>(front.info.timestamp));
+            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const bool pausedPreview = paused && front.epoch == minEpoch;
+            presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             clockEpoch = front.epoch;
         }
         if (synced || audioDriving) {
