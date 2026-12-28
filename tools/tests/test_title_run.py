@@ -2594,6 +2594,25 @@ class CompareTests(unittest.TestCase):
         self.assertIn("| Game PPSA00001 | PPSA00001 | Native report incomplete | not recorded | not recorded |", lines)
         self.assertFalse(any("native report incomplete on" in line for line in lines))
 
+    def test_longest_frame_is_compared_in_json_and_markdown(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                         "report": {"frameMs": {"p50": 8.0}, "longestFrameMs": 61.0}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                       "report": {"frameMs": {"p50": 8.0}, "longestFrameMs": 320.0}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["longestFrameMs"], {"before": 61.0, "now": 320.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Longest frame (ms) | 61.0 | 320.0 |", lines)
+
+    def test_missing_longest_frame_stays_unavailable(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0, "report": {"frameMs": {"p50": 8.0}}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                       "report": {"longestFrameMs": 320.0}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["longestFrameMs"], {"before": None, "now": 320.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Longest frame (ms) | not recorded | 320.0 |", lines)
+
     def test_summaries_from_before_the_report_are_not_recorded_everywhere(self):
         old = {"outcome": "rendering", "fps": 20.0}
         document = json.loads(feature("compare_json")(self.summary(PPSA00001=[old]), self.summary(PPSA00001=[old])))
@@ -2962,6 +2981,15 @@ class ReportFileTests(unittest.TestCase):
                     path = self.write(directory, "report.json",
                                       json.dumps({"format": "anyps5-report", "run": {"incomplete": value}}))
                     self.assertIs(title_run.read_report(path)["incomplete"], expected)
+
+    def test_read_report_preserves_the_longest_frame_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write(directory, "report.json", json.dumps({
+                "format": "anyps5-report", "run": {"longestFrameMs": 61.0}}))
+            self.assertEqual(title_run.read_report(path)["longestFrameMs"], 61.0)
+            path = self.write(directory, "report.json", json.dumps({
+                "format": "anyps5-report", "run": {"longestFrameMs": None}}))
+            self.assertIsNone(title_run.read_report(path)["longestFrameMs"])
 
     def test_read_report_returns_none_for_other_or_unreadable_files(self):
         with tempfile.TemporaryDirectory() as directory:
