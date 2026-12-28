@@ -97,6 +97,7 @@ private:
     StickInput stickInput() const;
     std::array<double, 2> triggerTargets() const;
     bool advanceAxes(Clock::time_point now);
+    void clearMouseGyroMotion();
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;
     bool turboOn(std::size_t index) const;

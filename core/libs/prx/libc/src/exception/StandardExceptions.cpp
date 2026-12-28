@@ -739,6 +739,9 @@ void APS5_VABI _ZNSt8ios_base7failureC1ERKS0__nid_postfix(LibcException::SystemE
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix() {
     _ZSt11_Xbad_allocv_nid_no_patch();
 }
+[[noreturn]] void APS5_VABI _ZSt17__throw_bad_allocv_nid_postfix() {
+    _ZSt11_Xbad_allocv_nid_no_patch();
+}
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_no_patch(const char* message) { LibcException::ThrowMessage(_ZTVSt12out_of_range_nid_postfix, message); }
 
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message) {
@@ -948,6 +951,11 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115system_categoryEv_nid_
 }
 void* APS5_VABI _ZNKSt3__110error_code7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
     if (!self || !self->category) throw std::invalid_argument("std::__1::error_code::message: null error category");
+    LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
+    return result;
+}
+void* APS5_VABI _ZNKSt3__115error_condition7messageEv_nid_postfix(void* result, const LibcException::LibcxxErrorCode* self) {
+    if (!self || !self->category) throw std::invalid_argument("std::__1::error_condition::message: null error category");
     LibcException::Libcxx::WriteCodeMessage(static_cast<LibcException::Libcxx::String*>(result), *self);
     return result;
 }

@@ -98,6 +98,26 @@ class SkipJsonTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 check_skips.main([str(report), "--json", "--list"])
 
+    def test_contradictory_skip_records_are_rejected_in_every_mode(self):
+        bodies = (
+            '<failure message="boom"/><skipped message="no display"/>',
+            '<error message="boom"/><skipped message="no display"/>',
+            '<skipped message="no display"/><skipped message="flaky"/>',
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                report_text = f'<testsuite><testcase name="window" status="run">{body}</testcase></testsuite>'
+                with tempfile.TemporaryDirectory() as directory:
+                    report = Path(directory) / "contradiction.xml"
+                    report.write_text(report_text, encoding="utf-8")
+                    for mode in ([], ["--json"], ["--list"]):
+                        output, errors = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+                            check_skips.main([str(report), *mode])
+                        self.assertEqual(caught.exception.code, 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("window", errors.getvalue())
+
     def test_duplicate_names_are_rejected_in_text_and_json(self):
         report_text = '<testsuite>' + ''.join(
             f'<testcase name="{name}"><skipped message="{reason}"/></testcase>'
