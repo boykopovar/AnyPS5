@@ -9,7 +9,7 @@ if(BUILD_TESTING)
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_preparation_inputs_tests PRIVATE libc libkernel)
     configure_windows_unwind(agc_preparation_inputs_tests)
-    foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure)
+    foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure clock-on clock-off clock-capture)
         add_test(NAME agc_preparation_inputs_${mode} COMMAND agc_preparation_inputs_tests ${mode})
         set_tests_properties(agc_preparation_inputs_${mode} PROPERTIES TIMEOUT 20)
         if(WIN32)
@@ -17,6 +17,9 @@ if(BUILD_TESTING)
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endforeach()
+    set_tests_properties(agc_preparation_inputs_clock-on PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=1;APS5_FRAME_CAPTURE=")
+    set_tests_properties(agc_preparation_inputs_clock-off PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=0;APS5_FRAME_CAPTURE=")
+    set_tests_properties(agc_preparation_inputs_clock-capture PROPERTIES ENVIRONMENT "APS5_PAUSE_CLOCK_FOR_PIPELINES=0;APS5_FRAME_CAPTURE=1")
 endif()
 
 function(ensure_agc_glslang)
@@ -523,12 +526,14 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameRecorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OpenXr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/LaneOperationProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -693,6 +698,7 @@ target_include_directories(libSceAgcDriver PRIVATE
         ${agcTextureDetileGeneratedRoot}
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
         ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_OPENXR_INCLUDE_DIR}
         ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
 )
 
@@ -1204,6 +1210,7 @@ if(AGC_BUILD_VISUAL_TEST)
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_OPENXR_INCLUDE_DIR}
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
     )
 

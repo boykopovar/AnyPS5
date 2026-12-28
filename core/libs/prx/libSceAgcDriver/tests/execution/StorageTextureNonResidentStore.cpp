@@ -34,6 +34,7 @@ constexpr std::uint32_t Side = 256;
 constexpr std::uint32_t Threads = 64;
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t TileR64KBX = 0x1b;
+constexpr std::uint32_t TileLinear = 0;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t Block = 0x10000;
@@ -45,6 +46,10 @@ constexpr std::uint32_t Unread = 0xa5a5a5a5u;
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreTwoBlocksCode{
+    0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0x7e0602ff, Block / (Side * 4), 0xf0200108, 0x00020102, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 8> LoadCode{
@@ -61,13 +66,13 @@ std::uint64_t AddressOf(const void* data) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data));
 }
 
-std::array<std::uint32_t, 8> TextureDescriptor(const std::uint32_t* texels, std::uint32_t type = Type2D) {
+std::array<std::uint32_t, 8> TextureDescriptor(const std::uint32_t* texels, std::uint32_t type = Type2D, std::uint32_t tile = TileR64KBX) {
     const auto address = AddressOf(texels);
     return {
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
-        0xfacu | (TileR64KBX << 20u) | (type << 28u),
+        0xfacu | (tile << 20u) | (type << 28u),
         0u,
         0u,
         0u,
@@ -80,11 +85,11 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-void Dispatch(const std::uint32_t* texels, std::span<const std::uint32_t> code, std::uint32_t type = Type2D) {
+void Dispatch(const std::uint32_t* texels, std::span<const std::uint32_t> code, std::uint32_t type = Type2D, std::uint32_t tile = TileR64KBX) {
     std::array<std::uint32_t, 16> userData{};
     const auto buffer = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * sizeof(std::uint32_t)));
     std::copy(buffer.begin(), buffer.end(), userData.begin());
-    const auto texture = TextureDescriptor(texels, type);
+    const auto texture = TextureDescriptor(texels, type, tile);
     std::copy(texture.begin(), texture.end(), userData.begin() + 8);
     std::vector<std::uint32_t> words;
     const auto registers = [&](const std::uint32_t first, const std::span<const std::uint32_t> values) {
@@ -309,6 +314,25 @@ void TestFlushAfterCommit(const std::array<std::uint32_t, Threads>& offsets, std
     for (std::uint32_t x = 0; x < Threads; ++x) Require(!hidden(x) || Output[x] == Untouched, "non-resident storage store: texel " + std::to_string(x) + " reads " + Hex(Output[x]) + " after a flush once the pages the store could not reach were committed again" + through);
 }
 
+void TestNamedBlockStore(bool wholeBlock) {
+    const std::string through = wholeBlock ? " (whole block)" : " (one page)";
+    const auto bytes = wholeBlock ? Block : Page;
+    Surface surface(Untouched);
+    const auto address = AddressOf(surface.texels);
+    Protect(surface.texels, 0, bytes, false);
+    Dispatch(surface.texels, StoreTwoBlocksCode, Type2D, TileLinear);
+    StorageTexture::FlushPendingForGpuAccess(address, Threads * sizeof(std::uint32_t), "non-resident storage store");
+    AgcDriverWaitIdle_nid_postfix();
+    Protect(surface.texels, 0, bytes, true);
+    Flush();
+    for (std::uint32_t x = 0; x < Threads; ++x) {
+        const auto hidden = surface.texels[x];
+        const auto kept = surface.texels[Block / 4u + x];
+        Require(hidden == Untouched, "non-resident storage store: guest memory of texel " + std::to_string(x) + " holds " + Hex(hidden) + " after a store of the decommitted block alone" + through);
+        Require(kept == Stored, "non-resident storage store: guest memory of texel " + std::to_string(x) + " of the second block holds " + Hex(kept) + " after a store of the decommitted block alone" + through);
+    }
+}
+
 void Run() {
     const auto offsets = TexelOffsets();
     for (const auto view : {Type2D, Type2DArray}) {
@@ -319,6 +343,8 @@ void Run() {
         TestFlushAfterCommit(offsets, view, true);
         TestFlushAfterCommit(offsets, view, false);
     }
+    TestNamedBlockStore(true);
+    TestNamedBlockStore(false);
 }
 
 }
