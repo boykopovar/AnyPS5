@@ -362,6 +362,14 @@ def section(document, name):
     return value if isinstance(value, dict) else {}
 
 
+def valid_missing_function(entry):
+    if not isinstance(entry, dict):
+        return False
+    name, library = entry.get("name"), entry.get("library")
+    return (isinstance(name, str) and bool(name.strip()) and
+            (library is None or isinstance(library, str) and bool(library.strip())))
+
+
 def read_report(path):
     try:
         document = load_json(path.read_text(encoding="utf-8-sig"), path)
@@ -372,7 +380,8 @@ def read_report(path):
     coverage, run, shaders = section(document, "coverage"), section(document, "run"), section(document, "shaders")
     missing, truncated = section(document, "missing"), section(document, "truncated")
     functions, unsupported = missing.get("functions"), shaders.get("unsupported")
-    functions = [entry for entry in functions if isinstance(entry, dict)] if isinstance(functions, list) else functions
+    if not isinstance(functions, list) or any(not valid_missing_function(entry) for entry in functions):
+        functions = None
     unsupported = [entry for entry in unsupported if isinstance(entry, dict)] if isinstance(unsupported, list) else unsupported
     return {"averageFps": run.get("averageFps"),
             "incomplete": run.get("incomplete") if type(run.get("incomplete")) is bool else None,
@@ -417,6 +426,8 @@ def validate_comparison(document):
                 value = report.get(key)
                 if value is not None and (not isinstance(value, list) or any(not isinstance(entry, dict) for entry in value)):
                     raise ValueError(f"comparison title {title_id} report {key} must be a list of objects")
+                if key == "missing" and value is not None and any(not valid_missing_function(entry) for entry in value):
+                    raise ValueError(f"comparison title {title_id} report missing must be a list of named functions")
 
 
 def frame_is_uniform(path, tolerance=8):
@@ -439,12 +450,16 @@ def frame_is_uniform(path, tolerance=8):
     stride = (width * channels + 3) & ~3
     if len(data) < offset + stride * abs(height) - (stride - width * channels):
         return None
-    first = data[offset:offset + 3]
+    minimum, maximum = [255] * 3, [0] * 3
     for row in range(abs(height)):
         pixels = data[offset + row * stride:offset + row * stride + width * channels]
         for index in range(0, len(pixels), channels):
-            if max(abs(pixels[index + channel] - first[channel]) for channel in range(3)) > tolerance:
-                return False
+            for channel in range(3):
+                value = pixels[index + channel]
+                minimum[channel] = min(minimum[channel], value)
+                maximum[channel] = max(maximum[channel], value)
+                if maximum[channel] - minimum[channel] > tolerance:
+                    return False
     return True
 
 
@@ -513,25 +528,37 @@ def distinct(entries, keys):
 
 
 def tally(entries, keys, count):
-    totals = {}
+    totals, invalid = {}, {}
     for entry in entries:
         key = json.dumps([entry.get(name) for name in keys])
         value = entry.get(count)
-        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) and not isinstance(value, bool) else 0)
-    return totals
+        if type(value) is not int or value < 0:
+            row = {name: entry.get(name) for name in keys}
+            row[count] = value
+            invalid.setdefault(key, []).append(row)
+            continue
+        totals[key] = totals.get(key, 0) + value
+    return totals, invalid
 
 
 def diff_entries(before, now, keys, count):
     if before is None or now is None:
         return None
-    left, right = tally(before, keys, count), tally(now, keys, count)
+    left, invalid_before = tally(before, keys, count)
+    right, invalid_now = tally(now, keys, count)
+    invalid_keys = invalid_before.keys() | invalid_now.keys()
+    for key in invalid_keys:
+        left.pop(key, None)
+        right.pop(key, None)
 
     def fields(key, **values):
         return {**dict(zip(keys, json.loads(key))), **values}
 
     return {"onlyBefore": [fields(key, **{count: left[key]}) for key in sorted(left) if key not in right],
             "onlyNow": [fields(key, **{count: right[key]}) for key in sorted(right) if key not in left],
-            "both": [fields(key, before=left[key], now=right[key]) for key in sorted(left) if key in right]}
+            "both": [fields(key, before=left[key], now=right[key]) for key in sorted(left) if key in right],
+            "invalidBefore": [row for key in sorted(invalid_before) for row in invalid_before[key]],
+            "invalidNow": [row for key in sorted(invalid_now) for row in invalid_now[key]]}
 
 
 def missing_functions(run):
@@ -555,12 +582,28 @@ def report_incomplete(run):
     return value if type(value) is bool else None
 
 
+def missing_function_call_changes(diff, truncated):
+    if diff is None:
+        return None
+    partial = any(type(value) is int and value > 0 for value in truncated.values())
+    changes = []
+    for entry in diff["both"]:
+        delta = entry["now"] - entry["before"]
+        if delta:
+            changes.append({**{key: entry.get(key) for key in ("library", "name")},
+                            "before": entry["before"], "now": entry["now"], "delta": delta})
+    changes.sort(key=lambda entry: (-abs(entry["delta"]), str(entry["library"] or ""), str(entry["name"] or "")))
+    return {"partial": partial, "changes": changes}
+
+
 def compare_runs(summary, previous):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
         before, now = last_run(previous["titles"][title_id]), last_run(summary["titles"][title_id])
         before_frames = section(before.get("report") or {}, "frameMs")
         now_frames = section(now.get("report") or {}, "frameMs")
+        missing_diff = diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls")
+        missing_truncated = pair(truncated_functions(before), truncated_functions(now))
         compared[title_id] = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
                               "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
                               "reportIncomplete": pair(report_incomplete(before), report_incomplete(now)),
@@ -568,9 +611,10 @@ def compare_runs(summary, previous):
                                                      report_field(now, "longestFrameMs")),
                               "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                               "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
-                              "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
+                              "missingFunctions": missing_diff,
+                              "missingFunctionCallChanges": missing_function_call_changes(missing_diff, missing_truncated),
                               "missingFunctionsCount": pair(distinct(missing_functions(before), ("library", "name")), distinct(missing_functions(now), ("library", "name"))),
-                              "missingFunctionsTruncated": pair(truncated_functions(before), truncated_functions(now)),
+                              "missingFunctionsTruncated": missing_truncated,
                               "unsupportedInstructions": diff_entries(unsupported_instructions(before), unsupported_instructions(now), UNSUPPORTED_KEYS, "count"),
                               "unsupportedInstructionsCount": pair(distinct(unsupported_instructions(before), UNSUPPORTED_KEYS),
                                                                    distinct(unsupported_instructions(now), UNSUPPORTED_KEYS)),
@@ -639,6 +683,21 @@ def render_compare(compared):
                 both = ", ".join(f"{names([entry])}: {entry['before']} -> {entry['now']}" for entry in diff["both"]) or "none"
                 details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: "
                                f"only before: {before}; only now: {now}; in both: {both}")
+            if diff:
+                unit = "calls" if key == "missingFunctions" else "occurrences"
+                for side, invalid_key in (("baseline", "invalidBefore"), ("candidate", "invalidNow")):
+                    invalid_rows = diff[invalid_key]
+                    if invalid_rows:
+                        rows = ", ".join(f"{names([entry])} ({unit}={json.dumps(entry.get('calls' if key == 'missingFunctions' else 'count'), ensure_ascii=False, sort_keys=True)})"
+                                          for entry in invalid_rows)
+                        details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: invalid count on {side} for {rows}; excluded from numeric diff.")
+        changes = title["missingFunctionCallChanges"]
+        if changes and changes["changes"]:
+            partial = " (partial; retained entries only)" if changes["partial"] else ""
+            ranked = ", ".join(f"{names([entry])} {entry['delta']:+d}" for entry in changes["changes"])
+            details.append(f"{title['name']} ({title_id}), largest persistent missing-function call changes{partial}: {ranked}")
+        elif changes and changes["partial"]:
+            details.append(f"{title['name']} ({title_id}), largest persistent missing-function call changes are partial; no retained changes to rank.")
         for label, values in measures:
             format_value = display_incomplete if label == "Native report incomplete" else display
             row = [title["name"], title_id, label, format_value(values["before"]), format_value(values["now"])]
@@ -1721,6 +1780,7 @@ def write_summary(output, summary):
 
 def saved_smoke_group(runs):
     samples = []
+    rendered = sum(run["outcome"] == "rendering" for run in runs)
     for run in runs:
         fps = run.get("fps")
         if run["outcome"] == "rendering" and type(fps) in (int, float) and 0 <= fps <= sys.float_info.max:
@@ -1731,7 +1791,9 @@ def saved_smoke_group(runs):
     if samples:
         lower, upper = samples[(count - 1) // 2], samples[count // 2]
         fps.update(min=samples[0], median=lower + (upper - lower) / 2, max=samples[-1])
-    return {"outcomes": [run["outcome"] for run in runs], "fps": fps}
+    return {"outcomes": [run["outcome"] for run in runs],
+            "rendering": {"count": rendered, "total": len(runs), "percent": rendered * 100 / len(runs)},
+            "fps": fps}
 
 
 def saved_smoke_title(title):
@@ -1748,21 +1810,24 @@ def saved_smoke_title(title):
 
 def render_saved_smoke_comparison(titles):
     lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
-             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+             "Rendering rate counts runs that reached rendering, with the denominator shown.", "",
+             "| Title | ID | Side | Version | Cache | Outcomes | Rendering | FPS samples | Median FPS | FPS range |",
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |"]
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
             entry = title[side]
             if entry is None:
-                row = heading + ["-", "-", "not recorded", "-", "-", "-"]
+                row = heading + ["-", "-", "not recorded", "-", "-", "-", "-"]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
                 continue
             for cache, group in entry["groups"].items():
                 outcomes = ", ".join(f"{name} {count}" for name, count in Counter(group["outcomes"]).items())
                 fps = group["fps"]
                 bounds = f"{display(fps['min'])} to {display(fps['max'])}" if fps["count"] else "-"
+                rendering = group["rendering"]
                 row = heading + [entry["version"] or "-", cache, outcomes,
+                                 f"{rendering['count']}/{rendering['total']} ({rendering['percent']:.1f}%)",
                                  f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)
