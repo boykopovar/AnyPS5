@@ -4,9 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "Decoder/Png.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -17,7 +15,6 @@
 #include <source_location>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -28,8 +25,8 @@
 #include <windows.h>
 #include <psapi.h>
 #elif defined(__APPLE__)
-#include <mach/mach.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #else
 #include <sys/mman.h>
@@ -49,50 +46,74 @@ static void TamperContextOnRead(std::uintptr_t address, std::size_t) {
     }
 }
 
+static void* gTrappedPngPage = nullptr;
+static std::size_t gTrappedPngPageSize = 0;
+static unsigned gTrappedPngReadCalls = 0;
+
 static void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
     std::fprintf(stderr, "%s:%u: PNG decoder assertion failed\n", location.file_name(), location.line());
     std::abort();
 }
 
-static std::size_t ResidentBytes() {
+static void ResolveTrappedPngHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (!gTrappedPngPage) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(gTrappedPngPage);
+    if (address >= base && address < base + gTrappedPngPageSize) {
+        ++gTrappedPngReadCalls;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+}
+
+static void ProtectTrappedPngPage(bool noAccess) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PAGE_NOACCESS : PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PROT_NONE : PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+static std::size_t PeakVirtualBytes() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
     counters.cb = sizeof(counters);
     Require(K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0);
-    return static_cast<std::size_t>(counters.WorkingSetSize);
+    Require(counters.PeakPagefileUsage > 0);
+    return static_cast<std::size_t>(counters.PeakPagefileUsage);
 #elif defined(__APPLE__)
-    mach_task_basic_info info{};
-    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-    Require(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS);
-    return static_cast<std::size_t>(info.resident_size);
+    rusage usage{};
+    Require(getrusage(RUSAGE_SELF, &usage) == 0);
+    Require(usage.ru_maxrss > 0);
+    return static_cast<std::size_t>(usage.ru_maxrss);
 #else
-    std::FILE* statm = std::fopen("/proc/self/statm", "r");
-    Require(statm != nullptr);
-    unsigned long pages = 0;
-    unsigned long resident = 0;
-    Require(std::fscanf(statm, "%lu %lu", &pages, &resident) == 2);
-    Require(std::fclose(statm) == 0);
-    const long pageSize = sysconf(_SC_PAGESIZE);
-    Require(pageSize > 0);
-    return static_cast<std::size_t>(resident) * static_cast<std::size_t>(pageSize);
+    std::FILE* status = std::fopen("/proc/self/status", "r");
+    Require(status != nullptr);
+    unsigned long peakKb = 0;
+    bool found = false;
+    char line[256];
+    while (std::fgets(line, sizeof(line), status) != nullptr) {
+        if (std::sscanf(line, "VmPeak: %lu kB", &peakKb) == 1) {
+            found = true;
+            break;
+        }
+    }
+    Require(std::fclose(status) == 0);
+    Require(found);
+    Require(peakKb > 0);
+    return static_cast<std::size_t>(peakKb) * 1024u;
 #endif
 }
 
 template <typename Call>
 static std::int32_t CallWithoutHugeAllocation(Call call) {
-    const std::size_t before = ResidentBytes();
-    std::atomic<bool> sampling{true};
-    std::atomic<std::size_t> peak{before};
-    std::thread sampler([&] {
-        while (sampling.load()) {
-            const std::size_t now = ResidentBytes();
-            std::size_t current = peak.load();
-            while (now > current && !peak.compare_exchange_weak(current, now)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    });
+    const std::size_t before = PeakVirtualBytes();
     std::int32_t result = 0;
     bool threw = false;
     try {
@@ -100,10 +121,10 @@ static std::int32_t CallWithoutHugeAllocation(Call call) {
     } catch (...) {
         threw = true;
     }
-    sampling.store(false);
-    sampler.join();
+    const std::size_t after = PeakVirtualBytes();
     Require(!threw);
-    Require(peak.load() < before + (256ull << 20));
+    Require(after >= before);
+    Require(after < before + (256ull << 20));
     return result;
 }
 
@@ -1092,6 +1113,58 @@ int main() {
     for (std::size_t pixel = 0; pixel < 6; ++pixel) {
         for (std::size_t c = 0; c < 3; ++c) Require(image[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
         Require(image[pixel * 4 + 3] == 0x77);
+    }
+
+    {
+#ifdef _WIN32
+        SYSTEM_INFO systemInfo{};
+        GetSystemInfo(&systemInfo);
+        const std::size_t trappedPageSize = systemInfo.dwPageSize;
+        auto* trappedPage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, trappedPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(trappedPage != nullptr);
+#else
+        const long trappedPageLong = sysconf(_SC_PAGESIZE);
+        Require(trappedPageLong > 0);
+        const std::size_t trappedPageSize = static_cast<std::size_t>(trappedPageLong);
+        auto* trappedPage = static_cast<std::uint8_t*>(mmap(nullptr, trappedPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(trappedPage != MAP_FAILED);
+#endif
+        Require(rgbPng.size() <= trappedPageSize);
+        std::memcpy(trappedPage, rgbPng.data(), rgbPng.size());
+        gTrappedPngPage = trappedPage;
+        gTrappedPngPageSize = trappedPageSize;
+        gTrappedPngReadCalls = 0;
+        ProtectTrappedPngPage(true);
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ResolveTrappedPngHook);
+        const PngDecParseParam trappedParse{trappedPage, static_cast<std::uint32_t>(rgbPng.size()), 0};
+        info = {};
+        errno = 71;
+        Require(scePngDecParseHeader(&trappedParse, &info) == 0);
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 1);
+        ProtectTrappedPngPage(true);
+        std::vector<std::uint8_t> trappedImage(3 * 2 * 4, 0xCC);
+        PngDecDecodeParam trappedDecode = DecodeParam(rgbPng, trappedImage);
+        trappedDecode.png_mem_addr = trappedPage;
+        info = {};
+        errno = 71;
+        Require(scePngDecDecode(handle, &trappedDecode, &info) == (3 << 16 | 2));
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 2);
+        for (std::size_t pixel = 0; pixel < 6; ++pixel) {
+            for (std::size_t c = 0; c < 3; ++c) Require(trappedImage[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
+            Require(trappedImage[pixel * 4 + 3] == 0x77);
+        }
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+        gTrappedPngPage = nullptr;
+        gTrappedPngPageSize = 0;
+#ifdef _WIN32
+        Require(VirtualFree(trappedPage, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(trappedPage, trappedPageSize) == 0);
+#endif
     }
 
     const PngDecCreateParam narrowParam{sizeof(PngDecCreateParam), 0, 9};
