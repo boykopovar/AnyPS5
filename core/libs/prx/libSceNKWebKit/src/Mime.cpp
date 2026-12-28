@@ -986,6 +986,11 @@ bool ShouldTreatURLSchemeAsNoAccess(const WtfAbi::StringImpl* scheme) {
     return HasScheme(g_noAccessSchemes, scheme);
 }
 
+bool ShouldTreatURLSchemeAsSecure(const WtfAbi::StringImpl* scheme) {
+    std::lock_guard lock(g_schemeMutex);
+    return HasScheme(g_secureSchemes, scheme);
+}
+
 bool ShouldPartitionCacheForURLScheme(const WtfAbi::StringImpl* scheme) {
     std::lock_guard lock(g_schemeMutex);
     return HasScheme(g_cachePartitionedSchemes, scheme);

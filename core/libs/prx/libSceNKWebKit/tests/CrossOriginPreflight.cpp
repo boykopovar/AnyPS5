@@ -1117,6 +1117,7 @@ static void TestGuestPointers() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestSingleton();
     TestLifetime();
     TestStatusAndAccessCheck();
