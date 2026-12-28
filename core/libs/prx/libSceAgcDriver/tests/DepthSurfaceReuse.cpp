@@ -810,6 +810,40 @@ void TestRetiredSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestLookupsFollowSurfaceLifetime(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto depthBytes = DepthSliceBytes(extent, 2u);
+    const auto stencilBytes = DepthSliceBytes(extent, 1u);
+    const DepthTarget first{0xa0000000, 0xa0800000, extent, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0};
+    const DepthTarget second{0xa1000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    const auto expect = [&](bool firstLive, bool secondLive, const char* message) {
+        Require(DepthSurfaceAt(first.address) == firstLive && DepthSurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(Depth16SurfaceAt(first.address) == firstLive && Depth16SurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(DepthSurfaceOverlaps(context.device, first.address + depthBytes - 1u, 1u) == firstLive && DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes - 1u, 1u) == firstLive, message);
+        Require(!DepthSurfaceOverlaps(context.device, first.address + depthBytes, 1u) && !DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes, 1u), message);
+        Require(DepthSurfaceAt(second.address) == secondLive && !Depth16SurfaceAt(second.address) && DepthSurfaceOverlaps(context.device, second.address, 1u) == secondLive, message);
+    };
+    expect(false, false, "a lookup found a depth surface that was never created");
+    for (int pass = 0; pass < 3; ++pass) {
+        DepthSurfaceView(context, first);
+        expect(true, false, "a lookup missed a depth surface that was just bound");
+        DepthSurfaceView(context, second);
+        expect(true, true, "a lookup missed one of two bound depth surfaces");
+        RetireDepthSurfaces(context.device, first.address + depthBytes, 1u);
+        expect(true, true, "retiring memory behind a depth plane retired its surface");
+        RetireDepthSurfaces(context.device, pass == 0 ? first.address : first.stencilAddress, 1u);
+        expect(false, true, "a lookup found a retired depth surface");
+        DepthSurfaceView(context, first);
+        expect(true, true, "a lookup missed a depth surface bound again after it was retired");
+        RetireDepthSurfaces(context.device, first.address, second.address + 1u - first.address);
+        expect(false, false, "a lookup found a depth surface after a range over both was retired");
+    }
+    DepthSurfaceView(context, second);
+    ClearDepthSurfaces(context.device);
+    expect(false, false, "a lookup found a depth surface after its device was cleared");
+}
+
 void TestDisplacedSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     const auto destroyed = [](VkImage image) { return std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(); };
@@ -1244,6 +1278,66 @@ std::size_t stencilBaselineFlushes = 0;
 void FlushStencilBaseline(std::uint64_t address, std::size_t bytes) {
     ++stencilBaselineFlushes;
     static_cast<void>(FlushDepthPlanes(address, bytes, DepthPlaneScope::Whole));
+}
+
+void TestCaptureReadKeepsPendingClear(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto planeBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    const auto htileBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    GuestBlock block(planeBytes + 65536u);
+    auto storageContext = context;
+    storageContext.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    };
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    DepthTarget target{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    target.htileAddress = block.Address() + planeBytes;
+    const auto created = createdImages.size();
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE && createdImages.size() > created, "the depth fixture must render");
+    const auto image = createdImages[created];
+    Require(DepthPlanesStale(), "the depth fixture must have pending results");
+    NoteHtileDepthClear(target.htileAddress, htileBytes);
+    clearedImages.clear();
+    std::vector<std::byte> recorded;
+    const auto planes = ReadHostDepthPlanes([&](std::uint64_t, std::span<const std::byte> bytes) { recorded.insert(recorded.end(), bytes.begin(), bytes.end()); });
+    Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "reading the host's depth planes for a capture applied the surface's pending depth clear");
+    Require(planes.read == 1u && planes.left == 0u && recorded.size() == planeBytes, "the capture read did not record the whole plane of a pending depth clear");
+    std::vector<float> depths(recorded.size() / sizeof(float));
+    std::memcpy(depths.data(), recorded.data(), recorded.size());
+    Require(std::ranges::all_of(depths, [](float depth) { return depth == 1.0f; }), "the capture read did not record the pending depth clear's value");
+    clearedImages.clear();
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "the depth fixture must render again");
+    Require(std::ranges::find(clearedImages, image) != clearedImages.end(), "the depth clear left pending by the capture read was not applied when the surface was bound again");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCaptureReadLeavesGcnPlane(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto planeBytes = static_cast<std::size_t>(extent.width) * extent.height * 4u;
+    GuestBlock block(planeBytes + 65536u);
+    auto storageContext = context;
+    storageContext.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    };
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    DepthTarget target{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.gcn = true;
+    target.gcnTileMode = TextureTileMode::kGcnDepth2D64;
+    target.gcnSliceTiles = extent.width / 8u * (extent.height / 8u);
+    target.depthSlicePitch = static_cast<std::uint32_t>(planeBytes);
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "the PS4 depth fixture must render");
+    Require(DepthPlanesStale(), "the PS4 depth fixture must have pending results");
+    std::vector<std::byte> recorded;
+    const auto planes = ReadHostDepthPlanes([&](std::uint64_t, std::span<const std::byte> bytes) { recorded.insert(recorded.end(), bytes.begin(), bytes.end()); });
+    Require(planes.read == 0u && planes.left == 1u && recorded.empty(), "the capture read recorded a depth plane in a PS4 tile mode instead of counting it left (read " + std::to_string(planes.read) + ", left " + std::to_string(planes.left) + ", " + std::to_string(recorded.size()) + " bytes)");
+    ClearDepthSurfaces(context.device);
 }
 
 void TestUnwatchedStencilRefresh(const Context& context, bool failRefresh) {
@@ -1799,6 +1893,14 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         TestUnwatchedDepthReplacement(context);
         return;
     }
+    if (mode == "capture-pending-clear") {
+        TestCaptureReadKeepsPendingClear(context);
+        return;
+    }
+    if (mode == "capture-gcn-plane") {
+        TestCaptureReadLeavesGcnPlane(context);
+        return;
+    }
     Require(mode.empty(), "unknown depth surface test mode");
     TestFailedPlaneCopyConstruction(context);
     TestD16StencilFallback(context);
@@ -1827,6 +1929,8 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestUnmappedStalePlaneFlush(context);
     TestReadOnlyStalePlaneFlush(context);
     TestPartiallyResidentPlanes(context);
+    TestCaptureReadKeepsPendingClear(context);
+    TestCaptureReadLeavesGcnPlane(context);
     constexpr std::uint64_t depth32 = 0x40000000;
     constexpr std::uint64_t depth16 = 0x50000000;
     constexpr std::uint64_t depthStencil = 0x60000000;
@@ -1919,6 +2023,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         Require(clearsAfter(2u * sliceHtile) == std::vector<VkImage>{firstImage, secondImage}, "an HTILE clear over both slices must clear both");
     }
     TestRetiredSurfaceRelease(context);
+    TestLookupsFollowSurfaceLifetime(context);
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);

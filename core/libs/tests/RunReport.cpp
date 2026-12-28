@@ -1330,6 +1330,29 @@ void LongestFrameTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
 }
 
+void RedZoneRecordTest() {
+    Require(!RunReport::ParseRedZoneRecord(nullptr, 12u).has_value(), "a null red-zone record must be rejected");
+    const std::array<std::uint8_t, 11> tooShort{};
+    Require(!RunReport::ParseRedZoneRecord(tooShort.data(), tooShort.size()).has_value(), "a short red-zone record must be rejected");
+    const std::array<std::uint8_t, 16> raw{
+        0xf8, 0x02, 0x00, 0x00,
+        0x06, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0xaa, 0xbb, 0xcc, 0xdd,
+    };
+    const auto parsed = RunReport::ParseRedZoneRecord(raw.data(), raw.size());
+    Require(parsed && parsed->leaves == 760u && parsed->unframed == 6u && parsed->imagesWithoutBounds == 1u,
+            "red-zone record fields were not parsed as little-endian u32s");
+    auto report = SampleReport();
+    Require(!Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"redZone\""),
+            "redZone must be omitted when absent");
+    report.redZone = parsed;
+    const auto text = RunReport::Serialize(report, RunReport::HostIdentifiers{});
+    Require(Contains(text, "\"redZone\": {") && Contains(text, "\"leaves\": 760")
+            && Contains(text, "\"unframed\": 6") && Contains(text, "\"imagesWithoutBounds\": 1"),
+            "redZone object was not serialized properly: " + text);
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1984,6 +2007,7 @@ int main(int argc, char** argv) {
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
         Run("longest-frame", LongestFrameTest);
+        Run("red-zone-record", RedZoneRecordTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);

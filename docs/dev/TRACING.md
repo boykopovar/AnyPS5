@@ -61,6 +61,11 @@ The match is a case-sensitive substring of the stage name and limits the display
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
+When a title flips on several video outputs, use `--output-handle 7` to include only lines with `output=7`.
+The time window still starts at the first logged flip across all outputs. The selected flips alone contribute
+to stage averages and the outlier list. Lines without an output handle remain in the default report.
+A filtered JSON report identifies the chosen handle in `output`.
+
 Use `--outliers N` to also list the N longest recorded `flip_interval_ms` values in the selected window:
 
 ```sh
@@ -82,7 +87,7 @@ overlap. The interval measures host flip completions. With `--json`, requesting 
 | `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. On Windows the trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
-| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears, plus declared writable buffer ranges (excluding read-only ranges, BDA reach, and BDA whole-heap spans) intersecting live storage-image DCC key ranges, logged as `[dcc-keys] possible writer` with compute program address or draw stage variant IDs, surface, key extent, buffer bounds, overlap, packet opcode and queue. |
+| `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears, plus declared writable buffer ranges (excluding read-only ranges, BDA reach, and BDA whole-heap spans) and HLE buffer fill and copy destinations intersecting live storage-image DCC key ranges, logged as `[dcc-keys] possible writer` with compute program address, draw stage variant IDs, fill pattern, or copy program and source address, surface, key extent, buffer bounds, overlap, packet opcode and queue. |
 | `APS5_TRACE_DISPATCH_CACHE` | Compute dispatch cache hits, misses and changed user-data words. |
 | `APS5_TRACE_DISPATCH_IO` | Compute dispatch queue, submission serial, shader and resources; value `2` also prints small user-data buffers. |
 | `APS5_TRACE_DRAW_CACHE` | Draw-cache lookups, hits, misses, and key differences, reported every ten seconds. |
@@ -274,6 +279,18 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+### Checking a present gap before exporting intervals
+
+Run `python3 tools/trace_intervals_csv.py summary.jsonl --require-complete` before importing
+a capture into a comparison sheet. If the command reports an unexpected present number, open
+the two adjacent interval records in the source file. Add the earlier record's `presents` to
+its `window.first_present`.
+
+For example, a window starting at present 120 with 30 presents requires the next window to start
+at 150. A start of 151 leaves one present unaccounted for even if the time boundaries touch.
+The strict export exits 2 before writing CSV. Inspect the source capture for a missing interval
+before using the default export to examine individual rows.
 
 ## AnyPS5 Diagnostics
 

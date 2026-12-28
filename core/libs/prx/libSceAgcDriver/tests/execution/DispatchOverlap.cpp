@@ -384,7 +384,12 @@ std::uint64_t SkippedBetweenDispatches(bool afterFlush, bool queue0) {
     return Overlapped() - before;
 }
 
-std::array<std::uint64_t, 3> MovedDispatchInRun(bool movedFirst, bool conflict, bool queue0) {
+std::uint64_t MovedDispatches() {
+    const auto counts = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    return counts.moved + counts.recipeMoved;
+}
+
+std::pair<std::uint64_t, std::uint64_t> MovedDispatchInRun(bool movedFirst, bool conflict, bool queue0) {
     Clear();
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Spare[lane] = lane + 7u;
     auto words = Header();
@@ -405,14 +410,14 @@ std::array<std::uint64_t, 3> MovedDispatchInRun(bool movedFirst, bool conflict, 
         AddBuffer(words, 0x244u, Copied);
         AddDispatch(words, CopyCode.data());
     }
-    const auto moveBefore = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    const auto moveBefore = MovedDispatches();
     const auto before = Overlapped();
     Submit(words, queue0);
     const auto joined = Overlapped() - before;
-    const auto moveAfter = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    const auto moved = MovedDispatches() - moveBefore;
     Expect(Copied, 7, "moved dispatch read result");
     Expect(conflict ? Spare : Targets[2], 1, "dispatch paired with moved dispatch");
-    return {joined, moveAfter.moved - moveBefore.moved, moveAfter.checked - moveBefore.checked};
+    return {joined, moved};
 }
 
 void OrderedTemplateRefreshHostVisible(bool queue0) {
@@ -460,7 +465,6 @@ int main(int argc, char** argv) {
         WarmImage();
 
         std::uint64_t movedChecked = 0;
-        std::uint64_t movedTried = 0;
         for (const bool queue0 : {false, true}) {
             const std::string where = queue0 ? "queue 0: " : "compute ring: ";
             for (int round = 0; round < 3; ++round) {
@@ -507,15 +511,14 @@ int main(int argc, char** argv) {
                 const auto skippedUnordered = SkippedBetweenDispatches(false, queue0);
                 check(skippedUnordered == disjointExpected, where + "skipped dispatch without flush, round " + std::to_string(round + 1) + ": " + std::to_string(skippedUnordered) + " joined a run, expected " + std::to_string(disjointExpected));
                 for (const auto [movedFirst, conflict] : std::array<std::pair<bool, bool>, 3>{{{true, true}, {true, false}, {false, false}}}) {
-                    const auto [movedJoined, movedHits, movedAttempts] = MovedDispatchInRun(movedFirst, conflict, queue0);
+                    const auto [movedJoined, movedHits] = MovedDispatchInRun(movedFirst, conflict, queue0);
                     movedChecked += movedHits;
-                    movedTried += movedAttempts;
                     const auto movedExpected = conflict ? 0u : disjointExpected;
                     if (conflict || movedHits != 0) check(movedJoined == movedExpected, where + (conflict ? "dispatch over a moved dispatch's buffer" : "dispatch disjoint from a moved dispatch") + ", round " + std::to_string(round + 1) + ": " + std::to_string(movedJoined) + " joined a run, expected " + std::to_string(movedExpected));
                 }
             }
         }
-        if (movedTried != 0) check(movedChecked != 0, "moved dispatch overlap test did not exercise a moved dispatch");
+        check(movedChecked != 0, "moved dispatch overlap test did not exercise a moved dispatch");
         std::printf("dispatch overlap: %s\n", writes ? "unordered dispatches writing one buffer ran in one run, each keeping its own data" : off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
 
         LibcRunShutdown_nid_postfix();
