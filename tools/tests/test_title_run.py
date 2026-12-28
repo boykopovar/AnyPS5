@@ -198,61 +198,6 @@ def bmp(path, width, height, color):
     return path
 
 
-class NativeProvenanceTests(unittest.TestCase):
-    def test_non_string_format_cannot_discard_a_conflicting_summary_identity(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "summary.jsonl"
-            clean = {"commit": "a" * 12, "dirty": False, "presents": 60, "window": {"ms": 1000}}
-            for declared_format in [None, 7, [], ""]:
-                conflicting = dict(clean, commit="b" * 12, format=declared_format)
-                path.write_text("\n".join(map(json.dumps, [clean, conflicting])), encoding="utf-8")
-                parsed = title_run.read_summary(path)
-                native = {"native": {"summary": parsed.get("native", [])}}
-                with self.subTest(format=declared_format):
-                    self.assertEqual(title_run.title_run_provenance.qualification(native,
-                        {"commit": "a" * 40, "dirty": False})["status"], "conflicting")
-
-    def test_capture_identity_is_kept_when_only_periodic_frames_are_counted(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "summary.jsonl"
-            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "interval_end_s": 1, "presents": 60, "window": {"ms": 1000}}
-            capture = {"commit": "b" * 12, "dirty": False, "presents": 1000, "window": {"ms": 1000}}
-            incomplete = periodic.copy()
-            del incomplete["interval_end_s"]
-            for row, expected in ((periodic, 60.0), (incomplete, 1000.0)):
-                with self.subTest(row=row):
-                    path.write_text("\n".join(map(json.dumps, [row, capture])), encoding="utf-8")
-                    parsed = title_run.read_summary(path)
-                    self.assertEqual(parsed["fps"], expected)
-                    run = {"native": {"summary": parsed.get("native", [])}}
-                    result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
-                    self.assertEqual(result["status"], "conflicting")
-
-    def test_integer_dirty_cannot_merge_with_false_during_summary_deduplication(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "summary.jsonl"
-            path.write_text("\n".join(json.dumps({"commit": "a" * 12, "dirty": value}) for value in [False, 0]), encoding="utf-8")
-            parsed = title_run.read_summary(path)
-            result = title_run.title_run_provenance.qualification({"native": {"summary": parsed.get("native", [])}},
-                                                                 {"commit": "a" * 40, "dirty": False})
-            self.assertEqual(result["status"], "unknown")
-
-    def test_legacy_summary_still_compares_metrics_with_unknown_native_provenance(self):
-        legacy = summary({"PPSA00001": {"name": "Fixture", "version": "1", "runs": [run("rendering", fps=60)]}})
-        compared = json.loads(title_run.compare_json(legacy, legacy))["titles"]["PPSA00001"]
-        self.assertEqual(compared["fps"], {"before": 60, "now": 60})
-        self.assertEqual(compared["provenance"]["now"]["status"], "unknown")
-        self.assertIn("unknown", title_run.render_markdown(legacy))
-
-    def test_report_only_clean_identity_and_unknown_or_modified_sources(self):
-        observed = {"native": {"report": {"commit": "a" * 40, "modified": False}}}
-        for source, expected in [({"commit": "a" * 12, "dirty": False}, "matched"),
-                                 ({"commit": "a" * 12, "dirty": True}, "source-modified"),
-                                 ({"commit": "a" * 12, "dirty": 0}, "unknown"), ({}, "unknown")]:
-            with self.subTest(source=source):
-                self.assertEqual(title_run.title_run_provenance.qualification(observed, source)["status"], expected)
-
-
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -532,6 +477,61 @@ def summary(titles):
     return {"build": {"commit": "abc1234", "dirty": False, "note": "main + #6814"},
             "machine": {"os": "Windows 11", "gpu": "Radeon 860M", "driver": "32.0.13058.8001", "cpu": "Ryzen AI 7 350"},
             "runs": 2, "seconds": 60, "titles": titles}
+
+
+class NativeProvenanceTests(unittest.TestCase):
+    def test_non_string_format_cannot_discard_a_conflicting_summary_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            clean = {"commit": "a" * 12, "dirty": False, "presents": 60, "window": {"ms": 1000}}
+            for declared_format in [None, 7, [], ""]:
+                conflicting = dict(clean, commit="b" * 12, format=declared_format)
+                path.write_text("\n".join(map(json.dumps, [clean, conflicting])), encoding="utf-8")
+                parsed = title_run.read_summary(path)
+                native = {"native": {"summary": parsed.get("native", [])}}
+                with self.subTest(format=declared_format):
+                    self.assertEqual(title_run.title_run_provenance.qualification(native,
+                        {"commit": "a" * 40, "dirty": False})["status"], "conflicting")
+
+    def test_capture_identity_is_kept_when_only_periodic_frames_are_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "interval_end_s": 1, "presents": 60, "window": {"ms": 1000}}
+            capture = {"commit": "b" * 12, "dirty": False, "presents": 1000, "window": {"ms": 1000}}
+            incomplete = periodic.copy()
+            del incomplete["interval_end_s"]
+            for row, expected in ((periodic, 60.0), (incomplete, 1000.0)):
+                with self.subTest(row=row):
+                    path.write_text("\n".join(map(json.dumps, [row, capture])), encoding="utf-8")
+                    parsed = title_run.read_summary(path)
+                    self.assertEqual(parsed["fps"], expected)
+                    run = {"native": {"summary": parsed.get("native", [])}}
+                    result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
+                    self.assertEqual(result["status"], "conflicting")
+
+    def test_integer_dirty_cannot_merge_with_false_during_summary_deduplication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            path.write_text("\n".join(json.dumps({"commit": "a" * 12, "dirty": value}) for value in [False, 0]), encoding="utf-8")
+            parsed = title_run.read_summary(path)
+            result = title_run.title_run_provenance.qualification({"native": {"summary": parsed.get("native", [])}},
+                                                                 {"commit": "a" * 40, "dirty": False})
+            self.assertEqual(result["status"], "unknown")
+
+    def test_legacy_summary_still_compares_metrics_with_unknown_native_provenance(self):
+        legacy = summary({"PPSA00001": {"name": "Fixture", "version": "1", "runs": [run("rendering", fps=60)]}})
+        compared = json.loads(title_run.compare_json(legacy, legacy))["titles"]["PPSA00001"]
+        self.assertEqual(compared["fps"], {"before": 60, "now": 60})
+        self.assertEqual(compared["provenance"]["now"]["status"], "unknown")
+        self.assertIn("unknown", title_run.render_markdown(legacy))
+
+    def test_report_only_clean_identity_and_unknown_or_modified_sources(self):
+        observed = {"native": {"report": {"commit": "a" * 40, "modified": False}}}
+        for source, expected in [({"commit": "a" * 12, "dirty": False}, "matched"),
+                                 ({"commit": "a" * 12, "dirty": True}, "source-modified"),
+                                 ({"commit": "a" * 12, "dirty": 0}, "unknown"), ({}, "unknown")]:
+            with self.subTest(source=source):
+                self.assertEqual(title_run.title_run_provenance.qualification(observed, source)["status"], expected)
 
 
 @unittest.skipUnless(os.name == "posix", "executable script fixture requires POSIX")
