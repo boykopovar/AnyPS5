@@ -1477,6 +1477,43 @@ void CheckPrivateWriteNotices() {
     VirtualFree(memory, 0, MEM_RELEASE);
 }
 
+void CheckHeldArming() {
+    constexpr std::size_t Block = 0x10000;
+    NoticeScope notices(true);
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * Block));
+    Require(memory != nullptr, "held arming reservation failed");
+    mappings.Commit(memory, 2 * Block, PAGE_READWRITE, Block, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    std::array<void*, 64> written{};
+    const auto walk = [&] {
+        std::size_t count = written.size();
+        Require(mappings.Collect(address, 2 * Block, written.data(), &count, true), "a private range was not collected while its arming was held");
+        return count;
+    };
+    Require(mappings.ArmNotices(address, Block), "a block was not armed before its arming was held");
+    storeNotices.clear();
+    mappings.HoldArming(address + 3 * Small, Small);
+    Require(notices.Take(address) && RegionAt(memory).Protect == PAGE_READWRITE, "holding the arming of an armed block gave no notice or left it read-only");
+    mappings.HoldArming(address + 3 * Small, Small);
+    Require(mappings.ArmingHeld(address, Small) && !mappings.ArmingHeld(address + Block, Block) && !mappings.ArmingHeld(address, 0), "a held page did not hold exactly its block");
+    Require(!mappings.ArmNotices(address, Small) && !mappings.ArmNotices(address, 2 * Block), "a block was armed for write notices while its arming was held");
+    Require(mappings.ArmNotices(address + Block, Block), "the block beside a held block was not armed");
+    static_cast<void>(walk());
+    const auto before = faults.load();
+    StoreInto(memory + Small, 4);
+    Require(faults.load() == before && walk() == 1 && written[0] == memory + Small, "a store into a held block faulted or was not collected");
+    for (int turn = 0; turn < 8; ++turn) Require(walk() == 0 && RegionAt(memory).Protect == PAGE_READWRITE, "clean walks write-protected a block while its arming was held");
+    mappings.ReleaseArming(address + 3 * Small, Small);
+    Require(mappings.ArmingHeld(address, Small) && !mappings.ArmNotices(address, Small), "releasing one of two holds released the block");
+    mappings.ReleaseArming(address + 3 * Small, Small);
+    Require(!mappings.ArmingHeld(address, Small), "releasing the last hold did not release the block");
+    Require(walk() == 0 && RegionAt(memory).Protect == PAGE_READONLY && !mappings.NoticesArmed(address, Small), "a clean walk after the release did not write-protect the block");
+    Require(mappings.ArmNotices(address, Small) && RegionAt(memory).Protect == PAGE_READONLY, "a block was not armed after its hold was released");
+    mappings.Reset(memory, 2 * Block);
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckArmingForgetsWrittenZeroPages() {
     NoticeScope notices(true);
     auto& mappings = Mappings::Get();
@@ -1915,6 +1952,7 @@ int main(int argc, char** argv) {
         CheckKnownZeroFirstReads();
         CheckArmedPrivateBlocks();
         CheckPrivateWriteNotices();
+        CheckHeldArming();
         CheckArmingForgetsWrittenZeroPages();
         CheckPrivateWriteNoticesNeedTheGate();
         CheckSharedWriteNotices();

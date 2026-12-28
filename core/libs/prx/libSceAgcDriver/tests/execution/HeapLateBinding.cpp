@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -250,6 +251,102 @@ void Sample(std::uint32_t queue, Slot& slot, const std::function<std::uint32_t(s
     RequireSampled(slot, expected, what);
 }
 
+struct LoneTexels {
+    LoneTexels() {
+        region = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(3u * BlockBytes, BlockBytes));
+        Require(region != nullptr, "cannot reserve guest memory for the lone image");
+        data = reinterpret_cast<std::uint32_t*>(region + BlockBytes);
+        Map();
+    }
+
+    void Map() {
+        GuestArena::GuestArenaCommit_nid_postfix(data, BlockBytes, GuestReadWrite, BlockBytes);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(data, BlockBytes, true, true, true);
+    }
+
+    void Unmap() {
+        AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(data), BlockBytes, nullptr, "test release");
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(data);
+        }
+        GuestArena::GuestArenaReset_nid_postfix(data, BlockBytes);
+    }
+
+    void Fill(std::uint32_t base) {
+        for (std::uint32_t index = 0; index < Width * Height; ++index) data[index] = base + index;
+    }
+
+    bool Armed() const {
+        return GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), BlockBytes);
+    }
+
+    bool Held() const {
+        return GuestArena::GuestArenaArmingHeld_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), BlockBytes);
+    }
+
+    std::uint8_t* region = nullptr;
+    std::uint32_t* data = nullptr;
+};
+
+void LoneTableTests(Slot& slot, Texels& texels, const Texels& other) {
+    constexpr std::uint32_t Turns = 16u;
+    LoneTexels lone;
+    auto* const shared = TablePointer;
+    TablePointer = new (lone.data) TableWords{};
+    SetRecord(1, texels.data);
+    (*KeysPointer)[0] = 1;
+    for (std::uint32_t turn = 0; turn < Turns; ++turn) Sample(0x20, slot, [&](std::uint32_t lane) { return texels.data[lane]; }, "an image table alone in its 64 KiB block, dispatch " + std::to_string(turn));
+    std::cout << "an image table alone in its 64 KiB block: " << (lone.Armed() ? "armed" : "not armed") << " after " << Turns << " dispatches\n";
+    SetRecord(1, other.data);
+    Sample(0x20, slot, [&](std::uint32_t lane) { return other.data[lane]; }, "an image table alone in its 64 KiB block, rewritten by the title");
+    TablePointer = shared;
+    lone.Unmap();
+}
+
+void LoneImportTests(Slot& slot, bool arms) {
+    const bool ownSettles = std::getenv("APS5_NO_DEFERRED_SETTLES") == nullptr;
+    const std::uint32_t remaps = arms ? 400u : 8u;
+    constexpr std::uint32_t Serves = 200;
+    LoneTexels lone;
+    SetRecord(3, lone.data);
+    (*KeysPointer)[0] = 3;
+    std::uint64_t unarmed = 0;
+    std::uint32_t most = 0;
+    std::uint64_t recorded = 0;
+    const auto recordedBefore = AgcDriver::Graphics::HostImportSettles().recorded;
+    for (std::uint32_t turn = 0; turn < remaps; ++turn) {
+        if (turn != 0u) {
+            lone.Unmap();
+            lone.Map();
+        }
+        const auto base = 0x10000u * (turn + 1u);
+        const auto before = AgcDriver::Graphics::HostImportSettles();
+        const auto name = "an image alone in its 64 KiB import, mapping " + std::to_string(turn);
+        lone.Fill(base);
+        Sample(0x20, slot, [&](std::uint32_t lane) { return base + lane; }, name + ": the first sample");
+        const bool armed = lone.Armed();
+        Require(!armed || (ownSettles && !lone.Held()), name + ": its block was armed before its import's first GPU use finished");
+        lone.Fill(base + 0x4000u);
+        Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x4000u + lane; }, name + ": a title write before it was armed");
+        if (!arms) continue;
+        std::uint32_t serve = 2;
+        for (; serve < Serves && !lone.Armed(); ++serve) Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x4000u + lane; }, name + ": a sample before it is armed");
+        const auto after = AgcDriver::Graphics::HostImportSettles();
+        Require((after.submitted != before.submitted) == ownSettles && (after.recorded != before.recorded) != ownSettles, name + ": its first GPU use was not made where this run expects it");
+        Require(lone.Armed(), name + ": its block was not armed after its import's first GPU use");
+        unarmed += serve;
+        most = std::max(most, serve);
+        recorded += after.recorded - before.recorded;
+        lone.Fill(base + 0x8000u);
+        Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x8000u + lane; }, name + ": a title write after it was armed");
+    }
+    lone.Unmap();
+    Require(arms || AgcDriver::Graphics::HostImportSettles().recorded == recordedBefore, "a first GPU use was recorded although private blocks are not armed");
+    std::cout << "an image alone in its 64 KiB import: " << remaps << " mappings sampled, " << unarmed << " dispatches before the arming, at most " << most << " for one mapping, " << recorded << " first uses recorded in a batch\n";
+}
+
 struct Fixture {
     Fixture() {
         data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, BlockBytes));
@@ -328,6 +425,14 @@ void RunTests() {
     WaitDone(slot, "two queues: the store");
     WaitDone(reader, "two queues: the sample behind the label");
     RequireSampled(reader, [](std::uint32_t lane) { return lane; }, "a sample on one queue ordered by a label after a store on another queue");
+
+#ifdef _WIN32
+    LoneTableTests(slot, first, second);
+    LoneImportTests(slot, arms);
+#else
+    LoneTableTests(slot, first, second);
+    LoneImportTests(slot, false);
+#endif
 
     const auto noticePages = GuestArena::GuestArenaWriteNoticePages_nid_no_patch();
     if (!AgcDriver::Graphics::BindlessImagesRequested()) {

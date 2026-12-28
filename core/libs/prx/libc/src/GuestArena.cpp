@@ -1458,6 +1458,42 @@ bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_
 #endif
 }
 
+void GuestArenaHoldArming_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    WindowsMappings::Get().HoldArming(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    WindowsMappings::Get().ReleaseArming(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+bool GuestArenaArmsPrivateBlocks_nid_no_patch() {
+#ifdef _WIN32
+    return WindowsMappings::ArmsPrivateBlocks();
+#else
+    return false;
+#endif
+}
+
+bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return WindowsMappings::Get().ArmingHeld(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
     accessObserver.store(callback, std::memory_order_release);
 }

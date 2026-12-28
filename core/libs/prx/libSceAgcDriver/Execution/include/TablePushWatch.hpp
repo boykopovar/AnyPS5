@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -10,6 +11,8 @@ namespace AgcDriver {
 
 class TablePushWatch {
 public:
+    static constexpr std::uint64_t Deferred = std::numeric_limits<std::uint64_t>::max();
+
     explicit TablePushWatch(PushPages& pages);
 
     std::uint64_t Watch(std::uint64_t address, std::uint64_t bytes);

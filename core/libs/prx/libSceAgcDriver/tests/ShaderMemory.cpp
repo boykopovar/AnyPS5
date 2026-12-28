@@ -9155,6 +9155,51 @@ void verifyBindlessTablePushReuse() {
 #endif
 }
 
+#ifdef _WIN32
+void verifyBindlessTableHeldArming() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+    const std::span heap(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    const auto first = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto second = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    std::fill_n(heap.begin(), 4u, first);
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    request.target.bindlessImages = true;
+    const auto capture = [&](const std::array<std::uint32_t, 8>& expected) {
+        const auto before = ResourceMaterializer::TableReuse().pushed;
+        AgcDriver::ShaderMemory memory({});
+        const auto result = memory.Capture(request);
+        const auto& column = result->snapshot.tables.tables.at(0);
+        require(column.words.at(column.codes.at(2)).dwords == expected, "bindless table held arming: a capture read a record's old words");
+        return ResourceMaterializer::TableReuse().pushed - before;
+    };
+    const auto address = reinterpret_cast<std::uintptr_t>(heap.data());
+    GuestArena::GuestArenaHoldArming_nid_no_patch(address, 4096u);
+    static_cast<void>(capture(first));
+    require(capture(first) == 0u && !GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(address, 4096u), "bindless table held arming: a table was armed or reused through the push channel while its arming was held");
+    heap[2] = second;
+    require(capture(second) == 0u && capture(second) == 0u, "bindless table held arming: a rewritten table was reused through the push channel while its arming was held");
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
+    heap[2] = first;
+    static_cast<void>(capture(first));
+    require(capture(first) != 0u, "bindless table held arming: a table written after the release was not reused through the push channel");
+    GuestArena::GuestArenaHoldArming_nid_no_patch(address, 4096u);
+    heap[2] = second;
+    static_cast<void>(capture(second));
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
+    static_cast<void>(capture(second));
+    require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(address, 4096u) && capture(second) != 0u, "bindless table held arming: a table that did not change after the release was not armed and reused through the push channel");
+    heap[2] = first;
+    static_cast<void>(capture(first));
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+}
+#endif
+
 struct TableRace {
     std::array<std::uint32_t, 8>* record = nullptr;
     std::array<std::uint32_t, 8> words{};
@@ -18342,6 +18387,9 @@ int main(int argc, char** argv) {
             verifyBindlessTablePushRace();
             verifyBindlessTablePushRace(true);
             verifyBindlessGcnHeapLowering();
+#ifdef _WIN32
+            verifyBindlessTableHeldArming();
+#endif
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18487,6 +18535,9 @@ int main(int argc, char** argv) {
         verifyBindlessTablePushRace();
         verifyBindlessTablePushRace(true);
         verifyBindlessGcnHeapLowering();
+#ifdef _WIN32
+        verifyBindlessTableHeldArming();
+#endif
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();

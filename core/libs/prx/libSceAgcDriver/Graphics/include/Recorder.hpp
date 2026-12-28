@@ -552,6 +552,7 @@ public:
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
     std::size_t InFlightBatches() const { return inFlight.size(); }
     bool SubmittedWorkRunning() const;
+    bool Reached(std::uint64_t serial) const;
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
     static void DestroyThreadDeferred();

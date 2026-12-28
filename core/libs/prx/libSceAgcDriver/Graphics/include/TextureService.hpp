@@ -59,6 +59,7 @@ struct BindlessPrepared {
     std::uint64_t inputAddress = 0;
     std::uint64_t inputBytes = 0;
     std::uint64_t inputGeneration = 0;
+    bool armingHeld = false;
     std::shared_ptr<void> state;
 };
 
@@ -78,6 +79,7 @@ struct BindlessResolution {
     std::uint64_t inputAddress = 0;
     std::uint64_t inputBytes = 0;
     std::uint64_t inputGeneration = 0;
+    bool armingHeld = false;
     const void* follows = nullptr;
     std::shared_ptr<void> state;
 };
@@ -410,11 +412,14 @@ private:
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     Binding classify(const BindlessResolution& resolution);
-    void armFor(std::uint64_t address, std::uint64_t bytes);
+    bool armFor(std::uint64_t address, std::uint64_t bytes);
+    bool armFor(const BindlessPrepared& prepared);
     void index(const DeviceImageKeys::Key& key, const Entry& entry);
     void unindex(const DeviceImageKeys::Key& key, const Entry& entry);
     void countBinding(const Entry& entry, bool add);
     void rebind(const DeviceImageKeys::Key& key, Entry& entry);
+    void noteDeferredArm(const DeviceImageKeys::Key& key, const Entry& entry);
+    void retryDeferredArms();
     void drainNotices();
     void applyNotice(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* image);
     PushSubscription::Counts noticeCounts() const;
@@ -483,6 +488,7 @@ private:
     std::unique_ptr<PushSubscription> notices;
     PushBlockIndex<DeviceImageKeys::Key> byBlock;
     std::vector<DeviceImageKeys::Key> dirtyKeys;
+    std::set<DeviceImageKeys::Key> deferredArms;
     std::vector<DeviceImageKeys::Key> unscannedKeys;
     std::uint64_t lateLineAt = 0;
     Counts lateReported;

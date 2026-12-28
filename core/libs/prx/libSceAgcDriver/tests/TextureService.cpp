@@ -614,7 +614,7 @@ public:
     }
     bool Arm(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
-        if (!armable || !mappedLocked(address, bytes)) return false;
+        if (!armable || ArmingHeld(address, bytes) || !mappedLocked(address, bytes)) return false;
         for (auto page = address / TextureService::PageBytes; page <= (address + bytes - 1u) / TextureService::PageBytes; ++page) {
             if (page == writeBeforeArm / TextureService::PageBytes && !armed.contains(page)) {
                 uncollected.insert(page);
@@ -650,6 +650,10 @@ public:
         }
         AgcDriver::PushChannel::Notify(address, address + TextureService::PageBytes, AgcDriver::PushNotice::Store);
     }
+    bool ArmingHeld(std::uint64_t address, std::size_t bytes) override {
+        return heldArming != 0u && bytes != 0u && address <= heldArming && heldArming - address < bytes;
+    }
+    std::uint64_t heldArming = 0u;
     std::uint64_t Arms() {
         std::lock_guard lock(mutex);
         return arms;
@@ -3594,6 +3598,32 @@ void driverLateBindingTests(const Device& device) {
         std::cout << "driver late binding: depth copy skipped, the device cannot import the guest surface its storage image must be viewed through\n";
         return;
     }
+#ifdef _WIN32
+    AgcDriver::Graphics::GuestBindlessMemory pages;
+    Require(pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a new import the driver makes no read of is not held from arming");
+    const auto recorded = [] { return AgcDriver::Graphics::HostImportSettles().recorded; };
+    const auto unread = recorded();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(recorded() == unread + 1u, "the first serve after an import did not record its first GPU use once");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(recorded() == unread + 1u && pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a serve before the batch was submitted recorded the first use again or released the import");
+    {
+        Recorder other(context, device.Timeline());
+        AgcDriver::Graphics::RecordHeldImportUses(context, other);
+        Require(recorded() == unread + 1u && pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a second live recorder recorded the first use again or released the import");
+    }
+    Recorder::FailNextSubmitsForTest(1u);
+    bool refused = false;
+    try {
+        recorder.Submit();
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    Recorder::FailNextSubmitsForTest(0u);
+    Require(refused, "the batch holding the first use was not discarded");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(recorded() == unread + 2u && pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a first use lost with its batch was not recorded again or released the import");
+#endif
     const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(depthDescriptor), 0);
     Require(storage != nullptr, "no storage image over the depth-compared surface");
     const std::array<std::uint32_t, 4> half{std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f)};
@@ -3608,6 +3638,11 @@ void driverLateBindingTests(const Device& device) {
     Require(depthValue.has_value() && depthValue->fault == 0u, "a depth-compared T# over a pending storage image did not resolve: " + (depthValue.has_value() ? service.Rejection(depthValue->fault).value_or("no rejection") : std::string("no entry")));
     const auto depthTexture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(depthKey));
     Require(depthTexture != nullptr && depthTexture->IsDepthCopy(), "a depth-compared entry over a pending storage image is not a depth copy");
+#ifdef _WIN32
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    Require(service.Totals().convertedEntries == 0u && !pages.Armed(block.Surface(1u), GuestBlock::SurfaceBytes), "an entry was bound late before the first GPU use of its import finished");
+#endif
+    recorder.Sync();
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
     const auto copied = service.Totals();
     Require(copied.convertedEntries == 2u, "the depth-copy entry was not classified as converted: " + std::to_string(copied.convertedEntries));
@@ -5254,6 +5289,57 @@ void lateBindingOldTests(const Device& device) {
     std::cout << "late binding: entries whose surface could not be armed keep the per-serve check, re-run their conversion every serve and are re-proved by a GPU write into another image\n";
 }
 
+void lateBindingHeldArmingTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto surface = fixture.resolver->Surface(0u);
+    fixture.memory->heldArming = surface;
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    service.Serve(served, recorder);
+    const auto held = service.Totals();
+    Require(held.oldEntries == 1u && held.snapshotEntries == 1u && !fixture.memory->Armed(surface, TextureService::PageBytes), "an entry whose surface may not be armed yet was armed or did not take the per-serve check");
+    std::array<std::uint32_t, 4> texels{1u, 2u, 3u, 4u};
+    fixture.memory->Write(surface, texels);
+    service.Serve(served, recorder);
+    const auto written = service.Totals();
+    Require(written.servedStale == held.servedStale + 1u && written.oldEntries == 1u, "a title write to a surface whose arming is held was not found by the next serve");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == written.reproved && service.Totals().oldEntries == 1u, "a serve re-proved an entry whose arming is still held");
+    fixture.memory->heldArming = 0u;
+    service.Serve(served, recorder);
+    const auto released = service.Totals();
+    Require(released.reproved == written.reproved + 1u && released.oldEntries == 0u && released.snapshotEntries == 2u && fixture.memory->Armed(surface, TextureService::PageBytes), "an entry was not armed and bound late by the first serve after its release");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == released.reproved && service.Totals().oldChecked == released.oldChecked, "a quiet serve after the release checked or re-proved the entry again");
+    Require(fixture.memory->TitleWrite(surface, texels), "a title write after the release did not fire");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == released.reproved + 1u && service.Totals().snapshotEntries == 2u, "a title write after the release did not re-prove the entry");
+    fixture.memory->heldArming = surface;
+    static_cast<void>(fixture.memory->TitleWrite(surface, texels));
+    service.Serve(served, recorder);
+    Require(service.Totals().oldEntries == 1u && service.Totals().snapshotEntries == 1u, "a late-bound entry whose surface was opened and held did not return to the per-serve check");
+    fixture.memory->heldArming = 0u;
+    service.Revalidate(recorder);
+    Require(service.Totals().oldEntries == 0u && service.Totals().snapshotEntries == 2u, "a present after the release did not bind the entry late again");
+    fixture.memory->armable = false;
+    fixture.memory->heldArming = fixture.resolver->Surface(1u);
+    static_cast<void>(fixture.memory->TitleWrite(surface, texels));
+    service.Serve(served, recorder);
+    const auto unarmable = service.Totals();
+    Require(unarmable.oldEntries == 1u, "an entry whose surface can no longer be armed did not take the per-serve check");
+    fixture.memory->heldArming = 0u;
+    for (int turn = 0; turn < 3; ++turn) service.Serve(served, recorder);
+    Require(service.Totals().reproved == unarmable.reproved, "the release of another surface re-proved an entry whose own arming was never held");
+    recorder.Sync();
+    std::cout << "late binding: an entry whose surface may not be armed yet keeps the per-serve check and is bound late by the first serve after the release\n";
+}
+
 void lateBindingHandOverTests(const Device& device) {
     TextureService::Options options;
     options.worker = false;
@@ -5479,6 +5565,7 @@ int main(int argc, char** argv) {
             lateBindingEarlyWriteTests(*device);
             lateBindingConvertedTests(*device);
             lateBindingOldTests(*device);
+            lateBindingHeldArmingTests(*device);
             lateBindingHandOverTests(*device);
             lateBindingLineTests(*device);
             lateBindingEvictionTests(*device);

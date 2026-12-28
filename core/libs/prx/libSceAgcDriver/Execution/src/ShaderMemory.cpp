@@ -1184,11 +1184,12 @@ std::uint64_t ShaderMemory::pushWatch(void* context, std::uint64_t address, std:
     if (self.overlapsInitial(address, address + bytes)) return 0;
     if (!self.supplied.empty()) self.spillTouching(address, address + bytes);
     const auto token = tablePushWatch().Watch(address, bytes);
+    if (token == TablePushWatch::Deferred) return ShaderRecompiler::SrtPushDeferred;
     return token != 0u && self.fetchedCurrent(address, bytes) ? token : 0u;
 }
 
 bool ShaderMemory::pushUnchanged(void* context, std::uint64_t address, std::uint64_t bytes, std::uint64_t token) {
-    if (token == 0u || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
+    if (token == 0u || token == ShaderRecompiler::SrtPushDeferred || bytes == 0u || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
     const auto* self = static_cast<const ShaderMemory*>(context);
     if (self->pendingSpan != nullptr && self->pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return false;
     return tablePushWatch().Unchanged(address, bytes, token);

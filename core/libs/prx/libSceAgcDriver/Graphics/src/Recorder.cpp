@@ -5733,6 +5733,12 @@ bool Recorder::SubmittedWorkRunning() const {
     return !gpuDone(*inFlight.back());
 }
 
+bool Recorder::Reached(std::uint64_t serial) const {
+    if (serial > submissions) return false;
+    const auto found = std::ranges::find_if(inFlight, [serial](const auto& batch) { return batch->serial >= serial; });
+    return found == inFlight.end() || (*found)->serial != serial || gpuDone(**found);
+}
+
 bool Recorder::gpuDone(const Batch& batch) const {
     if (batch.submitter != nullptr && !batch.submitter->Returned(batch.submitPosition)) return false;
     if (!fenceless) {

@@ -42,6 +42,10 @@ public:
         writeSink.store(sink, std::memory_order_release);
     }
 
+    static bool ArmsPrivateBlocks() {
+        return armPrivateBlocks();
+    }
+
     static bool PrivateBlocksArmed() {
         return privateBlocksArmed.load(std::memory_order_acquire);
     }
@@ -376,6 +380,25 @@ public:
                 if (unreported) view.unreported &= static_cast<std::uint8_t>(~bit);
             }
         }
+    }
+
+    void HoldArming(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        openArmed(address, address + bytes);
+        armingHeld.emplace(address, address + bytes);
+        armingHolds.fetch_add(1, std::memory_order_release);
+    }
+
+    void ReleaseArming(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        eraseOwnedRange(armingHeld, address, address + bytes);
+        armingHolds.fetch_sub(1, std::memory_order_release);
+    }
+
+    bool ArmingHeld(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address || armingHolds.load(std::memory_order_acquire) == 0 || !armPrivateBlocks()) return false;
+        std::lock_guard lock(mutex);
+        return overlapsOwnedRange(armingHeld, address & ~(ownedBlockBytes - 1), ((address + bytes - 1) | (ownedBlockBytes - 1)) + 1);
     }
 
     bool ArmNotices(std::uintptr_t address, std::size_t bytes) {
@@ -1263,7 +1286,12 @@ private:
         return memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READWRITE && reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize >= block + ownedBlockBytes;
     }
 
+    bool armingHeldOver(std::uintptr_t block) const {
+        return overlapsOwnedRange(armingHeld, block, block + ownedBlockBytes);
+    }
+
     bool closeBlock(std::uintptr_t block) {
+        if (armingHeldOver(block)) return false;
         privateBlocksArmed.store(true, std::memory_order_seq_cst);
         DWORD previous = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(block), ownedBlockBytes, PAGE_READONLY, &previous)) return false;
@@ -1285,6 +1313,7 @@ private:
     }
 
     void armBlock(std::uintptr_t block, ArmedBlock& entry) {
+        if (armingHeldOver(block)) return;
         if (!wholeBlockWritable(block) || !closeBlock(block)) {
             entry.faults = ArmFaultLimit;
             return;
@@ -1315,6 +1344,7 @@ private:
     }
 
     bool noticeable(std::uintptr_t block) const {
+        if (armingHeldOver(block)) return false;
         if (const auto found = armedPrivate.find(block); found != armedPrivate.end() && found->second.armed != 0) return true;
         if (!armPrivateBlocks() || armedPrivate.size() >= ArmedBlockLimit) return false;
         if (overlapsOwnedRange(ownedPins, block, block + ownedBlockBytes) || overlapsOwnedRange(ownedHostAccess, block, block + ownedBlockBytes)) return false;
@@ -2612,6 +2642,8 @@ private:
     OwnedRanges ownedPins;
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
+    OwnedRanges armingHeld;
+    std::atomic<std::size_t> armingHolds{0};
     std::vector<PointerImport> openPointerImports;
     std::vector<WaitingHostStore> waitingHostStores;
     std::condition_variable_any pointerImportsDone;

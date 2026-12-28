@@ -1496,7 +1496,7 @@ private:
         auto walk = WalkColumn(column, records, nullptr);
         const auto pushToken = memoized ? PushWatch(walk.runs) : 0u;
         std::vector<std::uint32_t> read;
-        if (pushToken == 0u && !comparedWords.empty() && walk.runs == comparedRuns) {
+        if ((pushToken == 0u || pushToken == SrtPushDeferred) && !comparedWords.empty() && walk.runs == comparedRuns) {
             read = std::move(comparedWords);
         } else {
             read.resize(walk.total);
@@ -1740,7 +1740,7 @@ private:
     }
 
     bool Pushed(const ColumnMemo& memo) const {
-        if (runtime.pushUnchanged == nullptr || memo.pushToken == 0u || memo.read->low >= memo.read->high) return false;
+        if (runtime.pushUnchanged == nullptr || memo.pushToken == 0u || memo.pushToken == SrtPushDeferred || memo.read->low >= memo.read->high) return false;
         if (!runtime.pushUnchanged(runtime.userContext, memo.read->low, memo.read->high - memo.read->low, memo.pushToken)) return false;
         return runtime.supplyWords == nullptr || runtime.supplyWords(runtime.userContext, memo.read);
     }
@@ -1797,6 +1797,7 @@ private:
         if (found == memos.end()) return false;
         auto& counters = tableCounters();
         auto& totals = tableReuseTotals();
+        const auto watched = found->pushToken == SrtPushDeferred ? PushWatch(found->read->runs) : found->pushToken;
         if (Pushed(*found)) {
             counters.reusedPushed.fetch_add(1, std::memory_order_relaxed);
             totals.pushed.fetch_add(1, std::memory_order_relaxed);
@@ -1809,6 +1810,7 @@ private:
         } else {
             return false;
         }
+        found->pushToken = watched;
         Apply(column, records, *found);
         totals.shared.fetch_add(1, std::memory_order_relaxed);
         std::rotate(memos.begin(), found, found + 1);
