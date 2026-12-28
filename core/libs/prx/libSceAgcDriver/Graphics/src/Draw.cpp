@@ -642,8 +642,7 @@ std::optional<std::vector<std::byte>> cmaskAfterPendingFills(const Recorder& rec
         GuestMemory::GuardRead(address, bytes);
         const auto* guest = reinterpret_cast<const volatile std::uint32_t*>(address);
         for (std::size_t index = 0; index < words.size(); ++index) {
-            if (landed[index] == nullptr) words[index] = guest[index];
-            else if (landed[index]->finished && guest[index] != words[index]) return std::nullopt;
+            if (landed[index] == nullptr || landed[index]->finished) words[index] = guest[index];
         }
     }
     std::vector<std::byte> mask(bytes);

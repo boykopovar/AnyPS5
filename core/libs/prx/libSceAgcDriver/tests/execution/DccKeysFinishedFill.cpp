@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "BatchHold.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -108,9 +109,9 @@ void Run(AgcDriver::VulkanDevice& device, std::uint64_t keys, bool byTitle) {
     Check(Keys(other), DccKeys::Clear1110, how + ": the part that is filled");
 }
 
-void Finish(std::uint64_t keys) {
+void Finish(std::uint64_t keys, bool submitted = false) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (bool submitted = false, settled = false; !settled; std::this_thread::yield()) {
+    for (bool settled = false; !settled; std::this_thread::yield()) {
         Require(std::chrono::steady_clock::now() < deadline, "finished key fill: the device never finished");
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         if (!submitted) Graphics::Recorder::Active()->Submit();
@@ -152,6 +153,26 @@ void RunListed(AgcDriver::VulkanDevice& device, std::uint64_t keys, bool noted, 
     Require(byte == std::optional<std::uint8_t>(written ? 0xff : 0x40), how + ": its byte was read as " + (byte ? std::to_string(*byte) : "several values"));
 }
 
+void RunBeside(AgcDriver::VulkanDevice& device, std::uint64_t keys) {
+    const std::string how = "a finished fill that the title wrote over, beside a fill that is not finished";
+    const auto other = keys + PartBytes;
+    device.WaitIdle();
+    BatchHold hold(Graphics::Recorder::Active()->Device());
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Fill(device, keys, 2 * PartBytes, ClearWord);
+        hold.Arm(*Graphics::Recorder::Active());
+        Graphics::Recorder::Active()->Submit();
+        Fill(device, other, PartBytes, OtherWord);
+    }
+    Require(hold.Release() == VK_SUCCESS, how + ": cannot release the first fill");
+    Finish(keys, true);
+    std::memset(reinterpret_cast<void*>(keys), 0x80, PartBytes);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Check(Graphics::CurrentDccKeys(keys, 2 * PartBytes * 256), DccKeys::Clear1110, how);
+    Require(Graphics::Recorder::Active()->OpenWriteOverlaps(other, PartBytes), how + ": the read waited for the fill that is not finished");
+}
+
 }
 
 int main() {
@@ -165,6 +186,7 @@ int main() {
         }
         for (const bool byTitle : {true, false}) Run(*device, block.Address(), byTitle);
         for (int kind = 0; kind < 4; ++kind) RunListed(*device, block.Address(), (kind & 1) != 0, (kind & 2) != 0);
+        RunBeside(*device, block.Address());
         device->WaitIdle();
         std::puts("finished key fill tests passed");
         return 0;
