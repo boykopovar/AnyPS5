@@ -2131,6 +2131,11 @@ std::uint64_t Recorder::HookSyncCount() {
     return syncCounts[1] + syncCounts[2] + unlockedHookSyncs.load(std::memory_order_relaxed);
 }
 
+std::uint64_t Recorder::WorkSyncCount() {
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    return syncCounts[1] + syncCounts[2] + syncCounts[3] + syncCounts[4] + unlockedHookSyncs.load(std::memory_order_relaxed);
+}
+
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
     std::lock_guard tableLock(labelTableMutex);
     return labelTableOwner != nullptr && labelTableOwner->storedBytesLocked(address, bytes);

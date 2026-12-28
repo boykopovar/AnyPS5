@@ -657,6 +657,7 @@ public:
     static bool RecordQueuedLabelsOver(std::uint64_t address, std::size_t bytes);
     static void SubmitActiveBatch();
     static std::uint64_t HookSyncCount();
+    static std::uint64_t WorkSyncCount();
     // A label a queue worker decoded but has not recorded yet (Driver.cpp DeferredLabels): it
     // enters the table with no batch, and only a lookup made on the noting thread (a WAIT_REG_MEM
     // of the same queue) takes its value, since that queue's later work follows the label in queue

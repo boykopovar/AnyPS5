@@ -348,6 +348,10 @@ public:
     static std::optional<std::vector<std::shared_ptr<StorageTexture>>> PendingImagesOver(const Context& context, std::uint64_t address, std::size_t bytes);
     static std::uint64_t ComposedCreations();
     static std::uint64_t GpuComposedImages();
+    static std::uint64_t ComposedImportCopies();
+    static std::uint64_t ComposingCpuWaits();
+    enum class ComposeRefusal : std::uint8_t { None, Shadowed, Unwatched, NoImport };
+    static void RefuseComposingForTest(ComposeRefusal refusal);
     static std::uint64_t ComposedRefreshes();
     static std::shared_ptr<Buffer> ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected = nullptr, std::vector<std::byte>* guest = nullptr);
     std::uint64_t Writes() const { return writes; }

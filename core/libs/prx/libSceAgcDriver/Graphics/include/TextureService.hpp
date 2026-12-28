@@ -263,6 +263,10 @@ public:
         std::uint64_t armNanoseconds = 0;
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
+        std::uint64_t composedImages = 0;
+        std::uint64_t composedCopies = 0;
+        std::uint64_t composingWaits = 0;
+        std::uint64_t cpuWriteWaits = 0;
         std::uint64_t lateLines = 0;
         std::uint64_t keptRecent = 0;
     };

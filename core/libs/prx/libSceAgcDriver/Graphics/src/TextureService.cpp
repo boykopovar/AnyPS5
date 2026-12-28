@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "BindlessImageAbi.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
@@ -2129,6 +2131,10 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     lateLineAt = nowNanoseconds;
     auto now = totals;
     now.notices = noticeCounts();
+    now.composedImages = StorageTexture::GpuComposedImages();
+    now.composedCopies = StorageTexture::ComposedImportCopies();
+    now.composingWaits = StorageTexture::ComposingCpuWaits();
+    now.cpuWriteWaits = PendingCpuWriteWaits();
     const auto& was = lateReported;
     const auto delta = [](std::uint64_t current, std::uint64_t previous) { return static_cast<unsigned long long>(current - std::min(current, previous)); };
     std::string notices;
@@ -2140,8 +2146,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu, old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu, old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu; composed %llu images with %llu copies from imports, waits for writes the CPU stores: %llu in composing of %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported), delta(now.composedImages, was.composedImages), delta(now.composedCopies, was.composedCopies), delta(now.composingWaits, was.composingWaits), delta(now.cpuWriteWaits, was.cpuWriteWaits));
     lateReported = now;
     lateMissesReported = ring.lateMisses;
     totals.maxServeNanoseconds = 0;

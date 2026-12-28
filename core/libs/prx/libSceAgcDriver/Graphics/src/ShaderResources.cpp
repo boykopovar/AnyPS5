@@ -5732,6 +5732,14 @@ bool AnyPendingCpuWrites(const Context& context) {
     return (context.copiedWriters != nullptr && !context.copiedWriters->empty()) || !DrawCopiedWriters()->empty() || Recorder::PendingCompletionLabels() != 0;
 }
 
+namespace {
+std::atomic<std::uint64_t> pendingCpuWriteWaits{0};
+}
+
+std::uint64_t PendingCpuWriteWaits() {
+    return pendingCpuWriteWaits.load(std::memory_order_relaxed);
+}
+
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || Recorder::InCompletion()) return false;
     auto* recorder = Recorder::Active();
@@ -5745,6 +5753,7 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
     };
     if ((context.copiedWriters != nullptr && overlaps(*context.copiedWriters)) || overlaps(*drawWriters) || (labels && recorder->CompletionLabelIn(address, bytes))) {
         Recorder::CountSync(4);
+        pendingCpuWriteWaits.fetch_add(1, std::memory_order_relaxed);
         recorder->SyncThrough(address, bytes);
         ProofWorkTrace::Note(ProofWork::CpuWriteSync);
         return true;

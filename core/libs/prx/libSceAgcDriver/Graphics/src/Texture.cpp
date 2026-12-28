@@ -218,7 +218,8 @@ static void noteImportRoute(std::atomic<std::uint64_t>& route) {
     AgcDriver::ProfilePrint_nid_no_patch("[import-writeback] (10 s): %llu retiled into the import, %llu eligible but copied (host-memory import), %llu other\n", static_cast<unsigned long long>(importRouteDirect.exchange(0)), static_cast<unsigned long long>(importRouteHostBlocked.exchange(0)), static_cast<unsigned long long>(importRouteOther.exchange(0)));
 }
 std::atomic<std::uint64_t> guestNewerWriteBacks{0}, guestNewerExactBytes{0}, guestNewerPageBytes{0};
-std::atomic<std::uint64_t> gpuComposedImages{0};
+std::atomic<std::uint64_t> gpuComposedImages{0}, composedImportCopies{0}, composingCpuWaits{0};
+std::atomic<StorageTexture::ComposeRefusal> composeRefusalForTest{StorageTexture::ComposeRefusal::None};
 std::atomic<std::uint64_t> partialUploads{0}, partialUploadBytes{0}, partialWriteBacks{0}, partialWriteBackBytes{0}, emptyWriteBacks{0}, coalescedWriteBacks{0}, unitsDropped{0}, unitsSuperseded{0}, clearHandOvers{0}, creationHandOvers{0}, handedOverSuperseded{0};
 // FlushPending listings skipped because no pending unit of the image lay inside the range, images
 // whose selected pending units were dropped because their memory is no longer registered (see
@@ -5763,6 +5764,13 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
 }
 
 std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected, std::vector<std::byte>* guest) {
+    GuestMemory::AssertGpuLockHeld("StorageTexture::ComposeGuestBytes");
+    if (Recorder::Active() != &recorder) return nullptr;
+    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
+    if (CompletePendingCpuWrites(context, address, bytes)) composingCpuWaits.fetch_add(1, std::memory_order_relaxed);
+    recorder.FlushKeyStoresOverlapping(address, bytes);
+    recorder.FlushStoresOverlapping(address, bytes);
+    const auto refusal = composeRefusalForTest.load(std::memory_order_relaxed);
     const auto before = GuestMemory::CollectWritesUncached(address, bytes);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> composed;
     for (const auto& image : images) {
@@ -5779,10 +5787,10 @@ std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context
         if (from >= to) return true;
         const auto size = static_cast<std::size_t>(to - from);
         if (AnyShadowedOverlaps(from, size)) PublishShadow(from, size, PublishScope::Whole, PublishReason::Upload);
-        if (AnyShadowedOverlaps(from, size)) return false;
+        if (AnyShadowedOverlaps(from, size) || refusal == ComposeRefusal::Shadowed) return false;
         if (!Recorder::SnapshotWriteOverlaps(from, size)) return true;
-        if (!GuestMemory::Watched(address, bytes)) return false;
-        const auto sources = ExistingHostImportCopies(context, from, size);
+        if (!GuestMemory::Watched(address, bytes) || refusal == ComposeRefusal::Unwatched) return false;
+        const auto sources = refusal == ComposeRefusal::NoImport ? std::vector<HostImportCopy>{} : ExistingHostImportCopies(context, from, size);
         for (auto offset = from - address; const auto& source : sources) {
             written.emplace_back(offset, source);
             offset += source.bytes;
@@ -5801,12 +5809,22 @@ std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context
     if (collected != nullptr) *collected = before;
     if (!written.empty()) {
         const auto commands = recorder.Commands(PassBreak::Upload);
+        const auto timing = recorder.BeginGpuTiming(Recorder::CommandClass::StorageUpload);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+        std::uint64_t copied = 0;
         for (const auto& [offset, source] : written) {
             CopyBuffer(context, commands, source.buffer, source.offset, staging->Handle(), offset, source.bytes);
-            recorder.NotePendingRead(address + offset, static_cast<std::size_t>(source.bytes), Recorder::ReadKind::StorageUpload);
+            reads.emplace_back(address + offset, address + offset + source.bytes);
+            copied += source.bytes;
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+        recorder.EndGpuTiming(timing, copied);
+        Recorder::CountBarriers(Recorder::CommandClass::StorageUpload, 2);
+        if (Recorder::BarrierValidate()) recorder.NoteAccess(Recorder::CommandClass::StorageUpload, Recorder::Access{reads, {}, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
+        recorder.MarkCovered(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+        recorder.NotePendingReads(reads, Recorder::ReadKind::StorageUpload);
+        composedImportCopies.fetch_add(reads.size(), std::memory_order_relaxed);
     }
     for (const auto& image : images) {
         image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
@@ -9690,6 +9708,18 @@ std::uint64_t StorageTexture::ComposedRefreshes() {
 
 std::uint64_t StorageTexture::GpuComposedImages() {
     return gpuComposedImages.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::ComposingCpuWaits() {
+    return composingCpuWaits.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::ComposedImportCopies() {
+    return composedImportCopies.load(std::memory_order_relaxed);
+}
+
+void StorageTexture::RefuseComposingForTest(ComposeRefusal refusal) {
+    composeRefusalForTest.store(refusal, std::memory_order_relaxed);
 }
 
 std::uint64_t StorageTexture::ComposedCreations() {
