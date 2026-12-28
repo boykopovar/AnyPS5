@@ -16571,7 +16571,7 @@ bool pendingKeyRefreshTests(const Device& device, Recorder& recorder) {
         std::cout << draws << " draws into the unchanged target over its pending key store: " << full << " full refreshes, " << draws - full << " proved\n";
         Require(storePending(), "the key store did not stay pending in the batch through the draws");
         Require(full == 1, std::to_string(full) + " of " + std::to_string(draws) + " refreshes of the unchanged target over its pending key store ran in full, not 1");
-        texels[0] = 0x11;
+        for (std::size_t page = 0; page < 65536; page += 4096) texels[page] = 0x11;
         const auto written = proved();
         image->Refresh();
         Require(proved() == written, "a CPU write of the target over its pending key store was answered from the proof");
