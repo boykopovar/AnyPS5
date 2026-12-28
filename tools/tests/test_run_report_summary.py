@@ -192,6 +192,22 @@ class RunReportSummaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
 
+    def test_rejects_contradictory_clean_exit_and_stop_kind(self):
+        for fixture, exit_kind, stop_kind in (("stop-none.json", "crash", "none"),
+                                              ("stop-crash.json", "clean", "crash"),
+                                              ("zero-present.json", "abort", "none")):
+            with self.subTest(fixture=fixture, exit=exit_kind, stop=stop_kind):
+                report = self.report(fixture)
+                report["run"]["exit"] = exit_kind
+                report["stop"]["kind"] = stop_kind
+                with self.assertRaisesRegex(ValueError, "contradictory run outcome"):
+                    run_report_summary.triage_record(report)
+
+    def test_clean_exit_with_no_stop_is_still_accepted(self):
+        report = self.report("stop-none.json")
+        self.assertEqual(report["run"]["exit"], "clean")
+        self.assertEqual(run_report_summary.triage_record(report)[2][0][0], "clean")
+
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):
             with self.subTest(change=change):
