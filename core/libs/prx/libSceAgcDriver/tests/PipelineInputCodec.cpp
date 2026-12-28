@@ -714,10 +714,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         loadedBatch.portableGraphics.size() == 1,
         "batch appended portable records did not round trip");
 
+    SetPipelineInputsReadLimitForTest(std::size_t{8} << 20u);
     std::vector<std::vector<std::byte>> records;
     records.reserve(9);
     {
-        std::vector<std::byte> largeMemory(std::size_t{45} << 20u, std::byte{0});
+        std::vector<std::byte> largeMemory(std::size_t{45} << 14u, std::byte{0});
         for (unsigned i = 0; i < 8; ++i) {
             largeMemory[0] = static_cast<std::byte>(i);
             const std::array regions{MemoryRegion{0x7000, largeMemory}};
@@ -727,7 +728,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         }
     }
     PipelineInputRequest legacyRequest{};
-    legacyRequest.request.assign(std::size_t{40} << 20u, 'L');
+    legacyRequest.request.assign(std::size_t{40} << 14u, 'L');
     legacyRequest.id = PipelineRequestInputId(legacyRequest);
     records.push_back(EncodePipelineInputRequest(legacyRequest));
     const auto budgetPath = directory / "portable-budget";
@@ -737,9 +738,9 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     Require(budgeted.headerValid && budgeted.records == 9 && budgeted.requests.size() == 1 &&
         budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
         budgeted.skipped.size() == 1 &&
-        budgeted.skipped.contains("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") &&
-        budgeted.skipped.at("unreadable: pipeline input records exceed the 512 MiB a read holds in memory") == 1,
-        "portable records displaced a legacy request under the 512 MiB budget");
+        budgeted.skipped.contains("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") &&
+        budgeted.skipped.at("unreadable: pipeline input records exceed the 8 MiB a read holds in memory") == 1,
+        "portable records displaced a legacy request under the 8 MiB budget");
 
     const auto sizedCompute = [&](char tag, std::size_t bytes) {
         auto input = computeA;
@@ -753,17 +754,17 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         request.id = PipelineRequestInputId(request);
         return request;
     };
-    constexpr std::size_t chunk = std::size_t{64} << 20u;
-    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 512 MiB a read holds in memory";
+    constexpr std::size_t chunk = std::size_t{64} << 14u;
+    constexpr auto budgetSkip = "unreadable: pipeline input records exceed the 8 MiB a read holds in memory";
 
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('C', std::size_t{40} << 20u);
-        const auto retained = sizedCompute('A', std::size_t{10} << 20u);
+        const auto displaced = sizedCompute('C', std::size_t{40} << 14u);
+        const auto retained = sizedCompute('A', std::size_t{10} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(retained));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 14u)));
         records.push_back(EncodePortableComputeInput(retained));
         const auto path = directory / "portable-displaced-retained";
         WriteRecords(path, records);
@@ -777,11 +778,11 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     {
         std::vector<std::vector<std::byte>> records;
         for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
-        const auto displaced = sizedCompute('D', std::size_t{50} << 20u);
-        const auto deferred = sizedCompute('R', std::size_t{30} << 20u);
+        const auto displaced = sizedCompute('D', std::size_t{50} << 14u);
+        const auto deferred = sizedCompute('R', std::size_t{30} << 14u);
         records.push_back(EncodePortableComputeInput(displaced));
         records.push_back(EncodePortableComputeInput(deferred));
-        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 20u)));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 14u)));
         records.push_back(EncodePortableComputeInput(deferred));
         const auto path = directory / "portable-budget-rejected-retained";
         WriteRecords(path, records);
@@ -793,7 +794,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
     }
 
     {
-        const auto retained = sizedCompute('K', std::size_t{1} << 20u);
+        const auto retained = sizedCompute('K', std::size_t{1} << 14u);
         std::vector<std::vector<std::byte>> records;
         records.push_back(EncodePortableComputeInput(retained));
         records.push_back(EncodePortableComputeInput(retained));
@@ -805,6 +806,7 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
             !loaded.skipped.contains(budgetSkip),
             "a retained portable record repeated in the store was not skipped as a duplicate");
     }
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
 }
 
 void SetInputStoreLimit(const char* mebibytes) {

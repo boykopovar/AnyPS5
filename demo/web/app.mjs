@@ -338,9 +338,13 @@ async function onMessage({ data }, currentWorker) {
         $("log").textContent = logs.join("\n");
         return;
       }
-      progressState = data;
+      const file = [data.appName, data.input].filter(Boolean).join(" · ");
+      const count = selectedInputs.length;
+      progressState = !file && count > 1
+        ? { ...data, fileKey: "batchArchiveName", fileValues: { count } }
+        : data;
       renderProgress();
-      $("current-file").textContent = [data.appName, data.input].filter(Boolean).join(" · ");
+      if (!progressState.fileKey) $("current-file").textContent = file || selectedInputs[0]?.name || "";
       if (Number.isFinite(data.total) && data.total > 0) {
         const percent = Math.min(100, Math.floor(data.completed / data.total * 100));
         $("progress").value = percent;
@@ -724,7 +728,7 @@ $("convert").onclick = async () => {
     if (preparingOutput && error.name !== "AbortError") {
       await fail(error, { keepInspection: true });
     } else if (error.name === "AbortError") {
-      progressState = null;
+      clearProgress();
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
