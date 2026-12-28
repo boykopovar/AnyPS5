@@ -654,6 +654,7 @@ private:
         std::uint32_t flipHandle = 0;
         std::uint64_t address = 0;
         std::size_t bytes = 0;
+        bool passed = false;
     };
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     DevicePointer device;

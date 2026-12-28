@@ -51,19 +51,19 @@ constexpr std::uint32_t Filler = 0xffff1000u;
 
 class GuestBlock {
 public:
-    GuestBlock() {
+    explicit GuestBlock(std::size_t bytes = BlockBytes) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
 #else
-        void* mapped = mmap(nullptr, BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             block = static_cast<std::uint8_t*>(mapped);
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
         }
 #endif
         Require(block != nullptr, "GPU-written indirect buffer: cannot allocate the guest block");
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+        GuestAllocations::Mutation().Add(block, bytes, true, true, true);
     }
 
     GuestBlock(const GuestBlock&) = delete;
@@ -119,10 +119,13 @@ std::vector<std::uint32_t> CalledBranch(const GuestBlock& block) {
     return Pm4(0x3f, {Low(wrapper), High(wrapper) & 0xffffu, static_cast<std::uint32_t>(branch.size())});
 }
 
-void HeldWaitAfterRewrite(const GuestBlock& block) {
-    std::array<std::uint32_t, CommandWords> fillers{};
-    fillers.fill(Filler);
-    std::memcpy(block.Bytes(CommandsOffset), fillers.data(), sizeof(fillers));
+void HeldWaitAfterRewrite(const GuestBlock& block, const std::string& store, const std::vector<std::uint32_t>& written, bool sameSubmission) {
+    const std::string name = "a " + store + " that a dispatch wrote into an indirect buffer" + (sameSubmission ? " of the same submission" : "");
+    std::array<std::uint32_t, CommandWords> copied{};
+    copied.fill(Filler);
+    std::copy(written.begin(), written.end(), copied.begin());
+    copied[0] = 0xc0001000u | (static_cast<std::uint32_t>(written.size() - 2) << 16u);
+    std::memcpy(block.Bytes(CommandsOffset), copied.data(), sizeof(copied));
     Store(block, MarkerOffset, 0);
     Store(block, LabelOffset, 1);
     Store(block, GateOffset, 0);
@@ -131,16 +134,17 @@ void HeldWaitAfterRewrite(const GuestBlock& block) {
     const auto gate = block.At(GateOffset);
     const auto marker = block.At(MarkerOffset);
     auto first = Pm4(0x3c, {0x13, Low(gate), High(gate), 1, 0xffffffffu, 0x19});
-    const auto dispatch = Dispatching(block, Pm4(0x37, {0x500u, Low(label), High(label), 0}));
+    const auto dispatch = Dispatching(block, written);
     first.insert(first.end(), dispatch.begin(), dispatch.end());
-    const auto branch = Pm4(0x3f, {1, 0, 0, 0, 0, 0, 0, Low(commands), High(commands) & 0xffffu, CommandWords, 0, 0, 0});
+    const auto branch = sameSubmission ? Pm4(0x3f, {Low(commands), High(commands) & 0xffffu, CommandWords}) : Pm4(0x3f, {1, 0, 0, 0, 0, 0, 0, Low(commands), High(commands) & 0xffffu, CommandWords, 0, 0, 0});
     first.insert(first.end(), branch.begin(), branch.end());
     auto second = Pm4(0x3c, {0x13, Low(label), High(label), 1, 0xffffffffu, 0x19});
     const auto done = Pm4(0x37, {0x500u, Low(marker), High(marker), 1});
     second.insert(second.end(), done.begin(), done.end());
+    if (sameSubmission) first.insert(first.end(), second.begin(), second.end());
     Packet firstDcb{first.data(), static_cast<std::uint32_t>(first.size()), 0, {}};
     Packet secondDcb{second.data(), static_cast<std::uint32_t>(second.size()), 0, {}};
-    Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && sceAgcDriverSubmitDcb(&secondDcb) == 0, "GPU-written indirect buffer: the label submissions failed");
+    Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && (sameSubmission || sceAgcDriverSubmitDcb(&secondDcb) == 0), "GPU-written indirect buffer: the label submissions failed");
     Store(block, GateOffset, 1);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool blocked = false;
@@ -158,10 +162,19 @@ void HeldWaitAfterRewrite(const GuestBlock& block) {
     Store(block, LabelOffset, 1);
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(marker, sizeof(std::uint32_t));
-    Require(early == 0, "a wait on a label that a rewritten indirect buffer before it sets to 0 passed on the value 1 it held at submission");
-    Require(blocked, "the wait after the rewritten indirect buffer did not block on the label within 10 s");
-    Require(rewritten == 0, "the wait after the rewritten indirect buffer blocked before the rewritten WRITE_DATA set the label to 0: the label is " + std::to_string(rewritten));
-    Require(Load(block, MarkerOffset) == 1, "the wait after the rewritten indirect buffer did not pass once the label was 1 again");
+    Require(early == 0, "a wait on a label that " + name + " sets to 0 passed on the value 1 it held at submission");
+    Require(blocked, "the wait after " + name + " did not block on the label within 10 s");
+    Require(rewritten == 0, "the wait after " + name + " blocked before the store set the label to 0: the label is " + std::to_string(rewritten));
+    Require(Load(block, MarkerOffset) == 1, "the wait after " + name + " did not pass once the label was 1 again");
+}
+
+void HeldWaitAfterRewrites(const GuestBlock& block) {
+    const auto label = block.At(LabelOffset);
+    for (const bool sameSubmission : {false, true}) {
+        HeldWaitAfterRewrite(block, "WRITE_DATA", Pm4(0x37, {0x500u, Low(label), High(label), 0}), sameSubmission);
+        HeldWaitAfterRewrite(block, "COPY_DATA", Pm4(0x40, {0x100205u, 0, 0, Low(label), High(label)}), sameSubmission);
+        HeldWaitAfterRewrite(block, "DMA_DATA", Pm4(0x50, {0x40000000u, 0, 0, Low(label), High(label), 4}), sameSubmission);
+    }
 }
 
 void HeldWaitAfterPacketStore(const GuestBlock& block, const std::string& name, const std::vector<std::uint32_t>& store) {
@@ -607,6 +620,47 @@ void AwaitBlockedOn(std::uint64_t address, const std::string& name) {
     }
 }
 
+void CpuRewriteBehindGpuRewrite(const GuestBlock& block, bool nested) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    constexpr std::size_t InnerGateOffset = GateOffset + sizeof(std::uint32_t);
+    const std::string name = std::string(nested ? "an INDIRECT_BUFFER called from" : "a chained INDIRECT_BUFFER behind") + " one a dispatch wrote, which only the CPU rewrote";
+    const GuestBlock other(32 * BlockBytes);
+    std::array<std::uint32_t, CommandWords> fillers{};
+    fillers.fill(Filler);
+    std::memcpy(block.Bytes(CommandsOffset), fillers.data(), sizeof(fillers));
+    std::memcpy(other.Bytes(CommandsOffset), fillers.data(), sizeof(fillers));
+    for (const auto offset : {MarkerOffset, LabelOffset, GateOffset, InnerGateOffset}) Store(block, offset, 0);
+    const auto call = [](std::uint64_t address, std::uint32_t flags) { return Pm4(0x3f, {Low(address), High(address) & 0xffffu, CommandWords | flags}); };
+    const auto waitFor = [&](std::size_t offset) { return Pm4(0x3c, {0x13, Low(block.At(offset)), High(block.At(offset)), 1, 0xffffffffu, 0x19}); };
+    const auto marker = block.At(MarkerOffset);
+    const auto label = block.At(LabelOffset);
+    const auto written = Pm4(0x37, {0x500u, Low(label), High(label), 1});
+    if (nested) {
+        auto rest = waitFor(InnerGateOffset);
+        const auto inner = call(other.At(CommandsOffset), 0);
+        rest.insert(rest.end(), inner.begin(), inner.end());
+        std::memcpy(block.Bytes(CommandsOffset + written.size() * sizeof(std::uint32_t)), rest.data(), rest.size() * sizeof(std::uint32_t));
+    }
+    auto words = waitFor(GateOffset);
+    for (const auto& packets : {Dispatching(block, written), call(block.At(CommandsOffset), 0), nested ? std::vector<std::uint32_t>{} : call(other.At(CommandsOffset), Chain)}) words.insert(words.end(), packets.begin(), packets.end());
+    Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&dcb) == 0, name + ": the submission failed");
+    if (nested) {
+        Store(block, GateOffset, 1);
+        AwaitBlockedOn(block.At(InnerGateOffset), name);
+    }
+    const auto store = Pm4(0x37, {0x500u, Low(marker), High(marker), 1});
+    std::memcpy(other.Bytes(CommandsOffset), store.data(), store.size() * sizeof(std::uint32_t));
+    Store(block, GateOffset, 1);
+    Store(block, InnerGateOffset, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    for (const auto address : {marker, label}) AgcDriver::GuestMemory::FlushGpuWrites(address, sizeof(std::uint32_t));
+    Require(Load(block, LabelOffset) == 1, name + ": the commands the dispatch wrote did not run");
+    const bool tracked = AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::Watched(other.At(CommandsOffset), CommandWords * sizeof(std::uint32_t));
+    std::fprintf(stderr, "GPU-written indirect buffer: the CPU-written buffer is %s the write watch\n", tracked ? "in" : "outside");
+    if (tracked) Require(Load(block, MarkerOffset) == 0, name + ", ran the rewritten commands instead of running as it was copied");
+}
+
 void WaitWrittenIntoComputeQueue(const GuestBlock& block, bool chained) {
     constexpr std::uint32_t Chain = 1u << 20u;
     constexpr std::uint32_t ComputeQueue = 0x20;
@@ -680,6 +734,55 @@ void WaitWrittenBeforeReopen(const GuestBlock& block) {
     Require(!early, name + ": the output opened again while the queue still waited for the label");
 }
 
+void WaitWrittenAfterReopen(const GuestBlock& block) {
+    constexpr std::uint32_t Chain = 1u << 20u;
+    constexpr std::uint32_t Handle = 9;
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    const std::string name = "a chained INDIRECT_BUFFER that a dispatch pointed to a wait for a label of an output that had reopened past it";
+    const auto call = [&](std::size_t offset, std::uint32_t words) { return Pm4(0x3f, {Low(block.At(offset)), High(block.At(offset)) & 0xffffu, words | Chain}); };
+    const auto waitFor = [&](std::size_t offset) { return Pm4(0x3c, {0x13, Low(block.At(offset)), High(block.At(offset)), 1, 0xffffffffu, 0x19}); };
+    const auto place = [&](std::size_t offset, const std::vector<std::uint32_t>& packet) { std::memcpy(block.Bytes(offset), packet.data(), packet.size() * sizeof(std::uint32_t)); };
+    for (const auto offset : {MarkerOffset, LabelOffset, GateOffset}) Store(block, offset, 0);
+    place(ChildOffset, waitFor(MarkerOffset));
+    place(BranchOffset, waitFor(LabelOffset));
+    place(CommandsOffset, call(ChildOffset, 7));
+    auto first = waitFor(GateOffset);
+    auto second = call(CommandsOffset, 4);
+    Packet firstDcb{first.data(), static_cast<std::uint32_t>(first.size()), 0, {}};
+    Packet secondDcb{second.data(), static_cast<std::uint32_t>(second.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && sceAgcDriverSubmitDcb(&secondDcb) == 0, name + ": the submissions failed");
+    AgcDriverWaitForVideoOutReopen_nid_no_patch(Handle, block.At(LabelOffset), sizeof(std::uint32_t));
+    auto written = call(BranchOffset, 7);
+    written.push_back(Filler);
+    auto dispatch = Dispatching(block, written);
+    Packet acb{dispatch.data(), static_cast<std::uint32_t>(dispatch.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(ComputeQueue, &acb) == 0, name + ": the compute submission failed");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (Load(block, CommandsOffset + sizeof(std::uint32_t)) != written[1]) {
+        Require(std::chrono::steady_clock::now() < deadline, name + ": the dispatch's write did not land within 10 s");
+        AgcDriver::GuestMemory::FlushGpuWrites(block.At(CommandsOffset), sizeof(std::uint32_t) * 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Store(block, GateOffset, 1);
+    const auto awaits = [&](std::size_t offset) {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const AgcDriver::AwaitedWait& awaited) { return awaited.address == block.At(offset); });
+    };
+    bool label = false;
+    bool copied = false;
+    while (!label && !copied && std::chrono::steady_clock::now() < deadline) {
+        label = awaits(LabelOffset);
+        copied = awaits(MarkerOffset);
+        if (!label && !copied) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Store(block, LabelOffset, 1);
+    Store(block, MarkerOffset, 1);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(!label, name + ": the queue waited for the label the output was closed with");
+    Require(copied, name + ": the queue did not wait as it was copied");
+}
+
 int main() {
     try {
         {
@@ -690,12 +793,13 @@ int main() {
         std::memcpy(block.Bytes(0), Code.data(), sizeof(Code));
         Run(block, 0x5eed0001u, true);
         Run(block, 0x5eed0002u, false);
-        HeldWaitAfterRewrite(block);
+        HeldWaitAfterRewrites(block);
         HeldWaitAfterPacketStores(block);
         NestedRewrite(block, 0x5eed0003u);
         InvalidRewrite(block);
         CpuRewriteAfterSubmit(block, true);
         CpuRewriteAfterSubmit(block, false);
+        for (const bool nested : {false, true}) CpuRewriteBehindGpuRewrite(block, nested);
         LandedWriteBeforeRun(block, 0x5eed0004u, true);
         LandedWriteBeforeRun(block, 0x5eed0005u, false);
         WriteBeforeCopyLandedBeforeRun(block, 0x5eed0006u);
@@ -708,6 +812,7 @@ int main() {
         RunReached(block, 0x5eed000bu, Reached::JumpsBack);
         for (const bool chained : {false, true}) WaitWrittenIntoComputeQueue(block, chained);
         WaitWrittenBeforeReopen(block);
+        WaitWrittenAfterReopen(block);
         AgcDriverShutdown_nid_postfix();
         std::puts("GPU-written indirect buffer: indirect buffers run what the dispatch before them wrote");
         return 0;

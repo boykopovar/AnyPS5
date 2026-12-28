@@ -65,23 +65,40 @@ bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packe
     return GcnPackets::Lower(submission.commands, packet);
 }
 
-void noteIndirectSegment(Submission& submission, const SegmentCopyStart& copied, bool chained = false) {
-    const auto commands = std::span(submission.commands).subspan(copied.start);
-    if (commands.empty()) return;
-    submission.indirectSegments.insert(submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(copied.segments), Submission::IndirectSegment{copied.start, copied.target, copied.words, copied.generation, copied.underWrite || pendingWriteOver(copied.target, copied.words), commands.size(), std::ranges::equal(commands, *copied.source) ? nullptr : copied.source, chained});
+void noteIndirectSegments(Submission& submission, std::span<const SegmentCopyStart> copies, bool chained) {
+    if (copies.empty()) return;
+    auto& segments = submission.indirectSegments;
+    const std::vector<Submission::IndirectSegment> inner(segments.begin() + static_cast<std::ptrdiff_t>(copies.front().segments), segments.end());
+    segments.resize(copies.front().segments);
+    auto next = inner.begin();
+    for (const auto& copied : copies) {
+        const auto before = inner.begin() + static_cast<std::ptrdiff_t>(copied.segments - copies.front().segments);
+        segments.insert(segments.end(), next, before);
+        next = before;
+        const auto commands = std::span(submission.commands).subspan(copied.start);
+        if (!commands.empty()) segments.push_back({copied.start, copied.target, copied.words, copied.generation, copied.underWrite || pendingWriteOver(copied.target, copied.words), commands.size(), std::ranges::equal(commands, *copied.source) ? nullptr : copied.source, chained});
+    }
+    segments.insert(segments.end(), next, inner.end());
 }
 
-void collectLabelDwords(std::span<const std::uint32_t> packet, std::set<std::uint64_t>& dwords) {
+void noteStores(std::span<const std::uint32_t> packet, Submission& submission) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
-    if ((packet[0] >> 30u) != 3u || (opcode != 0x49 && opcode != 0x37)) return;
-    const auto label = Pm4::DecodeLabelWrite(packet);
-    if (!label.has_value()) return;
-    const auto bytes = label->Bytes();
-    if (label->address % 4 != 0 || bytes.size() > 64) return;
-    for (std::size_t offset = 0; offset < bytes.size(); offset += 4) dwords.insert(label->address + offset);
+    if ((packet[0] >> 30u) != 3u) return;
+    if (opcode == 0x49 || opcode == 0x37) {
+        const auto label = Pm4::DecodeLabelWrite(packet);
+        if (!label.has_value()) return;
+        const auto bytes = label->Bytes();
+        if (label->address % 4 == 0 && bytes.size() <= 64) {
+            for (std::size_t offset = 0; offset < bytes.size(); offset += 4) submission.labelWrites.push_back(label->address + offset);
+        } else {
+            submission.storedRanges.emplace_back(label->address, label->address + bytes.size());
+        }
+    } else if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
+        for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
+    }
 }
 
-bool awaitsAny(std::span<const std::uint32_t> commands, std::size_t cursor, const std::set<std::uint64_t>& dwords) {
+bool awaitsAny(std::span<const std::uint32_t> commands, std::size_t cursor, const std::set<std::uint64_t>& dwords, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (cursor >= commands.size()) return false;
     const auto packet = commands.subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(commands[cursor]), commands.size() - cursor));
     const auto opcode = (packet[0] >> 8u) & 0xffu;
@@ -90,7 +107,7 @@ bool awaitsAny(std::span<const std::uint32_t> commands, std::size_t cursor, cons
     for (std::size_t offset = 0; offset < wait.bytes; offset += 4) {
         if (dwords.contains(wait.address + offset)) return true;
     }
-    return false;
+    return std::ranges::any_of(ranges, [&](const auto& range) { return range.first < wait.address + wait.bytes && wait.address < range.second; });
 }
 
 template<typename Map>
@@ -270,7 +287,7 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
         std::size_t chainedWords = 0;
         if (copyLink(submission, links.empty() ? guest : links.back().source->data(), words, budget, depth, chained, chainedWords, links.empty() ? origin : guest)) return true;
         if (chained == nullptr) {
-            for (auto link = links.rbegin(); link != links.rend(); ++link) noteIndirectSegment(submission, *link, true);
+            noteIndirectSegments(submission, links, true);
             return false;
         }
         guest = chained;
@@ -339,7 +356,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                     require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                     return true;
                 }
-                noteIndirectSegment(submission, copied);
+                noteIndirectSegments(submission, std::span(&copied, 1), false);
                 if (guarded.empty()) return false;
             }
             cursor += count;
@@ -382,7 +399,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 resumeAfter(cursor + count);
                 return true;
             }
-            noteIndirectSegment(submission, copied);
+            noteIndirectSegments(submission, std::span(&copied, 1), false);
             cursor += count;
             continue;
         }
@@ -485,6 +502,11 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
                 return keepCopy(error.what());
             }
         }
+        const auto exemption = reopenExemptions.find(submission.serial);
+        if (exemption != reopenExemptions.end()) {
+            if (exemption->second.passed) return keepCopy("a video output has reopened without waiting for it");
+            reopenExemptions.erase(exemption);
+        }
     }
     if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_changed");
     if (DrawFinisher::Busy()) DrawFinisher::Get().Drain();
@@ -512,32 +534,34 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     submission.heldAtSubmit = std::move(held);
     std::vector<Submission::IndirectSegment> segments(submission.indirectSegments.begin(), submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index));
     for (auto& outer : segments) outer.copiedWords = moved(outer.start + outer.copiedWords) - outer.start;
-    for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, 0, false, nested.copiedWords, nested.source});
+    for (auto& nested : expanded.indirectSegments) {
+        nested.start += segment.start;
+        segments.push_back(std::move(nested));
+    }
     for (auto later = submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index) + 1; later != submission.indirectSegments.end(); ++later) {
-        if (!inside(later->start)) segments.push_back({moved(later->start), later->target, later->words, 0, false, later->copiedWords, later->source});
+        if (inside(later->start)) continue;
+        later->start = moved(later->start);
+        segments.push_back(std::move(*later));
     }
     std::ranges::stable_sort(segments, {}, &Submission::IndirectSegment::start);
     submission.indirectSegments = std::move(segments);
-    std::set<std::uint64_t> written;
     for (std::size_t cursor = 0; cursor < expanded.commands.size(); cursor += Pm4::FillerPacket(expanded.commands[cursor]) ? 1u : Pm4::PacketWords(expanded.commands[cursor])) {
         if (Pm4::FillerPacket(expanded.commands[cursor])) continue;
-        collectLabelDwords(std::span<const std::uint32_t>(expanded.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(expanded.commands[cursor]), expanded.commands.size() - cursor)), written);
+        noteStores(std::span<const std::uint32_t>(expanded.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(expanded.commands[cursor]), expanded.commands.size() - cursor)), expanded);
     }
-    if (!written.empty()) {
+    if (!expanded.labelWrites.empty() || !expanded.storedRanges.empty()) {
         std::lock_guard lock(mutex);
         auto& worker = workers[submission.queue];
-        for (const auto dword : written) {
-            submission.labelWrites.push_back(dword);
-            ++worker.unfinishedWrites[dword];
-        }
+        for (const auto dword : expanded.labelWrites) ++worker.unfinishedWrites[dword];
+        submission.labelWrites.insert(submission.labelWrites.end(), expanded.labelWrites.begin(), expanded.labelWrites.end());
+        const std::set<std::uint64_t> written(expanded.labelWrites.begin(), expanded.labelWrites.end());
         const auto after = segment.start + expanded.commands.size();
-        std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
-        for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written, expanded.storedRanges); });
+        for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written, expanded.storedRanges); });
     }
     bool startsWaiting = false;
     {
         std::lock_guard lock(mutex);
-        reopenExemptions.erase(submission.serial);
         startsWaiting = endWaitFree(workers.at(submission.queue), submission);
     }
     if (startsWaiting) changed.notify_all();
@@ -1096,8 +1120,8 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         reserveOutputs(tail, true);
         for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
         const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
-        if (!written.empty()) {
-            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
+        if (!written.empty() || !tail.storedRanges.empty()) {
+            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written, tail.storedRanges); });
         }
         const auto carried = std::exchange(stalled.labelWrites, {});
         tail.labelWrites.insert(tail.labelWrites.end(), carried.begin(), carried.end());
@@ -1496,21 +1520,7 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto packet = std::span<const std::uint32_t>(submission.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(submission.commands[cursor]), submission.commands.size() - cursor));
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if ((packet[0] >> 30u) != 3u) return;
-    if (opcode == 0x49 || opcode == 0x37) {
-        if (const auto label = Pm4::DecodeLabelWrite(packet)) {
-            const auto bytes = label->Bytes();
-            if (label->address % 4 == 0 && bytes.size() <= 64) {
-                for (std::size_t offset = 0; offset < bytes.size(); offset += 4) submission.labelWrites.push_back(label->address + offset);
-            } else {
-                submission.storedRanges.emplace_back(label->address, label->address + bytes.size());
-            }
-        }
-        return;
-    }
-    if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
-        for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
-        return;
-    }
+    noteStores(packet, submission);
     if ((opcode != 0x3c && opcode != 0x93) || packet.size() < 7 || ((packet[1] >> 4u) & 3u) != 1u) return;
     const auto wait = Pm4::DecodeWait(packet);
     const auto address = wait.address;
