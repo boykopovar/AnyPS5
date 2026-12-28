@@ -571,6 +571,7 @@ class PatchAdvisorTests(unittest.TestCase):
                    ("tested", [{"stage": "gameplay", "result": "passed"}], "invalid tested record fields"),
                    ("tested", [{"stage": "gameplay", "result": "passed", "evidence": "ran", "date": "2026-02-30"}], "tested date must be a valid calendar date"),
                    ("notes", "", "notes must be"), ("contributors", ["Ada", "ada"], "duplicate contributor"),
+                   ("contributors", ["Alice", " alice "], "duplicate contributor"),
                    ("source", "file:///tmp/patch", "source must be an HTTPS URL"),
                    ("revision", True, "revision must be a positive integer"),
                    ("unexpected", "value", "invalid fields"))
@@ -612,6 +613,35 @@ class PatchAdvisorTests(unittest.TestCase):
             self.assertEqual(self.advise(), 0)
         self.assertIn("ID: shared", output.getvalue())
         run.assert_called_once()
+
+    def test_duplicate_id_filter_visits_each_report_record_once(self):
+        class CountingRecords(dict):
+            lookups = 0
+            iterations = 0
+
+            def __getitem__(self, key):
+                self.lookups += 1
+                return super().__getitem__(key)
+
+            def __iter__(self):
+                self.iterations += 1
+                return super().__iter__()
+
+        duplicate_count = 1000
+        records = CountingRecords({number: {"number": number, "status": "verified",
+                                             "conversion_options": ["--patches"]}
+                                   for number in range(1, duplicate_count + 2)})
+        duplicates = [(number, {"patch": "patch.toml"}, Path("patch.toml"), {}, {"id": "shared"})
+                      for number in range(1, duplicate_count + 1)]
+        unique = (duplicate_count + 1, {"patch": "other.toml"}, Path("other.toml"), {}, {"id": "unique"})
+        messages = []
+        result = suggest_patches.filter_duplicate_verified_ids(duplicates + [unique], records, messages.append)
+        self.assertEqual(result, [unique])
+        self.assertEqual(records.lookups, duplicate_count)
+        self.assertEqual(records.iterations, 0)
+        self.assertEqual(len(messages), duplicate_count)
+        self.assertEqual(records[1]["reason"], "duplicate verified id 'shared'")
+        self.assertNotIn("conversion_options", records[1])
 
     @patch.object(suggest_patches.subprocess, "run")
     def test_list_verified_skips_individual_errors(self, run):
@@ -693,6 +723,48 @@ class PatchAdvisorTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             self.assertEqual(self.advise(), 1)
         self.assertIn("no catalog entry for TEST00001 01.000.000", output.getvalue())
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_version_miss_lists_distinct_unverified_versions_for_title(self, run):
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "03.000.000"}))
+        first = dict(self.entry, contentVersion="02.000.000")
+        duplicate = dict(self.entry, contentVersion="01.000.000")
+        other_title = dict(self.entry, titleId="OTHER00001", contentVersion="99.000.000")
+        self.write_index([first, duplicate, first, other_title])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        rendered = output.getvalue()
+        self.assertIn("Available content versions for TEST00001 (unverified): 01.000.000, 02.000.000", rendered)
+        self.assertNotIn("99.000.000", rendered)
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_version_hint_is_capped_and_unknown_titles_get_no_hint(self, run):
+        self.param.write_text(json.dumps({"titleId": "TEST00001", "contentVersion": "12.000.000"}))
+        entries = [dict(self.entry, contentVersion=f"{number:02d}.000.000") for number in range(12)]
+        self.write_index(entries)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        self.assertIn("Available content versions for TEST00001 (unverified): 00.000.000, 01.000.000, 02.000.000, 03.000.000, 04.000.000, 05.000.000, 06.000.000, 07.000.000, 08.000.000, 09.000.000 (+2 more)", output.getvalue())
+        self.param.write_text(json.dumps({"titleId": "UNKNOWN01", "contentVersion": "01.000.000"}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise(), 1)
+        self.assertNotIn("Available content versions", output.getvalue())
+        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_version_hint_does_not_change_json_contract(self, run):
+        self.write_index([dict(self.entry, contentVersion="02.000.000")])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise("--json"), 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(set(report), {"schemaVersion", "status", "entries"})
+        self.assertNotIn("Available content versions", output.getvalue())
         run.assert_not_called()
 
     @patch.object(suggest_patches.subprocess, "run")
@@ -853,6 +925,15 @@ class ValidateMetadataTests(unittest.TestCase):
         self.assertEqual(suggest_patches.validate_metadata(entry), self.valid())
         self.assertEqual(suggest_patches.validate_metadata({"titleId": "PPSA00001"}), {})
 
+    def test_contributor_duplicates_ignore_outer_whitespace_and_preserve_spelling(self):
+        with self.assertRaisesRegex(ValueError, "duplicate contributor"):
+            suggest_patches.validate_metadata({"contributors": ["Alice", " alice "]})
+        contributors = [" Alice ", "Grace Hopper"]
+        metadata = suggest_patches.validate_metadata({"contributors": contributors})
+        self.assertEqual(metadata["contributors"], contributors)
+        self.assertEqual(suggest_patches.validate_metadata({"contributors": ["Ada Lovelace", "Grace Hopper"]})[
+            "contributors"], ["Ada Lovelace", "Grace Hopper"])
+
     def test_each_invalid_field_is_refused_with_its_message(self):
         cases = (
             ({"id": "Bad Id"}, "id must match"),
@@ -861,6 +942,8 @@ class ValidateMetadataTests(unittest.TestCase):
             ({"category": "nope"}, "invalid category"),
             ({"source": "http://example.com"}, "source must be an HTTPS URL"),
             ({"source": "https://"}, "source must be an HTTPS URL"),
+            ({"source": "https://example.invalid:99999/project"}, "source must be an HTTPS URL"),
+            ({"source": "https://example.invalid:service/project"}, "source must be an HTTPS URL"),
             ({"revision": 0}, "revision must be a positive integer"),
             ({"revision": True}, "revision must be a positive integer"),
             ({"contributors": []}, "contributors must be a nonempty array"),
@@ -876,6 +959,12 @@ class ValidateMetadataTests(unittest.TestCase):
         for change, message in cases:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 suggest_patches.validate_metadata(change)
+
+    def test_source_accepts_valid_default_and_ipv6_ports(self):
+        for source in ("https://example.invalid/project", "https://example.invalid:443/project",
+                       "https://[2001:db8::1]:8443/project"):
+            with self.subTest(source=source):
+                self.assertEqual(suggest_patches.validate_metadata({"source": source}), {"source": source})
 
 
 class ValidateEntryTests(unittest.TestCase):
