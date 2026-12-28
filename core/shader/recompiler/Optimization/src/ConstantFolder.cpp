@@ -620,20 +620,22 @@ bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, Opera
 bool foldULessThanByRange(IrBuilder& builder, IrValue& inst, OperandFacts& facts) {
     auto& lhs = resolveArg(inst, 0);
     auto& rhs = resolveArg(inst, 1);
-    if (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32)) return false;
-    const std::uint32_t limit = rhs.ImmediateU32();
-    const KnownBits bits = facts.Bits(lhs);
+    const bool constantOnLeft = isImmediate(lhs, IrType::U32) && !isImmediate(rhs, IrType::U32);
+    if (!constantOnLeft && (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32))) return false;
+    const std::uint32_t limit = constantOnLeft ? lhs.ImmediateU32() : rhs.ImmediateU32();
+    const IrValue& variable = constantOnLeft ? rhs : lhs;
+    const KnownBits bits = facts.Bits(variable);
     std::uint32_t lowest = bits.one;
     std::uint32_t highest = ~bits.zero;
-    if (const ValueSet& values = facts.Values(lhs); values && !values->empty()) {
+    if (const ValueSet& values = facts.Values(variable); values && !values->empty()) {
         lowest = std::max(lowest, values->front());
         highest = std::min(highest, values->back());
     }
-    if (highest < limit) {
+    if (constantOnLeft ? lowest > limit : highest < limit) {
         replaceWith(inst, builder.ConstantBool(true));
         return true;
     }
-    if (lowest >= limit) {
+    if (constantOnLeft ? highest <= limit : lowest >= limit) {
         replaceWith(inst, builder.ConstantBool(false));
         return true;
     }
