@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -97,15 +98,14 @@ void RequireThrows(TCall call, const char* message) {
 }
 
 template<typename TCall>
-void RequireGuestFault(TCall call, const char* function, const char* message) {
-    bool faulted = false;
+void RequireNotImplemented(TCall call, const char* function, const char* message) {
     try {
         call();
-    } catch (const std::exception& error) {
-        const char* what = error.what();
-        faulted = std::strstr(what, function) != nullptr && std::strstr(what, "faults on") != nullptr;
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()) == std::string(function) + " not implemented") return;
+        Require(false, message);
     }
-    Require(faulted, message);
+    Require(false, message);
 }
 
 void* Resolve(const char* name) {
@@ -1030,7 +1030,7 @@ void TestMeasuredGpuContracts() {
     Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short cpu memory");
     candidate = memory;
     candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = cpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
-    RequireGuestFault([&] { (void)attempt(candidate); }, "sceAudioPropagationSystemCreate", "measured GPU create did not guest-fault for a working GPU pointer");
+    RequireNotImplemented([&] { (void)attempt(candidate); }, "sceAudioPropagationSystemCreate", "measured GPU create did not report the GPU mode as unimplemented");
     auto nonGpu = options;
     nonGpu.flags = 0; nonGpu.frameSamples = 256;
     auto nonGpuMemory = Memory();

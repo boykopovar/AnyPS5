@@ -1030,7 +1030,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     if (localMemory.size_cpu_mem < requiredMemory.size_cpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem < requiredMemory.size_gpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem != 0 && !localMemory.p_gpu_mem) return ErrorNullPointer;
-    if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) GuestFault_nid_no_patch(__func__);
+    if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) NotImplemented_nid_no_patch(__func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     require(!state.systems.contains(address), __func__);
