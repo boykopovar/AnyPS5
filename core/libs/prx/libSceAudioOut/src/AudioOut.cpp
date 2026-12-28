@@ -621,8 +621,12 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
     SDL_AudioDeviceID device = 0;
     try {
         if (vibration) {
-            if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
-            device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            try {
+                if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+                device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            } catch (const std::runtime_error& error) {
+                std::fprintf(stderr, "[audioout] port %d: %s; vibration uses virtual output until the retry in %llu ms\n", index + 1, error.what(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000));
+            }
         } else {
             device = openOutputDevice(deviceSettings(request), request.spec, request.defaultOutput);
         }
