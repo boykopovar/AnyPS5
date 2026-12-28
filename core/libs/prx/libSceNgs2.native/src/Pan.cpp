@@ -61,11 +61,7 @@ int Ngs2PanInit(Ngs2PanWork* work, const float* speaker_angles, float unit_angle
         localWork.num_speakers = 7;
         for (std::uint32_t i = 0; i < 7; i++) localWork.speaker_angles[i] = defaultLayout->defaultDegrees[i];
         localWork.speaker_angles[7] = defaultLayout->defaultDegrees[0] + DEGREES;
-        localWork.unit_angle = DEGREES;
-        if (unit_angle == RADIANS) {
-            for (std::uint32_t i = 0; i < 7; i++) localWork.speaker_angles[i] = localWork.speaker_angles[i] / 180.0f * std::numbers::pi_v<float>;
-            localWork.unit_angle = RADIANS;
-        }
+        localWork.unit_angle = unit_angle == RADIANS ? RADIANS : DEGREES;
         if (!WriteGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
         return SCE_NGS2_OK;
     }
@@ -85,6 +81,7 @@ int Ngs2PanInit(Ngs2PanWork* work, const float* speaker_angles, float unit_angle
     }
     float localAngles[8]{};
     if (!ReadGuestBytes(localAngles, speaker_angles, static_cast<std::size_t>(num_speakers) * sizeof(float))) GuestFault_nid_no_patch(__func__);
+    if (!ReadGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
     for (std::uint32_t i = 0; i < num_speakers; i++) {
         float angle = localAngles[layout->inputOrder[i]];
         while (angle < 0.0f) {
