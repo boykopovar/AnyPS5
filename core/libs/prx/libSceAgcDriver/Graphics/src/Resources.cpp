@@ -36,7 +36,9 @@ void ClearPooledTail(void* mapping, std::size_t size, VkDeviceSize mappedBytes, 
 
 #endif
 VkResult NoteLoss(const Context& context, VkResult result) {
-    if (result == VK_ERROR_DEVICE_LOST && context.recorder != nullptr) context.recorder->NoteDeviceLost();
+    if (result != VK_ERROR_DEVICE_LOST) return result;
+    const auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
+    if (recorder != nullptr && recorder->Device() == context.device) recorder->NoteDeviceLost();
     return result;
 }
 
@@ -527,7 +529,7 @@ void CommandBatch::release() noexcept {
             const QueueAccess access(context.queue);
             result = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
         }
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
+        if (NoteLoss(context, result) != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) std::terminate();
     }
     if (commands) context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &commands);
     if (fence) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
@@ -566,7 +568,7 @@ void CommandBatch::Submit() {
     submission.commandBufferCount = 1;
     submission.pCommandBuffers = &commands;
     timing.Mark("command_end");
-    NoteLoss(context, DestroyDeferredAtIdle(context));
+    Check(NoteLoss(context, DestroyDeferredAtIdle(context)), "vkQueueWaitIdle before graphics submit");
     {
         const QueueAccess access(context.queue);
         Check(NoteLoss(context, context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence)), "vkQueueSubmit graphics");
