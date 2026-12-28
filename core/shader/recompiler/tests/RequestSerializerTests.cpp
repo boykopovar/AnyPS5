@@ -1449,50 +1449,6 @@ void VerifySingleSampleVersion63() {
     }
 }
 
-void VerifyTargetBlendFlags() {
-    const ShaderRecompiler::RequestSerializer serializer;
-    for (const auto& [alphaChannel, clampSource] : {std::pair{std::uint8_t{3u}, false}, std::pair{std::uint8_t{0u}, false}, std::pair{std::uint8_t{3u}, true}, std::pair{std::uint8_t{0u}, true}}) {
-        ShaderRecompiler::RecompileRequest request{};
-        request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
-        ShaderRecompiler::ShaderPixelStageInfo pixel{};
-        ShaderRecompiler::TargetMerge merge{};
-        merge.mask = 0xffffffffu;
-        merge.blend.enabled = true;
-        merge.blend.colorSource = 6u;
-        merge.blend.writeMask = 0xfu;
-        merge.blend.alphaChannel = alphaChannel;
-        merge.blend.clampSource = clampSource;
-        pixel.targetMerges.push_back(merge);
-        request.context.pixel = pixel;
-        const auto encoded = serializer.Serialize(request);
-        const auto replay = serializer.Deserialize(encoded);
-        Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges.size() == 1u && replay.request.context.pixel->targetMerges[0].blend == merge.blend);
-        Require(serializer.Serialize(replay.request) == encoded);
-        const bool moved = alphaChannel != 3u || clampSource;
-        auto bytes = DecodeBase64(encoded);
-        Require(bytes[4] == (moved ? 96u : 68u));
-        if (!moved) continue;
-        for (const std::uint8_t older : {68u, 69u}) {
-            bytes[4] = older;
-            bool rejected = false;
-            try {
-                static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
-            } catch (const std::runtime_error&) {
-                rejected = true;
-            }
-            Require(rejected);
-        }
-        request.gcnGuestShaders = true;
-        request.target.bindlessImages = true;
-        const auto both = serializer.Deserialize(serializer.Serialize(request));
-        Require(both.request.gcnGuestShaders == true && both.request.target.bindlessImages && both.request.context.pixel->targetMerges[0].blend == merge.blend);
-        request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
-        const auto limited = serializer.Serialize(request);
-        Require(ShaderRecompiler::RequestSerializer::Version(limited) == 96u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
-        Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
-    }
-}
-
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
@@ -2063,21 +2019,6 @@ void VerifyGraphicsFields() {
     Require(RequestSerializer::Version(liftedText) == GraphicsFieldsRequestVersion && std::ranges::equal(liftedReplay.request.context.splitState, state));
     Require(std::ranges::equal(liftedReplay.request.context.liftedOffsets, lifted) && liftedReplay.request.graphics->emulateBarycentrics);
     Require(serializer.Serialize(liftedReplay.request) == liftedText && replay.request.context.liftedOffsets.empty());
-    RecompileRequest blended{};
-    blended.graphics.emplace();
-    blended.graphics->specializedImageSelectors = true;
-    blended.context.pixel.emplace();
-    auto& merge = blended.context.pixel->targetMerges.emplace_back();
-    merge.mask = 0xffffffffu;
-    auto& blend = merge.blend;
-    blend.enabled = true;
-    blend.alphaChannel = 0u;
-    blend.clampSource = true;
-    const auto blendedText = serializer.Serialize(blended);
-    const auto blendedReplay = serializer.Deserialize(blendedText);
-    const auto& blendReplay = blendedReplay.request.context.pixel->targetMerges[0].blend;
-    Require(RequestSerializer::Version(blendedText) == GraphicsFieldsRequestVersion && blendReplay.alphaChannel == 0u && blendReplay.clampSource);
-    Require(serializer.Serialize(blendedReplay.request) == blendedText);
 }
 
 bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
@@ -2089,7 +2030,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 96u, 112u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 106u, 112u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;
@@ -2212,6 +2153,36 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyTargetBlendFields() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool selectors : {false, true}) {
+        for (const std::uint8_t alphaChannel : {std::uint8_t{3u}, std::uint8_t{0u}}) {
+            for (const bool clampSource : {false, true}) {
+                RecompileRequest request{};
+                request.shader.stage = ShaderStage::Fragment;
+                request.target.sharedInt64Atomics = true;
+                request.graphics.emplace();
+                request.graphics->specializedImageSelectors = selectors;
+                auto& merges = request.context.pixel.emplace().targetMerges;
+                merges.resize(3u);
+                for (auto& merge : merges) merge.mask = 0xffffffffu;
+                merges[1].blend.enabled = true;
+                merges[2].blend.enabled = true;
+                merges[2].blend.alphaChannel = alphaChannel;
+                merges[2].blend.clampSource = clampSource;
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                const auto& replayed = replay.request.context.pixel->targetMerges;
+                Require(replayed.size() == merges.size() && replay.request.target.sharedInt64Atomics && replay.request.graphics->specializedImageSelectors == selectors);
+                for (std::size_t index = 0; index < merges.size(); ++index) Require(replayed[index].blend == merges[index].blend);
+                Require((RequestSerializer::Version(encoded) == FieldListRequestVersion) == (alphaChannel != 3u || clampSource));
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
@@ -2219,7 +2190,7 @@ int main(int argc, char** argv) {
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
-    VerifyTargetBlendFlags();
+    VerifyTargetBlendFields();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
