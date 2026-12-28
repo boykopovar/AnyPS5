@@ -546,7 +546,8 @@ void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
-void TestPendingMultisampleClearCoversPlane(const Context& context) {
+void TestPendingMultisampleClearCoversPlane(Context context) {
+    context.imageFormatProperties = sampledDepthProperties;
     constexpr VkExtent2D extent{1024, 512};
     for (const auto format : {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
         ClearDepthSurfaces(context.device);
