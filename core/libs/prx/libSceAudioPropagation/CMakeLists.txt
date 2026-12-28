@@ -7,6 +7,11 @@ if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(audio_propagation_dsp_tests ${LIBS_INCLUDE_DIR}/tests/AudioPropagationDsp.cpp)
+    target_include_directories(audio_propagation_dsp_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(audio_propagation_dsp_tests)
+    add_test(NAME audio_propagation_dsp COMMAND audio_propagation_dsp_tests)
+
     add_test_executable(guest_audio_propagation_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioPropagation.cpp)
     target_include_directories(guest_audio_propagation_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_audio_propagation_tests PRIVATE libSceAudioPropagation libc ${CMAKE_DL_LIBS})

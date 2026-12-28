@@ -105,6 +105,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <algorithm>
@@ -350,7 +351,7 @@ std::u16string EncodingFromMeta(const std::vector<Html::RawAttribute>& attribute
     std::u16string_view charset;
     for (const auto& attribute : attributes) {
         if (attribute.name == u"http-equiv") {
-            isContentType = isContentType || Lowered(attribute.value) == u"content-type";
+            isContentType = isContentType || WtfAbi::EqualLettersIgnoringASCIICase({attribute.value.data(), static_cast<unsigned>(attribute.value.size()), false}, "content-type");
         } else if (isFirstCharsetUsed && !charset.empty()) {
             continue;
         } else if (attribute.name == u"charset") {

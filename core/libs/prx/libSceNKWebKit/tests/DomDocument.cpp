@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -114,8 +115,10 @@ void TestDocumentsMap() {
     for (const Hashed& expected : Expected) Require(Dom::DocumentsMapTraits::Hash(expected.identifier) == expected.hash);
 
     Dom::DocumentsMap colliding;
-    Require(colliding.Add({5, 1}).entry == colliding.table);
-    Require(colliding.Add({13, 1}).entry == colliding.table + 3);
+    const auto* const first = colliding.Add({5, 1}).entry;
+    Require(first == colliding.table);
+    const auto* const second = colliding.Add({13, 1}).entry;
+    Require(second == colliding.table + 3);
     Require(colliding.Find({13, 1}) == colliding.table + 3 && colliding.TableSize() == 8);
     colliding.Remove(colliding.Find({5, 1}));
     Require(!colliding.table->key.object && colliding.table->key.processIdentifier == ~std::uint64_t{0} && colliding.DeletedCount() == 1);
@@ -208,6 +211,7 @@ void TestContentLanguage() {
         {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language content=''>", ""},
         {u"<meta http-equiv=content-language content=fr><meta http-equiv=content-language>", "fr"},
         {u"<meta http-equiv=content-language>", nullptr},
+        {u"<meta http-equiv='content&#13;language' content=fr>", nullptr},
         {u"<meta http-equiv='content-language ' content=fr><meta name=content-language content=fr>", nullptr},
         {u"<template><meta http-equiv=content-language content=fr></template>", nullptr},
         {u"<svg><g http-equiv=content-language content=fr /></svg>", nullptr},
@@ -233,6 +237,22 @@ void TestDocumentElement() {
         Require(document->compatibilityMode == CompatibilityMode::Quirks);
     }
     Require(Html::ParseDocument(u"<!DOCTYPE html>", false)->compatibilityMode == CompatibilityMode::NoQuirks);
+}
+
+void TestPolicyInMetadata() {
+    const String relative = WtfAbi::MakeString(u"a");
+    const auto complete = [&](std::u16string_view name) {
+        const auto document = Html::ParseDocument(u"<meta http-equiv='" + std::u16string(name) + u"' content=\"base-uri 'none'\"><base href=http://base.example/>", false);
+        return Is(Dom::CompleteUrl(*document, relative, false), "http://base.example/a");
+    };
+    Require(complete(u"content&#13;security&#13;policy") && complete(u"Content-Security-Policy-Report-Only"));
+    bool isStopped = false;
+    try {
+        complete(u"Content-Security-Policy");
+    } catch (const std::runtime_error&) {
+        isStopped = true;
+    }
+    Require(isStopped);
 }
 
 void TestTemplateDocuments() {
@@ -399,6 +419,7 @@ int main() {
     TestPageOfADocument();
     TestContentLanguage();
     TestDocumentElement();
+    TestPolicyInMetadata();
     TestTemplateDocuments();
     TestTemplateContentOutlivesTemplate();
     TestDestructionReachedFromListener();

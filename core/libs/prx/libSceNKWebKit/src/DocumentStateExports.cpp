@@ -56,6 +56,7 @@
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
@@ -108,9 +109,12 @@ const AtomString& BodyAttribute(const Document* self, Dom::NodeName attributeNam
     return Dom::NullAtom();
 }
 
+struct Directions {
+    std::array<AtomString, 3> values{AtomString{WtfAbi::AtomFrom("ltr")}, AtomString{WtfAbi::AtomFrom("rtl")}, AtomString{WtfAbi::AtomFrom("auto")}};
+};
+
 const AtomString& ValidDirectionValue(const WtfAbi::StringImpl* value) {
-    static const std::array<AtomString, 3> directions{AtomString{WtfAbi::AtomFrom("ltr")}, AtomString{WtfAbi::AtomFrom("rtl")}, AtomString{WtfAbi::AtomFrom("auto")}};
-    for (const AtomString& direction : directions) {
+    for (const AtomString& direction : HostThreadLocal<Directions, Directions>().values) {
         const auto view = WtfAbi::ViewOf(direction.string.impl);
         if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, {static_cast<const char*>(view.data), view.length})) return direction;
     }

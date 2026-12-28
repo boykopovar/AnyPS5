@@ -42,13 +42,17 @@ def compare(binary, modules, golden, run=subprocess.run):
                 if (modules / name).is_file():
                     shutil.copyfile(modules / name, stage / name)
         result = dict(fixture=fixture, module=digest(module), replay=digest(binary), cases=[])
-        for row in rows:
+        for index, row in enumerate(rows):
             key = row[0]
             case.write_bytes(("\t".join(row) + "\n").encode())
             try:
                 done = run(command, capture_output=True, env=env, timeout=30)
-            except subprocess.TimeoutExpired:
-                result["cases"].append(dict(id=key, outcome="timeout", exit=None))
+            except subprocess.TimeoutExpired as error:
+                result["cases"].append(dict(id=key, outcome="timeout", exit=None,
+                                            stdout=oracle.text(error.output).splitlines(),
+                                            stderr=oracle.text(error.stderr).splitlines()))
+                result["cases"].extend(dict(id=remaining[0], outcome="not_run", exit=None)
+                                       for remaining in rows[index + 1:])
                 break
             output = oracle.text(done.stdout).splitlines()
             errors = oracle.text(done.stderr).splitlines()

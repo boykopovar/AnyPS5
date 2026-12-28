@@ -25,6 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 import zlib
 
+from ab_split import open_log
 from performance_compare import unique_json_object
 from trace_digest import load_trace
 
@@ -164,7 +165,8 @@ def linked_operations(rows):
             if gap < 0:
                 raise ValueError("wait precedes producer completion")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]
@@ -257,7 +259,7 @@ def main():
             operations = _load_json_array(args.operations, "operations")
             result["synchronization"] = linked_operations(operations)
         if args.wait_log:
-            with args.wait_log.open(encoding="utf-8", errors="replace") as source:
+            with open_log(args.wait_log) as source:
                 result["hotspots"] = hotspots(source)
         if args.dot:
             with args.dot.open("x", encoding="utf-8") as output:
