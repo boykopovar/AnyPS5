@@ -168,6 +168,17 @@ void testReadOnlyBuffer() {
     UnmapPages(mapped, page);
 }
 
+void testZeroAlignedCursor() {
+    CommandBuffer buffer{};
+    auto* cursor = static_cast<std::uint32_t*>(nullptr);
+    buffer.bottom = cursor;
+    buffer.cursor_up = cursor;
+    buffer.cursor_down = cursor + 64;
+    buffer.top = buffer.cursor_down;
+    RequireGuestFault([&] { sceAgcVshUnknown_Aozdh0bCcO0(&buffer); }, "a zero-aligned cursor did not fault");
+    check(buffer.cursor_up == cursor, "a zero-aligned cursor was modified");
+}
+
 void testUnmappedPacket() {
     std::array<std::uint32_t, 64> words{};
     CommandBuffer buffer{};
@@ -255,6 +266,7 @@ int main() {
         testGrowFailure();
         testUnmappedBuffer();
         testReadOnlyBuffer();
+        testZeroAlignedCursor();
         testUnmappedPacket();
         testReadOnlyPacket();
         testStraddlingBuffer();

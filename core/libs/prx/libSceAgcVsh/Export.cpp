@@ -33,10 +33,9 @@ std::uint32_t* StreamTake(CommandBuffer* buffer, CommandBuffer& local, const std
     auto* packet = reinterpret_cast<std::uint32_t*>(
         (reinterpret_cast<std::uintptr_t>(local.cursor_up) + 3u) & ~static_cast<std::uintptr_t>(3u));
     auto* next = packet + count;
-    if (packet != nullptr) {
-        AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(packet), count * sizeof(std::uint32_t));
-        if (!GuestCopyOut_nid_no_patch(packet, words, count * sizeof(std::uint32_t))) GuestFault_nid_no_patch(function);
-    }
+    if (packet == nullptr) GuestFault_nid_no_patch(function);
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(packet), count * sizeof(std::uint32_t));
+    if (!GuestCopyOut_nid_no_patch(packet, words, count * sizeof(std::uint32_t))) GuestFault_nid_no_patch(function);
     if (!GuestCopyOut_nid_no_patch(&buffer->cursor_up, &next, sizeof(next))) GuestFault_nid_no_patch(function);
     local.cursor_up = next;
     return packet;
