@@ -30,9 +30,27 @@ def read_input(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def without_html_comments(text):
+    visible = []
+    position = 0
+    while True:
+        start = text.find("<!--", position)
+        if start == -1:
+            visible.append(text[position:])
+            return "".join(visible)
+        end = text.find("-->", start + 4)
+        if end == -1:
+            line = text.count("\n", 0, start) + 1
+            raise ValueError(f"unterminated HTML comment at line {line}")
+        visible.append(text[position:start])
+        comment = text[start:end + 3]
+        visible.append(" " + "\n" * comment.count("\n") + " ")
+        position = end + 3
+
+
 def tracker_rows(text):
     rows = {}
-    for line, raw in enumerate(text.splitlines(), 1):
+    for line, raw in enumerate(without_html_comments(text).splitlines(), 1):
         row = raw.strip()
         cells = []
         separators = []

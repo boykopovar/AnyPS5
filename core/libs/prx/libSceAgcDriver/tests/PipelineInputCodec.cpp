@@ -1043,6 +1043,25 @@ void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler:
             "a malformed " + name + " field was accepted");
 }
 
+void CheckTargetRecordedBeforeFusedFma() {
+    using ShaderRecompiler::SpirvTarget;
+    bool gcnGuestShaders = false;
+    const auto without = [](PipelineInputTarget fields, std::string_view name) {
+        Require(std::erase_if(fields, [&](const auto& entry) { return entry.first == name; }) == 1u, "a target field was not recorded: " + std::string(name));
+        return fields;
+    };
+    const auto fields = PipelineInputTargetFields(SpirvTarget{});
+    SpirvTarget applyTo{};
+    applyTo.float16FusedFma = true;
+    const auto older = ApplyPipelineInputTarget(without(fields, "float16FusedFma"), applyTo, gcnGuestShaders);
+    Require(older.empty() && !applyTo.float16FusedFma, "a record made before the fused f16 FMA field was refused or kept the field: '" + older + "'");
+    Require(ApplyPipelineInputTarget(without(fields, "float16HostNans"), applyTo, gcnGuestShaders) == "incompatible: input missing: target float16HostNans",
+            "a record without the host NaN field was accepted");
+    auto malformed = fields;
+    std::ranges::find_if(malformed, [](const auto& entry) { return entry.first == "float16FusedFma"; })->second = 2u;
+    Require(ApplyPipelineInputTarget(malformed, applyTo, gcnGuestShaders) == "unreadable: malformed target float16FusedFma", "a malformed fused f16 FMA field was accepted");
+}
+
 void CheckOlderRecordVersions(const std::filesystem::path& path) {
     using namespace ShaderRecompiler;
     const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
@@ -1273,6 +1292,7 @@ int main() try {
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
+    CheckTargetRecordedBeforeFusedFma();
     CheckOlderRecordVersions(root / "older-record-versions");
     CheckBothFamilies(root);
     CheckPortablePipelineBound(root);

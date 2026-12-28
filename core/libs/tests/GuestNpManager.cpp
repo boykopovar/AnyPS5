@@ -547,6 +547,11 @@ void APS5_VABI ReleaseTicket(void* pointer, void* context) {
     record->calls += 1;
 }
 
+void APS5_VABI ReleaseTicketAndSetErrno(void* pointer, void* context) {
+    ReleaseTicket(pointer, context);
+    errno = 99;
+}
+
 struct TicketStorage {
     const void* const* vtable;
     NpAllocatorEx* allocator;
@@ -564,9 +569,11 @@ void CheckTicketTeardown() {
     ticket.allocator = &allocator;
     ticket.data = data;
     ticket.size = sizeof(data);
+    errno = 71;
     _ZN3sce2np8NpTicket5ClearEv(&ticket);
     Require(record.calls == 1 && record.pointer == data, "NpTicket::Clear must release the stored data");
     Require(ticket.data == nullptr && ticket.size == 0, "NpTicket::Clear must clear the data and size");
+    Require(errno == 71, "NpTicket::Clear must preserve errno");
     ticket.data = data;
     ticket.size = sizeof(data);
     _ZN3sce2np8NpTicketD1Ev(&ticket);
@@ -576,6 +583,14 @@ void CheckTicketTeardown() {
     ticket.size = 0;
     _ZN3sce2np8NpTicket5ClearEv(&ticket);
     Require(record.calls == 2, "NpTicket::Clear must not release an empty ticket");
+    ticket.data = data;
+    ticket.size = sizeof(data);
+    allocator.allocator.release = ReleaseTicketAndSetErrno;
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(&ticket);
+    Require(record.calls == 3 && record.pointer == data, "NpTicket::Clear must release through a callback that sets errno");
+    Require(ticket.data == nullptr && ticket.size == 0, "NpTicket::Clear must clear the data and size after a callback that sets errno");
+    Require(errno == 71, "NpTicket::Clear must preserve errno when the release callback changes it");
 }
 
 struct SentinelBuffer {

@@ -45,6 +45,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -1442,6 +1443,66 @@ static std::int64_t HostDaylightAmount(std::int64_t utcTime) {
     return SonyHostDaylightAmount_nid_no_patch(utcTime);
 }
 
+static std::int64_t LatestDaylightAmount(std::int64_t utcTime) {
+    const std::int64_t amount = HostDaylightAmount(utcTime);
+#ifdef _WIN32
+    return amount;
+#else
+    if (amount != 0) return amount;
+    constexpr std::int64_t monthSeconds = 2629746;
+    constexpr std::int64_t earliest = -2208988800LL;
+    constexpr std::int64_t latest = 2147483647LL;
+    for (std::int64_t time = std::min(utcTime, latest); time > earliest; time -= monthSeconds) {
+        const HostZone zone = HostZoneAt(time);
+        if (zone.daylight != 0) return zone.daylight;
+    }
+    return 0;
+#endif
+}
+
+static std::string HostZoneIdentity() {
+    const char* const variable = std::getenv("TZ");
+    std::string identity = variable == nullptr ? "-" : std::string("=") + variable;
+#ifdef _WIN32
+    if (variable != nullptr && variable[0] != 0) return identity;
+    TIME_ZONE_INFORMATION system{};
+    if (GetTimeZoneInformation(&system) != TIME_ZONE_ID_INVALID) identity.append(reinterpret_cast<const char*>(&system), sizeof(system));
+#else
+    if (variable != nullptr && variable[0] != ':') return identity;
+    struct stat file{};
+    const int savedErrno = errno;
+    if (::stat("/etc/localtime", &file) == 0) {
+        for (const auto value : {static_cast<std::int64_t>(file.st_dev), static_cast<std::int64_t>(file.st_ino), static_cast<std::int64_t>(file.st_mtime)})
+            identity += ' ' + std::to_string(value);
+    }
+    errno = savedErrno;
+#endif
+    return identity;
+}
+
+static std::int64_t DaylightAmountAt(std::int64_t utcTime, const HostZone& zone) {
+    if (zone.daylight != 0) return zone.daylight;
+    struct Memo {
+        std::string identity;
+        std::int64_t standardEast;
+        std::int64_t day;
+        std::int64_t amount;
+    };
+    static std::mutex& memoMutex = *new std::mutex();
+    static std::optional<Memo>& memo = *new std::optional<Memo>();
+    constexpr std::int64_t daySeconds = 86400;
+    constexpr std::int64_t limit = std::numeric_limits<std::int64_t>::max() - 146097LL * daySeconds;
+    const std::int64_t day = std::clamp(utcTime, -limit, limit) / daySeconds;
+    const std::string identity = HostZoneIdentity();
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock && memo && memo->day == day && memo->standardEast == zone.standardEast && memo->identity == identity) {
+        return memo->amount;
+    }
+    const std::int64_t amount = LatestDaylightAmount(day * daySeconds);
+    if (HostZoneIdentity() != identity) return amount;
+    if (const std::unique_lock lock(memoMutex, std::try_to_lock); lock) memo = Memo{identity, zone.standardEast, day, amount};
+    return amount;
+}
+
 static KernelTimesec ZoneState(std::int64_t time, const HostZone& zone) {
     return {time, static_cast<std::uint32_t>(zone.standardEast), static_cast<std::uint32_t>(zone.daylight)};
 }
@@ -1488,7 +1549,7 @@ int APS5_VABI sceKernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_ti
         if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     }
     if (dst_sec != nullptr) {
-        const int32_t daylight = static_cast<int32_t>(zone.daylight);
+        const int32_t daylight = static_cast<int32_t>(DaylightAmountAt(utc_time, zone));
         if (!GuestCopyOut_nid_no_patch(dst_sec, &daylight, sizeof(daylight))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
