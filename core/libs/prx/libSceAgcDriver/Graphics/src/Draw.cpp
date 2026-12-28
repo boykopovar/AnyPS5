@@ -1623,6 +1623,8 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
+                size = ShaderResources::SwizzledBytesUpTo(descriptor, size, targetAddress);
+                if (written) size = ShaderResources::SwizzledBytesUpTo(descriptor, size, indexAddress);
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
                 Require(!overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the render target");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");

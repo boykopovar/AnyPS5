@@ -9492,6 +9492,35 @@ void resourceTests() {
         return descriptor;
     };
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
+    const auto swizzledBefore = [&] {
+        auto descriptor = vsharp(reinterpret_cast<const void*>(state.color.address - 64u), 4u);
+        descriptor[1] |= (16u << 16u) | 0x80000000u;
+        descriptor[3] = (descriptor[3] & ~(3u << 28u)) | (3u << 21u);
+        return descriptor;
+    };
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }), "a read-only swizzled V# whose records end at the render target");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {true}; }));
+        const AgcDriver::Graphics::ShaderResources resources(mockContext(), vertex, fragment, color, state.color.address, 64u);
+    }
+    Require(mock.live == 0, "a written swizzled V# whose records end at the index buffer leaked Vulkan objects");
+    {
+        mock = MockVulkan{};
+        auto color = state.color;
+        color.address += 0x10000000u;
+        auto rangeContext = mockContext();
+        rangeContext.limits.maxStorageBufferRange = 64u;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(changed([&](auto& binding) { binding.guestDescriptor = swizzledBefore(); binding.bufferWritten = {false}; }));
+        const AgcDriver::Graphics::ShaderResources resources(rangeContext, vertex, fragment, color, 0, 0);
+    }
+    Require(mock.live == 0, "a swizzled V# whose extended tail exceeds maxStorageBufferRange leaked Vulkan objects");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
