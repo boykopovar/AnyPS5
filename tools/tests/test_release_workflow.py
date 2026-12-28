@@ -95,8 +95,11 @@ class DraftReleaseStepTests(unittest.TestCase):
     def test_missing_release_is_created_as_a_draft_before_asset_verification(self):
         result, calls = self.run_step("missing", ["beta.zip", "alpha.zip"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(call.startswith("release create ") for call in calls), calls)
-        self.assertTrue(any(call.startswith("release upload ") for call in calls), calls)
+        create = next(index for index, call in enumerate(calls) if call.startswith("release create "))
+        verify = next(index for index, call in enumerate(calls) if "--json assets" in call)
+        self.assertIn("dist/alpha.zip", calls[create])
+        self.assertIn("dist/beta.zip", calls[create])
+        self.assertLess(create, verify)
 
     def test_missing_extra_and_duplicate_assets_fail_verification(self):
         for assets in (["alpha.zip"], ["alpha.zip", "beta.zip", "extra.zip"],
