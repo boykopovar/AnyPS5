@@ -197,11 +197,11 @@ def same_reset_directory(path, missing):
 def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
         if same_reset_directory(prefix, missing):
-            current = prefix
+            current = missing
             remaining = iter(path.relative_to(prefix).parts)
             for part in remaining:
-                if part == ".." and current == prefix:
-                    return comparison_path(prefix.parent.joinpath(*remaining), links, missing)
+                if part == ".." and current == missing:
+                    return comparison_path(missing.parent.joinpath(*remaining), links, missing)
                 current = current.parent if part == ".." else current / part
             return current
         if not prefix.is_symlink():

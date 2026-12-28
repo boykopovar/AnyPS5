@@ -2300,12 +2300,12 @@ class PadTests(unittest.TestCase):
 
     def test_replay_reset_follows_case_alias_of_work(self):
         alias = self.work.with_name("Work")
-        if not alias.exists() or not alias.samefile(self.work):
-            self.skipTest("case-insensitive directory required")
         saved = self.work.parent / "saved.txt"
         saved.write_bytes(b"previous")
         target = self.work / "record.txt"
         try:
+            if not alias.exists():
+                alias.symlink_to(self.work, target_is_directory=True)
             target.symlink_to(saved)
         except OSError as error:
             self.skipTest(f"symlinks unavailable: {error}")
@@ -2315,7 +2315,7 @@ class PadTests(unittest.TestCase):
             title_run.check_pad_replay(True, {}, child.copy(), self.work)
         title_run.check_pad_replay(True, {}, child.copy(), self.work, before_reset=True)
         child["APS5_PAD_REPLAY"] = str(target)
-        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+        with patch("stubgen.case_insensitive_directory", return_value=False), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
             title_run.check_pad_replay(True, {}, child, self.work, before_reset=True)
         title_run.reset_work(self.work)
         self.assertFalse(title_run.pad_paths_match(saved, alternate))
