@@ -1036,6 +1036,42 @@ void testMouseGyro() {
     keyboard.HandleEvent(motion, start);
     keyboard.Advance(start + std::chrono::milliseconds(60));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "the gyro option off leaves the mouse off the gyro");
+
+    motion.motion.xrel = 10;
+    motion.motion.yrel = 0;
+    Pad::KeyboardMouse pending(defaults());
+    pending.SetMouseGyro(true);
+    pending.SetMouseMode(true);
+    pending.Advance(start);
+    pending.HandleEvent(motion, start + std::chrono::milliseconds(1));
+    pending.SetMouseMode(false);
+    pending.SetMouseMode(true);
+    check(!pending.Compose(PadInputState{}).hasMotion, "leaving capture discards pending mouse gyro counts");
+    PadInputState physical;
+    physical.hasMotion = true;
+    physical.gyro = {0.25f, -0.5f, 0.75f};
+    const auto handedBack = pending.Compose(physical);
+    check(handedBack.hasMotion && handedBack.gyro == physical.gyro, "discarding mouse motion leaves physical controller gyro data unchanged");
+
+    Pad::KeyboardMouse sampled(defaults());
+    sampled.SetMouseGyro(true);
+    sampled.SetMouseMode(true);
+    sampled.Advance(start);
+    sampled.HandleEvent(motion, start);
+    sampled.Advance(start + std::chrono::milliseconds(10));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "a sampled mouse rate is active before capture ends");
+    sampled.SetMouseMode(false);
+    sampled.SetMouseMode(true);
+    check(!sampled.Compose(PadInputState{}).hasMotion, "leaving capture discards the previously sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(10));
+    sampled.Advance(start + std::chrono::milliseconds(20));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh mouse counts contribute again after recapture");
+
+    sampled.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(21));
+    check(!sampled.Compose(PadInputState{}).hasMotion, "focus loss discards the sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(21));
+    sampled.Advance(start + std::chrono::milliseconds(30));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh motion after focus loss is measured from the next sample interval");
 }
 
 int main() {

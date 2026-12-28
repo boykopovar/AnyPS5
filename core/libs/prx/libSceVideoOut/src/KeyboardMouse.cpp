@@ -294,6 +294,7 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
 
 void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
     if (enabled) setMouseTouch(std::nullopt);
+    if (mouseMode && !enabled) clearMouseGyroMotion();
     if (mouseMode && !enabled && titleReadsMouse) {
         for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
             const auto& binding = configuration.bindings[index];
@@ -317,6 +318,7 @@ void Pad::KeyboardMouse::Release() {
     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
     stickAxes = {};
     triggerAxes = {};
+    clearMouseGyroMotion();
 }
 
 void Pad::KeyboardMouse::SetMouseTouchpad(bool enabled) {
@@ -326,11 +328,13 @@ void Pad::KeyboardMouse::SetMouseTouchpad(bool enabled) {
 
 void Pad::KeyboardMouse::SetMouseGyro(bool enabled) {
     mouseGyro = enabled;
-    if (!enabled) {
-        gyroCountsX = 0.0;
-        gyroCountsY = 0.0;
-        gyroRate = {};
-    }
+    if (!enabled) clearMouseGyroMotion();
+}
+
+void Pad::KeyboardMouse::clearMouseGyroMotion() {
+    gyroCountsX = 0.0;
+    gyroCountsY = 0.0;
+    gyroRate = {};
 }
 
 void Pad::KeyboardMouse::SetViewport(int width, int height) {
