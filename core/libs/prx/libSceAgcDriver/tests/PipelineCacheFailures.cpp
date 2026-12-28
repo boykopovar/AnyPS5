@@ -381,6 +381,7 @@ std::uint64_t FreeMebibytes() {
 int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     std::size_t large = (std::size_t{70} << 20u) + 12345u;
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "1024");
     std::vector<std::unique_ptr<MappedCacheFile>> blockers;
@@ -486,6 +487,7 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
     const std::size_t large = (std::size_t{70} << 20u) + 12345u;
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "16384");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", lowMemory ? "100000000" : "0");
@@ -1270,7 +1272,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     if (mode == "mapped-no-slot" || mode == "mapped-no-protection") return RunUnthrottled(mode == "mapped-no-slot", std::move(cache), file, root, context, properties);
     if (mode == "mapped-sweep-retry") {
-        _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
+        _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
         _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
         std::error_code error;
         const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(file, error);
