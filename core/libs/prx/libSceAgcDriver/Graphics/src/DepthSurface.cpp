@@ -1995,7 +1995,7 @@ public:
         if (stencilStale && !clearing) return;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
-        if (storage == nullptr || storage == stencilMirror.storage || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+        if (storage == nullptr || storage == stencilMirror.storage || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
         Syncing guard{syncing};
         if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
         if (!clearing) {

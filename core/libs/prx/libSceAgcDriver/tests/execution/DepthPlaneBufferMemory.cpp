@@ -439,7 +439,7 @@ private:
     std::binary_semaphore finish{0};
 };
 
-void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
+void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool storesAgain) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
     alignas(256) static std::array<std::byte, whole * 4u> pixels{};
@@ -455,12 +455,14 @@ void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearH
     };
     {
         const QueuedRead read(target.stencil, Block);
-        static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
+        const auto store = [&] { static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u)); };
+        store();
         Require(draw(true) == whole, "the draw while a queued draw reads the memory did not cover its stencil plane");
-        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.stencil, Block));
+        if (storesAgain) store();
+        else static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.stencil, Block));
     }
     const auto samples = draw(false);
-    Require(samples == whole, std::to_string(samples) + " of " + std::to_string(whole) + " samples hold the draw that came after a plain store into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory");
+    Require(samples >= whole - (storesAgain ? LoadThreads : 0u), std::to_string(samples) + " of " + std::to_string(whole) + " samples hold the draw that came " + (storesAgain ? "between two plain stores" : "after a plain store") + " into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory");
 }
 
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
@@ -562,8 +564,10 @@ void DrawBlendKeepingMemory(AgcDriver::VulkanDevice& device, const DepthFastClea
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool queuedReads = argc == 2 && std::string(argv[1]) == "queued-reads";
+        Require(argc == 1 || queuedReads, "usage: agc_driver_depth_plane_buffer_memory_tests [queued-reads]");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto planeBytes = static_cast<std::size_t>(AgcDriver::Graphics::DepthSliceBytes({Width, Height}, 4u));
@@ -574,6 +578,17 @@ int main() {
         const auto shaders = Compile(*device);
         const auto reader = Compile(*device, block);
         const Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+
+        const auto drawBesideQueuedReads = [&] {
+            for (const auto& entry : SliceXors) {
+                for (const bool storesAgain : {false, true}) DrawBesideQueuedRead(*device, shaders, depth, entry.first, storesAgain);
+            }
+        };
+        if (queuedReads) {
+            drawBesideQueuedReads();
+            std::puts("depth plane buffer memory tests passed");
+            return 0;
+        }
 
         Require(Draw(*device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the draw writing depth 0.5 did not cover the target");
         Draw(*device, reader, depth, {.depthTest = false});
@@ -631,10 +646,8 @@ int main() {
         }
 
         for (const bool stencil : {false, true}) DrawBeforeRewatch(*device, shaders, depth, stencil);
-        for (const auto& entry : SliceXors) {
-            DrawBesideQueuedRead(*device, shaders, depth, entry.first);
-            ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
-        }
+        drawBesideQueuedReads();
+        for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
 
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) {
             std::puts("guest memory is not write-watched here: a buffer write into the depth plane is not exercised");
