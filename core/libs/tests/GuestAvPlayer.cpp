@@ -2034,6 +2034,22 @@ void TestLoopWarningAtPlayback() {
     Check(sceAvPlayerStop(player) == 0, "loop timing restart stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing restart stop event missing");
     Check(events.Count(EventWarning, LoopingBack) <= 1, "restart delivered more than the end of file warning");
+    for (const int passes : {1, 2}) {
+        events.Clear();
+        Check(sceAvPlayerSetLooping(player, 1) == 0, "loop enable before start failed");
+        Check(sceAvPlayerStart(player) == 0, "loop cancellation start failed");
+        Check(WaitFor([&] { return events.Seen(EventPlay); }), "loop cancellation play missing");
+        events.Clear();
+        for (int index = 0; index < passes * FrameCount; ++index) {
+            if (index % FrameCount == 10) Check(sceAvPlayerSetLooping(player, 0) == 0, "loop cancellation failed");
+            if (passes == 2 && index == FrameCount - 1) Check(sceAvPlayerSetLooping(player, 1) == 0, "loop re-enable failed");
+            Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "cancelled loop lost a frame");
+            Check(FrameIndex(frame.timestamp) == index % FrameCount, "cancelled loop frame out of order");
+        }
+        Check(WaitFor([&] { return events.Seen(EventStop); }), "cancelled loop did not stop");
+        Check(!sceAvPlayerGetVideoDataEx(player, &frame), "cancelled loop delivered extra video");
+        Check(events.Count(EventWarning, LoopingBack) == passes, "unexpected cancelled loop warnings");
+    }
     Check(sceAvPlayerClose(player) == 0, "loop timing close failed");
 }
 
@@ -2883,8 +2899,8 @@ void TestBufferedAudioEof() {
         close(player);
     }
 
-    enum class Rewind { Cancel, CancelDuringRead, Empty, Failure };
-    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::Empty, Rewind::Failure}) {
+    enum class Rewind { Cancel, CancelDuringRead, CancelAfterPrefetch, Empty, Failure };
+    for (const auto rewind : {Rewind::Cancel, Rewind::CancelDuringRead, Rewind::CancelAfterPrefetch, Rewind::Empty, Rewind::Failure}) {
         FaultingMovie movie;
         SeparateMovieChunks(movie);
         Events events;
@@ -2901,9 +2917,14 @@ void TestBufferedAudioEof() {
             Check(sceAvPlayerSetLooping(player, false) == 0, "in-flight cancellation failed");
             movie.holdRead = false;
         }
+        if (rewind == Rewind::CancelAfterPrefetch) {
+            Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1; }), "next audio pass was not queued");
+            Check(sceAvPlayerSetLooping(player, false) == 0, "prefetched loop cancellation failed");
+        }
         if (movie.empty || movie.fail) Check(WaitFor([&] { return movie.failedReads != 0; }, 1000), "rewind did not reach the replacement reader");
         AvPlayerFrameInfo sound{};
-        pullFinal(player, sound);
+        const auto last = pullFinal(player, sound);
+        if (rewind == Rewind::CancelAfterPrefetch) Check(sceAvPlayerCurrentTime(player) == last, "cancelled loop missed the final clock update");
         Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000), "late loop did not finish");
         Check(!sceAvPlayerGetAudioData(player, &sound), "late loop produced extra audio");
         Check(WaitFor([&] { return events.Seen(EventStop); }), "late loop stop event missing");
@@ -3006,7 +3027,7 @@ void TestLoopKeepsBufferedAudioGapless() {
     Check(allocations.blocks.empty(), "gapless loop allocations leaked");
 }
 
-void TestLoopKeepsTrailingVideoAfterShortAudio() {
+void TestLoopKeepsTrailingVideoAfterShortAudio(bool cancel) {
     WriteShortAudioMovie();
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -3022,6 +3043,34 @@ void TestLoopKeepsTrailingVideoAfterShortAudio() {
     AvPlayerFrameInfo sound{};
     std::uint64_t lastAudio = 0;
     std::uint64_t latestVideo = 0;
+    if (cancel) {
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+        Check(WaitFor([&] {
+            AvPlayerFrameInfoEx frame{};
+            sceAvPlayerGetVideoDataEx(player, &frame);
+            std::uint64_t next = 0;
+            if (!AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &next)) return false;
+            if (next < lastAudio) return true;
+            if (sceAvPlayerGetAudioData(player, &sound)) lastAudio = sound.timestamp;
+            return false;
+        }), "next pass did not buffer behind short audio");
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 700.0);
+        Check(sceAvPlayerSetLooping(player, false) == 0, "trailing video cancellation failed");
+        Check(sceAvPlayerCurrentTime(player) == 700, "cancelling the loop changed the trailing video clock");
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 1000.0);
+        Check(WaitFor([&] {
+            AvPlayerFrameInfoEx frame{};
+            if (sceAvPlayerGetVideoDataEx(player, &frame)) latestVideo = frame.timestamp;
+            Check(!sceAvPlayerGetAudioData(player, &sound), "cancelled audio wrapped");
+            return events.Seen(EventStop);
+        }), "cancelled movie did not stop");
+        Check(latestVideo >= 900, "cancelling the loop cut off the video");
+        Check(events.Count(EventWarning, LoopingBack) == 1, "cancelled movie warning count");
+        Check(sceAvPlayerClose(player) == 0, "cancelled movie close failed");
+        std::lock_guard lock(allocations.mutex);
+        Check(allocations.blocks.empty(), "cancelled movie allocations leaked");
+        return;
+    }
     const auto audioWraps = [&] {
         if (!sceAvPlayerGetAudioData(player, &sound)) return false;
         const bool wrapped = sound.timestamp < lastAudio;
@@ -3372,7 +3421,8 @@ int main(int argc, char** argv) {
         TestAudioClockAdvancesAfterEof();
         TestTrailingVideoAfterShortAudio();
         TestLoopKeepsBufferedAudioGapless();
-        TestLoopKeepsTrailingVideoAfterShortAudio();
+        TestLoopKeepsTrailingVideoAfterShortAudio(false);
+        TestLoopKeepsTrailingVideoAfterShortAudio(true);
         {
             errno = 71;
             Check(sceAvPlayerInit(reinterpret_cast<AvPlayerInitData*>(static_cast<std::uintptr_t>(0x10))) == nullptr && errno == 71,

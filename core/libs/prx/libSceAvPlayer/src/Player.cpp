@@ -257,7 +257,6 @@ int Player::AddSource(std::string_view path, std::uint32_t sourceType) {
         queue({EventWarningId, SCE_AVPLAYER_ERROR_NOT_SUPPORTED, false, false});
         return SCE_OK;
     }
-    opened->SetLooping(looping);
     opened->SetSpeed(speed);
     opened->SetSyncMode(syncMode);
     opened->SetDemuxVideoBufferSize(demuxVideoBytes);
@@ -323,6 +322,7 @@ int Player::Start(std::uint64_t startTime) {
 int Player::startLocked(std::uint64_t startTime) {
     if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    source->SetLooping(looping);
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;
