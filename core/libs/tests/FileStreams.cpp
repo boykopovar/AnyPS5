@@ -159,6 +159,37 @@ static void CheckUpdateShortRead(const std::string& base) {
     run(true);
     std::filesystem::remove(path);
 }
+
+static void CheckReadOnlyShortReadFault(const std::string& base) {
+    const std::string path = base + ".read-only-short-read";
+    {
+        auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+        Require(writer != nullptr);
+        std::array<char, 0x10000> content{};
+        content.fill('r');
+        Require(fwrite_nid_postfix(content.data(), 1, content.size(), writer) == content.size());
+        Require(fclose_nid_postfix(writer) == 0);
+    }
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    ProtectTransferPage(pages + TransferPage, false);
+    auto* stream = fopen_nid_postfix(path.c_str(), "rb");
+    Require(stream != nullptr);
+    errno = 71;
+    bool faulted = false;
+    try {
+        (void)fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        faulted = message.starts_with("fread_nid_postfix") && message.find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, "read-only prefix fault");
+    Require(ftell_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0, "read-only prefix fault consumed stream data");
+    Require(fclose_nid_postfix(stream) == 0);
+    ProtectTransferPage(pages + TransferPage, true);
+    VirtualFree(pages, 0, MEM_RELEASE);
+    std::filesystem::remove(path);
+}
 #endif
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -3094,6 +3125,7 @@ int main(int argc, char** argv) {
     CheckTransferPages(argv[1]);
 #ifdef _WIN32
     CheckUpdateShortRead(argv[1]);
+    CheckReadOnlyShortReadFault(argv[1]);
 #endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);

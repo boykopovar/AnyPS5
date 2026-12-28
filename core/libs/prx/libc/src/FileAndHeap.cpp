@@ -1390,7 +1390,16 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
 #endif
         const auto got = std::fread(scratch.data(), 1, chunk, native);
         if (got != 0) {
-            if (!GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got)) {
+            bool copied = false;
+#ifdef _WIN32
+            GuestArena::RetryWhileReplaced([&] {
+                copied = GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got);
+                return !copied;
+            });
+#else
+            copied = GuestCopyOut_nid_no_patch(buffer + total, scratch.data(), got);
+#endif
+            if (!copied) {
                 errno = previousError;
                 GuestFault_nid_no_patch("fread_nid_postfix");
             }
@@ -1479,18 +1488,20 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         errno = previousError;
         GuestFault_nid_no_patch("fread_nid_postfix");
     }
-    if (!wholeWritable && WritingStream(handle)) {
+    if (!wholeWritable) {
         const auto fileSize = RegularFileSize(handle);
-        const auto position = stream->TellSeekable();
-        if (!fileSize || position < 0) {
-            errno = previousError;
-            GuestFault_nid_no_patch("fread_nid_postfix");
-        }
-        const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
-        const auto deliverable = std::min(bytes, remaining);
-        if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
-            errno = previousError;
-            GuestFault_nid_no_patch("fread_nid_postfix");
+        if (WritingStream(handle) || fileSize) {
+            const auto position = stream->TellSeekable();
+            if (!fileSize || position < 0) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
+            const auto deliverable = std::min(bytes, remaining);
+            if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
         }
     }
 #endif
