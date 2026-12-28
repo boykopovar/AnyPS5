@@ -5121,6 +5121,14 @@ int main(int argc, char** argv) {
     Require(Failed(sceNetResolverStartNtoa6(resolver, "::1", reinterpret_cast<void*>(0x10), 5000000, 1, 0), 14));
     Require(sceNetResolverStartNtoa6(resolver, "::1", resolved6.data(), 5000000, 1, 0) == 0);
     Require(std::all_of(resolved6.begin(), resolved6.end() - 1, [](std::uint8_t byte) { return byte == 0; }) && resolved6[15] == 1);
+    for (const int timeout : {0, 1000000}) Require(sceNetResolverStartNtoa6(resolver, "::1", resolved6.data(), timeout, 0, 0) == 0);
+    for (const int timeout : {-1, 1, 999999}) Require(Failed(sceNetResolverStartNtoa6(-1, "::1", resolved6.data(), timeout, 0, 0), 22));
+    Require(Failed(sceNetResolverStartNtoa6(-1, "::1", resolved6.data(), 0, -1, 0), 22));
+    for (const int flags : {0x10, 0x11}) Require(Failed(sceNetResolverStartNtoa6(-1, "::1", resolved6.data(), 0, 0, flags), 22));
+    for (const int flags : {0x1, 0x10000}) Require(Failed(sceNetResolverStartNtoa6(-1, "::1", resolved6.data(), 0, 0, flags), 9));
+    Require(Failed(sceNetResolverStartNtoa6(-1, nullptr, resolved6.data(), 0, 0, 0), 9));
+    Require(Failed(sceNetResolverStartNtoa6(-1, "::1", nullptr, 0, 0, 0), 9));
+    Require(Throws([&] { sceNetResolverStartNtoa6(resolver, "::1", resolved6.data(), 0, 0, 0x1); }));
     Require(sceNetResolverGetError(resolver, &resolver_error) == 0 && resolver_error == 0);
     Require(sceNetResolverStartNtoa6(resolver, nullptr, resolved6.data(), 5000000, 1, 0) == static_cast<int>(0x80410116));
     const auto resolved6BeforeFailure = resolved6;
