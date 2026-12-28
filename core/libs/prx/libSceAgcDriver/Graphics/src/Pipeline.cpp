@@ -2514,6 +2514,7 @@ std::unique_ptr<DeferredPipelineBuild> copyBuild(const Context& context, const S
 
 void runDeferredBuilds() {
     deferredBuildWorker = true;
+    const CompileMemory::Batch batch;
     auto& builds = deferredBuilds();
     for (;;) {
         std::unique_ptr<DeferredPipelineBuild> job;

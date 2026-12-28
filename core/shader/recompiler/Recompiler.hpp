@@ -148,6 +148,7 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask10_10_10_2,
     Sint,
     Unorm4_4_4_4Truncated,
+    Unorm10_11_11Truncated,
     UnormTruncated8,
     UnormTruncated16,
     UnormTruncated10_10_10_2,
