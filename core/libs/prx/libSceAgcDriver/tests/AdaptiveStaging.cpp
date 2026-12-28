@@ -101,9 +101,18 @@ void CheckSparseProbeRetries() {
     Require(title.Count("(not measured)") == 1, "a sparse probe did not report insufficient measurements");
     Require(title.Count("next probe in 20 s") == 1, "a sparse probe did not schedule the 20 s retry");
 
-    const auto retryFrames = title.frames + 200;
-    const auto retryBusyMs = title.busyMs + 200.0 * (inPlace ? 73.0 : 91.0);
-    const auto retryNowMs = title.nowMs + 200 * FrameMs;
+    const auto earlyFrames = title.frames + 199;
+    const auto earlyBusyMs = title.busyMs + 199.0 * (inPlace ? 73.0 : 91.0);
+    const auto earlyNowMs = title.nowMs + 199 * FrameMs;
+    inPlace = title.policy.InPlace(Begin, End, true, earlyFrames, earlyBusyMs, earlyNowMs);
+    title.frames = earlyFrames;
+    title.busyMs = earlyBusyMs;
+    title.nowMs = earlyNowMs;
+    Require(title.Count("(not measured)") == 1, "the sparse probe retried before its 20 s delay elapsed");
+
+    const auto retryFrames = title.frames + 1;
+    const auto retryBusyMs = title.busyMs + (inPlace ? 73.0 : 91.0);
+    const auto retryNowMs = title.nowMs + FrameMs;
     inPlace = title.policy.InPlace(Begin, End, true, retryFrames, retryBusyMs, retryNowMs);
     title.frames = retryFrames;
     title.busyMs = retryBusyMs;
