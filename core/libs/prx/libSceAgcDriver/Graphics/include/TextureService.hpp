@@ -152,6 +152,7 @@ public:
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::uint64_t surfaceRebuilds = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;
@@ -260,6 +261,7 @@ private:
         std::uint64_t createdFrame = 0;
         bool retryProducer = false;
         bool producerPending = false;
+        bool HasSurface() const { return (resolution.owner != nullptr || retryProducer) && resolution.bytes != 0u; }
     };
     struct SlotRef {
         std::uint32_t slot = 0;

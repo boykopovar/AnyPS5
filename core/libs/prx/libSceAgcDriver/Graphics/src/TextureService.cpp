@@ -801,6 +801,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
+    const bool hadSurface = found->second.HasSurface();
     if (fresh.owner != nullptr) {
         auto& owner = owners.insert(stagedOwners.extract(fresh.owner.get())).position->second;
         if (owner.references++ == 0u) {
@@ -812,8 +813,10 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, retryProducer};
-    retiring.erase(key);
-    ++surfaceEpoch;
+    const bool wasRetiring = retiring.erase(key) != 0u;
+    const auto& current = found->second;
+    const bool sameSurface = hadSurface && current.HasSurface() && current.resolution.address == old.address && current.resolution.bytes == old.bytes;
+    if (wasRetiring || !sameSurface) ++surfaceEpoch;
     if (perUse) {
         if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
     } else if (perUseKeys.erase(key) != 0u) {
@@ -1163,7 +1166,7 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         const auto addSurface = [&](const DeviceImageKeys::Key& key) {
             const auto found = entries.find(key);
-            if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer) || found->second.resolution.bytes == 0u) return;
+            if (found == entries.end() || !found->second.HasSurface()) return;
             if (!seen.insert(key).second) return;
             tracked.surfaceKeys.push_back(key);
             ranges.emplace_back(found->second.resolution.address, found->second.resolution.address + found->second.resolution.bytes);
@@ -1188,6 +1191,7 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
             else tracked.surfaces.push_back(range);
         }
         tracked.surfaceEpoch = surfaceEpoch;
+        ++totals.surfaceRebuilds;
     }
     if (tracked.surfaceKeys.empty()) return;
     const auto surfaces = tracked.surfaces;
