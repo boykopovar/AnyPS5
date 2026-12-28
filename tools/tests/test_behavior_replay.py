@@ -17,6 +17,15 @@ class BehaviorTests(unittest.TestCase):
         b["result"] = {"$handle": 2}
         self.assertEqual(subject.compare_behavior([a], [b, b])["mismatches"]["sequence"]["retries"], 1)
 
+    def test_retry_count_stops_at_a_nested_argument_type_change(self):
+        expected = dict(function="read", args=[{"flags": [1]}], result=0)
+        failed = dict(expected, result=-1)
+        for changed in (True, 1.0):
+            actual = [failed, failed, dict(failed, args=[{"flags": [changed]}]), failed]
+            result = subject.compare_behavior([expected], actual)
+            self.assertEqual(result["mismatches"]["sequence"]["retries"], 1)
+
+
     def test_threads(self):
         a = dict(thread="one", function="f", args=[], result=0)
         b = dict(a, thread="two")
