@@ -18,6 +18,7 @@ constexpr std::uint8_t FontAgcSurfaceTag = 0x58;
 constexpr std::uint16_t FontAgcSequenceTag = 0xf80;
 constexpr float FontAgcDrawupLimit = 16834.0f;
 constexpr std::size_t FontAgcRecordStateOffset = 0x10;
+constexpr std::size_t FontAgcSurfaceTagBytes = 0x0e;
 constexpr std::size_t FontAgcSurfaceBytes = 0x3c;
 
 bool ReadGuestBytes(void* destination, const void* source, std::size_t bytes) {
@@ -63,6 +64,7 @@ static_assert(offsetof(FontAgcSurface, mode) == 0x0f);
 static_assert(offsetof(FontAgcSurface, busy) == 0x1c);
 static_assert(offsetof(FontAgcSurface, fillObject) == 0x28);
 static_assert(offsetof(FontAgcSurface, initialized) == 0x38);
+static_assert(FontAgcSurfaceTagBytes == offsetof(FontAgcSurface, tag) + sizeof(std::uint8_t));
 static_assert(FontAgcSurfaceBytes == offsetof(FontAgcSurface, initialized) + sizeof(std::uint32_t));
 
 struct FontAgcCommands {
@@ -89,13 +91,26 @@ struct FontAgcSequence {
 static_assert(offsetof(FontAgcSequence, lock) == 0x1b);
 static_assert(offsetof(FontAgcSequence, commands) == 0x28);
 
-bool CopyAgcSurface(FontAgcSurface* destination, const void* surface) {
+bool CopyAgcSurface(FontAgcSurface* destination, const void* surface, bool* invalid) {
     *destination = {};
-    return ReadGuestBytes(destination, surface, FontAgcSurfaceBytes);
-}
-
-bool AgcSurfaceReady(const FontAgcSurface& agc) {
-    return agc.tag == FontAgcSurfaceTag && agc.head != nullptr && agc.initialized == 1 && agc.busy == 0;
+    *invalid = false;
+    if (!ReadGuestBytes(destination, surface, FontAgcSurfaceTagBytes)) {
+        return false;
+    }
+    if (destination->tag != FontAgcSurfaceTag || destination->head == nullptr) {
+        *invalid = true;
+        return true;
+    }
+    if (!ReadGuestBytes(reinterpret_cast<std::uint8_t*>(destination) + FontAgcSurfaceTagBytes,
+                        static_cast<const std::uint8_t*>(surface) + FontAgcSurfaceTagBytes,
+                        FontAgcSurfaceBytes - FontAgcSurfaceTagBytes)) {
+        return false;
+    }
+    if (destination->tag != FontAgcSurfaceTag || destination->head == nullptr || destination->initialized != 1 ||
+        destination->busy != 0) {
+        *invalid = true;
+    }
+    return true;
 }
 
 bool MarkAgcRecord(void* output) {
@@ -123,10 +138,11 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTextureImage(FontGraphicsFrame* graphi
         return FontGsInvalidParameter;
     }
     FontAgcSurface agc{};
-    if (!CopyAgcSurface(&agc, surface)) {
+    bool invalidSurface = false;
+    if (!CopyAgcSurface(&agc, surface, &invalidSurface)) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (!AgcSurfaceReady(agc) || !(x >= 0.0f) || !(y >= 0.0f)) {
+    if (invalidSurface || !(x >= 0.0f) || !(y >= 0.0f)) {
         return FontGsInvalidParameter;
     }
     const float right = x + width;
@@ -159,10 +175,11 @@ int APS5_VABI sceFontGraphicsAgcDrawupFillTexturePattern(FontGraphicsFrame* grap
         return FontGsInvalidParameter;
     }
     FontAgcSurface agc{};
-    if (!CopyAgcSurface(&agc, surface)) {
+    bool invalidSurface = false;
+    if (!CopyAgcSurface(&agc, surface, &invalidSurface)) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (!AgcSurfaceReady(agc)) {
+    if (invalidSurface) {
         return FontGsInvalidParameter;
     }
     const int error = sceFontGraphicsDrawupFillTexturePatternObject(graphicsObject, agc.fillObject, agc.mode, format,

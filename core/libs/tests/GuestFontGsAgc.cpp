@@ -558,6 +558,15 @@ void AgcDrawupGuestPointers() {
         Require(Faults([&] { sceFontGraphicsAgcDrawupFillTexturePattern(frame, surface, 1, 2, 3, 4, 5, 6, &out); },
                        "sceFontGraphicsAgcDrawupFillTexturePattern"));
         Require(out == nullptr && errno == 71 && f.object.head == nullptr);
+        auto* const partial = reinterpret_cast<TestAgcSurface*>(static_cast<std::uint8_t*>(straddling) + page - 0x10);
+        std::memcpy(partial, &f.surface, 0x10);
+        partial->tag = 0x57;
+        out = reinterpret_cast<void*>(0xdead);
+        Require(sceFontGraphicsAgcDrawupFillTextureImage(frame, partial, &out, 0.0f, 0.0f, 8.0f, 8.0f) == InvalidParameter);
+        Require(out == nullptr && f.object.head == nullptr);
+        out = reinterpret_cast<void*>(0xdead);
+        Require(sceFontGraphicsAgcDrawupFillTexturePattern(frame, partial, 1, 2, 3, 4, 5, 6, &out) == InvalidParameter);
+        Require(out == nullptr && f.object.head == nullptr);
     }
     UnmapPages(straddling, page * 2);
     void* const poolPage = MapPages(page);
