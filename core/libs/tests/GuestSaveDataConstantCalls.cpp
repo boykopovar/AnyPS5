@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -168,6 +169,21 @@ void TestSaveDataFile() {
     Require(ReadFileText(locked_source) == locked_source_bytes);
     std::filesystem::permissions(locked_target, std::filesystem::perms::owner_write,
                                  std::filesystem::perm_options::add);
+
+    for (const bool readonly : {false, true}) {
+        if (readonly) std::filesystem::permissions(locked_target, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove);
+        const std::string released_bytes = readonly ? "readonly-target-released" : "target-released";
+        const HANDLE reader = ::CreateFileW(locked_target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(reader != INVALID_HANDLE_VALUE);
+        std::thread release([reader] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ::CloseHandle(reader);
+        });
+        const bool replaced = savedata::replace_file(locked_target, released_bytes.data(), released_bytes.size());
+        release.join();
+        Require(replaced);
+        Require(ReadFileText(locked_target) == released_bytes);
+    }
 #endif
 }
 
