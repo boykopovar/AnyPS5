@@ -729,7 +729,8 @@ class ReleasePackageTests(unittest.TestCase):
         previous = self.output / "prx-windows-v1.zip"
         previous.write_bytes(b"existing archive")
         valid = self.manifest.read_text(encoding="utf-8")
-        for manifest in ("", valid + valid, "libc=" + (self.root / "outside.a").as_posix() + "\n", "invalid"):
+        for manifest in ("", valid + valid, valid + "\n" + valid,
+                         "libc=" + (self.root / "outside.a").as_posix() + "\n", "invalid"):
             with self.subTest(manifest=manifest), patch.object(package_release, "windows_runtime", return_value=runtime):
                 self.manifest.write_text(manifest, encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, "[Ii]mport library"):
@@ -1203,6 +1204,30 @@ class ReleasePackageTests(unittest.TestCase):
                         with zipfile.ZipFile(self.output / filename) as archive:
                             for name in names:
                                 self.assertEqual(archive.read("libs/" + name), name.encode())
+
+    def test_windows_unpatched_archives_preserve_unicode_separators_in_implib_paths(self):
+        runtime = self.root / "toolchain" / "bin"
+        runtime.mkdir(parents=True)
+        for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
+            (runtime / name).write_bytes(name.encode())
+        for name in ("mimalloc.dll", "mimalloc-redirect.dll"):
+            (self.library.parent / name).write_bytes(name.encode())
+        (self.build / "core/relinker/relinker.exe").write_bytes(b"Windows executable")
+        original = self.implib.read_bytes()
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            for newline in ("\n", "\r\n", ""):
+                with self.subTest(separator=repr(separator), newline=repr(newline)):
+                    imported = self.implib.with_name("libc" + separator + ".dll.a")
+                    imported.write_bytes(original)
+                    self.manifest.write_bytes(("libc=" + imported.as_posix() + newline).encode("utf-8"))
+                    with patch.object(package_release, "windows_runtime", return_value=runtime):
+                        package_release.package("windows", self.build, self.output, "v1")
+                    member = "libs/implib/" + imported.name
+                    with zipfile.ZipFile(self.output / "prx-windows-unpatched-v1.zip") as archive:
+                        self.assertEqual(archive.read(member), original)
+                    with tarfile.open(self.output / "prx-windows-unpatched-v1.tar.gz") as archive:
+                        self.assertEqual(archive.extractfile(member).read(), original)
+                    imported.unlink()
 
     def test_tracy_cache_records_are_not_created_by_unicode_separators(self):
         client = self.library.with_name("libTracyClient.dll")
