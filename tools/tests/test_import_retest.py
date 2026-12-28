@@ -55,6 +55,32 @@ class TrackerTests(unittest.TestCase):
             with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 1"):
                 tracker.tracker_rows(malformed)
 
+    def test_commented_candidate_links_are_excluded_and_live_lines_are_preserved(self):
+        text = (
+            "<!-- retired https://github.com/boykopovar/AnyPS5/pull/6 --> "
+            "| live | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "<!-- retired table\n"
+            "| old | Data | https://github.com/boykopovar/AnyPS5/pull/8 |\n"
+            "-->\n"
+            "| current | Data | <https://github.com/boykopovar/AnyPS5/pull/9> |"
+        )
+        rows = tracker.tracker_rows(text)
+        self.assertEqual(rows["live"]["links"], [7])
+        self.assertEqual(rows["current"], {"line": 5, "kind": "Data", "links": [9]})
+        pulls = tracker.pull_snapshot([
+            dict(number=n, state="OPEN", mergeable="MERGEABLE", body="") for n in (6, 7, 8, 9)
+        ])
+        report = tracker.import_retest(rows, pulls, "a" * 40, None)
+        self.assertEqual(set(report["pulls"]), {7, 9})
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("#7 OPEN MERGEABLE", output)
+        self.assertNotIn("#6", output)
+        self.assertNotIn("#8", output)
+
+    def test_unterminated_html_comment_is_rejected_with_its_source_line(self):
+        with self.assertRaisesRegex(ValueError, "unterminated HTML comment at line 2"):
+            tracker.tracker_rows("heading\n<!-- unfinished\n| hidden | Data | |")
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "

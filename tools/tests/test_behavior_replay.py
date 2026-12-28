@@ -17,6 +17,15 @@ class BehaviorTests(unittest.TestCase):
         b["result"] = {"$handle": 2}
         self.assertEqual(subject.compare_behavior([a], [b, b])["mismatches"]["sequence"]["retries"], 1)
 
+    def test_retry_count_stops_at_a_nested_argument_type_change(self):
+        expected = dict(function="read", args=[{"flags": [1]}], result=0)
+        failed = dict(expected, result=-1)
+        for changed in (True, 1.0):
+            actual = [failed, failed, dict(failed, args=[{"flags": [changed]}]), failed]
+            result = subject.compare_behavior([expected], actual)
+            self.assertEqual(result["mismatches"]["sequence"]["retries"], 1)
+
+
     def test_threads(self):
         a = dict(thread="one", function="f", args=[], result=0)
         b = dict(a, thread="two")
@@ -206,6 +215,25 @@ class BehaviorTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
             self.assertIn("--atol", errors.getvalue())
             self.assertFalse(output.exists())
+
+    def test_generate_preserves_existing_edits(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "calls.jsonl"
+            target = Path(directory) / "case.cpp"
+            capture.write_text(json.dumps(dict(function="sceAudioOutInit", args=[], result=0)), encoding="utf-8")
+            command = [sys.executable, subject.__file__, capture, "--generate", target]
+            first = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            edited = target.read_bytes() + b"\n"
+            target.write_bytes(edited)
+            second = subprocess.run(command, capture_output=True, timeout=10)
+            self.assertEqual(second.returncode, 2)
+            self.assertNotIn(b"Traceback", second.stderr)
+            self.assertEqual(target.read_bytes(), edited)
+
 
     def test_generator(self):
         handle = {"$handle": 6789}
