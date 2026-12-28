@@ -291,7 +291,7 @@ class Window:
             self.step.set("")
             self.step.configure(values=[])
             self.display(self.guide, {})
-        if self.operation == "analyze" and not getattr(self, "automatic", False):
+        if self.operation in ("analyze", "compare") and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
             self.tools = [x for x in self.tools if x["status"] != "output"]

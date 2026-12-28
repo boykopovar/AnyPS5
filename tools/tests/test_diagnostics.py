@@ -825,6 +825,57 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         graph = compressed
         self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
 
+    def test_gui_failed_comparison_clears_export(self):
+        try:
+            import diagnostics_gui as gui
+        except ImportError as error:
+            self.skipTest(str(error))
+        window = gui.Window.__new__(gui.Window)
+        window.child = None
+        window.closing = False
+        window.inbox = gui.queue.Queue()
+        window.path = mock.Mock(get=mock.Mock(return_value="base.json"))
+        window.tabs = mock.Mock(index=mock.Mock(return_value=2))
+        window.safe = mock.Mock(get=mock.Mock(return_value=False))
+        for name in ("status", "progress", "root", "section", "details", "overview", "raw", "populate", "display"):
+            setattr(window, name, mock.Mock())
+        tool = {"name": "tool", "status": "available"}
+        export = self.folder / "result.json"
+        with mock.patch.object(gui.subprocess, "Popen") as spawn, mock.patch.object(gui.threading, "Thread"), \
+                mock.patch.object(gui.filedialog, "asksaveasfilename", return_value=str(export)) as save:
+            for outcome in ("error", "cancel", "launch"):
+                with self.subTest(outcome=outcome):
+                    window.display.reset_mock()
+                    window.report = {"comparisons": [{"candidate": "old.json"}]}
+                    window.evidence_rows = [{"subject": "old"}]
+                    window.tools = [tool, {"status": "output"}]
+                    spawn.side_effect = OSError("launch failed") if outcome == "launch" else None
+                    window.start("compare", window.path.get(), "new.json")
+                    if outcome == "cancel":
+                        window.cancel()
+                        window.child.terminate.assert_called_once_with()
+                        window.child.communicate.return_value = (b"", b"")
+                        window.collect()
+                        window.finish()
+                    elif outcome == "error":
+                        window.inbox.put({"status": "error", "errors": ["invalid new.json"]})
+                        window.finish()
+                    window.export()
+                    save.assert_not_called()
+                    self.assertFalse(export.exists())
+                    self.assertEqual(window.tools, [tool])
+                    self.assertEqual(window.evidence_rows, [])
+                    window.path.set.assert_not_called()
+                    for viewer in (window.overview, window.raw):
+                        window.display.assert_any_call(viewer, {})
+            spawn.side_effect = None
+            window.start("compare", window.path.get(), "retry.json")
+            result = {"status": "complete", "comparisons": [{"candidate": "retry.json"}]}
+            window.inbox.put(result)
+            window.finish()
+            window.export()
+            self.assertEqual(json.loads(export.read_text()), result)
+
     def test_timeout_cancel(self):
         for name, flags in (("cancel", ["--cancel-file", self.trace]), ("timeout", ["--timeout", "0.3"])):
             out = self.folder / name
