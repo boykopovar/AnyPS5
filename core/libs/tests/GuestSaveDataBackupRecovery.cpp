@@ -718,6 +718,24 @@ void Integrity(const std::filesystem::path& executable) {
     Require(Run(executable, {"check", "old"}) == 0);
     Require(Tree(Backup) == original);
 
+    Write(Backup / "save.blocks", "-1\n");
+    const auto negativeBlocks = Tree(Backup);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Backup) == negativeBlocks);
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == liveBlocks);
+    Write(Backup / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+
+    Require(std::filesystem::remove(Backup / "save.blocks"));
+    Require(!std::filesystem::exists(Backup / "save.blocks"));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Run(executable, {"restore", "old"}) == 0);
+    Require(Read("_sd/kept/nested/data.bin") == std::string("old") + std::string("\0\xff\x01", 3));
+    Write(Backup / "save.blocks", blocks);
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+
     Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
     const auto staged = Tree(Staged);
     Write(Old / "save.blocks", "0\n");
@@ -727,6 +745,13 @@ void Integrity(const std::filesystem::path& executable) {
     Write(Old / "save.blocks", blocks);
     Require(Run(executable, {"check", "old"}) == 0);
     Require(Tree(Backup) == original);
+    NoCopies();
+
+    Require(Run(executable, {"backup", "new", "backup.place"}) == Interrupted);
+    Require(std::filesystem::remove(Old / "save.blocks"));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(!std::filesystem::exists(Backup / "save.blocks"));
+    Require(Run(executable, {"restore", "old"}) == 0);
     NoCopies();
 
 #ifndef _WIN32
