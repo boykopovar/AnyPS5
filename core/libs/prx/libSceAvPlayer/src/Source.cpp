@@ -699,7 +699,11 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
+        if (!started || paused || audio.stream < 0 || (reposition && reposition->announce)) return false;
+        if (speed != NormalSpeed) {
+            if (speed > 0 && video.stream < 0) dropLateAudio();
+            return false;
+        }
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty() || cancelledLoop(frames.front().epoch)) {
