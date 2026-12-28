@@ -1245,6 +1245,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriverForNeoMode>")
     endif()
 
+    add_test_executable(guest_gnm_neo_submit_pointers_tests tests/GuestGnmNeoSubmitPointers.cpp)
+    target_include_directories(guest_gnm_neo_submit_pointers_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_gnm_neo_submit_pointers_tests PRIVATE libSceGnmDriverForNeoMode libc)
+    configure_windows_unwind(guest_gnm_neo_submit_pointers_tests)
+    add_test(NAME guest_gnm_neo_submit_pointers COMMAND guest_gnm_neo_submit_pointers_tests)
+    set_tests_properties(guest_gnm_neo_submit_pointers PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_gnm_neo_submit_pointers PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceGnmDriverForNeoMode>")
+    endif()
+
     add_test_executable(guest_abstract_storage_trivial_returns_tests tests/GuestAbstractStorageTrivialReturns.cpp)
     target_include_directories(guest_abstract_storage_trivial_returns_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_abstract_storage_trivial_returns_tests PRIVATE libSceAbstractStorage libc)

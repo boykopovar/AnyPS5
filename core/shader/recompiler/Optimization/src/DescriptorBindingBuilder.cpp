@@ -292,7 +292,7 @@ std::array<std::uint32_t, 2> RelativeMinLod(std::span<const std::uint32_t> words
 
 void RequireShaderMinLod(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t image, const ImageResource& mode, std::uint32_t clamp) {
     const auto prefix = "image " + std::to_string(image) + " applies its T#'s minimum LOD of " + std::to_string(clamp) + "/256 in the shader";
-    if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u || mode.conversionFormat == IrBufferFormat::Format11_11_10UNorm) fail(prefix + " to an emulated depth-compare or 11:11:10 sample, which is not implemented");
+    if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u || mode.conversionFormat == IrBufferFormat::Format11_11_10UNorm || mode.conversionFormat == IrBufferFormat::Format11_11_10UScaled || mode.conversionFormat == IrBufferFormat::Format11_11_10SScaled) fail(prefix + " to an emulated depth-compare or 11:11:10 sample, which is not implemented");
     for (const auto& pair : info.sampledPairs) {
         if (pair.image != image) continue;
         const auto& sampler = info.samplers.at(pair.sampler);

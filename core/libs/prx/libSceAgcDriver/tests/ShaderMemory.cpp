@@ -16550,7 +16550,7 @@ void verifyGcnTableImageConversion() {
         const auto fault = resolved.map.at(bad + Abi::ImageRecordFlags);
         require((fault & Abi::PoisonFlag) != 0u, "GCN table image conversion: raw GCN descriptor in PS5 mode was not poisoned");
         const auto& poison = resolved.poison.at(fault & ~Abi::PoisonFlag);
-        require(poison.reason == Abi::PoisonReason::NumericClass, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on numeric class");
+        require(poison.reason == Abi::PoisonReason::Conversion, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on the converted scaled format it reads as");
     }
 }
 
