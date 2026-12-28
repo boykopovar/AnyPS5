@@ -9189,6 +9189,8 @@ void verifyLaneImageTable() {
     require(load != lodCode.end() && load + 1 != lodCode.end(), "lane image table: the program has no image_load");
     load[0] = 0xf1800308u;
     load[1] = 0x00820a0eu;
+    auto sampleCode = lodCode;
+    std::replace(sampleCode.begin(), sampleCode.end(), 0xf1800308u, 0xf0800f08u);
     auto unboundCode = TableWaterfallCode;
     unboundCode[0] = 0x7e020300u;
     const auto request = [&](const std::vector<std::uint32_t>& code, std::uint32_t count) {
@@ -9278,6 +9280,12 @@ void verifyLaneImageTable() {
         userData[3] = (userData[3] & ~(3u << 28u)) | (mode << 28u);
         require(fault(CompileTable(activeRequest)) == Abi::PoisonReason::LaneRecordLayout, "lane image table: an active UINT_MAX key suppressed an unsupported OOB mode fault");
     }
+
+    const auto sampled = request(sampleCode, 4u);
+    const auto samplePlan = GetResourcePlan(sampled);
+    const auto& sampleColumn = *samplePlan->descriptorSources.at(samplePlan->info.images.at(0).source).tableColumn;
+    require(sampleColumn.laneKey && !sampleColumn.implicitDerivatives, "lane image table: a compute sample without a LOD was marked as using implicit derivatives");
+    require(fault(CompileTable(sampled)) == Abi::PoisonReason::Count, "lane image table: different records under a compute sample without a LOD faulted");
 
     const auto mixed = request(lodCode, 4u);
     const auto lodPlan = GetResourcePlan(mixed);

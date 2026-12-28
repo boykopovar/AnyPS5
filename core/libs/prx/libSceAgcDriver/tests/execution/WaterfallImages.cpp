@@ -260,9 +260,9 @@ bool Faulted(const Outcome& outcome) {
     return outcome.Text().find("image table:") != std::string::npos;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, bool partial, const std::string& what, std::uint32_t records = Records) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, bool partial, const std::string& what, std::uint32_t records = Records, bool sampled = false) {
     for (std::uint32_t texture = 0u; texture < Textures; ++texture) {
-        for (std::uint32_t x = 0u; x < textures[texture].size(); ++x) textures[texture][x] = 0x1000u * (texture + 1u) + x;
+        for (std::uint32_t x = 0u; x < textures[texture].size(); ++x) textures[texture][x] = (sampled ? 0x40000000u : 0u) + 0x1000u * (texture + 1u) + x;
     }
     const auto lanes = wave == 64u ? 64u : std::min(32u, device.Target().subgroupSize);
     std::vector<RecompileResult> shaders;
@@ -287,11 +287,20 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
             const auto key = lane % Records;
             const auto texture = TextureOf(iteration, key);
             const bool skipped = partial && lane % 8u == 7u;
-            const auto expected = skipped || key >= records || texture == Textures ? 0u : textures[texture][lane / 4u];
+            const auto expected = skipped || key >= records || texture == Textures ? 0u : textures[texture][sampled ? 0u : lane / 4u];
             const auto actual = guest[iteration].output[lane];
             Require(actual == expected, what + ": iteration " + std::to_string(iteration) + " lane " + std::to_string(lane) + " read " + std::to_string(actual) + ", expected " + std::to_string(expected));
         }
     }
+}
+
+void RunSampled(AgcDriver::VulkanDevice& device) {
+    alignas(256) static auto code = WholeWave32;
+    const auto load = std::find(code.begin(), code.end(), 0xf0000f08u);
+    Require(load != code.end() && load + 1 != code.end(), "the wave32 waterfall has no image_load");
+    load[0] = 0xf0800f08u;
+    load[1] = 0x00820a0eu;
+    Run(device, code, 32u, false, "wave32 waterfall around an image_sample without a LOD", Records, true);
 }
 
 void RunMaskedTable(AgcDriver::VulkanDevice& device, bool invalid, bool unbounded = false, bool partial = false) {
@@ -410,6 +419,7 @@ int main(int argc, char** argv) {
         }
         Run(*device, WholeWave32, 32u, false, "wave32 waterfall over the whole wave");
         Run(*device, WholeWave32, 32u, false, "wave32 waterfall over a table V# with fewer records than keys", Records - 1u);
+        RunSampled(*device);
         Run(*device, PartialWave32, 32u, true, "wave32 waterfall under a partial EXEC");
         if (device->Target().subgroupSize >= 32u) Run(*device, PartialWave64, 64u, true, "wave64 waterfall under a partial EXEC");
         Run(*device, FirstLaneWave32, 32u, false, "wave32 waterfall picking lanes with v_readfirstlane");
