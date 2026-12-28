@@ -65,14 +65,7 @@ static_assert(sizeof(ObjectEntry) == sizeof(StringValuePair));
 static_assert(offsetof(ObjectEntry, key) == offsetof(StringValuePair, key));
 static_assert(offsetof(ObjectEntry, value) == offsetof(StringValuePair, value));
 
-struct QuadraticProbe {
-    unsigned step{0};
-
-    explicit QuadraticProbe(unsigned) {}
-    unsigned Next() { return ++step; }
-};
-
-using ObjectTable = WtfAbi::HashTable<WtfAbi::StringKeyTraits<ObjectEntry, &ObjectEntry::key>, QuadraticProbe>;
+using ObjectTable = WtfAbi::HashTable<WtfAbi::StringKeyTraits<ObjectEntry, &ObjectEntry::key>, WtfAbi::ProgramProbe>;
 
 ObjectTable TableOf(const ObjectBase& object) {
     return ObjectTable{reinterpret_cast<ObjectEntry*>(object.map.table)};

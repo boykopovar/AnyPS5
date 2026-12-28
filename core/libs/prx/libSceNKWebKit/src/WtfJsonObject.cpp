@@ -57,7 +57,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
-#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <cstddef>
@@ -81,6 +81,7 @@ using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::JsonAbi::ValueVtables;
 using NKWebKit::JsonAbi::Vector;
+using NKWebKit::WtfAbi::ProgramProbe;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
@@ -131,28 +132,6 @@ std::size_t KeySizeInBytes(const StringImpl* key) {
     return std::size_t(key->length) * (key->hashAndFlags & Is8BitFlag ? 1U : 2U);
 }
 
-unsigned DoubleHash(unsigned key) {
-    key = ~key + (key >> 23);
-    key ^= (key << 12);
-    key ^= (key >> 7);
-    key ^= (key << 2);
-    key ^= (key >> 20);
-    return key;
-}
-
-struct BucketProbe {
-    unsigned step;
-    unsigned growth;
-
-    explicit BucketProbe(unsigned hash) : step(0U), growth(1U) {
-        if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return;
-        step = 1U | DoubleHash(hash);
-        growth = 0U;
-    }
-
-    unsigned Next() { return step += growth; }
-};
-
 StringValuePair* Find(const StringValueMap& map, const String& name) {
     StringValuePair* table = map.table;
     if (!table) return nullptr;
@@ -160,7 +139,7 @@ StringValuePair* Find(const StringValueMap& map, const String& name) {
     unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
     unsigned hash = KeyHash(name.impl);
     unsigned i = hash & sizeMask;
-    BucketProbe probe(hash);
+    ProgramProbe probe(hash);
     while (true) {
         StringValuePair* entry = table + i;
         if (IsEmptyBucket(*entry)) return nullptr;
@@ -185,7 +164,7 @@ void Rehash(StringValueMap& map, unsigned newTableSize) {
         if (IsEmptyBucket(oldEntry) || IsDeletedBucket(oldEntry)) continue;
         unsigned hash = KeyHash(oldEntry.key.impl);
         unsigned i = hash & sizeMask;
-        BucketProbe probe(hash);
+        ProgramProbe probe(hash);
         while (!IsEmptyBucket(table[i])) i = (i + probe.Next()) & sizeMask;
         table[i].key.impl = oldEntry.key.impl;
         table[i].value.ptr = oldEntry.value.ptr;
