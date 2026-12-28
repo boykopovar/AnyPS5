@@ -454,6 +454,8 @@ def _load_bmp_rgb(data, path):
     dib_size = struct.unpack_from("<I", data, 14)[0]
     if dib_size < 40 or 14 + dib_size > len(data):
         raise ValueError(f"{path}: unsupported BMP DIB header size {dib_size}")
+    if pixel_offset < 14 + dib_size:
+        raise ValueError(f"{path}: BMP pixel data at offset {pixel_offset} starts inside the {14 + dib_size}-byte header")
     width, raw_height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
     if width <= 0 or raw_height == 0 or planes != 1:
         raise ValueError(f"{path}: invalid BMP dimensions ({width}x{raw_height}, planes={planes})")

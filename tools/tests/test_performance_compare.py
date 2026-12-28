@@ -996,6 +996,43 @@ class VisualTripletTests(unittest.TestCase):
             for p in (p24, p32, ppm):
                 self.assertEqual(performance_compare.load_rgb_image(p), (3, 2, raw))
 
+    def test_bmp_pixel_data_may_not_start_inside_the_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "one.bmp"
+            write_bmp(path, 1, 1, [bytes([255, 255, 255])], bpp=24, top_down=False)
+            data = bytearray(path.read_bytes())
+            struct.pack_into("<I", data, 10, 50)
+            path.write_bytes(bytes(data))
+            with self.assertRaisesRegex(ValueError, "starts inside the 54-byte header"):
+                performance_compare.load_rgb_image(path)
+            gapped = bytes(data[:54]) + bytes(4) + bytes(data[54:])
+            gapped = bytearray(gapped)
+            struct.pack_into("<I", gapped, 10, 58)
+            path.write_bytes(bytes(gapped))
+            self.assertEqual(performance_compare.load_rgb_image(path), (1, 1, bytes([255, 255, 255])))
+
+    def test_cli_refuses_bmp_offset_inside_header_with_exit_two(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.jsonl"
+            after = Path(directory) / "after.jsonl"
+            for p in (before, after):
+                p.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
+            white = Path(directory) / "white.bmp"
+            black = Path(directory) / "black.bmp"
+            write_bmp(white, 1, 1, [bytes([255, 255, 255])], bpp=24, top_down=False)
+            write_bmp(black, 1, 1, [bytes([0, 0, 0])], bpp=24, top_down=False)
+            bad = Path(directory) / "bad.bmp"
+            data = bytearray(white.read_bytes())
+            struct.pack_into("<I", data, 10, 50)
+            bad.write_bytes(bytes(data))
+            run = subprocess.run([sys.executable, str(Path(performance_compare.__file__)), str(before), str(after),
+                                  "--visual-triplet", str(black), str(black), str(bad), "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("starts inside the 54-byte header", run.stderr)
+            self.assertNotIn("Traceback", run.stderr)
+            self.assertEqual(run.stdout, "")
+
     def test_localized_tile_regression_is_caught_by_triplet_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             w, h = 64, 64
