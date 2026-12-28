@@ -433,12 +433,13 @@ CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned cou
     if (timeout < 0) return CURLM_BAD_FUNCTION_ARGUMENT;
     if (count && !extra) NotImplemented_nid_no_patch("libcurl: null extra socket array");
     try {
+        const char* caller = poll ? "curl_multi_poll" : "curl_multi_wait";
         std::vector<guest_curl_waitfd> guestExtra(count);
         if (count) {
             const int savedErrno = errno;
             const bool copied = GuestCopyIn_nid_no_patch(guestExtra.data(), extra, static_cast<std::size_t>(count) * sizeof(*extra));
             errno = savedErrno;
-            if (!copied) GuestFault_nid_no_patch(__func__);
+            if (!copied) GuestFault_nid_no_patch(caller);
         }
         std::vector<curl_waitfd> native;
         std::vector<unsigned> indices;
@@ -492,18 +493,20 @@ CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned cou
             if (invalid || nativeReady > 0)
                 for (unsigned index = 0; index < count; ++index) guestExtra[index].revents = 0;
             for (std::size_t index = 0; index < native.size(); ++index) guestExtra[indices[index]].revents = native[index].revents;
-            if (count) {
+            for (unsigned index = 0; index < count; ++index) {
                 const int savedErrno = errno;
-                const bool copied = GuestCopyOut_nid_no_patch(extra, guestExtra.data(), static_cast<std::size_t>(count) * sizeof(*extra));
+                const bool copied = GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<std::uint8_t*>(extra + index) + offsetof(guest_curl_waitfd, revents),
+                    &guestExtra[index].revents, sizeof(guestExtra[index].revents));
                 errno = savedErrno;
-                if (!copied) GuestFault_nid_no_patch(__func__);
+                if (!copied) GuestFault_nid_no_patch(caller);
             }
             if (ready) {
                 const int totalReady = nativeReady + static_cast<int>(invalid);
                 const int savedErrno = errno;
                 const bool copied = GuestCopyOut_nid_no_patch(ready, &totalReady, sizeof(totalReady));
                 errno = savedErrno;
-                if (!copied) GuestFault_nid_no_patch(__func__);
+                if (!copied) GuestFault_nid_no_patch(caller);
             }
         }
         return result;
