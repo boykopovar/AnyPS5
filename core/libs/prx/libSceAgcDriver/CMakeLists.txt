@@ -1041,6 +1041,16 @@ if(BUILD_TESTING)
         target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
         target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
     endif()
+    add_library(agc_guest_memory_test_objects OBJECT
+            Execution/src/GuestMemory.cpp
+            Execution/src/ProfileOutput.cpp
+            Graphics/src/RuntimeSwitches.cpp
+            Execution/src/PerformanceTraceThread.cpp
+    )
+    target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
+    set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)
