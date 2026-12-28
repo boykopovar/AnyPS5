@@ -2357,6 +2357,7 @@ struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t, bool)> conditionalStoreHook{nullptr};
+std::atomic<bool> observationFailureForTest{false};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2653,6 +2654,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
     std::size_t done = 0;
     auto status = Status::Complete;
+    if (observationFailureForTest.load(std::memory_order_acquire)) {
+        runs.clear();
+        status = Status::Failed;
+    }
     for (auto& run : runs) {
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
         if (!complete && (run.first < first || run.stop > stop)) {
@@ -2759,6 +2764,10 @@ void SetObservationHookForTest(void (*hook)(int point)) {
 
 void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool stored)) {
     conditionalStoreHook.store(hook, std::memory_order_release);
+}
+
+void SetObservationFailureForTest(bool fail) {
+    observationFailureForTest.store(fail, std::memory_order_release);
 }
 
 std::atomic<void (*)(std::uint64_t, std::size_t)> writeChangedIfHeldHook{nullptr};
