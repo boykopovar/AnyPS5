@@ -3514,6 +3514,7 @@ void DepthSurface::observeComparedUnits(std::uint64_t address, std::size_t bytes
 bool DepthSurface::planeSeeds(const GuestTextureResource& resource) const {
     const auto bytes = static_cast<std::size_t>(MirrorBytes());
     if (context.detiler == nullptr || MultisampleColorTargetOverlaps(resource.baseAddress, bytes)) return false;
+    if (!GuestMemory::CommittedRanges(resource.baseAddress, bytes).empty() && GuestMemory::CommittedRanges(resource.baseAddress, bytes, true).empty()) return false;
     static_cast<void>(FlushDepthPlanes(resource.baseAddress, bytes));
     GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
     if (context.depthRangeUnrestricted) return true;
