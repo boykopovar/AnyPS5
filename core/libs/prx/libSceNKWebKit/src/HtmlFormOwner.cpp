@@ -56,7 +56,7 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
-#include <utility>
+#include <vector>
 
 namespace NKWebKit::Dom {
 
@@ -64,9 +64,67 @@ using namespace WebCoreAbi;
 
 namespace {
 
+class FormOwners {
+public:
+    Element* FormOf(const Element& control) const {
+        const auto form = forms.find(&control);
+        return form == forms.end() ? nullptr : form->second;
+    }
+
+    std::vector<Element*> ControlsOf(const Element& form) const {
+        const auto controls = controlsByForm.find(&form);
+        return controls == controlsByForm.end() ? std::vector<Element*>{} : std::vector<Element*>(controls->second.begin(), controls->second.end());
+    }
+
+    void SetForm(Element& control, Element* form) {
+        const auto current = forms.find(&control);
+        if (current != forms.end()) {
+            if (current->second == form) return;
+            controlsByForm[current->second].erase(&control);
+            forms.erase(current);
+        }
+        if (!form) return;
+        forms.emplace(&control, form);
+        controlsByForm[form].insert(&control);
+    }
+
+    void SetParserForm(const Element& control, Element& form) {
+        parserForms[&control] = &form;
+    }
+
+    Element* TakeParserForm(const Element& control) {
+        const auto form = parserForms.extract(&control);
+        return form ? form.mapped() : nullptr;
+    }
+
+    void Forget(Element& element) {
+        std::erase_if(parserForms, [&](const auto& entry) { return entry.first == &element || entry.second == &element; });
+        SetForm(element, nullptr);
+        if (const auto controls = controlsByForm.extract(&element)) {
+            for (const Element* control : controls.mapped()) forms.erase(control);
+        }
+    }
+
+private:
+    std::unordered_map<const Element*, Element*> parserForms;
+    std::unordered_map<const Element*, Element*> forms;
+    std::unordered_map<const Element*, std::unordered_set<Element*>> controlsByForm;
+};
+
+FormOwners& Owners() {
+    static auto& owners = *new FormOwners;
+    return owners;
+}
+
 const Node& RootOf(const Node& node) {
     const Node* root = &node;
     while (root->parentNode) root = root->parentNode;
+    return *root;
+}
+
+const Element& RootElementOf(const Element& element) {
+    const Element* root = &element;
+    while (const Element* parent = ParentElement(*root)) root = parent;
     return *root;
 }
 
@@ -87,8 +145,26 @@ Element* FindForm(const Element& control, Element* currentForm) {
     return currentForm ? currentForm : ClosestForm(control);
 }
 
+void ResetForm(Element& control) {
+    Owners().SetForm(control, FindForm(control, Owners().FormOf(control)));
+}
+
 bool IsListed(const Element& control) {
     return !HasElementName(control, ElementName::HTML_input) || InputTypeOf(control) != InputType::Image;
+}
+
+void ObserveFormId(Element& control) {
+    if (const StringImpl* id = AttributeValue(control, NodeName::formAttr)) FormIdObserversOf(DocumentOf(control))[id].insert(&control);
+}
+
+void StopObservingFormId(Element& control) {
+    const StringImpl* id = AttributeValue(control, NodeName::formAttr);
+    if (!id) return;
+    FormIdObservers& observers = FormIdObserversOf(DocumentOf(control));
+    const auto controls = observers.find(id);
+    if (controls == observers.end()) return;
+    controls->second.erase(&control);
+    if (controls->second.empty()) observers.erase(controls);
 }
 
 }
@@ -119,96 +195,47 @@ Element* ClosestForm(const Element& element) {
 }
 
 Element* FormOwnerOf(const Element& element) {
-    return FormOwnersOf(DocumentOf(element)).OwnerOf(element);
+    return Owners().FormOf(element);
 }
 
 unsigned CountListedElements(const Element& form) {
-    return static_cast<unsigned>(std::ranges::count_if(FormOwnersOf(DocumentOf(form)).ControlsOf(form), [](const Element* control) { return IsListed(*control); }));
+    return static_cast<unsigned>(std::ranges::count_if(Owners().ControlsOf(form), [](const Element* control) { return IsListed(*control); }));
 }
 
 void SetParserForm(Element& control, Element* form) {
-    Document& document = DocumentOf(control);
-    if (form && IsFormAssociated(control) && ParserEnvironmentOf(document).hasBrowsingContext) FormOwnersOf(document).ControlCreated(control, *form);
+    if (form && IsFormAssociated(control) && ParserEnvironmentOf(DocumentOf(control)).hasBrowsingContext) Owners().SetParserForm(control, *form);
 }
 
-void FormOwners::ControlCreated(Element& control, Element& form) {
-    parserForms[&control] = &form;
+void FormControlInserted(Element& control) {
+    if (Element* parserForm = Owners().TakeParserForm(control); parserForm && HasFlag(*parserForm, NodeFlagIsConnected)) Owners().SetForm(control, parserForm);
+    const Element* form = FormOwnerOf(control);
+    if (form && &RootElementOf(control) != &RootElementOf(*form)) Owners().SetForm(control, nullptr);
+    if (HasFlag(control, NodeFlagIsConnected)) ObserveFormId(control);
+    ResetForm(control);
 }
 
-void FormOwners::ControlInserted(Element& control) {
-    if (const auto parserForm = parserForms.extract(&control); parserForm && HasFlag(*parserForm.mapped(), NodeFlagIsConnected)) setOwner(control, parserForm.mapped());
-    const Element* form = OwnerOf(control);
-    if (form && &RootOf(control) != &RootOf(*form)) setOwner(control, nullptr);
-    if (HasFlag(control, NodeFlagIsConnected)) observeId(control);
-    setOwner(control, FindForm(control, OwnerOf(control)));
+void FormControlRemoved(Element& control) {
+    StopObservingFormId(control);
+    const Element* form = FormOwnerOf(control);
+    if (form && &RootOf(control) != &RootOf(*form)) Owners().SetForm(control, nullptr);
 }
 
-void FormOwners::FormRemoved(Element& form) {
-    for (Element* control : ControlsOf(form)) {
-        if (IsInside(*control, form)) stopObservingId(*control);
-        else if (&RootOf(*control) != &RootOf(form)) setOwner(*control, nullptr);
+void FormRemoved(const Element& form) {
+    for (Element* control : Owners().ControlsOf(form)) {
+        if (IsInside(*control, form)) StopObservingFormId(*control);
+        else if (&RootOf(*control) != &RootOf(form)) Owners().SetForm(*control, nullptr);
     }
 }
 
-void FormOwners::ControlRemoved(Element& control) {
-    stopObservingId(control);
-    const Element* form = OwnerOf(control);
-    if (form && &RootOf(control) != &RootOf(*form)) setOwner(control, nullptr);
+void FormIdChanged(Document& document, const StringImpl& id) {
+    const FormIdObservers& observers = FormIdObserversOf(document);
+    const auto controls = observers.find(&id);
+    if (controls == observers.end()) return;
+    for (Element* control : controls->second) ResetForm(*control);
 }
 
-void FormOwners::IdChanged(const StringImpl& id) {
-    const auto [first, last] = observersById.equal_range(&id);
-    for (auto observer = first; observer != last; ++observer) setOwner(*observer->second, FindForm(*observer->second, OwnerOf(*observer->second)));
-}
-
-void FormOwners::ElementDestroyed(Element& element) {
-    std::erase_if(parserForms, [&](const auto& entry) { return entry.first == &element || entry.second == &element; });
-    stopObservingId(element);
-    setOwner(element, nullptr);
-    if (const auto controls = controlsByForm.extract(&element)) {
-        for (const Element* control : controls.mapped()) owners.erase(control);
-    }
-}
-
-void FormOwners::MoveTo(FormOwners& destination, Element& element) {
-    parserForms.erase(&element);
-    stopObservingId(element);
-    destination.owners.insert(owners.extract(&element));
-    destination.controlsByForm.insert(controlsByForm.extract(&element));
-}
-
-Element* FormOwners::OwnerOf(const Element& control) const {
-    const auto owner = owners.find(&control);
-    return owner == owners.end() ? nullptr : owner->second;
-}
-
-std::vector<Element*> FormOwners::ControlsOf(const Element& form) const {
-    const auto controls = controlsByForm.find(&form);
-    return controls == controlsByForm.end() ? std::vector<Element*>{} : std::vector<Element*>(controls->second.begin(), controls->second.end());
-}
-
-void FormOwners::setOwner(Element& control, Element* form) {
-    const auto owner = owners.find(&control);
-    if (owner != owners.end()) {
-        if (owner->second == form) return;
-        controlsByForm[owner->second].erase(&control);
-        owners.erase(owner);
-    }
-    if (!form) return;
-    owners.emplace(&control, form);
-    controlsByForm[form].insert(&control);
-}
-
-void FormOwners::observeId(Element& control) {
-    if (const StringImpl* id = AttributeValue(control, NodeName::formAttr)) observersById.emplace(id, &control);
-}
-
-void FormOwners::stopObservingId(Element& control) {
-    const StringImpl* id = observersById.empty() ? nullptr : AttributeValue(control, NodeName::formAttr);
-    if (!id) return;
-    const auto [first, last] = observersById.equal_range(id);
-    const auto observer = std::find_if(first, last, [&](const auto& entry) { return entry.second == &control; });
-    if (observer != last) observersById.erase(observer);
+void ForgetFormOwner(Element& element) {
+    Owners().Forget(element);
 }
 
 }

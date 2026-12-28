@@ -2,6 +2,8 @@
 #include "prx/libSceNKWebKit/tests/ElementTestSupport.hpp"
 
 #include <initializer_list>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -38,6 +40,7 @@ void TestOwners() {
             {{"a", "f"}, {"b", "f"}, {"c", "f"}, {"d", "f"}, {"e", "f"}, {"s", "f"}, {"t", "f"}, {"m", ""}, {"k", ""}}},
         {u"<table><form id=f><tr><td><svg><foreignObject><input id=a></foreignObject></svg><keygen id=k></table>", {{"a", "f"}, {"k", ""}}},
         {u"<form id=f></form><input id=a>", {{"a", ""}}},
+        {u"<form id=f><div></form><table><form id=g><tr><td><input id=a></table>", {{"a", "g"}}},
         {u"<form id=f><b><button id=a form=x></button></b></form><input id=b form=x><p><form id=x></form>", {{"a", "x"}, {"b", "x"}}},
     };
     for (const Page& page : pages) {
@@ -99,6 +102,23 @@ void TestChanges() {
     Require(Dom::FormOwnerOf(*named) == form.Get());
     Dom::ParserRemoveChild(*form, *named);
     Require(!Dom::FormOwnerOf(*named));
+}
+
+void TestRemovalWithSecondForm() {
+    const auto document = Parse(u"<div id=root><form id=x></form><form><input id=a form=x></form></div><form id=x></form>");
+    const Ref<Element> root(ById(*document, "root"));
+    Element* form = ById(*document, "x");
+    const Element* input = ById(*document, "a");
+    Require(Dom::FormOwnerOf(*input) == form);
+    Dom::ParserRemoveChild(*root->parentNode, *root);
+    Require(Dom::FormOwnerOf(*input) == form && ById(*document, "x") != form);
+
+    const auto holder = Create(*document, ElementName::HTML_div);
+    Dom::ParserAppendChild(*holder, *root);
+    Require(Dom::FormOwnerOf(*input) == form);
+    Dom::ParserRemoveChild(*root, *form);
+    Dom::ParserAppendChild(*Dom::BodyOf(*document), *CreateWith(*document, ElementName::HTML_b, NodeName::idAttr, WtfAbi::MakeString(u"x")));
+    Require(!Dom::FormOwnerOf(*input));
 }
 
 void TestDetachedTrees() {
@@ -220,6 +240,84 @@ void TestOtherDocument() {
     Dom::ParserRemoveChild(*root->parentNode, *root);
     Dom::ParserAppendChild(*ById(*second, "p"), *root);
     Require(Dom::FormOwnerOf(*control) == parserForm && _ZNK7WebCore15HTMLFormElement6lengthEv(parserForm) == 1);
+
+    const auto fourth = Parse(u"<p id=p><input id=a form=x></p>");
+    const Ref<Element> named(ById(*fourth, "a"));
+    Dom::ParserRemoveChild(*named->parentNode, *named);
+    Dom::ParserAppendChild(*ById(*second, "p"), *named);
+    Dom::ParserAppendChild(*ById(*fourth, "p"), *CreateWith(*fourth, ElementName::HTML_form, NodeName::idAttr, WtfAbi::MakeString(u"x")));
+    Require(!Dom::FormOwnerOf(*named));
+    const auto formOfSecond = CreateWith(*second, ElementName::HTML_form, NodeName::idAttr, WtfAbi::MakeString(u"x"));
+    Dom::ParserAppendChild(*ById(*second, "p"), *formOfSecond);
+    Require(Dom::FormOwnerOf(*named) == formOfSecond.Get());
+}
+
+struct SeparatedPair {
+    Ref<Element> form;
+    Ref<Element> input;
+};
+
+SeparatedPair Separate(Document& document) {
+    const Ref<Element> root(ById(document, "root"));
+    SeparatedPair pair{Ref<Element>(ById(document, "f")), Ref<Element>(ById(document, "a"))};
+    Dom::ParserRemoveChild(*root->parentNode, *root);
+    return pair;
+}
+
+void TestSeparateMoves() {
+    constexpr std::u16string_view Text = u"<div id=root><table><form id=f><tr><td><input id=a></table></div>";
+    for (const bool isFormMoved : {false, true}) {
+        for (const bool isFormReleasedFirst : {false, true}) {
+            const auto first = Parse(Text);
+            const auto second = Parse(u"");
+            auto [form, input] = Separate(*first);
+            Require(!form->parentNode && !input->parentNode && Dom::FormOwnerOf(*input) == form.Get());
+            auto holder = Create(*second, ElementName::HTML_div);
+            Dom::ParserAppendChild(*holder, isFormMoved ? *form : *input);
+            Require(Dom::FormOwnerOf(*input) == (isFormMoved ? form.Get() : nullptr) && _ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()) == (isFormMoved ? 1 : 0));
+            holder = nullptr;
+            if (isFormReleasedFirst) {
+                form = nullptr;
+                Require(!Dom::FormOwnerOf(*input));
+            } else {
+                input = nullptr;
+                Require(!_ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()));
+            }
+        }
+    }
+
+    for (const bool isFragment : {false, true}) {
+        const auto first = Parse(Text);
+        const auto second = Parse(u"");
+        const auto [form, input] = Separate(*first);
+        const Ref<ContainerNode> holder = isFragment ? Dom::CreateDocumentFragment(*second) : Ref<ContainerNode>(Create(*second, ElementName::HTML_div).Get());
+        Dom::ParserAppendChild(*holder, *form);
+        Dom::ParserAppendChild(*holder, *input);
+        Require(Dom::FormOwnerOf(*input) == (isFragment ? nullptr : form.Get()) && _ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()) == (isFragment ? 0 : 1));
+    }
+}
+
+void TestDocumentOfOtherThread() {
+    Ref<Document> document;
+    std::thread([&] { document = Parse(u"<form><input><input><input><input></form>"); }).join();
+    document = nullptr;
+    const auto next = Parse(u"");
+    std::vector<Ref<Element>> inputs;
+    for (int count = 0; count < 64; ++count) {
+        inputs.push_back(Create(*next, ElementName::HTML_input));
+        Require(!Dom::FormOwnerOf(*inputs.back()));
+    }
+}
+
+void TestManyControls() {
+    constexpr unsigned Count = 200000;
+    std::u16string text = u"<form id=f></form>";
+    for (unsigned index = 0; index < Count; ++index) text += u"<input form=f>";
+    auto document = Parse(text);
+    const Ref<Element> form(ById(*document, "f"));
+    Require(_ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()) == Count);
+    document = nullptr;
+    Require(!_ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()));
 }
 
 void TestLength() {
@@ -295,11 +393,15 @@ void Tests() {
     TestWithoutBrowsingContext();
     TestTemplates();
     TestChanges();
+    TestRemovalWithSecondForm();
     TestDetachedTrees();
     TestObservers();
     TestFormOfTheParser();
     TestDestroyedForm();
     TestOtherDocument();
+    TestSeparateMoves();
+    TestDocumentOfOtherThread();
+    TestManyControls();
     TestLength();
     TestLegendAndLabel();
     TestAutocomplete();

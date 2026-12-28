@@ -345,7 +345,7 @@ struct NodeClass {
 struct DocumentStorage : HTMLDocument {
     ParserEnvironment environment;
     UnsupportedState unsupportedState;
-    FormOwners formOwners;
+    FormIdObservers formIdObservers;
 };
 
 constexpr ElementName ElementsWithoutClass[] = {
@@ -561,12 +561,12 @@ void DestroyMaps(TreeScope& scope) {
 
 void AddId(TreeScope& scope, const StringImpl& id, Element& element) {
     AddToMap(scope.elementsById, id, element);
-    FormOwnersOf(*scope.documentScope).IdChanged(id);
+    FormIdChanged(*scope.documentScope, id);
 }
 
 void RemoveId(TreeScope& scope, const StringImpl& id, Element& element) {
     RemoveFromMap(scope.elementsById, id, element);
-    FormOwnersOf(*scope.documentScope).IdChanged(id);
+    FormIdChanged(*scope.documentScope, id);
 }
 
 void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
@@ -583,7 +583,6 @@ void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
         Node& node = *const_cast<Node*>(current);
         node.treeScope = &newScope;
         if (&oldDocument == &newDocument) continue;
-        if (Element* element = As<Element>(&node)) FormOwnersOf(oldDocument).MoveTo(FormOwnersOf(newDocument), *element);
         ++RequireDocument(newDocument).referencingNodeCount;
         --oldDocument.referencingNodeCount;
     }
@@ -620,22 +619,20 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
 
 void NotifyChildInserted(ContainerNode& parent, Node& child) {
     const TreeChange change{HasFlag(parent, NodeFlagIsConnected), IsInTreeScope(parent)};
-    FormOwners& formOwners = FormOwnersOf(DocumentOf(child));
     for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
         InsertedIntoAncestor(*const_cast<Node*>(node), change, parent);
         auto* element = const_cast<Element*>(As<Element>(node));
-        if (element && IsFormAssociated(*element)) formOwners.ControlInserted(*element);
+        if (element && IsFormAssociated(*element)) FormControlInserted(*element);
     }
 }
 
 void NotifyChildRemoved(ContainerNode& oldParent, Node& child) {
     const TreeChange change{HasFlag(child, NodeFlagIsConnected), IsInTreeScope(oldParent)};
-    FormOwners& formOwners = FormOwnersOf(DocumentOf(child));
     for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
         auto* element = const_cast<Element*>(As<Element>(node));
-        if (element && HasElementName(*element, ElementName::HTML_form)) formOwners.FormRemoved(*element);
+        if (element && HasElementName(*element, ElementName::HTML_form)) FormRemoved(*element);
         RemovedFromAncestor(*const_cast<Node*>(node), change, oldParent);
-        if (element && IsFormAssociated(*element)) formOwners.ControlRemoved(*element);
+        if (element && IsFormAssociated(*element)) FormControlRemoved(*element);
     }
 }
 
@@ -710,7 +707,7 @@ void DestroyElementData(ElementData* data) {
 
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
-    FormOwnersOf(DocumentOf(element)).ElementDestroyed(element);
+    ForgetFormOwner(element);
     RemoveDetachedChildren(element, queue);
     DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
@@ -912,8 +909,8 @@ const UnsupportedState& UnsupportedStateOf(const Document& document) {
     return UnsupportedStateOf(const_cast<Document&>(document));
 }
 
-FormOwners& FormOwnersOf(Document& document) {
-    return static_cast<DocumentStorage&>(RequireDocument(document)).formOwners;
+FormIdObservers& FormIdObserversOf(Document& document) {
+    return static_cast<DocumentStorage&>(RequireDocument(document)).formIdObservers;
 }
 
 bool IsHtmlDocument(const Document& document) {
