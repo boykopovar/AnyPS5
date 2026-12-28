@@ -210,6 +210,7 @@ public:
         std::uint64_t revalidated = 0;
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
+        std::uint64_t deferredArmChecks = 0;
         std::uint64_t servedStale = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
@@ -489,6 +490,7 @@ private:
     PushBlockIndex<DeviceImageKeys::Key> byBlock;
     std::vector<DeviceImageKeys::Key> dirtyKeys;
     std::set<DeviceImageKeys::Key> deferredArms;
+    std::optional<std::uint64_t> deferredArmsRetriedAt;
     std::vector<DeviceImageKeys::Key> unscannedKeys;
     std::uint64_t lateLineAt = 0;
     Counts lateReported;

@@ -1541,6 +1541,10 @@ void CheckPrivateWriteNoticesNeedTheGate() {
     mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
     const auto address = reinterpret_cast<std::uintptr_t>(memory);
     Require(!mappings.ArmNotices(address, Small) && !mappings.NoticesArmed(address, Small) && RegionAt(memory).Protect == PAGE_READWRITE, "private memory was armed while private block arming is off");
+    mappings.HoldArming(address, Small);
+    const auto checks = mappings.HeldChecks();
+    Require(!mappings.ArmNotices(address, Small) && !mappings.ArmingHeld(address, Small) && mappings.HeldChecks() == checks, "held ranges were searched while private block arming is off");
+    mappings.ReleaseArming(address, Small);
     mappings.Reset(memory, Bytes);
     VirtualFree(memory, 0, MEM_RELEASE);
 }

@@ -5298,6 +5298,23 @@ void Recorder::OnDiscard(std::function<void()> action) {
     open->discards.push_back(std::move(action));
 }
 
+void Recorder::OnFinished(std::function<void()> action) {
+    ensureOpen();
+    open->finished.push_back(std::move(action));
+}
+
+void Recorder::RunFinished() {
+    if (finishedCheckedAt == submissions) return;
+    finishedCheckedAt = submissions;
+    for (const auto& batch : inFlight) {
+        if (batch->finished.empty()) continue;
+        ++finishedChecks;
+        if (!gpuDone(*batch)) return;
+        if (batch->submitResult != VK_SUCCESS) return;
+        for (const auto& action : std::exchange(batch->finished, {})) action();
+    }
+}
+
 void Recorder::ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo) {
     ensureOpen();
     if (injectedDiscardRegistrationFailures.load(std::memory_order_relaxed) != 0 && injectedDiscardRegistrationFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
@@ -5731,12 +5748,6 @@ bool Recorder::SubmittedWorkRunning() const {
         return newest > reachedSerial;
     }
     return !gpuDone(*inFlight.back());
-}
-
-bool Recorder::Reached(std::uint64_t serial) const {
-    if (serial > submissions) return false;
-    const auto found = std::ranges::find_if(inFlight, [serial](const auto& batch) { return batch->serial >= serial; });
-    return found == inFlight.end() || (*found)->serial != serial || gpuDone(**found);
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
@@ -7215,6 +7226,8 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             Check(result, failedWait);
         }
     }
+    for (const auto& action : batch->finished) action();
+    batch->finished.clear();
     if (!publishActions || validationFailure != nullptr) {
         batch->validations.clear();
         batch->completions.clear();

@@ -18,16 +18,13 @@ std::uint64_t TablePushWatch::Watch(std::uint64_t address, std::uint64_t bytes) 
     drain();
     const auto end = address + bytes;
     const auto refused = [&] { return pages.ArmingHeld(address, static_cast<std::size_t>(bytes)) ? Deferred : 0u; };
-    const bool armed = subscription.Cover(pages, address, end) == PushCoverage::Trapped;
     static_cast<void>(subscription.HoldAndArm(pages, address, end));
     if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return refused();
-    if (!armed) {
-        const auto first = address & ~(PushSubscription::BlockBytes - 1u);
-        const auto last = (end + PushSubscription::BlockBytes - 1u) & ~(PushSubscription::BlockBytes - 1u);
-        static_cast<void>(GuestMemory::CollectWritesUncached(first, static_cast<std::size_t>(last - first)));
-        drain();
-        if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return refused();
-    }
+    const auto first = address & ~(PushSubscription::BlockBytes - 1u);
+    const auto last = (end + PushSubscription::BlockBytes - 1u) & ~(PushSubscription::BlockBytes - 1u);
+    static_cast<void>(GuestMemory::CollectWritesUncached(first, static_cast<std::size_t>(last - first)));
+    drain();
+    if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return refused();
     return ++epoch;
 }
 

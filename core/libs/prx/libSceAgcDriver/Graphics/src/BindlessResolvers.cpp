@@ -140,6 +140,10 @@ bool GuestBindlessMemory::ArmingHeld(std::uint64_t address, std::size_t bytes) {
     return pages.ArmingHeld(address, bytes);
 }
 
+std::uint64_t GuestBindlessMemory::ArmingReleases() {
+    return pages.ArmingReleases();
+}
+
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
 }
 

@@ -9194,8 +9194,22 @@ void verifyBindlessTableHeldArming() {
     GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
     static_cast<void>(capture(second));
     require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(address, 4096u) && capture(second) != 0u, "bindless table held arming: a table that did not change after the release was not armed and reused through the push channel");
+    GuestArena::GuestArenaHoldArming_nid_no_patch(address, 4096u);
     heap[2] = first;
     static_cast<void>(capture(first));
+    static_cast<void>(capture(first));
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    require(AgcDriver::GuestMemory::CollectWrites(address, 65536u) != 0u, "bindless table held arming: the heap table's block was not collected");
+    heap[2] = second;
+    AgcDriver::GuestPushPages pages;
+    require(pages.Arm(address, 4096u), "bindless table held arming: another subscriber could not arm the heap table's block");
+    {
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+    }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(capture(second));
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
 }
 #endif

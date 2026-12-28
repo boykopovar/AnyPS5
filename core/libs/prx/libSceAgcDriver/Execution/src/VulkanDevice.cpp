@@ -7511,6 +7511,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkPipelineStageFlags coveredStages = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    Graphics::RecordHeldImportUses(context, recorder);
     if (record.shader->program->bindlessHeap) {
         require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);

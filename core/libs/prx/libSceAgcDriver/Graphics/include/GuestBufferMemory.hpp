@@ -205,6 +205,7 @@ struct HostImportSettleCounts {
     std::uint64_t unmapWaits = 0;
     std::uint64_t keptCompared = 0;
     std::uint64_t recorded = 0;
+    std::uint64_t examined = 0;
 };
 HostImportSettleCounts HostImportSettles();
 // Tests: how many imports settleImport has used on the settle queue.
