@@ -2068,6 +2068,14 @@ void TestLoopWarningAtPlayback() {
         Check(events.Count(EventWarning, LoopingBack) >= loops, "loop frame handed out before its warning");
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         Check(events.Count(EventWarning, LoopingBack) == loops, "loop warning did not match the playback boundary");
+        if (index == 2 * FrameCount - 1) {
+            Check(sceAvPlayerPause(player) == 0, "pause at loop boundary failed");
+            const auto paused = sceAvPlayerCurrentTime(player);
+            Check(!WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }, 100), "loop frame delivered while paused");
+            Check(events.Count(EventWarning, LoopingBack) == loops, "loop announced while paused");
+            Check(sceAvPlayerCurrentTime(player) == paused, "clock moved at paused loop boundary");
+            Check(sceAvPlayerResume(player) == 0, "resume at loop boundary failed");
+        }
     }
     events.Clear();
     Check(sceAvPlayerSetLooping(player, 0) == 0, "loop timing disable looping failed");
