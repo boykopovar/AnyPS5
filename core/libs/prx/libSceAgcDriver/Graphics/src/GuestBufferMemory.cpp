@@ -3332,6 +3332,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     auto first = state.imports.lower_bound(base);
     if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
     std::uint64_t replaced = 0;
+    bool widens = !joined && run.ranges.size() == 1;
     // A join may replace imports this build already looked up: it runs before any region confirms an import
     // (UploadFinish's pre-pass re-resolves every pointer after it), and a retired import stays alive through the
     // hold (KeepThroughHold). Refusing it there would keep the run copied for good.
@@ -3345,15 +3346,19 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             oweGrowth(context, state, lease, base, bytes, GrowthBlock::Held, budget);
             return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
         }
-        if (!it->second.label) replaced += it->second.pinnedBytes;
+        if (it->second.label) continue;
+        replaced += it->second.pinnedBytes;
+        widens = widens && it->second.ranges.size() == 1 && it->second.range == run.ranges.front() && it->second.base >= base && it->second.base + it->second.bytes <= base + bytes;
     }
     const bool freed = retireFreesAtOnce(true);
     const auto pinned = pinnedTotal(state);
     const auto retired = pinned - budgetedLive(state);
     const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
-    const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
+    const auto heapRoom = widens && allowance != 0 && !state.allocationFailed ? state.reportedHeapBudget - std::min(state.reportedHeapBudget, state.reportedHeapUsage) : 0;
+    const bool roomy = replaced != 0 && retired + bytes <= heapRoom;
+    const bool immediate = freed || roomy || (allowance != 0 && retired + replaced <= allowance);
     const auto reserved = state.heapOwedBytes != 0 && requester != ImportRequester::Build && (base + bytes <= state.heapOwedBase || base >= state.heapOwedBase + state.heapOwedBytes) ? state.heapOwedBytes : 0;
-    const auto live = pinned - (immediate ? replaced : 0) + reserved;
+    const auto live = pinned - (immediate ? replaced : 0) - (roomy ? retired : 0) + reserved;
     auto ready = std::numeric_limits<std::uint64_t>::max();
     auto readyHeld = std::numeric_limits<std::uint64_t>::max();
     const bool label = requester == ImportRequester::Label;
@@ -3362,7 +3367,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         counts.refusedBytes += bytes;
         return nullptr;
     }
-    const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - retired - replaced : 0) : 0;
+    const auto evictable = !label && evict && live + bytes > budget ? std::min(evictableBytes(state, base, base + bytes, ready, readyHeld), freed ? std::numeric_limits<std::uint64_t>::max() : immediate ? allowance - std::min(allowance, retired + replaced) : 0) : 0;
     if (!label && live + bytes > budget + evictable) {
         if (state.heapRetrying && !immediate && !joined && state.heapOwedBytes == 0) {
             auto idleReady = std::numeric_limits<std::uint64_t>::max();

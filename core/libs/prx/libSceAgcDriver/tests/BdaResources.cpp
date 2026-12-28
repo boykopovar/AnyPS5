@@ -3079,6 +3079,78 @@ void VKAPI_PTR reportHostHeap(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties
     }
 }
 
+void widenedPiecesOverBudgetTests(const Context& context) {
+    constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+    constexpr std::size_t unit = 65536;
+    constexpr std::size_t grid = 4 * unit;
+    constexpr std::size_t bytes = 8 * grid;
+    void* block = ::operator new(bytes, std::align_val_t{grid});
+    const auto first = reinterpret_cast<std::uintptr_t>(block);
+    std::memset(block, 0x5a, bytes);
+    auto importing = context;
+    importing.hostImportAlignment = unit;
+    importing.memory.memoryHeapCount = 2;
+    importing.memory.memoryHeaps[0] = {8 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    importing.memory.memoryHeaps[1] = {16 * GiB, 0};
+    importing.memoryProperties2 = reportHostHeap;
+    SetHostImportWindow(2 * unit);
+    SetHostImportRangeWindow(unit);
+    SetHostImportPieceBytes(grid);
+    struct Restore {
+        ~Restore() {
+            SetHostImportBudget(0);
+            SetHostImportPieceBytes(0);
+            SetHostImportRangeWindow(64ull << 20u);
+            SetHostImportWindow(0);
+        }
+    } restore;
+    auto physical = std::uintptr_t{0xf40000};
+    for (const bool room : {false, true}) {
+        importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+        ClearHostImports(importing.device);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, bytes, true, true, true);
+        }
+        reportedHostHeapBudget = 8 * GiB;
+        reportedHostHeapUsage = room ? 7 * GiB : reportedHostHeapBudget;
+        SetHostImportBudget(HostImportLiveBytes() + bytes + grid);
+        const std::string heap = room ? "with room in the host heap" : "without room in the host heap";
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Recorder recorder(importing);
+            recorder.Activate();
+            for (int frame = 0; frame < 3; ++frame) {
+                recorder.OpenBatch();
+                {
+                    GuestBufferMemory leased(importing);
+                    leased.AcquireRegistered();
+                    leased.Upload(true);
+                    leased.WriteBack();
+                }
+                if (frame == 0) {
+                    const auto* piece = ExistingHostImportFor(importing, first + grid, 16);
+                    Require(piece != nullptr && piece->bytes == grid, "a range within the import budget was not imported in pieces");
+                }
+                for (const std::size_t at : {0u, 4u}) {
+                    const auto* entry = HostImportFor(importing, first + at * grid + unit, 3 * grid, ImportRequester::Access);
+                    Require((entry != nullptr) == room, "frame " + std::to_string(frame) + ": an access across import pieces over a nearly full budget " + (room ? "was refused " : "was imported ") + heap);
+                    if (entry != nullptr) Require(entry->base <= first + at * grid + unit && entry->base + entry->bytes >= first + (at + 3) * grid + unit, "an access across import pieces got an import that does not cover it");
+                }
+                recorder.Submit();
+                recorder.Sync();
+            }
+        }
+        SetHostImportBudget(0);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+        }
+        ClearHostImports(importing.device);
+    }
+    ::operator delete(block, std::align_val_t{grid});
+}
+
 void importReportGrowthTests(const Context& context) {
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
     auto importing = context;
@@ -7099,6 +7171,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, false, failure);
     }
     importReportGrowthTests(context);
+    widenedPiecesOverBudgetTests(context);
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);
