@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -627,6 +628,9 @@ void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     }
 }
 std::atomic<std::uint64_t> workSinceSubmit{0};
+std::atomic<std::uint64_t> openGuestWork{0};
+std::atomic<std::uint64_t> workAtIdleProbe{0};
+std::atomic<bool> submittedEarly{false};
 
 // APS5_COUNT_ALL_COMPLETION_LABELS=1: a completion label also stored on the GPU counts as pending
 // from its registration, as before (see Recorder::AfterCompletions).
@@ -1701,6 +1705,9 @@ Recorder::~Recorder() {
         writeBackCompletions.store(0, std::memory_order_release);
         validationCompletions.store(0, std::memory_order_release);
         workSinceSubmit.store(0, std::memory_order_release);
+        openGuestWork.store(0, std::memory_order_release);
+        workAtIdleProbe.store(0, std::memory_order_release);
+        submittedEarly.store(false, std::memory_order_release);
     }
     {
         // A thread that released the mutex around a wait on this recorder re-checks the id when it
@@ -1817,6 +1824,7 @@ bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
     GuestMemory::AssertGpuLockHeld("Recorder::NoteGuestWork");
     if (open == nullptr || open->commands != commands) return false;
     open->guestWork = true;
+    if (activeRecorder == this) openGuestWork.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1826,6 +1834,28 @@ bool Recorder::OpenGuestWorkForTest() const {
 
 void Recorder::CountRecordedWork() {
     workSinceSubmit.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t Recorder::OpenGuestWork() {
+    return openGuestWork.load(std::memory_order_relaxed);
+}
+
+bool Recorder::HasOpenWork() {
+    return RecordedWorkSinceSubmit() != 0 || OpenGuestWork() != 0 || submittedEarly.load(std::memory_order_relaxed);
+}
+
+bool Recorder::IdleProbeDue(std::uint64_t step) {
+    return step != 0 && OpenGuestWork() >= workAtIdleProbe.load(std::memory_order_relaxed) + step;
+}
+
+void Recorder::NoteIdleProbe() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteIdleProbe");
+    workAtIdleProbe.store(OpenGuestWork(), std::memory_order_relaxed);
+}
+
+void Recorder::NoteEarlySubmit() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteEarlySubmit");
+    submittedEarly.store(true, std::memory_order_relaxed);
 }
 
 namespace {
@@ -6331,7 +6361,12 @@ void Recorder::Submit() {
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
-    if (activeRecorder == this) workSinceSubmit.store(0, std::memory_order_relaxed);
+    if (activeRecorder == this) {
+        workSinceSubmit.store(0, std::memory_order_relaxed);
+        openGuestWork.store(0, std::memory_order_relaxed);
+        workAtIdleProbe.store(0, std::memory_order_relaxed);
+        submittedEarly.store(false, std::memory_order_relaxed);
+    }
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
@@ -7197,9 +7232,13 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 std::lock_guard headsetLock(HeadsetQueueMutex());
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
-            Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            if (idle != VK_SUCCESS) {
+                removeLabels(*batch);
+                Check(idle, "vkDeviceWaitIdle after recorder fence failure");
+            }
         }
         if (result != VK_SUCCESS) {
+            removeLabels(*batch);
             release(*batch);
             Check(result, failedWait);
         }
@@ -7263,6 +7302,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             try {
                 action();
             } catch (const BdaUnalignedAccess& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 static std::mutex failuresMutex;
                 static std::unordered_map<std::uint32_t, std::uint64_t> failures;
                 constexpr std::uint64_t kDeferredFailureFirst = 8, kDeferredFailureEvery = 1024;
@@ -7273,6 +7313,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 if (count <= kDeferredFailureFirst) std::fprintf(stderr, "[gpu] deferred write-back failed: %s\n", error.what());
                 else if (count % kDeferredFailureEvery == 0) std::fprintf(stderr, "[gpu] deferred write-back failed with an unaligned BDA access at pc 0x%x %llu times so far; latest: %s\n", error.instruction, static_cast<unsigned long long>(count), error.what());
             } catch (const std::exception& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 AgcDriver::LogCoalescedStderr_nid_no_patch("[gpu] deferred write-back failed: %s\n", error.what());
             }
         }
@@ -7319,6 +7360,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
         pendingSamples.insert(pendingSamples.begin(), std::make_move_iterator(batch->foldedSamples.begin()), std::make_move_iterator(batch->foldedSamples.end()));
     } else {
+        NoteResultWarning(ResultWarning::OcclusionSamplesLost);
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
     for (auto& action : batch->discards) {

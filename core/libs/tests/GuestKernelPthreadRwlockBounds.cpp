@@ -30,7 +30,7 @@ constexpr int SceKernelErrorEinval = static_cast<int>(0x80020016u);
 constexpr int SceKernelErrorEtimedout = static_cast<int>(0x8002003Cu);
 
 constexpr int ProcessPrivate = 0;
-constexpr int RwlockTypeDefault = 0;
+constexpr int RwlockTypeDefault = 1;
 constexpr int RwlockTypeShared = 1;
 constexpr int RwlockTypeExclusive = 2;
 
