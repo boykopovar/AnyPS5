@@ -357,36 +357,41 @@ struct LaneAffine {
     std::uint64_t constant = 0;
 };
 
-std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth = 0) {
+std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth, std::unordered_map<const IrValue*, LaneAffine>& cache) {
     if (value == nullptr || depth > 64u) return std::nullopt;
     value = value->Resolve();
     if (value == nullptr) return std::nullopt;
+    if (const auto found = cache.find(value); found != cache.end()) return found->second;
     if (value->HasImmediate()) return LaneAffine{0u, value->ImmediateU32()};
-    const auto argument = [&](std::size_t index) { return index < value->ArgumentCount() ? LaneAffineOf(value->Argument(index), depth + 1u) : std::nullopt; };
+    const auto argument = [&](std::size_t index) { return index < value->ArgumentCount() ? LaneAffineOf(value->Argument(index), depth + 1u, cache) : std::nullopt; };
+    std::optional<LaneAffine> result;
     switch (value->Opcode()) {
     case IrOpcode::LaneId:
-        return LaneAffine{1u, 0u};
+        result = LaneAffine{1u, 0u};
+        break;
     case IrOpcode::IAdd32: {
         const auto a = argument(0), b = argument(1);
-        if (!a || !b) return std::nullopt;
-        return LaneAffine{a->stride + b->stride, a->constant + b->constant};
+        if (a && b) result = LaneAffine{a->stride + b->stride, a->constant + b->constant};
+        break;
     }
     case IrOpcode::IMul32: {
         const auto a = argument(0), b = argument(1);
-        if (!a || !b) return std::nullopt;
-        if (a->stride == 0u) return LaneAffine{b->stride * a->constant, b->constant * a->constant};
-        if (b->stride == 0u) return LaneAffine{a->stride * b->constant, a->constant * b->constant};
-        return std::nullopt;
+        if (!a || !b) break;
+        if (a->stride == 0u) result = LaneAffine{b->stride * a->constant, b->constant * a->constant};
+        else if (b->stride == 0u) result = LaneAffine{a->stride * b->constant, a->constant * b->constant};
+        break;
     }
     case IrOpcode::ShiftLeftLogical32:
     case IrOpcode::IShiftLeft32: {
         const auto a = argument(0), b = argument(1);
-        if (!a || !b || b->stride != 0u || b->constant >= 32u) return std::nullopt;
-        return LaneAffine{a->stride << b->constant, a->constant << b->constant};
+        if (a && b && b->stride == 0u && b->constant < 32u) result = LaneAffine{a->stride << b->constant, a->constant << b->constant};
+        break;
     }
     default:
-        return std::nullopt;
+        break;
     }
+    if (result) cache.emplace(value, *result);
+    return result;
 }
 
 }
@@ -395,12 +400,13 @@ std::unordered_map<const IrValue*, std::uint32_t> FunctionLdsLaneAddresses(const
     std::unordered_map<const IrValue*, std::uint32_t> addresses;
     if (dwords >= FunctionLdsDwordLimit) return {};
     std::optional<std::uint64_t> stride;
+    std::unordered_map<const IrValue*, LaneAffine> affineCache;
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
             if (SharedAccessOf(inst->Opcode()) == SharedAccess::None) continue;
             const auto& memory = program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index];
             if (memory.kind != ResourceKind::Lds) continue;
-            const auto affine = LaneAffineOf(inst->Argument(0));
+            const auto affine = LaneAffineOf(inst->Argument(0), 0u, affineCache);
             if (!affine || affine->stride % 4u != 0u || (stride && *stride != affine->stride)) return {};
             stride = affine->stride;
             if (affine->constant + memory.offset > 0xffffffffull) return {};
