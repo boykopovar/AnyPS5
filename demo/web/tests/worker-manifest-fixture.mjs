@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { PATCH_LIMIT } from "../batch.mjs";
+import { batchOutputDirectory, PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
+import { releaseAsset } from "../release-manifest.mjs";
 
 const bytes = new Uint8Array([1, 2, 3]);
 const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
@@ -13,7 +14,7 @@ async function load(release, options = {}) {
   const requests = [];
   const progress = [];
   let cancelled = false;
-  const context = vm.createContext({ console, Uint8Array, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
+  const context = vm.createContext({ console, Uint8Array, TextDecoder, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
     self: { postMessage(event) { progress.push(event); } }, fetch: async url => {
       requests.push(url);
       if (url === "./release.json") return { ok: true, json: async () => release };
@@ -26,8 +27,9 @@ async function load(release, options = {}) {
     context
   });
   await module.link(async name => {
-    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
+    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
+      : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
           async loadRelinker() {
             if (!options.native) throw new Error("fixture-stop");
@@ -109,14 +111,90 @@ for (const [revision, expectedRevision, target, toIntel] of [
   await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
   await conversion.self.onmessage({ data: { type: "convert", target, toIntel, mode: "memory" } });
   const complete = conversion.progress.find(item => item.type === "complete");
+  const verified = conversion.progress.find(item => item.type === "verified-release");
   assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.ok(verified, JSON.stringify(conversion.progress));
+  assert.equal(verified.release.tag, release.tag);
+  assert.equal(verified.release.revision, expectedRevision);
   assert.equal(complete.release, release.tag);
   assert.equal(archiveOptions.length, 1);
   assert.equal(complete.revision, expectedRevision);
   assert.deepEqual(JSON.parse(JSON.stringify(archiveOptions[0].receipt)), {
-    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel
+    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel, patchSupplied: false
   });
 }
+for (const patchText of [undefined, "", "private patch text must not enter the receipt"]) {
+  const archiveOptions = [];
+  const nativeInputs = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert(input) { nativeInputs.push(input); return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  const patchFile = patchText === undefined ? undefined : {
+    name: "private patch.toml",
+    size: new TextEncoder().encode(patchText).length,
+    async arrayBuffer() { return new TextEncoder().encode(patchText).buffer; }
+  };
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile } });
+  const complete = conversion.progress.find(item => item.type === "complete");
+  assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.equal(archiveOptions.length, 1);
+  assert.equal(archiveOptions[0].receipt.patchSupplied, patchText !== undefined);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patch"), false);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patchFile"), false);
+  assert.doesNotMatch(JSON.stringify(archiveOptions[0].receipt), /private patch|private source/u);
+  assert.equal(nativeInputs[0].patch, patchText);
+}
+{
+  const archiveOptions = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert() { return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile: {
+    name: "private patch.toml", size: 10, async arrayBuffer() { throw new Error("read failed"); }
+  } } });
+  assert.equal(conversion.progress.some(item => item.type === "complete"), false);
+  assert.equal(archiveOptions.length, 0);
+}
+const batchFolders = [];
+const batchResult = await load(valid("linux"), {
+  Archive: class {
+    async inspect() { return { selectedBytes: 0, windowsSelectedBytes: 0 }; }
+    async conversionInput() { return { outputName: "app.elf", selectedBytes: 0 }; }
+    async close() {}
+  },
+  native: { Convert() { return { ok: true }; } },
+  async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+    batchFolders.push(options.prefix);
+  }
+});
+const batchInputs = [{ name: "game.zip" }, { name: "game.zip" }, { name: "...zip" }];
+await batchResult.self.onmessage({ data: { type: "inspect", locale: "en", inputs: batchInputs } });
+await batchResult.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+const batchComplete = batchResult.progress.find(item => item.type === "complete");
+assert.deepEqual(batchFolders, ["01-game/", "02-game/", "03-app/"]);
+assert.deepEqual(JSON.parse(JSON.stringify(batchComplete.outputFolders)), [
+  { inputName: "game.zip", folderName: "01-game" },
+  { inputName: "game.zip", folderName: "02-game" },
+  { inputName: "...zip", folderName: "03-app" }
+]);
 let validCount = 0;
 for (const target of ["linux", "windows"]) {
   for (const rateLimit of [false, true]) {
