@@ -77,6 +77,13 @@ struct Builder {
         return Compare(IrOpcode::ULessThan32, value, immediate);
     }
 
+    std::size_t LessLeft(std::uint32_t immediate, IrValue& value) {
+        auto& test = Emit(IrOpcode::ULessThan32, IrType::Bool, {&Constant(immediate), &value});
+        auto& user = Emit(IrOpcode::Reference, IrType::Void, {&test});
+        kept.push_back(&user);
+        return kept.size() - 1u;
+    }
+
     void Fold() {
         ConstantFolder().Fold(program);
     }
@@ -446,6 +453,17 @@ int main() {
         const auto lane = b.Less(b.Unknown(), 0xffffffffu);
         b.Fold();
         return b.Folds(scaledBelow, true) && b.Keeps(scaledEdge) && b.Folds(maskedBelow, true) && b.Keeps(maskedEdge) && b.Folds(raisedAbove, false) && b.Keeps(raisedEdge) && b.Keeps(lane);
+    });
+
+    passed &= run("an unsigned less-than with a constant on the left folds from the right operand bounds", [] {
+        Builder b;
+        auto& masked = b.Binary(IrOpcode::BitwiseAnd32, b.Unknown(), 7u);
+        auto& raised = b.Binary(IrOpcode::BitwiseOr32, b.Unknown(), 8u);
+        const auto belowMask = b.LessLeft(7u, masked);
+        const auto aboveMinimum = b.LessLeft(3u, raised);
+        const auto edge = b.LessLeft(6u, masked);
+        b.Fold();
+        return b.Folds(belowMask, false) && b.Folds(aboveMinimum, true) && b.Keeps(edge);
     });
 
     passed &= run("relative indexing compares fold for an offset of 4 * i + 1", [] {
