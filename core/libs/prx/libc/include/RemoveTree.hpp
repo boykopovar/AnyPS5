@@ -46,6 +46,31 @@ inline void ForEachDirectoryEntry(const std::filesystem::path& directory, std::e
 #endif
 }
 
+#ifdef _WIN32
+inline bool EntryIsGone(DWORD code) {
+    return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+}
+
+inline bool EntryIsHeld(const std::wstring& path, DWORD code) {
+    if (code != ERROR_ACCESS_DENIED) return code == ERROR_SHARING_VIOLATION;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_READONLY) == 0;
+}
+
+inline DWORD RemoveEntry(const std::wstring& path, bool directory) {
+    constexpr ULONGLONG limitMilliseconds = 100;
+    constexpr DWORD pauseMilliseconds = 5;
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (directory ? RemoveDirectoryW(path.c_str()) != 0 : DeleteFileW(path.c_str()) != 0) return ERROR_SUCCESS;
+        const DWORD code = GetLastError();
+        if (EntryIsGone(code)) return ERROR_SUCCESS;
+        if (GetTickCount64() - start >= limitMilliseconds || !EntryIsHeld(path, code)) return code;
+        Sleep(pauseMilliseconds);
+    }
+}
+#endif
+
 }
 
 inline void RemoveTree(const std::filesystem::path& target, std::error_code& error) {
@@ -57,25 +82,29 @@ inline void RemoveTree(const std::filesystem::path& target, std::error_code& err
     while (wide.size() > minLength && (wide.back() == L'/' || wide.back() == L'\\')) {
         wide.pop_back();
     }
-    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    DWORD attributes = GetFileAttributesW(wide.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD missing = GetLastError();
-        if (missing != ERROR_FILE_NOT_FOUND && missing != ERROR_PATH_NOT_FOUND)
-            error = std::error_code(static_cast<int>(missing), std::system_category());
-        return;
+        if (missing != ERROR_ACCESS_DENIED) {
+            if (!File::EntryIsGone(missing))
+                error = std::error_code(static_cast<int>(missing), std::system_category());
+            return;
+        }
+        attributes = 0;
     }
     const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     const bool reparsePoint = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     if (directory && !reparsePoint) {
         File::ForEachDirectoryEntry(std::filesystem::path(wide), error, [&](const auto& child) { RemoveTree(child, error); });
+        if (error && File::EntryIsGone(static_cast<DWORD>(error.value()))) error.clear();
         if (error) return;
     }
-    if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
-    const DWORD failed = GetLastError();
+    const DWORD failed = File::RemoveEntry(wide, directory);
+    if (failed == ERROR_SUCCESS) return;
     if (!reparsePoint && (attributes & FILE_ATTRIBUTE_READONLY) != 0) {
         const DWORD writableAttributes = attributes & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY);
         if (SetFileAttributesW(wide.c_str(), writableAttributes != 0 ? writableAttributes : FILE_ATTRIBUTE_NORMAL) != 0) {
-            if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
+            if (File::RemoveEntry(wide, directory) == ERROR_SUCCESS) return;
             SetFileAttributesW(wide.c_str(), attributes);
         }
     }
