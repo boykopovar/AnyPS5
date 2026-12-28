@@ -80,7 +80,8 @@ static std::error_code RenameOnce(const std::filesystem::path& source, const std
     if (error) return error;
     const auto verbatimDest = NativeVerbatimPath_nid_no_patch(destination, error);
     if (error) return error;
-    fs::rename(verbatimSource, verbatimDest, error);
+    if (!MoveFileExW(verbatimSource.c_str(), verbatimDest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     return error;
 #else
     fs::rename(source, destination, error);

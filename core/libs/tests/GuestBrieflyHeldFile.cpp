@@ -88,6 +88,12 @@ void Check(bool release) {
     Expect("sceKernelRename", renamed, release);
     if (renamed == 0) Require(Read("held.bin") == "new" && !std::filesystem::exists("next.bin"));
 
+    Write("source.bin", "moved");
+    const int moved = WhileHeld("source.bin", release, [] { return sceKernelRename("/source.bin", "/absent.bin"); });
+    Expect("sceKernelRename to a new name", moved, release);
+    Require(std::filesystem::exists("source.bin") == (moved != 0) && std::filesystem::exists("absent.bin") == (moved == 0));
+    std::filesystem::remove("absent.bin");
+
     const int removed = WhileHeld("held.bin", release, [] { return sceKernelUnlink("/held.bin"); });
     Expect("sceKernelUnlink", removed, release);
     Require(std::filesystem::exists("held.bin") == (removed != 0));
