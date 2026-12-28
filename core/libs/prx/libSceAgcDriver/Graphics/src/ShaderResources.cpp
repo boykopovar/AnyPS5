@@ -9985,14 +9985,10 @@ std::size_t ShaderResources::DrawUploadLimit() {
 
 namespace {
 
-bool SameDrawSnapshots(const ShaderResources::DrawBindings& left, const ShaderResources::DrawBindings& right) {
-    if (left.snapshots.size() != right.snapshots.size()) return false;
-    for (std::size_t index = 0; index < left.snapshots.size(); ++index) {
-        const auto& a = left.snapshots[index];
-        const auto& b = right.snapshots[index];
-        if (a.allocation != b.allocation || a.address != b.address || a.offset != b.offset || a.bytes != b.bytes || a.handle != b.handle || a.buffer.get() != b.buffer.get()) return false;
-    }
-    return true;
+bool SameDrawSnapshots(std::span<const ShaderResources::DrawBindings::Snapshot> now, const ShaderResources::DrawBindings& cached) {
+    return std::equal(now.begin(), now.end(), cached.held.begin(), cached.held.end(), [](const auto& a, const auto& b) {
+        return a.handle == VK_NULL_HANDLE && b.handle == VK_NULL_HANDLE && a.buffer != nullptr && a.allocation == b.allocation && a.address == b.address && a.offset == b.offset && a.bytes == b.bytes && a.buffer == b.buffer.lock();
+    });
 }
 
 }
@@ -10133,27 +10129,29 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     const bool baseUse = use != nullptr && faultRecord == nullptr && use->ownRecord != nullptr;
     auto* target = slotUse ? &slot->bindings : baseUse ? &baseDrawBindings : static_cast<std::shared_ptr<DrawBindings>*>(nullptr);
     const bool cacheValid = target != nullptr && *target != nullptr && (*target)->faultRecord == faultRecord && (slotUse ? slot->generation == descriptorGeneration : baseBindingsGeneration == descriptorGeneration);
-    bool reused = false;
-    if (cacheValid) {
-        if (result == nullptr) {
-            if ((*target)->snapshots.empty()) {
-                result = *target;
-                reused = true;
-            }
-        } else if (SameDrawSnapshots(*result, **target)) {
-            result = *target;
-            reused = true;
-        }
-    }
-    if (!reused) {
-        if (result == nullptr) result = std::make_shared<DrawBindings>();
+    if (result == nullptr) result = std::make_shared<DrawBindings>();
+    if (cacheValid && SameDrawSnapshots(result->snapshots, **target)) {
+        result->sets = *target;
+        result->allocation.set = result->sets->allocation.set;
+        result->fragmentAllocation.set = result->sets->fragmentAllocation.set;
+    } else {
         writeDrawSets(*result, faultRecord);
-        if (slotUse) {
-            slot->bindings = result;
-            slot->generation = descriptorGeneration;
-        } else if (baseUse) {
-            baseDrawBindings = result;
-            baseBindingsGeneration = descriptorGeneration;
+        if (target != nullptr) {
+            auto sets = std::make_shared<DrawBindings>();
+            sets->held.reserve(result->snapshots.size());
+            for (const auto& item : result->snapshots) sets->held.push_back({item.allocation, item.address, item.buffer, item.offset, item.bytes, item.handle});
+            sets->cache = std::exchange(result->cache, nullptr);
+            sets->layout = result->layout;
+            sets->fragmentLayout = result->fragmentLayout;
+            sets->faultRecord = faultRecord;
+            sets->allocation = std::move(result->allocation);
+            sets->fragmentAllocation = std::move(result->fragmentAllocation);
+            result->allocation.set = sets->allocation.set;
+            result->fragmentAllocation.set = sets->fragmentAllocation.set;
+            result->sets = sets;
+            *target = std::move(sets);
+            if (slotUse) slot->generation = descriptorGeneration;
+            else baseBindingsGeneration = descriptorGeneration;
         }
     }
     recorder.Keep(result);

@@ -370,6 +370,16 @@ public:
         DescriptorCache::SetAllocation allocation;
         std::vector<Snapshot> snapshots;
         const BdaResources* faultRecord = nullptr;
+        struct Held {
+            std::size_t allocation;
+            std::uint64_t address;
+            std::weak_ptr<Buffer> buffer;
+            VkDeviceSize offset;
+            std::size_t bytes;
+            VkBuffer handle;
+        };
+        std::vector<Held> held;
+        std::shared_ptr<DrawBindings> sets;
         ~DrawBindings();
     };
     struct MovedBuffer {
