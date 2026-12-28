@@ -38,6 +38,8 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/AppArchive.hpp"
@@ -1400,13 +1402,34 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
 }
 
 #ifdef _WIN32
+static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes) {
+    constexpr std::uintptr_t PageBytes = 0x1000;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto last = start + bytes;
+    bool resolved = false;
+    for (auto page = start & ~(PageBytes - 1); page < last; page += PageBytes) {
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) continue;
+        if (!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(page, false) &&
+            !GuestArena::GuestArenaHandleRead_nid_postfix(page)) return false;
+        if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) return false;
+        resolved = true;
+    }
+    return resolved;
+}
+
 static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes) {
     const int savedErrno = errno;
+    auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
     for (;;) {
-        const auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
-        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
         if (GuestReadable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
+        if (ResolveReadTrapsForHostTransfer(pointer, bytes) && GuestReadable_nid_no_patch(pointer, bytes)) {
+            errno = savedErrno;
+            return true;
+        }
         if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
+        replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
     }
 }
 
@@ -1448,12 +1471,24 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         return count;
     }
     const int previousError = errno;
+#ifdef _WIN32
+    if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
+        errno = previousError;
+        GuestFault_nid_no_patch("fread_nid_postfix");
+    }
+#endif
+    std::optional<GuestArena::HostWrite> destination;
+    if (wholeWritable) {
+        destination.emplace(buffer, bytes);
+        if (!destination->Open()) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+    }
     errno = 0;
     if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
     std::size_t result;
     if (wholeWritable) {
-        const GuestArena::HostWrite destination(buffer, bytes);
-        if (!destination.Open()) GuestFault_nid_no_patch("fread_nid_postfix");
 #ifdef _WIN32
         const auto largest = stream->LargestRead(bytes);
         result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
@@ -1463,12 +1498,6 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
-#ifdef _WIN32
-        if (!WritableForHostTransfer(buffer, 1)) {
-            errno = previousError;
-            GuestFault_nid_no_patch("fread_nid_postfix");
-        }
-#endif
         result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError);
     }
     const int nativeError = errno;
