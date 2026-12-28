@@ -3883,6 +3883,44 @@ AjmBatchInfo PcmJobs(std::vector<std::uint8_t>& batch, std::uint32_t instance, c
     return info;
 }
 
+void TestOpusPendingOutput(std::uint32_t context) {
+    const std::size_t packetBytes = 2 + (OPUS_STEREO[0] | (std::size_t{OPUS_STEREO[1]} << 8u));
+    const auto* next = OPUS_STEREO + packetBytes;
+    const auto reference = CreateOpus(context);
+    std::array<std::int16_t, 960 * 2> expected{};
+    DecodeSideband whole{};
+    RunDecode(context, reference, OPUS_STEREO, packetBytes + 1, expected.data(), sizeof(expected), whole);
+    Require(whole.result == 0 && static_cast<std::size_t>(whole.inputConsumed) == packetBytes && whole.outputWritten == sizeof(expected));
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
+
+    const auto instance = CreateOpus(context);
+    std::array<std::int16_t, 960 * 2> pcm{};
+    pcm.fill(12345);
+    constexpr std::size_t halfBytes = sizeof(pcm) / 2;
+    DecodeSideband first{};
+    RunDecode(context, instance, OPUS_STEREO, packetBytes + 1, pcm.data(), halfBytes, first);
+    Require(first.result == 0 && first.inputConsumed == whole.inputConsumed && first.outputWritten == halfBytes);
+    Require(first.totalDecodedSamples == 960);
+
+    auto* tail = pcm.data() + pcm.size() / 2;
+    DecodeSideband empty{};
+    RunDecode(context, instance, next, 0, tail, sizeof(*tail), empty);
+    Require(empty.result == 0x8 && empty.inputConsumed == 0 && empty.outputWritten == 0);
+    DecodeSideband blocked{};
+    RunDecode(context, instance, next, sizeof(OPUS_STEREO) - packetBytes, tail, sizeof(*tail), blocked);
+    Require(blocked.result == 0x10 && blocked.inputConsumed == 0 && blocked.outputWritten == 0);
+    Require(blocked.totalDecodedSamples == 960 && *tail == 12345);
+
+    DecodeSideband drain{};
+    RunDecode(context, instance, next, 1, tail, halfBytes, drain);
+    Require(drain.result == 0 && drain.inputConsumed == 0 && drain.outputWritten == halfBytes);
+    Require(drain.totalDecodedSamples == 960 && pcm == expected);
+    DecodeSideband partial{};
+    RunDecode(context, instance, next, 1, pcm.data(), sizeof(pcm), partial);
+    Require(partial.result == 0x8 && partial.inputConsumed == 0 && partial.outputWritten == 0);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestOpusRefusedDrainKeepsPending(std::uint32_t context) {
     const std::uint32_t instance = CreateOpus(context);
     std::vector<std::int16_t> small(512 * 2);
@@ -4264,6 +4302,7 @@ int main(int argc, char** argv) {
     TestAt9FlagRules(context);
     TestPcmResample(context);
     TestPcmRefusedOutputKeepsInstance(context);
+    TestOpusPendingOutput(context);
     TestOpusRefusedDrainKeepsPending(context);
     TestOpusRefusedLaterBufferKeepsUnwritten(context);
     TestConsoleBufferJobs(context);

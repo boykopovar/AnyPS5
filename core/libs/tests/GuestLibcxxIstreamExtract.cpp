@@ -438,8 +438,62 @@ void TestFloats() {
         float f = 9.0f;
         _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix(&s.stream, &f);
         Require(f == 0.0f);
-        Require(s.stream.ios.state == FailBit);
-        Require(s.NextChar() == 'a');
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+}
+
+void TestNumberCollection() {
+    struct FloatCase {
+        const char* input;
+        float value;
+        std::uint32_t state;
+        char next;
+    };
+    for (const FloatCase& test : {FloatCase{"3.5f ", 0.0f, FailBit, ' '}, FloatCase{"infinity", 0.0f, FailBit, 't'}, FloatCase{"1.5e+2.5", 150.0f, 0, '.'},
+             FloatCase{"1-2", 1.0f, 0, '-'}, FloatCase{"0x10p-4 ", 1.0f, 0, ' '}, FloatCase{"12,", 12.0f, 0, ','}}) {
+        TestStream s(test.input);
+        float value = 9.0f;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix(&s.stream, &value);
+        Require(value == test.value && s.stream.ios.state == test.state && s.NextChar() == test.next);
+    }
+    {
+        TestStream s("-inf nan", SkipWs | Dec, 1);
+        double first = 0.0;
+        double second = 0.0;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(&s.stream, &first);
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(&s.stream, &second);
+        Require(std::isinf(first) && first < 0.0 && std::isnan(second));
+        Require(s.stream.ios.state == EofBit);
+    }
+    struct IntegerCase {
+        const char* input;
+        std::uint32_t flags;
+        std::int32_t value;
+        std::uint32_t state;
+        char next;
+    };
+    for (const IntegerCase& test : {IntegerCase{"12ab ", SkipWs, 0, FailBit, ' '}, IntegerCase{"1x ", SkipWs, 0, FailBit, ' '},
+             IntegerCase{"00x1 ", SkipWs | Hex, 0, FailBit, ' '}, IntegerCase{"000x1", SkipWs | Hex, 0, 0, 'x'}, IntegerCase{"12ab", SkipWs | Dec, 12, 0, 'a'},
+             IntegerCase{"0x1", SkipWs | Dec, 0, 0, 'x'}, IntegerCase{"19", SkipWs | Oct, 1, 0, '9'}}) {
+        TestStream s(test.input, test.flags);
+        std::int32_t value = 9;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERi_nid_postfix(&s.stream, &value);
+        Require(value == test.value && s.stream.ios.state == test.state && s.NextChar() == test.next);
+    }
+    {
+        TestStream s("true", SkipWs | BoolAlpha);
+        bool value = false;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix(&s.stream, &value);
+        Require(value && s.stream.ios.state == EofBit);
+    }
+    {
+        TestStream s("+10 zz", SkipWs | Dec);
+        void* first = nullptr;
+        void* second = &s;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERPv_nid_postfix(&s.stream, &first);
+        Require(reinterpret_cast<std::uintptr_t>(first) == 0x10u && s.stream.ios.state == 0);
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERPv_nid_postfix(&s.stream, &second);
+        Require(second == &s && s.stream.ios.state == FailBit);
     }
 }
 
@@ -464,6 +518,7 @@ int main() {
     TestIntegers();
     TestBoolAndPointer();
     TestFloats();
+    TestNumberCollection();
     TestGuestSafety();
     return 0;
 }

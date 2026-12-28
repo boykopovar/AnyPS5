@@ -99,6 +99,7 @@ public:
         std::uint64_t KeepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero);
     };
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static void SetBeforeSnapshotForTest(std::function<void()> observer);
     static bool NotingGpuStoresForTest();
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
@@ -141,6 +142,7 @@ private:
     bool triggered();
     void start();
     void finish();
+    void recordHostDepthPlanes();
     void snapshot(Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
@@ -196,10 +198,15 @@ private:
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     std::function<void()> settlementWaitObserver;
     inline static std::function<bool()> startIdleWaitForTest;
+    inline static std::function<void()> beforeSnapshotForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t unwatchedChangedBytes = 0;
     double unwatchedCompareSeconds = 0;
+    std::uint64_t depthPlanes = 0;
+    std::uint64_t depthPlaneBytes = 0;
+    std::uint64_t depthPlaneGroup = 0;
+    std::uint64_t depthPlanesLeft = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};
