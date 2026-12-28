@@ -1,5 +1,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -75,6 +76,7 @@ static bool Throws(TFunction function) {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     const OptionalPort none{0, false};
     const OptionalPort port443{443, true};
     const OptionalPort port8080{8080, true};

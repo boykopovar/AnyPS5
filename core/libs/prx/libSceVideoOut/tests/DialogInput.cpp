@@ -1,3 +1,4 @@
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "SDL.h"
@@ -150,5 +151,22 @@ int main() {
     Open();
     input.HandleEvent(Key(SDL_SCANCODE_KP_ENTER), Window);
     Require(State(&chosen) == ModalDialogState::Answered && chosen == 0, "the keypad Enter did not choose the focused button");
+    for (const auto key : {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_ESCAPE}) {
+        Open();
+        static ImeHostInputKind action;
+        static int calls;
+        calls = 0;
+        ImeSetHostTextSink_nid_no_patch([](ImeHostInputKind kind, const char16_t*, std::size_t) {
+            action = kind;
+            ++calls;
+            ImeSetHostTextSink_nid_no_patch(nullptr);
+        });
+        input.HandleEvent(Key(key), Window);
+        const bool cancel = key == SDL_SCANCODE_ESCAPE;
+        Require(calls == 1 && action == (cancel ? ImeHostInputKind::Escape : ImeHostInputKind::Enter), "the key did not finish the IME");
+        Require(!ImeCapturesKeyboard_nid_postfix() && State() == ModalDialogState::Showing, "the same key also answered the dialog under the IME");
+        input.HandleEvent(Key(key), Window);
+        Require(State(&chosen) == ModalDialogState::Answered && chosen == (cancel ? 2u : 0u), "the next key did not reach the dialog");
+    }
     ModalDialogSetPresenter_nid_postfix(false);
 }

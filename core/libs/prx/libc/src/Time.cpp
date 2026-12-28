@@ -667,14 +667,22 @@ int64_t APS5_VABI libc_time_nid_postfix(int64_t* timer) {
     return t;
 }
 
-int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
+int64_t APS5_VABI time_nid_no_patch(int64_t* timer) {
     return libc_time_nid_postfix(timer);
 }
 
-int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
+int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
+    return time_nid_no_patch(timer);
+}
+
+int64_t APS5_VABI _Xtime_get_ticks_nid_no_patch() {
     std::int64_t micros{};
     ReadRealtimeMicroseconds(micros);
     return micros;
+}
+
+int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
+    return _Xtime_get_ticks_nid_no_patch();
 }
 
 std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
@@ -693,6 +701,10 @@ std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock9to_time_tERKNS0_10time_poi
     std::int64_t value{};
     if (!GuestCopyIn_nid_no_patch(&value, microseconds, sizeof(value))) throw std::invalid_argument("system_clock::to_time_t: unreadable time point");
     return value / 1000000;
+}
+
+std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock11from_time_tEl_nid_postfix(std::int64_t seconds) noexcept {
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(seconds) * 1000000u);
 }
 
 int APS5_VABI timespec_get_nid_postfix(KernelTimespec* ts, int base) {
@@ -722,8 +734,12 @@ double APS5_VABI libc_difftime_nid_postfix(int64_t time1, int64_t time0) {
     return -static_cast<double>(static_cast<uint64_t>(time0) - static_cast<uint64_t>(time1));
 }
 
-double APS5_VABI difftime_nid_postfix(int64_t time1, int64_t time0) {
+double APS5_VABI difftime_nid_no_patch(int64_t time1, int64_t time0) {
     return libc_difftime_nid_postfix(time1, time0);
+}
+
+double APS5_VABI difftime_nid_postfix(int64_t time1, int64_t time0) {
+    return difftime_nid_no_patch(time1, time0);
 }
 
 GuestTm* APS5_VABI libc_gmtime_nid_postfix(const int64_t* timer) {
@@ -739,11 +755,15 @@ GuestTm* APS5_VABI libc_localtime_nid_postfix(const int64_t* timer) {
     return localtime_s_nid_postfix(timer, &result);
 }
 
-GuestTm* APS5_VABI localtime_nid_postfix(const int64_t* timer) {
+GuestTm* APS5_VABI localtime_nid_no_patch(const int64_t* timer) {
     return libc_localtime_nid_postfix(timer);
 }
 
-GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+GuestTm* APS5_VABI localtime_nid_postfix(const int64_t* timer) {
+    return localtime_nid_no_patch(timer);
+}
+
+GuestTm* APS5_VABI localtime_s_nid_no_patch(const int64_t* timer, GuestTm* result) {
     if (timer == nullptr || result == nullptr) {
         SonyInvokeConstraintHandler("localtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
@@ -781,7 +801,11 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
     return copyTmOut(result, local);
 }
 
-GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+GuestTm* APS5_VABI localtime_s_nid_postfix(const std::int64_t* timer, GuestTm* result) {
+    return localtime_s_nid_no_patch(timer, result);
+}
+
+GuestTm* APS5_VABI gmtime_s_nid_no_patch(const int64_t* timer, GuestTm* result) {
     if (timer == nullptr || result == nullptr) {
         SonyInvokeConstraintHandler("gmtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
@@ -794,8 +818,16 @@ GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
     return copyTmOut(result, local);
 }
 
-GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
+GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
+    return gmtime_s_nid_no_patch(timer, result);
+}
+
+GuestTm* APS5_VABI gmtime_nid_no_patch(const int64_t* timer) {
     return libc_gmtime_nid_postfix(timer);
+}
+
+GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
+    return gmtime_nid_no_patch(timer);
 }
 
 int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
@@ -867,8 +899,12 @@ int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
     return time;
 }
 
-int64_t APS5_VABI mktime_nid_postfix(GuestTm* timeptr) {
+int64_t APS5_VABI mktime_nid_no_patch(GuestTm* timeptr) {
     return libc_mktime_nid_postfix(timeptr);
+}
+
+int64_t APS5_VABI mktime_nid_postfix(GuestTm* timeptr) {
+    return mktime_nid_no_patch(timeptr);
 }
 
 int64_t APS5_VABI timelocal_nid_postfix(GuestTm* timeptr) {
@@ -926,8 +962,12 @@ char* APS5_VABI ctime_nid_postfix(const int64_t* timer) {
     return unknown;
 }
 
-size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* format, const GuestTm* timeptr) {
+size_t APS5_VABI strftime_nid_no_patch(char* str, size_t count, const char* format, const GuestTm* timeptr) {
     return libc_strftime_nid_postfix(str, count, format, timeptr);
+}
+
+size_t APS5_VABI strftime_nid_postfix(char* str, size_t count, const char* format, const GuestTm* timeptr) {
+    return strftime_nid_no_patch(str, count, format, timeptr);
 }
 
 size_t APS5_VABI wcsftime_nid_postfix(std::uint16_t* str, size_t count, const std::uint16_t* format, const GuestTm* timeptr) {

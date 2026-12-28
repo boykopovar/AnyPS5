@@ -224,9 +224,11 @@ static void DestroyActivityParameter(ActivityParameter* self) {
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivitiesC1Ev(void* rawSelf) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    self->base = nullptr;
-    self->state = nullptr;
+    const ActivityParameter constructed{};
+    if (!GuestWritable_nid_no_patch(rawSelf, sizeof(constructed)) ||
+        !GuestCopyOut_nid_no_patch(rawSelf, &constructed, sizeof(constructed))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
@@ -5523,6 +5525,7 @@ static void ReleaseMatchesMember(void* object, const std::size_t offset, const s
 static void APS5_VABI DestroyCreateMatchRequest(void* object) {
     DestroyMatchesString(MatchesStringAt(object, 24));
     DestroyMatchesString(MatchesStringAt(object, 56));
+    DestroyMatchesString(MatchesStringAt(object, 0x70));
     ReleaseMatchesMember(object, 152, ReferenceCountOffset);
     std::free(object);
 }
@@ -5549,6 +5552,7 @@ static void APS5_VABI DestroyMatchesModelVectors16And48(void* object) {
 
 static void APS5_VABI DestroyUpdateMatchDetailRequest(void* object) {
     DestroyMatchesString(MatchesStringAt(object, 24));
+    DestroyMatchesString(MatchesStringAt(object, 0x48));
     ReleaseMatchesMember(object, 112, ReferenceCountOffset);
     std::free(object);
 }
@@ -5913,6 +5917,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createE
     if (created != 0) return created;
     ConstructMatchesString(MatchesStringAt(out->object, 24), out->libContext);
     ConstructMatchesString(MatchesStringAt(out->object, 56), out->libContext);
+    ConstructMatchesString(MatchesStringAt(out->object, 0x70), out->libContext);
     return AssignMatchesString(MatchesStringAt(out->object, 24), name);
 }
 
@@ -6015,6 +6020,7 @@ int APS5_VABI _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6c
     const int created = MatchesFactoryCreate(self, out, 0xa8, &DestroyUpdateMatchDetailRequest);
     if (created != 0) return created;
     ConstructMatchesString(MatchesStringAt(out->object, 24), out->libContext);
+    ConstructMatchesString(MatchesStringAt(out->object, 0x48), out->libContext);
     return 0;
 }
 

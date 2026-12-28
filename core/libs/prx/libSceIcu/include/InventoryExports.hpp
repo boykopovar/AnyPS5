@@ -4,7 +4,6 @@
 
 extern "C" {
 
-int APS5_VABI ubrk_setUText();
 const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status);
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
@@ -37,6 +36,5 @@ double APS5_VABI uprv_getUTCtime_nid_postfix();
 int APS5_VABI ures_getByKey();
 int APS5_VABI ures_getStringByKey();
 int APS5_VABI ures_open();
-int APS5_VABI utext_openConstUnicodeString();
 
 }

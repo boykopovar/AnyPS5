@@ -178,7 +178,7 @@ private:
     IrValue* getScalarAddressResource(std::uint32_t base);
     IrValue* getImageResource(const MemoryInfo& memory);
     IrValue* getSamplerResource(const MemoryInfo& memory);
-    IrValue* makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t fragmentOffset = 0u);
+    IrValue* makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t groupFragment = 0u);
     IrValue* constructU32x4(const RdnaOperand& base, std::uint32_t count);
     void writeImageComponents(const RdnaOperand& dst, IrValue* value, const MemoryInfo& memory, std::uint32_t componentLimit);
     BufferAddress readBufferAddress(const RdnaInstruction& inst);
@@ -290,6 +290,8 @@ private:
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnary(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool floatUnaryZeroInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool legacyMinMaxF32(const RdnaInstruction& inst, IrOpcode compare);
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
     IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);

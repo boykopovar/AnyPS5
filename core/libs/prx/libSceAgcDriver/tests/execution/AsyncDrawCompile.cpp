@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "RuntimeAbi.hpp"
@@ -374,6 +375,8 @@ int main() {
         } while (std::chrono::steady_clock::now() < deadline);
         Require(Done(), "the dispatch never stored after its shader was prepared and specialized in the background");
         Require(async || attempts == 1, "a dispatch without APS5_ASYNC_DRAW_COMPILE needed more than one attempt");
+        const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DispatchNotCompiled);
+        Require(warned == attempts - 1u, std::to_string(attempts - 1u) + " dispatches were left out while their shader was compiled, and " + std::to_string(warned) + " were counted as warnings");
         const bool ahead = async && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;
         const char* dispatchWait = std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS");
         const bool waits = async && (dispatchWait == nullptr || std::strtoll(dispatchWait, nullptr, 10) > 0) && (!ahead || AgcDriver::DriverDetail::AsyncComputeWait().count() > 0);

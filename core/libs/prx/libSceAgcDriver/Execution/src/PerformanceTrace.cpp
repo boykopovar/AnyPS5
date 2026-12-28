@@ -33,6 +33,7 @@ extern char** environ;
 namespace AgcDriver {
 
 std::atomic<bool> PerformanceTrace::buffering{false};
+void (*PerformanceTrace::windowClosedForTest)() = nullptr;
 std::atomic<bool> traceFailed{false};
 std::mutex PerformanceTrace::gpuMutex;
 std::vector<TraceGpuRange> PerformanceTrace::gpuRanges;
@@ -144,6 +145,7 @@ struct Session {
     std::vector<std::optional<Clock::duration>> windowCpuBase;
     std::optional<Clock::duration> windowProcessCpu;
     std::uint64_t windowOwnedUnbound = 0;
+    std::uint64_t windowStorageUnbound = 0;
     Allocations windowAllocations{};
     SubmitWaitCounts windowSubmitWaits{};
     TransferBytes windowTransfers{};
@@ -155,6 +157,7 @@ struct Session {
     std::vector<std::optional<Clock::duration>> intervalCpuBase;
     std::optional<Clock::duration> intervalProcessCpu;
     std::uint64_t intervalOwnedUnbound = 0;
+    std::uint64_t intervalStorageUnbound = 0;
     Allocations intervalAllocations{};
     SubmitWaitCounts intervalSubmitWaits{};
     TransferBytes intervalTransfers{};
@@ -415,6 +418,7 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     state.intervalFirstPresent = present;
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
+    state.intervalStorageUnbound = OwnedStorageUnbound();
     state.intervalAllocations = allocations;
     state.intervalTransfers = transfers;
     state.intervalPresents.assign(1, now);
@@ -449,6 +453,7 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
     }
     auto summary = identity(width, height, device);
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.intervalOwnedUnbound;
+    summary.ownedStorageUnbound = OwnedStorageUnbound() - state.intervalStorageUnbound;
     const auto allocations = AllocationTotals();
     const auto submitWaits = SubmitWaits();
 #ifdef _WIN32
@@ -525,6 +530,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
             state.windowCpuBase = cpuOf(state.threadCpu);
             state.windowProcessCpu = processCpu();
             state.windowOwnedUnbound = OwnedDrawUnbound();
+            state.windowStorageUnbound = OwnedStorageUnbound();
             state.windowAllocations = AllocationTotals();
             state.windowSubmitWaits = SubmitWaits();
             state.windowTransfers = TransferredBytes();
@@ -561,12 +567,11 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowOpen = false;
     #ifdef _WIN32
         const auto windowSubmitWaits = SubmitWaits();
-    #endif
-        buffering.store(false, std::memory_order_relaxed);
-    #ifdef _WIN32
         const auto windowAllocations = AllocationTotals();
         const auto windowTransfers = TransferredBytes();
     #endif
+        buffering.store(false, std::memory_order_relaxed);
+        if (windowClosedForTest != nullptr) windowClosedForTest();
         recording.store(state.interval.has_value(), std::memory_order_relaxed);
 
         std::vector<TraceThread::Snapshot> snapshots;
@@ -590,6 +595,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         const auto process = processId();
         auto summary = identity(width, height, device);
         summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
+        summary.ownedStorageUnbound = OwnedStorageUnbound() - state.windowStorageUnbound;
     #ifdef _WIN32
         summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
         summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
