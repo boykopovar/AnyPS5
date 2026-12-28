@@ -523,9 +523,9 @@ public:
     Retained<URL> provisionalURL;
     Retained<URL> unreachableURL;
     Object* page = nullptr;
+    Retained<CertificateInfo> certificateInfo;
     Retained<Data> mainResourceData;
     Retained<Data> webArchive;
-    bool isStopped = false;
     bool hasWebPage = false;
 };
 
@@ -594,24 +594,6 @@ public:
     std::optional<std::uint16_t> port;
     bool protocolNull = false;
     bool hostNull = false;
-};
-
-class ResourceCacheManager final : public ObjectOf<ObjectType::CacheManager> {
-public:
-    std::uint32_t lastCachesCleared = 0;
-    bool clearedAll = false;
-    std::vector<std::string> origins;
-
-    void ClearAll(std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        clearedAll = true;
-        origins.clear();
-    }
-
-    void ClearForOrigin(const std::string& origin, std::uint32_t cachesToClear) {
-        lastCachesCleared = cachesToClear;
-        std::erase(origins, origin);
-    }
 };
 
 class View final : public ObjectOf<ObjectType::View> {

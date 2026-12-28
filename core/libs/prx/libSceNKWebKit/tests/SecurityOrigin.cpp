@@ -1,6 +1,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -561,18 +562,20 @@ static void TestOriginData() {
 }
 
 static void TestOriginDataFromFrame() {
-    auto result = _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(nullptr);
+    SecurityOriginData result;
+    _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(&result, nullptr);
     Require(result.index == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex);
     Require(!result.storage.tuple.protocol.impl);
     Require(!result.storage.tuple.host.impl);
     Require(!result.storage.tuple.port.hasValue);
     result.storage.tuple.~SecurityOriginTuple();
-    Require(ThrowsNotImplemented([] { _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234))); }));
+    Require(ThrowsNotImplemented([] { _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(nullptr, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234))); }));
 }
 
 static void TestOriginDataIsolatedCopy() {
     Data https("https", "example.com", std::uint16_t{8443});
-    auto copy = _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&https.data);
+    SecurityOriginData copy;
+    _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&copy, &https.data);
     Require(copy.index == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex);
     Require(copy.storage.tuple.protocol.impl && copy.storage.tuple.protocol.impl != https.data.storage.tuple.protocol.impl);
     Require(copy.storage.tuple.host.impl && copy.storage.tuple.host.impl != https.data.storage.tuple.host.impl);
@@ -586,7 +589,8 @@ static void TestOriginDataIsolatedCopy() {
     copy.storage.tuple.~SecurityOriginTuple();
 
     Data wide("http", "wide.example", std::nullopt, true);
-    auto wideCopy = _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&wide.data);
+    SecurityOriginData wideCopy;
+    _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&wideCopy, &wide.data);
     Require(wideCopy.index == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex);
     Require(wideCopy.storage.tuple.protocol.impl && !(wideCopy.storage.tuple.protocol.impl->hashAndFlags & 4));
     Require(wideCopy.storage.tuple.host.impl && !(wideCopy.storage.tuple.host.impl->hashAndFlags & 4));
@@ -596,7 +600,8 @@ static void TestOriginDataIsolatedCopy() {
     wideCopy.storage.tuple.~SecurityOriginTuple();
 
     Data opaque(OpaqueOriginIdentifier{0xAABBCCDDEEFF0011ULL, 0x1234567890ABCDEFULL});
-    auto opaqueCopy = _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&opaque.data);
+    SecurityOriginData opaqueCopy;
+    _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&opaqueCopy, &opaque.data);
     Require(opaqueCopy.index == NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex);
     Require(opaqueCopy.storage.opaque.object == 0xAABBCCDDEEFF0011ULL);
     Require(opaqueCopy.storage.opaque.processIdentifier == 0x1234567890ABCDEFULL);
@@ -605,7 +610,7 @@ static void TestOriginDataIsolatedCopy() {
     invalid.data.index = 2;
     bool threw = false;
     try {
-        _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&invalid.data);
+        _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&wideCopy, &invalid.data);
     } catch (const std::logic_error&) {
         threw = true;
     }
@@ -613,16 +618,18 @@ static void TestOriginDataIsolatedCopy() {
     invalid.data.index = std::numeric_limits<std::uint32_t>::max();
     threw = false;
     try {
-        _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&invalid.data);
+        _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&wideCopy, &invalid.data);
     } catch (const std::logic_error&) {
         threw = true;
     }
     Require(threw);
 
-    Require(Throws([] { _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(nullptr); }));
+    Require(Throws([&] { _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(&wideCopy, nullptr); }));
+    Require(Throws([&] { _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(nullptr, &wide.data); }));
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestLoopback();
     TestTupleOrigins();
     TestOpaqueOrigins();

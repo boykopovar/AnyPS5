@@ -93,6 +93,7 @@ struct TextureCacheUse {
     std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
+void RechargeCachedStorageImage(const StorageTexture& image);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
@@ -701,6 +702,7 @@ private:
         std::vector<std::pair<std::uint32_t, std::uint32_t>> samplerRejections;
     };
     std::vector<TableStage> tableStages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};

@@ -1,6 +1,8 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/FrameHandle.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -13,9 +15,10 @@ bool APS5_VABI WKFrameCanProvideSource(const void* frame) {
 }
 
 bool APS5_VABI WKFrameCanShowMIMEType(const void* frame, const void* mimeType) {
-    NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return false;
+    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
     const auto* text = NKWebKit::Cast<NKWebKit::String>(mimeType, __func__);
-    if (!text || text->null || text->characters.empty()) {
+    if (!f->page || !text || text->null || text->characters.empty()) {
         return false;
     }
     NKWebKit::WtfAbi::String wtfMime;
@@ -96,11 +99,11 @@ const void* APS5_VABI WKFrameGetWebArchive(const void* frame) {
 }
 
 void APS5_VABI WKFrameStopLoading(const void* frame) {
-    auto* f = const_cast<NKWebKit::Frame*>(NKWebKit::Cast<NKWebKit::Frame>(frame, __func__));
-    f->isStopped = true;
+    const auto* f = NKWebKit::Cast<NKWebKit::Frame>(frame, __func__);
+    const auto* page = static_cast<const NKWebKit::Page*>(f->page);
+    if (page && page->loader && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) page->loader->StopLoading();
 }
 
 const void* APS5_VABI WKFrameGetCertificateInfo(const void* frameRef) {
-    NKWebKit::Cast<NKWebKit::Frame>(frameRef, __func__);
-    return nullptr;
+    return NKWebKit::Cast<NKWebKit::Frame>(frameRef, __func__)->certificateInfo.Get();
 }
