@@ -134,6 +134,8 @@ void Run(AgcDriver::VulkanDevice& device) {
     std::vector<ShaderRecompiler::RecompileResult> parts{CompilePart(programs.entry, PartAddress, target)};
     for (const auto& callee : programs.callees) parts.push_back(CompilePart(callee, PartAddress + parts.size() * 0x1000u, target));
     parts.push_back(CompilePart(programs.resume, PartAddress + parts.size() * 0x1000u, target));
+    std::vector<std::uint64_t> targets(parts.size(), 0u);
+    for (std::size_t callee = 0; callee < Callees().size(); ++callee) targets[callee + 1u] = Callees()[callee].target;
 
     const auto slots = ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors);
     const auto stateDwords = ShaderRecompiler::SplitStateAbi::HeaderDwords + slots * Invocations;
@@ -146,7 +148,9 @@ void Run(AgcDriver::VulkanDevice& device) {
     Require(lds.workgroupMemoryDwords * 4ull <= StateGranuleBytes, "split state lds alias: one workgroup's LDS is larger than the split state buffer");
 
     const auto runPart = [&](std::size_t part) {
-        device.SetSplitSlice(AgcDriver::VulkanDevice::SplitSlice{Invocations, 0u, Groups, slots});
+        AgcDriver::VulkanDevice::SplitSlice slice{Invocations, 0u, Groups, slots};
+        slice.selectedTarget = targets[part];
+        device.SetSplitSlice(slice);
         device.Dispatch(parts[part], Groups, 1, 1, {}, PartAddress + part * 0x1000u);
         device.SetSplitSlice(std::nullopt);
         device.WaitIdle();
