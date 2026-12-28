@@ -23,8 +23,12 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 /* Adapted from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/ColorConversion.cpp */
+/* Adapted from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/graphics/ColorConversion.cpp */
+/* Adapted from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/platform/graphics/ColorConversion.h */
 
 #include "prx/libSceNKWebKit/src/WebCoreColorConversion.hpp"
+
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -171,8 +175,12 @@ float HueToRGB(float temp1, float temp2, float hue) {
     return temp1;
 }
 
+bool IsProgramOf613() {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V613;
+}
+
 std::array<float, 3> HueOffsets(float hue) {
-    const float normalized = static_cast<float>(std::fmod(std::fmod(hue, 360.0) + 360.0, 360.0));
+    const float normalized = IsProgramOf613() ? hue : static_cast<float>(std::fmod(std::fmod(hue, 360.0) + 360.0, 360.0));
     const float scaled = (normalized / 360.0f) * 6.0f;
     float red = scaled + 2.0f;
     float blue = scaled - 2.0f;
@@ -233,7 +241,8 @@ C4 PolarToRectangular(const C4& c) {
 }
 
 C4 OkLabToXyz(const C4& c) {
-    const C4 lms = MapRGB(Multiply(OkLabToLms, c), [](float v) { return v * v * v; });
+    const C4 lab{IsProgramOf613() ? c[0] / 100.0f : c[0], c[1], c[2], c[3]};
+    const C4 lms = MapRGB(Multiply(OkLabToLms, lab), [](float v) { return v * v * v; });
     return Multiply(LmsToXyz, lms);
 }
 
@@ -302,6 +311,7 @@ std::optional<C4> BisectChroma(C4 oklch, bool linear) {
 std::optional<C4> MapToGamut(const C4& color, bool linear) {
     const C4 resolved = ResolveColorComponents(color);
     if (InGamut(resolved)) return resolved;
+    if (IsProgramOf613()) return MapRGB(resolved, [](float v) { return std::clamp(v, 0.0f, 1.0f); });
     const C4 oklch = ToOKLCH(resolved, linear);
     if (IsEssentiallyHundred(oklch[0]) || oklch[0] > 100.0f) return C4{1.0f, 1.0f, 1.0f, resolved[3]};
     if (oklch[0] == 0.0f) return C4{0.0f, 0.0f, 0.0f, resolved[3]};

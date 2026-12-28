@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
@@ -385,8 +386,7 @@ void TestThreadExit() {
     String survivor;
     std::thread([&] {
         Require(_ZN3WTF14AtomStringImpl3addEPKhj(Bytes("first"), 5).impl);
-        static thread_local ThreadExitMemory memory;
-        static_cast<void>(memory);
+        static_cast<void>(HostThreadLocal<ThreadExitMemory, ThreadExitMemory>());
         survivor = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("survivor"), 8);
         Require(IsAtom(survivor, "survivor"));
     }).join();

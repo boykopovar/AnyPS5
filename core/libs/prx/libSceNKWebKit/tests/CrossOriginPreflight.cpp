@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
 
 #include <algorithm>
@@ -29,8 +30,6 @@
 #include <unistd.h>
 #endif
 
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
-
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
@@ -38,8 +37,7 @@ using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCache;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCacheItem;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
-using NKWebKit::WebCoreAbi::SecurityOrigin;
-using NKWebKit::WebCoreAbi::SecurityOriginTuple;
+using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
 using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
@@ -170,19 +168,9 @@ struct Response : ProgramResponse {
     }
 };
 
-struct Origin {
-    SecurityOrigin origin{};
-
-    Origin(std::string_view protocol = "https", std::string_view host = "example.com") {
-        new (&origin.data.storage.tuple) SecurityOriginTuple{Text(protocol), Text(host), {0, false}};
-        origin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
-    }
-    Origin(const Origin&) = delete;
-    Origin& operator=(const Origin&) = delete;
-    ~Origin() {
-        origin.data.storage.tuple.~SecurityOriginTuple();
-    }
-};
+static ProgramOrigin Origin() {
+    return ProgramOrigin(Text("https"), Text("example.com"));
+}
 
 static bool enabledAnswer = true;
 
@@ -204,10 +192,9 @@ static void Clear() {
 }
 
 static ExpectedVoidString Validate(const Request& request, const Response& response, StoredCredentialsPolicy policy = doNotUse,
-                                   const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
-    Origin origin;
+                                   const CrossOriginAccessControlCheckDisabler* disabler = nullptr, const ProgramOrigin& origin = Origin()) {
     return _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-        &request.base, &response.Head(), policy, &origin.origin, disabler);
+        &request.base, &response.Head(), policy, origin.Get(), disabler);
 }
 
 static bool Passes(const ExpectedVoidString& result) {
@@ -362,6 +349,20 @@ static void TestStatusAndAccessCheck() {
         enabledAnswer = true;
         Require(Fails(Validate(request, star, use, &disabled), "Cannot use wildcard in Access-Control-Allow-Origin when credentials flag is true."));
     }
+}
+
+static void TestOrigins() {
+    const ProgramOrigin withPort(Text("https"), Text("example.com"), std::uint16_t{8443});
+    const ProgramOrigin opaque(OpaqueOriginIdentifier{1, 2});
+    for (const auto& [origin, text] : {std::pair<const ProgramOrigin*, std::string>{&withPort, "https://example.com:8443"}, {&opaque, "null"}}) {
+        Clear();
+        Request request;
+        Require(Fails(Validate(request, Response(), doNotUse, nullptr, *origin), "Origin " + text + " is not allowed by Access-Control-Allow-Origin."));
+        Require(!CanSkip("GET", doNotUse, HTTPHeaderMap{}, text));
+        Require(Passes(Validate(request, Response(text), doNotUse, nullptr, *origin)));
+        Require(CanSkip("GET", doNotUse, HTTPHeaderMap{}, text) && !CanSkip());
+    }
+    Clear();
 }
 
 static void TestAllowLists() {
@@ -546,7 +547,20 @@ static bool IsSafe(std::string_view name, std::string_view value) {
     return result.hasValue;
 }
 
+static void TestFormTypesOfPrograms() {
+    const auto parameters = ProgramSdkVersion::processParameters;
+    for (const auto& [sdkVersion, allowsTabBeforeParameters] : {std::pair{0x03200000u, false}, {0x05500000u, false}, {0x06000000u, true}, {0x08600000u, true}, {0u, true}, {0x09000000u, true}}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const char* value : {"text/plain\t;charset=utf-8", "text/plain\t;", "multipart/form-data \t;a", "application/x-www-form-urlencoded\t ;a"})
+            Require(IsSafe("Content-Type", value) == allowsTabBeforeParameters);
+        for (const char* value : {"text/plain ;a", "\ttext/plain\t", "text/plain;\ta"}) Require(IsSafe("Content-Type", value));
+        for (const char* value : {"text/plain\v;a", "text/plain\r;a", "text\t/plain", "text/\tplain", "text/html\t;a"}) Require(!IsSafe("Content-Type", value));
+    }
+    ProgramSdkVersion::processParameters = parameters;
+}
+
 static void TestSafeRequestHeaders() {
+    TestFormTypesOfPrograms();
     for (const char* value : {"", "text/html", "text/html, */*;q=0.8", "a b\tc", "a*b!#$%&'+-.^_`|~", "\x80\xff"}) Require(IsSafe("Accept", value));
     for (const char* value : {"a\"b", "(a)", "a:b", "a<b", "a>b", "a?b", "a@b", "a[b", "a\\b", "a]b", "a{b", "a}b", "a\x7f", "a\x01", "a\x1f", "a\nb"})
         Require(!IsSafe("Accept", value));
@@ -564,7 +578,7 @@ static void TestSafeRequestHeaders() {
                               "text/plain;", "text/plain;;a", "text/plain; a=b; c", "multipart/form-data; boundary=x", "Multipart/Form-Data",
                               "application/x-www-form-urlencoded", "APPLICATION/X-WWW-FORM-URLENCODED;a=b"})
         Require(IsSafe("Content-Type", value));
-    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\t;charset=utf-8", "text/plain\t;", "text/plain\r\n", "text/plain\n;a","text/plain x",
+    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\r\n", "text/plain\n;a","text/plain x",
                               "application/json", "text/html", "text/plainx", "xtext/plain", "text/plain; a=\"b\"", "text/plain; a=(b)", "text/plain; a=b:c",
                               "text/plain,text/html", "text//plain", "text/pl ain", "text/plain\x01", "text/plain;\x7f"})
         Require(!IsSafe("Content-Type", value));
@@ -834,14 +848,14 @@ static void TestNullArguments() {
     Clear();
     Request request;
     Response response;
-    Origin origin;
+    const ProgramOrigin origin = Origin();
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            nullptr, &response.Head(), doNotUse, &origin.origin, nullptr);
+            nullptr, &response.Head(), doNotUse, origin.Get(), nullptr);
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &request.base, nullptr, doNotUse, &origin.origin, nullptr);
+            &request.base, nullptr, doNotUse, origin.Get(), nullptr);
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
@@ -1164,6 +1178,7 @@ int main() {
         TestSingleton();
         TestLifetime();
         TestStatusAndAccessCheck();
+        TestOrigins();
         TestAllowLists();
         TestMethods();
         TestHeaders();

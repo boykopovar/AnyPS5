@@ -153,18 +153,6 @@ void TestCleanContentType() {
     Require(!absent->platformRequestUpdated);
 }
 
-void TestCleanWithoutFetchMetadata() {
-    ProgramSdkVersion::Set(0x08000000u);
-    auto* request = NewRequest();
-    const String name = _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>("Sec-Fetch-Dest"), 14);
-    const String value = dest.Value();
-    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(request, &name, &value);
-    Set(*request, HTTPHeaderName::UserAgent, agent);
-    Clean(request, 0);
-    Require(!Headers(*request).common.size && Headers(*request).uncommon.size == 1);
-    ProgramSdkVersion::Set(0x09000000u);
-}
-
 void TestCleanReleasesAtoms() {
     const auto* text = reinterpret_cast<const unsigned char*>("https://atom.example/");
     auto* request = NewRequest();
@@ -175,6 +163,18 @@ void TestCleanReleasesAtoms() {
     Clean(request, 0);
     Require(Header(*request, HTTPHeaderName::Referer) == "<null>");
     Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(text, 21).impl);
+}
+
+void TestCleanWithoutFetchMetadata() {
+    ProgramSdkVersion::Set(0x08000000u);
+    auto* request = NewRequest();
+    const String name = _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>("Sec-Fetch-Dest"), 14);
+    const String value = dest.Value();
+    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(request, &name, &value);
+    Set(*request, HTTPHeaderName::UserAgent, agent);
+    Clean(request, 0);
+    Require(!Headers(*request).common.size && Headers(*request).uncommon.size == 1);
+    ProgramSdkVersion::Set(0x09000000u);
 }
 
 void TestCleanRejects() {
@@ -193,6 +193,7 @@ void TestCleanRejects() {
 
 Text https("https");
 Text host("b.example");
+Text address("https://b.example:8443");
 
 SecurityOrigin* TupleOrigin() {
     auto* origin = new SecurityOrigin{};
@@ -228,6 +229,20 @@ void TestUpdate() {
     Require(!fresh->platformRequestUpdated);
 }
 
+void TestUpdateForOlderPrograms() {
+    const String text = address.Value();
+    for (const std::uint32_t version : {0x03200001u, 0x06000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&text);
+        const auto unique = _ZN7WebCore14SecurityOrigin12createUniqueEv();
+        auto* request = NewRequest();
+        Update(request, origin.get(), 1);
+        Require(Header(*request, HTTPHeaderName::Origin) == "https://b.example:8443");
+        Update(request, unique.get(), 1);
+        Require(Header(*request, HTTPHeaderName::Origin) == "null");
+    }
+}
+
 void TestUpdateRejects() {
     auto* request = FilledRequest(json);
     Require(Throws([&] { Update(nullptr, TupleOrigin(), 1); }));
@@ -245,10 +260,11 @@ int main() {
     ProgramSdkVersion::Set(0x09000000u);
     TestClean();
     TestCleanContentType();
-    TestCleanWithoutFetchMetadata();
     TestCleanReleasesAtoms();
+    TestCleanWithoutFetchMetadata();
     TestCleanRejects();
     TestUpdate();
+    TestUpdateForOlderPrograms();
     TestUpdateRejects();
     return 0;
 }

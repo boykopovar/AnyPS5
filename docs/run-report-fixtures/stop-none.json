@@ -102,6 +102,20 @@
       }
     ]
   },
+  "graphics": {
+    "warnings": [
+      {
+        "id": "image-results-dropped",
+        "count": 214,
+        "firstSeconds": 31.2
+      },
+      {
+        "id": "snapshot-changed",
+        "count": 1,
+        "firstSeconds": 44.75
+      }
+    ]
+  },
   "stop": {
     "kind": "none",
     "reason": "guest-exit",

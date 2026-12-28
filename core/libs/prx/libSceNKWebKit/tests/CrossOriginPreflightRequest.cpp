@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -287,9 +288,12 @@ static void TestRequestHeaders() {
     }
     {
         Request request;
-        request.Set("Content-Type", "text/plain\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
+        request.Set("Content-Type", "text/html\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
         Preflight preflight(request);
         Require(preflight.RequestHeaders() == "accept,content-type");
+        request.Set("Content-Type", "text/plain\t;charset=utf-8");
+        Preflight form(request);
+        Require(form.RequestHeaders() == "accept");
     }
     {
         Request request;
@@ -380,6 +384,7 @@ static void TestArguments() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestFields();
     TestCredentials();
     TestReferrer();
