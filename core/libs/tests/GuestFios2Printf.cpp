@@ -123,6 +123,27 @@ int main() {
             output = capture.Text();
         }
         Expect(output, "", "a refused format writes nothing");
+
+        sceFiosClearTimeStamps();
+        constexpr unsigned capacity = 0x8000;
+        for (unsigned i = 0; i < capacity + 2; ++i) {
+            Require(sceFiosSaveTimeStamp("queue-entry", i) > 0, "save a timestamp");
+        }
+        {
+            StandardOutputCapture capture;
+            sceFiosPrintTimeStamps();
+            output = capture.Text();
+        }
+        Require(output.find("Overflowed while capturing timings") != std::string::npos, "report timestamp overflow");
+        std::size_t offset = 0;
+        for (unsigned i = 2; i < capacity + 2; ++i) {
+            offset = output.find("queue-entry", offset);
+            Require(offset != std::string::npos, "retain a full timestamp buffer");
+            offset += std::strlen("queue-entry");
+            Require(std::strtoul(output.c_str() + offset, nullptr, 16) == i, "retain the newest timestamps in order");
+        }
+        Require(output.find("queue-entry", offset) == std::string::npos, "limit the timestamp count");
+        sceFiosClearTimeStamps();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Fios2 printf: %s\n", error.what());
         return 1;

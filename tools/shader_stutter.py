@@ -173,7 +173,7 @@ def main():
         if not isinstance(records, list):
             raise ValueError(f"{jobs}: expected a JSON array of jobs")
         try:
-            trace = load_trace(path)
+            trace = load_trace(path, include_batches=False)
         except zlib.error as error:
             raise ValueError(f"{path}: invalid gzip data: {error}") from error
         return analyze_stutter(trace, args.budget_ms, records,

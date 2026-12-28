@@ -514,7 +514,7 @@ int APS5_VABI sceNpMatching2SetExtraInitParam(const void* param) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
     errno = savedErrno;
-    if (!copied) return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(extraInitMutex);
     if (local.flags & 1) extraInitFlagValue = EXTRA_INIT_FLAG_VALUE;
     extraInitPair[0] = EXTRA_INIT_FIRST;
