@@ -567,6 +567,18 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
             if (limit >= ValueSetLimit) return std::nullopt;
             return rangeSet(limit + 1u);
         }
+        case IrOpcode::UMax32: {
+            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            const std::uint32_t limit = immediate;
+            if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::max(v, limit); });
+            constexpr std::uint32_t maxValues = static_cast<std::uint32_t>(ValueSetLimit);
+            if (limit < UINT32_MAX - (maxValues - 1u)) return std::nullopt;
+            const std::uint32_t count = UINT32_MAX - limit + 1u;
+            std::vector<std::uint32_t> values;
+            values.reserve(count);
+            for (std::uint32_t index = 0u; index < count; ++index) values.push_back(limit + index);
+            return values;
+        }
         case IrOpcode::SelectU32: {
             ValueSet lhs = possibleValues(resolveArg(value, 1), depth - 1u, budget);
             const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 2), depth - 1u, budget) : std::nullopt;
