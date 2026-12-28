@@ -64,7 +64,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 128> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 256> Programs{};
 std::size_t programCount = 0;
 
 struct Golden {
