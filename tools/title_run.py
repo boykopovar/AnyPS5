@@ -305,6 +305,13 @@ def first_error(text):
     return next((line for line in lines if ERROR.search(line)), notifications[-1] if notifications else "")
 
 
+def read_run_logs(run_dir):
+    stdout = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace")
+    stderr = (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+    boundary = "\n" if stdout and stderr and not stdout.endswith(("\n", "\r")) else ""
+    return stdout + boundary + stderr
+
+
 def warning_counts(text):
     return {warning: text.count(warning) for warning in WARNINGS}
 
@@ -1462,7 +1469,7 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
             deadline = time.monotonic() + CLOSE_SECONDS
             while session.alive() and time.monotonic() < deadline:
                 time.sleep(0.5)
-    text = "".join((run_dir / name).read_text(encoding="utf-8", errors="replace") for name in ("stdout.log", "stderr.log"))
+    text = read_run_logs(run_dir)
     summary_path = run_dir / "aps5-summary.jsonl"
     summary = read_summary(summary_path)
     report = take_report(work, run_dir)
