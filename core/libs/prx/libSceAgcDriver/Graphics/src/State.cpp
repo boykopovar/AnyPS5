@@ -893,19 +893,19 @@ void rasterizeLeadingSamples(State& state, std::uint32_t samples) {
     state.sampleLocationGrid = grid;
 }
 
-void requireLeadingDepthSamples(const QueueState& queue, const State& state) {
+void requireLeadingSamples(const QueueState& queue, const State& state) {
     const auto& cx = queue.context;
-    Require(!state.alphaToCoverage, "a depth target with fewer samples than the rasterizer is unsupported with alpha-to-coverage");
-    Require(!state.perSampleShading, "a depth target with fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
+    Require(!state.alphaToCoverage, "a target with fewer samples than the rasterizer is unsupported with alpha-to-coverage");
+    Require(!state.perSampleShading, "a target with fewer samples than the rasterizer is unsupported with PS_ITER_SAMPLE");
     if (!PixelProgramSkipped(queue)) {
         const auto inputs = read(cx, 0x1b3) & read(cx, 0x1b4);
-        if ((inputs & (SampleZeroRefusedInputs | PixelSampleRateInputs)) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x1b3, inputs, "a depth target with fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input"));
-        if (const auto control = read(cx, 0x203); (control & 0x101u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x203, control, "a depth target with fewer samples than the rasterizer with a depth or sample-mask export"));
+        if ((inputs & (SampleZeroRefusedInputs | PixelSampleRateInputs)) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x1b3, inputs, "a target with fewer samples than the rasterizer with a centroid, sample, ancillary or coverage pixel input"));
+        if (const auto control = read(cx, 0x203); (control & 0x101u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x203, control, "a target with fewer samples than the rasterizer with a depth or sample-mask export"));
     }
     const auto eqaaEntry = find(cx, 0x201);
     const auto eqaa = eqaaEntry == cx.end() ? 0u : eqaaEntry->second;
-    if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with overrasterization (DB_EQAA)"));
-    if ((eqaa & 0x000c0000u) != 0 && (read(cx, 0x200) & 2u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a depth target with fewer samples than the rasterizer with a depth test and Z interpolation (DB_EQAA)"));
+    if ((eqaa & 0x0f000000u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a target with fewer samples than the rasterizer with overrasterization (DB_EQAA)"));
+    if ((eqaa & 0x00080000u) != 0 && (read(cx, 0x200) & 2u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x201, eqaa, "a target with fewer samples than the rasterizer with a depth test and source Z interpolation (DB_EQAA)"));
 }
 
 std::array<int, 2> locationOf(std::uint8_t bits) {
@@ -1895,6 +1895,19 @@ static std::uint32_t NormalizedChannelMask(VkFormat format) {
 
 namespace {
 
+struct FragmentStorage {
+    std::uint32_t samples;
+    std::uint32_t stored;
+};
+
+FragmentStorage storedFragmentsOf(const Registers& cx, std::uint32_t slot) {
+    const auto attrib = read(cx, 0x31d + slot * 0xfu);
+    const auto samples = 1u << ((attrib >> 12u) & 7u);
+    const auto fragments = 1u << ((attrib >> 15u) & 3u);
+    const bool plain = (read(cx, 0x31c + slot * 0xfu) & 0x10006000u) == 0;
+    return {samples, plain && fragments > 1u && fragments < samples ? fragments : 0u};
+}
+
 InlineList<std::uint32_t, 8> ColorExportSlots(std::uint32_t shaderMask) {
     InlineList<std::uint32_t, 8> slots;
     for (std::uint32_t slot = 0; slot < 8; ++slot) {
@@ -1914,6 +1927,23 @@ std::uint32_t ColorExportCount(const Registers& context, std::uint32_t written, 
     }
     if (((read(context, 0x202) >> 4u) & 7u) == 0u) count = 0;
     return count;
+}
+
+std::uint32_t storedFragmentSamples(const Registers& cx, std::uint32_t samples) {
+    if (samples <= 2 || ShaderRecompiler::GcnGuestShaders()) return 0;
+    const auto written = ColorWriteMask(cx);
+    const auto slots = ColorExportSlots(read(cx, 0x8f));
+    const auto exports = slots.Span();
+    const auto count = ColorExportCount(cx, written, exports);
+    std::uint32_t stored = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto slot = exports[index];
+        if (((written >> (4u * slot)) & 0xfu) == 0 || ((read(cx, 0x1c5) >> (4u * index)) & 0xfu) == 0) continue;
+        const auto fragments = storedFragmentsOf(cx, slot);
+        if (fragments.samples != samples || fragments.stored == 0 || (stored != 0 && stored != fragments.stored)) return 0;
+        stored = fragments.stored;
+    }
+    return stored;
 }
 
 }
@@ -2050,13 +2080,19 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         Require(rasterizesSampleZeroOnly(cx, result), "the depth target's sample count differs from the rasterizer's");
         rasterizeLeadingSamples(result, 1);
     }
+    const auto scannedSamples = result.samples;
+    const auto storedFragments = storedFragmentSamples(cx, scannedSamples);
+    if (storedFragments != 0 && (read(cx, 0x292) & 1u) != 0 && (!result.depth || result.depth->samples == storedFragments)) {
+        requireLeadingSamples(queue, result);
+        rasterizeLeadingSamples(result, storedFragments);
+    }
     if (result.depth && result.depth->samples > 1 && result.depth->samples < result.samples && (read(cx, 0x292) & 1u) != 0) {
         if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0 || result.objectPrimitiveId) {
             requireAnchoredDepthSamples(queue, result);
             result.depthAnchorSamples = result.depth->samples;
             result.depthAnchorMap = anchorMapOf(result, result.depth->samples);
         } else {
-            requireLeadingDepthSamples(queue, result);
+            requireLeadingSamples(queue, result);
             rasterizeLeadingSamples(result, result.depth->samples);
         }
     }
@@ -2124,6 +2160,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         if (positionFormat != 4u) Require(false, "position export format " + std::to_string(positionFormat) + " is unsupported");
     }
     const auto addColor = [&](ColorTarget color, std::uint32_t slot) {
+        Require(storedFragments != 0 || scannedSamples == 1 || ShaderRecompiler::GcnGuestShaders() || storedFragmentsOf(cx, slot).stored == 0, "a color target's sample count differs from the rasterizer's");
         if (color.samples == 1 && result.samples > 1 && result.colors.empty() && !result.depth && (read(cx, 0x292) & 1u) == 0) {
             const auto coverageInput = read(cx, 0x1b3) & read(cx, 0x1b4) & ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
             Require(coverageInput == 0 && (read(cx, 0x203) & 0x100u) == 0, "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a coverage input or a sample-mask export");
@@ -3007,6 +3044,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
     Require(color.coverageSamples <= 8u, "color targets with more than eight samples are unsupported");
     const auto fragments = 1u << ((attrib >> 15u) & 3u);
     Require(fragments <= color.coverageSamples, "color targets with more fragments than samples are unsupported");
+    if (storedFragmentsOf(cx, slot).stored != 0) color.coverageSamples = fragments;
     color.samples = fragments == 1u ? 1u : color.coverageSamples;
     if (fragments > 1u && fragments < color.coverageSamples) color.eqaaFragments = fragments;
     const auto multisampleInfo = color.coverageSamples > 1 ? 0x0c006000u : 0u;
@@ -3174,7 +3212,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
             color.fmaskAddress = address - color.fmaskPipeBankXor;
         }
     }
-    Require(color.eqaaFragments == 0 || ((info & 0x4000u) != 0 && color.fmaskAddress != 0 && (info & 0x10000000u) == 0), "color targets with fewer fragments than samples (EQAA) are supported only with FMASK (CB_COLOR_INFO COMPRESSION and an FMASK base) and without DCC");
+    Require(color.eqaaFragments == 0 || ((info & 0x4000u) != 0 && color.fmaskAddress != 0 && (info & 0x10000000u) == 0), "color targets with fewer fragments than samples (EQAA) are supported only with FMASK (CB_COLOR_INFO COMPRESSION and an FMASK base) and without DCC, or without COMPRESSION, FAST_CLEAR and DCC");
     if (color.coverageSamples > color.samples && (info & 0x4000u) != 0) {
         const auto fmaskHigh = find(cx, 0x3a0 + slot);
         color.fmaskAddress = (((fmaskHigh == cx.end() ? 0ull : static_cast<std::uint64_t>(fmaskHigh->second & 0xffu)) << 40u) | (static_cast<std::uint64_t>(read(cx, 0x321 + stride)) << 8u)) & ~0xffffull;
@@ -3301,7 +3339,8 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
     if (resolve) {
         const auto source = DecodeColorBuffer(cx, 0);
         const auto destination = DecodeColorBuffer(cx, 1);
-        Require(samples == 1 || source.samples == samples, "CB resolve from a target whose sample count differs from the rasterizer's");
+        const auto fragments = ShaderRecompiler::GcnGuestShaders() ? FragmentStorage{} : storedFragmentsOf(cx, 0);
+        Require(samples == 1 || (fragments.stored != 0 ? fragments.samples : source.samples) == samples, "CB resolve from a target whose sample count differs from the rasterizer's");
         Require(destination.samples == 1, "CB resolve into a multisampled target is unsupported");
         Require(destination.cmaskAddress == 0, "CB resolve into a fast-clear color target is unsupported (the resolve does not update its CMASK)");
         Require(source.format == destination.format && source.extent.width == destination.extent.width && source.extent.height == destination.extent.height, "CB resolve between different formats or extents is unsupported");
