@@ -52,6 +52,26 @@ class FfmpegCacheKeyTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assert_matching_save((REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8"))
 
+    def test_mismatched_save_path_key_and_condition_are_rejected(self):
+        for name in ("build.yml", "windows-msys2.yml"):
+            text = (REPOSITORY / ".github/workflows" / name).read_text(encoding="utf-8")
+            _, save = self.cache_pair(text)
+            mutations = {
+                "save path": save.replace("path: build/externals", "path: build/other", 1),
+                "restore key reference": save.replace(
+                    "steps.ffmpeg-cache.outputs.cache-primary-key",
+                    "steps.seed-cache.outputs.cache-primary-key",
+                    1,
+                ),
+                "cache-hit condition": save.replace("cache-hit != 'true'", "cache-hit == 'true'", 1),
+            }
+            for mutation, changed_save in mutations.items():
+                with self.subTest(workflow=name, mutation=mutation):
+                    self.assertNotEqual(changed_save, save)
+                    changed = text.replace(save, changed_save, 1)
+                    with self.assertRaises(AssertionError):
+                        self.assert_matching_save(changed)
+
 
 class CcacheKeyTests(unittest.TestCase):
     def test_the_msys2_ccache_is_outside_the_windows_restore_prefix(self):
