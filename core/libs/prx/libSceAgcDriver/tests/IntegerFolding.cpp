@@ -77,6 +77,13 @@ struct Builder {
         return Compare(IrOpcode::ULessThan32, value, immediate);
     }
 
+    std::size_t LessLeft(std::uint32_t immediate, IrValue& value) {
+        auto& test = Emit(IrOpcode::ULessThan32, IrType::Bool, {&Constant(immediate), &value});
+        auto& user = Emit(IrOpcode::Reference, IrType::Void, {&test});
+        kept.push_back(&user);
+        return kept.size() - 1u;
+    }
+
     void Fold() {
         ConstantFolder().Fold(program);
     }
@@ -155,6 +162,18 @@ int main() {
         const auto flippedFits = b.NotEqual(flipped, 0x12u);
         b.Fold();
         return b.Folds(highTop, false) && b.Keeps(highFits) && b.Folds(fieldLow, false) && b.Folds(fieldTop, false) && b.Keeps(fieldFits) && b.Folds(maskedLow, false) && b.Folds(mergedLow, false) && b.Keeps(mergedFits) && b.Folds(flippedLow, false) && b.Keeps(flippedFits);
+    });
+
+    passed &= run("known bits swap through inversion and reverse through bit reversal", [] {
+        Builder b;
+        auto& reversed = b.Emit(IrOpcode::BitReverse32, IrType::U32, {&b.Binary(IrOpcode::BitwiseAnd32, b.Unknown(), 0xffu)});
+        auto& complemented = b.Emit(IrOpcode::BitwiseNot32, IrType::U32, {&b.Binary(IrOpcode::BitwiseOr32, b.Unknown(), 1u)});
+        auto& unconstrained = b.Emit(IrOpcode::BitReverse32, IrType::U32, {&b.Unknown()});
+        const auto reversedImpossible = b.Equal(reversed, 1u);
+        const auto complementedOdd = b.Equal(complemented, 3u);
+        const auto unconstrainedStillDynamic = b.Equal(unconstrained, 1u);
+        b.Fold();
+        return b.Folds(reversedImpossible, false) && b.Folds(complementedOdd, false) && b.Keeps(unconstrainedStillDynamic);
     });
 
     passed &= run("known bits of a sum stop at the first unknown bit and include the carries below it", [] {
@@ -276,6 +295,19 @@ int main() {
         const auto singleOutside = b.NotEqual(single, 1u);
         b.Fold();
         return b.Folds(scaledOutside, false) && b.Keeps(scaledInside) && b.Folds(sumOutside, false) && b.Keeps(sumInside) && b.Folds(singleInside, true) && b.Folds(singleOutside, true);
+    });
+
+    passed &= run("a finite subtraction folds absent values and keeps present alternatives dynamic", [] {
+        Builder b;
+        auto& condition = b.Emit(IrOpcode::IEqual32, IrType::Bool, {&b.Unknown(), &b.Constant(0u)});
+        auto& selected = b.Emit(IrOpcode::SelectU32, IrType::U32, {&condition, &b.Constant(0u), &b.Constant(4u)});
+        auto& subtracted = b.Binary(IrOpcode::ISub32, selected, 1u);
+        const auto absent = b.Equal(subtracted, 2u);
+        const auto presentAlternative = b.Equal(subtracted, 0xffffffffu);
+        auto& wide = b.Binary(IrOpcode::IAdd32, b.Binary(IrOpcode::UMin32, b.Unknown(), 63u), b.Binary(IrOpcode::UMin32, b.Unknown(), 63u));
+        const auto overBudget = b.Equal(b.Binary(IrOpcode::ISub32, wide, 1u), 1u);
+        b.Fold();
+        return b.Folds(absent, false) && b.Keeps(presentAlternative) && b.Keeps(overBudget);
     });
 
     passed &= run("a sum of two 64-value sets is not enumerated and keeps its compares", [] {
@@ -421,6 +453,17 @@ int main() {
         const auto lane = b.Less(b.Unknown(), 0xffffffffu);
         b.Fold();
         return b.Folds(scaledBelow, true) && b.Keeps(scaledEdge) && b.Folds(maskedBelow, true) && b.Keeps(maskedEdge) && b.Folds(raisedAbove, false) && b.Keeps(raisedEdge) && b.Keeps(lane);
+    });
+
+    passed &= run("an unsigned less-than with a constant on the left folds from the right operand bounds", [] {
+        Builder b;
+        auto& masked = b.Binary(IrOpcode::BitwiseAnd32, b.Unknown(), 7u);
+        auto& raised = b.Binary(IrOpcode::BitwiseOr32, b.Unknown(), 8u);
+        const auto belowMask = b.LessLeft(7u, masked);
+        const auto aboveMinimum = b.LessLeft(3u, raised);
+        const auto edge = b.LessLeft(6u, masked);
+        b.Fold();
+        return b.Folds(belowMask, false) && b.Folds(aboveMinimum, true) && b.Keeps(edge);
     });
 
     passed &= run("relative indexing compares fold for an offset of 4 * i + 1", [] {
