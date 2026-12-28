@@ -1,4 +1,5 @@
 #include "prx/libSceHttp2/include/Http2.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -24,6 +26,7 @@ constexpr int kErrNotFound = static_cast<int>(0x817B1025);
 constexpr int kErrInvalidId = static_cast<int>(0x817B1100);
 constexpr int kErrOutOfSize = static_cast<int>(0x817B1104);
 constexpr int kErrInvalidValue = static_cast<int>(0x817B11FE);
+constexpr int kErrHttpInvalidValue = static_cast<int>(0x804311FE);
 constexpr int kErrTooSmallPool = static_cast<int>(0x817B121D);
 constexpr int kErrNullPointer = static_cast<int>(0x817B1225);
 constexpr int kErrSslInvalidId = static_cast<int>(0x8095F006);
@@ -147,7 +150,9 @@ int main() {
     Require(sceHttp2Init(1, 1, 0x10000, 0) == kErrInvalidValue);
     Require(sceHttp2CreateCookieBox(0xFFFF) == kErrTooSmallPool);
 
-    const int ctx = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int ctx = sceHttp2Init(1, ssl, 0x80000, 4);
     Require(ctx > 0);
     const int tmpl = sceHttp2CreateTemplate(ctx, "bounds-agent", 3, 0);
     Require(tmpl > 0);
@@ -164,7 +169,7 @@ int main() {
     Require(sceHttp2GetMemoryPoolStats(-1, &poolStats) == kErrInvalidId);
     Require(poolStats.pool_size == 0 && poolStats.max_inuse_size == 0 && poolStats.current_inuse_size == 0 && poolStats.reserved == 0);
     Require(sceHttp2GetMemoryPoolStats(ctx, &poolStats) == kOk);
-    Require(poolStats.pool_size == 0x10000);
+    Require(poolStats.pool_size == 0x80000);
 
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(span.end() - 2)), kErrNullPointer);
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(ro.ptr())), kErrNullPointer);
@@ -246,9 +251,54 @@ int main() {
     SetDisconnectedEnv(nullptr);
 
     Require(sceHttp2DeleteRequest(req) == kOk);
+
+    const int headerReq = sceHttp2CreateRequestWithURL(tmpl, "GET", "https://example.invalid/headers", 0);
+    Require(headerReq > 0);
+    auto* const unmapped = reinterpret_cast<const char*>(0x10);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, unmapped, unmapped, 2), kErrInvalidValue);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, unmapped, "value", 0), kErrInvalidValue);
+    RequireErrno(sceHttp2AddRequestHeader(0, unmapped, "value", 0), kErrInvalidValue);
+    RequireErrno(sceHttp2AddRequestHeader(0, nullptr, unmapped, 0), kErrInvalidId);
+    RequireErrno(sceHttp2AddRequestHeader(ctx, "X-Ctx", unmapped, 0), kErrInvalidId);
+
+    std::memset(span.page, 0x5A, span.pageSize);
+    char* const nameSplit = span.end() - 6;
+    std::memcpy(nameSplit, "connec", 6);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, nameSplit, "value", 0), kErrInvalidValue);
+
+    char* const connNoNul = span.end() - 10;
+    std::memcpy(connNoNul, "connection", 10);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, connNoNul, "value", 0), kErrInvalidValue);
+
+    char* const connAtEnd = span.end() - 11;
+    std::memcpy(connAtEnd, "Connection", 11);
+    RequireErrno(sceHttp2AddRequestHeader(0, connAtEnd, unmapped, 0), kErrHttpInvalidValue);
+
+    Require(sceHttp2AddRequestHeader(headerReq, "X-Keep", "one", 0) == kOk);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, "X-Keep", unmapped, 0), kErrInvalidValue);
+    char* const valueSplit = span.end() - 3;
+    std::memcpy(valueSplit, "val", 3);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, "X-Keep", valueSplit, 0), kErrInvalidValue);
+    Require(sceHttp2RemoveRequestHeader(headerReq, "X-Keep") == kOk);
+
+    char* const validNameAtEnd = span.end() - 7;
+    std::memcpy(validNameAtEnd, "X-Edge", 7);
+    Require(sceHttp2AddRequestHeader(headerReq, validNameAtEnd, "first", 0) == kOk);
+    char* const validValAtEnd = span.end() - 3;
+    std::memcpy(validValAtEnd, "ok", 3);
+    Require(sceHttp2AddRequestHeader(headerReq, "X-Edge", validValAtEnd, 0) == kOk);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, "X-Edge", nullptr, 0), kErrInvalidValue);
+    Require(sceHttp2RemoveRequestHeader(headerReq, "X-Edge") == kErrNotFound);
+
+    const std::string oversized(65536, 'a');
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, oversized.c_str(), "value", 0), kErrInvalidValue);
+    RequireErrno(sceHttp2AddRequestHeader(headerReq, "X-Big", oversized.c_str(), 0), kErrInvalidValue);
+
+    Require(sceHttp2DeleteRequest(headerReq) == kOk);
     Require(sceHttp2DeleteTemplate(tmpl) == kOk);
     Require(sceHttp2DeleteCookieBox(box) == kOk);
     Require(sceHttp2Term(ctx) == kOk);
+    Require(sceSslTerm_nid_postfix(ssl) == kOk);
 
     std::puts("guest_http2_bounds ok");
     return 0;

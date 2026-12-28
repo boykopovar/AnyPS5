@@ -3472,30 +3472,29 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
 
 
 void NoteGuestWorkIn(const Context& context, VkCommandBuffer commands) {
-    static const bool reporting = LibcRunReportEnabled_nid_no_patch();
-    if (!reporting) return;
     if (context.recorder != nullptr && context.recorder->NoteGuestWork(commands)) return;
-    NoteGuestWorkOnCommandBuffer(commands);
+    static const bool reporting = LibcRunReportEnabled_nid_no_patch();
+    if (reporting) NoteGuestWorkOnCommandBuffer(commands);
 }
 
 struct DrawNotes {
+    bool pooled = false;
     bool sampled = false;
     bool guestWork = false;
     std::uint64_t countingProgram = 0;
 };
 
-void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, DrawNotes* notes = nullptr, std::optional<std::uint32_t> vertexOffsetOverride = std::nullopt) {
+void recordDrawCommands(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, DrawNotes& notes, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt, std::optional<std::uint32_t> vertexOffsetOverride = std::nullopt) {
     const bool shaderCounted = inputs.shaderCountsSamples && state.countsSamples;
-    if (notes != nullptr) {
-        notes->sampled = true;
-        notes->countingProgram = shaderCounted ? inputs.countingProgram : 0u;
+    if (notes.pooled) {
+        notes.sampled = true;
+        notes.countingProgram = shaderCounted ? inputs.countingProgram : 0u;
     } else if (context.recorder != nullptr) {
         if (shaderCounted) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
         else context.recorder->NoteSampledDraw(commands, state.countsSamples);
     }
     if (!recordDrawCommandsImpl(context, commands, state, draw, inputs, indirect, argumentBuffer, argumentOffset, trace, subdraw, pieceFirstIndex, vertexOffsetOverride)) return;
-    if (notes != nullptr) notes->guestWork = true;
-    else NoteGuestWorkIn(context, commands);
+    notes.guestWork = true;
 }
 
 struct IndirectArgumentsPlan {
@@ -3572,6 +3571,10 @@ bool recordIndirectArguments(const Context& context, VkCommandBuffer commands, R
 
 void recordCaptureBarrier(const Context& context, VkCommandBuffer commands) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+}
+
+void recordCaptureReuseBarrier(const Context& context, VkCommandBuffer commands) {
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 std::shared_ptr<Buffer> meshArgumentBuffer(const Context& context, std::span<const std::uint32_t> restartTable) {
@@ -3834,7 +3837,7 @@ std::vector<StencilReplayPass> StencilReplayPasses(const State& state, const Pip
     return passes;
 }
 
-void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, bool countingSamples, Recorder* sampleHolder, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0, DrawNotes* notes = nullptr) {
+void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, bool countingSamples, Recorder* sampleHolder, DrawNotes& notes, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0) {
     const auto commands = recording.Commands();
     State selected = state;
     auto block = bytes != nullptr ? *bytes : AssemblePushConstants(shaders);
@@ -3867,7 +3870,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
             recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, pass.reference);
             std::memcpy(block.data() + referenceOffset, &pass.word, sizeof(pass.word));
             pipeline.PushConstants(commands, stages, block);
-            recordDrawCommands(context, commands, selected, piece, inputs, nullptr, VK_NULL_HANDLE, 0, nullptr, unusedSubdraw, firstIndex, notes,
+            recordDrawCommands(context, commands, selected, piece, inputs, nullptr, VK_NULL_HANDLE, 0, nullptr, unusedSubdraw, notes, firstIndex,
                                indirect != nullptr && piece.indexed ? std::optional<std::uint32_t>(piece.firstVertex) : std::nullopt);
         }
     };
@@ -4145,25 +4148,32 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool unknownWrites = ((addressBased || resources.UsesAddressTable()) && !readOnlyBda) || resources.HasCopiedWrites();
     GuestRangeList passWrites = resources.GpuWrites();
     GuestRangeList passWriteOnly{};
+    GuestRangeList wholeElsewhere{};
     thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* hazardWritesSlot = nullptr;
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* wholeWriteOnlySlot = nullptr;
     if (const auto& writeOnly = resources.WriteOnlyRanges(); !writeOnly.empty() && !unknownMemory && WriteOnlyPasses()) {
-        const auto listed = [&](const std::pair<std::uint64_t, std::uint64_t>& range, bool aligned) {
-            return std::any_of(writeOnly.begin(), writeOnly.end(), [&](const auto& only) {
-                if (!aligned) return only == range;
-                const auto begin = only.first & ~std::uint64_t{3};
-                const auto end = begin == only.first ? only.second : (only.second + 3) & ~std::uint64_t{3};
-                return range.first == begin && range.second == end;
-            });
-        };
+        auto& wholeWriteOnly = ShaderRecompiler::ThreadOwned(wholeWriteOnlySlot);
+        wholeWriteOnly.clear();
+        for (const auto& [begin, end] : writeOnly) wholeWriteOnly.emplace_back(begin & ~std::uint64_t{3}, (end + 3) & ~std::uint64_t{3});
+        const auto listed = [](const auto& ranges, const auto& range) { return std::find(ranges.begin(), ranges.end(), range) != ranges.end(); };
         const auto ownReads = passReads.begin() + static_cast<std::ptrdiff_t>(deviceReads);
-        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(range, true); }), ownReads);
+        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(wholeWriteOnly, range); }), ownReads);
         auto& hazardWrites = ShaderRecompiler::ThreadOwned(hazardWritesSlot);
         hazardWrites.clear();
         for (const auto& range : resources.GpuWrites()) {
-            if (!listed(range, false)) hazardWrites.push_back(range);
+            if (!listed(writeOnly, range)) hazardWrites.push_back(range);
         }
         passWrites = hazardWrites;
-        passWriteOnly = writeOnly;
+        passWriteOnly = wholeWriteOnly;
+        wholeElsewhere = writeOnly;
+    }
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* wholeDwordWritesSlot = nullptr;
+    auto& wholeDwordWrites = ShaderRecompiler::ThreadOwned(wholeDwordWritesSlot);
+    wholeDwordWrites.clear();
+    resources.PartialDwordStores(wholeDwordWrites, wholeElsewhere);
+    if (!wholeDwordWrites.empty()) {
+        wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
+        passWrites = wholeDwordWrites;
     }
     const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
@@ -4174,7 +4184,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (heap) resources.RetainDrawBindings(*recorder, drawBindings, drawUse.get());
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || (gpuIndirect && indirectArguments.NeedsGpuCommands()) || meshArgumentsGpu || captured || heap || state.tessellationCapture != nullptr || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -4202,7 +4212,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         for (const auto& target : record.targets) {
             if (target != nullptr) images.emplace_back(target->Image(), true);
         }
-        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
+        auto writes = resources.GpuWrites();
+        resources.PartialDwordStores(writes);
+        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
     }
     std::unique_ptr<DeviceBuffer> scratch;
     std::shared_ptr<Buffer> argumentSnapshot;
@@ -4245,6 +4257,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
         const auto pixelLdsSubgroup = PixelFunctionLdsSubgroup(shaders);
         if (pixelLdsSubgroup != 0u) PreparePixelFunctionLds(context, cb, pixelLdsSubgroup);
+        if (state.tessellationCapture != nullptr && !state.stages.mesh) {
+            recordCaptureReuseBarrier(context, cb);
+            countBarrier(1);
+        }
         if (captured) {
             recordCaptureBarrier(context, cb);
             countBarrier(1);
@@ -4288,7 +4304,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
     record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL);
     };
-    const auto recordBody = [&](CommandState& rec, DrawNotes* notes) {
+    DrawNotes notes{.pooled = parallelThis};
+    const auto recordBody = [&](CommandState& rec) {
     const auto cb = rec.Commands();
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
     if (drawBindings != nullptr) {
@@ -4321,17 +4338,17 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
     }
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
-    if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
-    else recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), recorder, pushBytes, pushStages, notes);
+    if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, notes);
+    else recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), recorder, notes, pushBytes, pushStages);
     if (record.pipeline->SplitsFaces()) {
         record.pipeline->ContinueBackFaces(rec, state, record.masked);
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, notes);
     }
     if (record.pipeline->SplitsSecondChannel()) {
         record.pipeline->ContinueSecondChannel(rec, state, record.masked);
         const ResumeSamples resume{recorder};
         recorder->HoldSampledDraws();
-        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, std::nullopt, notes);
+        recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, notes);
     }
     };
     if (drawBindings == nullptr) resources.PrepareDrawUse(drawUse.get());
@@ -4342,13 +4359,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         const RecordingPool::Inheritance inheritance{depthFormat, HasStencil(depthFormat) ? depthFormat : VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT, record.pipeline->ColorSlotCount()};
         OrderedAssembly<RecordingPool::Result> assembly;
         const auto sequence = assembly.Reserve();
-        DrawNotes notes;
         recordPassSetup(recording);
         pool.Record(assembly, sequence, inheritance, [&](VkCommandBuffer cb) {
             CommandState pooled;
             pooled.Begin(cb);
             record.pipeline->Continue(pooled, state, record.masked);
-            recordBody(pooled, &notes);
+            recordBody(pooled);
         });
         auto result = assembly.Take(sequence);
         if (result.error != nullptr) std::rethrow_exception(result.error);
@@ -4363,12 +4379,12 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             if (!continued) EndRenderPass(context, recording.Commands());
             throw;
         }
-        if (notes.guestWork) NoteGuestWorkIn(context, recording.Commands());
     } else {
         recordPassSetup(recording);
         recordPassOpen(recording, false);
-        recordBody(recording, nullptr);
+        recordBody(recording);
     }
+    if (notes.guestWork) NoteGuestWorkIn(context, recording.Commands());
 
     recorder->EndGpuTiming(eachDrawTiming);
     if (meshArguments != nullptr) recorder->Keep(meshArguments);
@@ -5380,7 +5396,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     std::memcpy(binding.transfer->Bytes().data(), binding.original.data(), bandBytes);
                 } else {
                     binding.transfer = std::make_unique<Buffer>(context, colorLayout.LinearBytes(), copies);
-                    ReadColorTarget(color, binding.transfer->Bytes());
+                    binding.original = ReadColorTarget(color, binding.transfer->Bytes());
                 }
             }
             PerformanceTrace::Transferred(TransferReason::ColorTargetUpload, binding.gpuTiling ? binding.original.size() : binding.transfer->Bytes().size());
@@ -5397,7 +5413,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
-                        else ReadColorTarget(color, pixels);
+                        else binding.original = ReadColorTarget(color, pixels);
                     }
                 }
             }
@@ -5996,7 +6012,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         for (const auto& binding : targets) {
             if (binding.resident != nullptr) images.emplace_back(binding.resident->Image(), true);
         }
-        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources->GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources->HoldsLease()});
+        auto writes = resources->GpuWrites();
+        resources->PartialDwordStores(writes);
+        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources->HoldsLease()});
     }
     std::unique_ptr<DeviceBuffer> scratch;
     std::shared_ptr<Buffer> argumentSnapshot;
@@ -6026,6 +6044,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     const auto pixelLdsSubgroup = PixelFunctionLdsSubgroup(shaders);
     if (pixelLdsSubgroup != 0u) PreparePixelFunctionLds(context, commands, pixelLdsSubgroup);
     std::shared_ptr<Buffer> meshArguments;
+    if (state.tessellationCapture != nullptr && !state.stages.mesh) {
+        recordCaptureReuseBarrier(context, commands);
+        countBarrier();
+    }
     if (state.stages.mesh && state.tessellationCapture != nullptr) {
         recordCaptureBarrier(context, commands);
         countBarrier();
@@ -6088,22 +6110,24 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     pushDrawConstants(*pipeline, commands, state, draw, shaders, *resources, nullptr, 0, meshArguments != nullptr ? meshArguments->DeviceAddress() : 0, !inputs.restartTable.empty(), inputs.meshLayerStride);
     APS5_LOG_CHARS_OUT_DEBUG("Push constants recorded");
     std::uint32_t subdraw = 0;
+    DrawNotes notes;
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
-    if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
+    if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, notes);
     else {
-        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, recorder != nullptr && recorder->CountingSamples(), recorded ? recorder : nullptr);
+        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, recorder != nullptr && recorder->CountingSamples(), recorded ? recorder : nullptr, notes);
         if (recorded) for (const auto& [reference, selectedPipeline] : stencilReplay) recorder->Keep(selectedPipeline);
     }
     if (pipeline->SplitsFaces()) {
         pipeline->ContinueBackFaces(recording, state, masked.has_value() ? &*masked : nullptr);
-        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
+        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, notes);
     }
     if (pipeline->SplitsSecondChannel()) {
         pipeline->ContinueSecondChannel(recording, state, masked.has_value() ? &*masked : nullptr);
         const ResumeSamples resume{recorded ? recorder : nullptr};
         if (recorded) recorder->HoldSampledDraws();
-        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
+        recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, notes);
     }
+    if (notes.guestWork) NoteGuestWorkIn(context, commands);
     if (meshArguments != nullptr && recorded) recorder->Keep(meshArguments);
     if (argumentSnapshot != nullptr && recorded) recorder->Keep(argumentSnapshot);
     if (state.tessellationCapture != nullptr && recorded) {
@@ -6235,7 +6259,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         }
         if (binding.gpuTiling) GuestMemory::WriteChanged(binding.color.address, binding.tiled->Bytes(), binding.original);
         else if (binding.banded) GuestMemory::WriteChanged(binding.color.address + binding.bandOffset, binding.transfer->Bytes(), binding.original);
-        else WriteColorTarget(binding.color, binding.transfer->Bytes());
+        else WriteColorTarget(binding.color, binding.transfer->Bytes(), binding.original);
         PerformanceTrace::Transferred(TransferReason::ColorTargetWriteBack, binding.gpuTiling ? binding.tiled->Bytes().size() : binding.transfer->Bytes().size());
         // The stored texels are the whole target now, so later reads must see them rather than a fast clear.
         const auto targetBytes = ColorTargetLayout(binding.color.extent.width, binding.color.extent.height, binding.color.tileMode, binding.color.elementBytes).Bytes();
@@ -6305,7 +6329,8 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     header[2] = 1u;
     header[ShaderRecompiler::MeshCapturedCapacityDword] = capacity;
     std::memcpy(capture->header->Bytes().data(), header.data(), sizeof(header));
-    capture->items = std::make_shared<Buffer>(context, static_cast<std::size_t>(capacity) * 3u * CapturedItemDwords(geometry, shaders) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const auto itemBytes = static_cast<std::size_t>(capacity) * 3u * CapturedItemDwords(geometry, shaders) * sizeof(std::uint32_t);
+    capture->items = context.recorder != nullptr ? context.recorder->TessellationCaptureItems(context, itemBytes) : std::make_shared<Buffer>(context, itemBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     auto tessellated = TessellationCapturePass(state);
     tessellated.tessellationCapture = capture;
     Draw(context, tessellated, draw, first, snapshots, nullptr, trace);
@@ -6452,6 +6477,36 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
     }
     keepHeldSpace(prepared);
     return prepared.inputs.result;
+}
+
+bool RequestDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders, const std::function<bool(std::function<void()>)>& submit) {
+    const auto refuse = [](HandoverRefusal reason) {
+        NoteHandoverRefusal(reason);
+        return false;
+    };
+    if (context.descriptorCache == nullptr || shaders.empty() || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr; })) return refuse(HandoverRefusal::Unready);
+    if (state.stages.tessellationGeometry) return refuse(HandoverRefusal::TessellationGeometry);
+    if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers) return refuse(HandoverRefusal::MeshLayerWindows);
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty(); })) return refuse(HandoverRefusal::StencilReplay);
+    if (state.pixelEarlyZ && PartialSampleMask(state) && DepthStencilTests(state) && SampleMaskAfterEarlyTests(context, state, shaders)) return refuse(HandoverRefusal::EarlyTestsSampleMask);
+    if (std::ranges::any_of(state.colors, [&](const ColorTarget& color) { return AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED; })) return refuse(HandoverRefusal::ProxiedFormat);
+    if (DefersPipelineBuild(shaders)) return refuse(HandoverRefusal::DeferredBuild);
+    try {
+        bool memoized = false;
+        bool hit = false;
+        const auto masked = maskedState(state, CachedFragmentOutputs(context, shaders, state, memoized, hit));
+        VertexInputLayout built;
+        std::shared_ptr<const VertexInputLayout> retained;
+        planVertexInput(context, shaders, built, retained);
+        const auto layouts = DescribeSetLayouts(context, shaders);
+        static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+        const auto resident = [&](const ColorTarget& color) { return color.samples > 1u || (context.detiler != nullptr && (!ColorTileModeIsLinear(color.tileMode) || context.hostImportAlignment != 0u)); };
+        const bool lean = RecordDraws() && context.recorder != nullptr && !drawTransitions && DumpTargetLimit() == 0 && std::ranges::all_of(state.colors, resident);
+        const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        return RequestCachedPipeline(context, masked.has_value() ? *masked : state, retained != nullptr ? *retained : built, layouts.View(), shaders, attachmentLayout, submit);
+    } catch (const std::exception&) {
+        return refuse(HandoverRefusal::Unpredictable);
+    }
 }
 
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders) {

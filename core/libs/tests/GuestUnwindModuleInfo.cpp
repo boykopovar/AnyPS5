@@ -146,11 +146,60 @@ static void CheckContract(std::uint64_t found, std::uint64_t missing, const Modu
     Require(wide.st_size == 0x200);
     wide.st_size = expected.st_size;
     Require(std::memcmp(&wide, &expected, sizeof(wide)) == 0);
-    auto second = Filled(sizeof(ModuleInfoForUnwind));
-    Require(FailureText(found, 2, &second) == "sceKernelGetModuleInfoForUnwind: flags 2, a search by the module's second address range not implemented");
     auto absent = Filled(sizeof(ModuleInfoForUnwind));
     Require(sceKernelGetModuleInfoForUnwind(missing, 1, &absent) == static_cast<int>(0x80020003));
     Require(AllBytes(absent, 0, 0));
+}
+
+static ModuleInfoForUnwind DataQuery(std::uint64_t address) {
+    auto info = Filled(sizeof(ModuleInfoForUnwind));
+    Require(sceKernelGetModuleInfoForUnwind(address, 2, &info) == 0);
+    return info;
+}
+
+static void RequireNotData(std::uint64_t address) {
+    auto info = Filled(sizeof(ModuleInfoForUnwind));
+    Require(sceKernelGetModuleInfoForUnwind(address, 2, &info) == static_cast<int>(0x80020003));
+    Require(AllBytes(info, 0, 0));
+}
+
+static void CheckDataSegment(const UnwindFixture* fixture, std::uint64_t base, std::uint64_t missing, const ModuleInfoForUnwind& expected) {
+    const auto address = reinterpret_cast<std::uint64_t>(fixture);
+    const auto info = DataQuery(address);
+    Require(std::strcmp(info.name, expected.name) == 0);
+    Require(info.st_size == expected.st_size && info.eh_frame_hdr_addr == expected.eh_frame_hdr_addr && info.eh_frame_addr == expected.eh_frame_addr && info.eh_frame_size == expected.eh_frame_size);
+    Require(info.seg0_addr == expected.seg0_addr && info.seg0_size == expected.seg0_size);
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto* section = IMAGE_FIRST_SECTION(nt);
+    bool data = false;
+    for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index, ++section) {
+        const auto first = base + section->VirtualAddress;
+        const auto last = first + section->Misc.VirtualSize - 1;
+        const bool writable = (section->Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)) == IMAGE_SCN_MEM_WRITE;
+        data = data || (writable && address >= first && address <= last);
+        for (const auto edge : {first, last}) {
+            if (!writable) RequireNotData(edge);
+            else Require(DataQuery(edge).eh_frame_addr == expected.eh_frame_addr);
+        }
+    }
+    Require(data);
+    RequireNotData(base);
+    RequireNotData(missing);
+
+    static int hostData = 1;
+    const auto host = DataQuery(reinterpret_cast<std::uint64_t>(&hostData));
+    const auto code = reinterpret_cast<std::uint64_t>(&CheckDataSegment);
+    auto hostCode = Filled(sizeof(ModuleInfoForUnwind));
+    Require(sceKernelGetModuleInfoForUnwind(code, 1, &hostCode) == 0);
+    Require(code >= hostCode.seg0_addr && code - hostCode.seg0_addr < hostCode.seg0_size);
+    const auto executable = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+    const auto* hostNt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(executable + reinterpret_cast<const IMAGE_DOS_HEADER*>(executable)->e_lfanew);
+    Require(host.seg0_addr == executable + IMAGE_FIRST_SECTION(hostNt)->VirtualAddress);
+    Require(code >= host.seg0_addr && code - host.seg0_addr < host.seg0_size);
+    Require(host.eh_frame_hdr_addr == 0 && host.eh_frame_addr == 0 && host.eh_frame_size == 0 && std::strcmp(host.name, hostCode.name) == 0);
+    RequireNotData(code);
+    RequireNotData(reinterpret_cast<std::uint64_t>(&GetModuleHandleW));
 }
 
 struct FixtureCopy {
@@ -284,6 +333,7 @@ int main() {
     }
 
     CheckContract(address, 0xffff800000000000ull, info);
+    CheckDataSegment(fixture, base, 0xffff800000000000ull, info);
 
     const auto path = FixtureCopyPath();
     LookupOfEditedCopy(path, [](UnwindFixture& edited) { edited.header.version = 2; }, true);

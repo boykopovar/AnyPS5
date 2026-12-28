@@ -304,16 +304,18 @@ class PerformanceCompareTests(unittest.TestCase):
                     self.assertIn("after.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped",
                                   result.stderr)
 
-    def test_unbound_draws_and_thread_event_loss_are_reported_independently(self):
-        self.candidate.update(trace_dropped=True, owned_draw_counts={"OwnedDraw.unbound": 3})
-        for lost in (False, True):
-            with self.subTest(lost=lost):
-                if lost:
-                    self.candidate["trace_dropped_threads"] = {"worker": {"events_lost": 2}}
-                report = performance_compare.compare(self.baseline, self.candidate)
-                notes = "\n".join(report["notes"])
-                self.assertIn("candidate: 3 unbound", notes)
-                self.assertEqual("candidate: trace events were dropped" in notes, lost)
+    def test_unbound_counts_and_thread_event_loss_are_reported_independently(self):
+        for draw, storage in ((3, 0), (0, 2), (3, 2)):
+            for lost in (0, 2):
+                with self.subTest(draw=draw, storage=storage, lost=lost):
+                    candidate = dict(self.candidate, trace_dropped=True, owned_draw_counts={"OwnedDraw.unbound": draw},
+                                     owned_storage_counts={"OwnedStorage.unbound": storage})
+                    if lost:
+                        candidate["trace_dropped_threads"] = {"worker": {"events_lost": lost}}
+                    notes = "\n".join(performance_compare.compare(self.baseline, candidate)["notes"])
+                    self.assertEqual("candidate: 3 unbound draw" in notes, bool(draw))
+                    self.assertEqual("candidate: 2 unbound storage" in notes, bool(storage))
+                    self.assertEqual("candidate: trace events were dropped" in notes, bool(lost))
 
     def test_legacy_trace_loss_warning_is_preserved_without_thread_details(self):
         for dropped in (False, True):
@@ -345,6 +347,7 @@ class PerformanceCompareTests(unittest.TestCase):
             (("presents",), 64),
             (("graphics_track", "Graphics.Copy"), 64),
             (("owned_draw_counts", "OwnedDraw.unbound"), 64),
+            (("owned_storage_counts", "OwnedStorage.unbound"), 64),
         )
         for path, bits in fields:
             for value in (1 << bits, (1 << bits) + 1, 10**100):
