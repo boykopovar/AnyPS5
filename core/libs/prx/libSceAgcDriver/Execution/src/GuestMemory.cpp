@@ -1213,6 +1213,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             return true;
         }
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        if (memory.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(cursor, &memory));
         // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
         static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
         if (traceQuery) {
@@ -2388,6 +2389,7 @@ std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
+std::atomic<bool> observationFailureForTest{false};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2685,6 +2687,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
     std::size_t done = 0;
     auto status = Status::Complete;
+    if (observationFailureForTest.load(std::memory_order_acquire)) {
+        runs.clear();
+        status = Status::Failed;
+    }
     for (auto& run : runs) {
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
         if (!complete && (run.first < first || run.stop > stop)) {
@@ -2787,6 +2793,10 @@ std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
 
 void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
+}
+
+void SetObservationFailureForTest(bool fail) {
+    observationFailureForTest.store(fail, std::memory_order_release);
 }
 
 std::atomic<void (*)(std::uint64_t, std::size_t)> writeChangedIfHeldHook{nullptr};
@@ -5177,7 +5187,7 @@ void visitReadablePages(std::byte* destination, std::uint64_t source, std::size_
         MEMORY_BASIC_INFORMATION memory{};
         require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory), "cannot query guest memory after a failed committed read");
         const bool readable = memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && readableProtection(memory.Protect & 0xffu);
-        visit(offset, chunk, readable && readPages(destination + offset, cursor, chunk));
+        visit(offset, chunk, (readable && readPages(destination + offset, cursor, chunk)) || GuestArena::GuestArenaReadSettled_nid_no_patch(cursor, destination + offset, chunk));
         offset += chunk;
     }
 }
@@ -5348,7 +5358,7 @@ void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> de
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     const auto copy = [](std::uint64_t source, std::span<std::byte> out) {
 #ifdef _WIN32
-        return readPages(out.data(), source, out.size());
+        return readPages(out.data(), source, out.size()) || GuestArena::GuestArenaReadSettled_nid_no_patch(source, out.data(), out.size());
 #elif defined(__APPLE__)
         mach_vm_size_t copied = 0;
         const auto result = mach_vm_read_overwrite(mach_task_self(), source, out.size(), reinterpret_cast<mach_vm_address_t>(out.data()), &copied);
