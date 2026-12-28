@@ -1,3 +1,4 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "SceTypes.hpp"
@@ -68,6 +69,18 @@ void Check(bool release) {
     const int opened = WhileHeld("held.bin", release, [] { return sceKernelOpen("/held.bin", WriteTruncate, 0777); });
     Expect("sceKernelOpen", opened, release);
     if (opened >= 0) Require(sceKernelClose(opened) == 0 && Read("held.bin").empty());
+
+    Write("held.bin", "old");
+    const int streamed = WhileHeld("held.bin", release, [] {
+        auto* const stream = fopen_nid_postfix("/held.bin", "wb");
+        return stream != nullptr ? fclose_nid_postfix(stream) : -1;
+    });
+    Expect("fopen", streamed, release);
+    if (streamed == 0) Require(Read("held.bin").empty());
+
+    Write("held.bin", "old");
+    Expect("remove", WhileHeld("held.bin", release, [] { return remove_nid_postfix("/held.bin"); }), release);
+    Require(std::filesystem::exists("held.bin") != release);
 
     Write("held.bin", "old");
     Write("next.bin", "new");

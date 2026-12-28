@@ -13,10 +13,11 @@ namespace File {
 
 template<class TAttempt, class THeld>
 auto RetryWhileHeld(TAttempt attempt, THeld held) {
-    constexpr int retries = 20;
+    constexpr ULONGLONG limitMilliseconds = 100;
     constexpr DWORD pauseMilliseconds = 5;
+    const ULONGLONG start = GetTickCount64();
     auto result = attempt();
-    for (int retry = 0; retry < retries && held(result); ++retry) {
+    while (held(result) && GetTickCount64() - start < limitMilliseconds) {
         Sleep(pauseMilliseconds);
         result = attempt();
     }
