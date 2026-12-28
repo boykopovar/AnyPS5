@@ -9912,12 +9912,12 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         std::uint64_t address = item.address;
         std::size_t size = item.size;
+        const auto firstDword = item.address & ~std::uint64_t{3};
+        const auto dwordBytes = static_cast<std::size_t>(((item.address + item.size + 3) & ~std::uint64_t{3}) - firstDword);
         if (override != moved.end()) {
             address = override->address;
             size = override->size;
         } else {
-            const auto firstDword = item.address & ~std::uint64_t{3};
-            const auto dwordBytes = static_cast<std::size_t>(((item.address + item.size + 3) & ~std::uint64_t{3}) - firstDword);
             if (movedOnly || !item.guest || item.written || guestMemory.WritesOverlap(firstDword, dwordBytes)) continue;
             const bool direct = [&] {
                 if (sharedOnly) {
@@ -9927,7 +9927,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 }
                 return std::any_of(reads.begin(), reads.end(), [&](const auto& range) { return item.address >= range.first && item.address < range.second && item.size <= range.second - item.address; });
             }();
-            if (!direct || recorder.PendingWriteOverlaps(firstDword, dwordBytes)) continue;
+            if (!direct || recorder.PendingWriteOverlaps(item.address, item.size)) continue;
         }
         const auto begin = address - item.adjustment;
         const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, item.adjustment));
@@ -9938,6 +9938,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             GuestMemory::FlushGpuWrites(begin, bytes);
             stamped = false;
             if (recorder.PendingWriteOverlaps(begin, bytes)) continue;
+        } else if (override == moved.end() && recorder.PendingWriteOverlaps(firstDword, dwordBytes)) {
+            continue;
         }
         const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto forgetSerial = GuestMemory::ForgetSerial();
