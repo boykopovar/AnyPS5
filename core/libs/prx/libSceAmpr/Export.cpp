@@ -307,6 +307,7 @@ static std::uint64_t MeasureMarker(const char* text) {
 
 static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const char* text, const char* function) {
     if (!text) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) GuestFault_nid_no_patch(function);
     std::string staged;
     if (!CopyGuestCString(staged, text, MAX_EXPANDED_BUFFER_CAPACITY)) return SCE_KERNEL_ERROR_EFAULT;
     std::optional<GuestArena::HostWrite> objectGuard;
