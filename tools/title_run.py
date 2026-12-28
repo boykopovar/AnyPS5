@@ -347,18 +347,37 @@ def first_error(text):
     return next((line for line in lines if ERROR.search(line)), notifications[-1] if notifications else "")
 
 
+def read_run_logs(run_dir):
+    stdout = (run_dir / "stdout.log").read_text(encoding="utf-8", errors="replace")
+    stderr = (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+    boundary = "\n" if stdout and stderr and not stdout.endswith(("\n", "\r")) else ""
+    return stdout + boundary + stderr
+
+
 def warning_counts(text):
     return {warning: text.count(warning) for warning in WARNINGS}
 
 
 def read_summary(path):
-    lines = []
+    intervals, captures = [], []
     for line in path.read_text(encoding="utf-8-sig", errors="replace").split("\n") if path.is_file() else []:
         try:
             decoded = load_json(line, path)
         except ValueError:
             continue
         if not isinstance(decoded, dict):
+            continue
+        if "interval_start_s" in decoded or "interval_end_s" in decoded:
+            start, end = decoded.get("interval_start_s"), decoded.get("interval_end_s")
+            window = decoded.get("window")
+            duration = window.get("ms") if isinstance(window, dict) else None
+            frames = decoded.get("presents")
+            numeric = lambda value: (type(value) in (int, float) and 0 <= value <= MAX_WINDOW_MS and
+                                     (type(value) is int or math.isfinite(value)))
+            if (not numeric(start) or not numeric(end) or end < start or type(frames) is not int or
+                    not 0 <= frames < 1 << 64 or not numeric(duration) or (frames and duration == 0)):
+                continue
+            intervals.append(decoded)
             continue
         frames = decoded.get("presents", 0)
         window = decoded.get("window", {})
@@ -367,10 +386,8 @@ def read_summary(path):
         duration = window.get("ms", 0)
         if type(duration) not in (int, float) or not 0 <= duration <= MAX_WINDOW_MS or (frames and duration == 0):
             continue
-        lines.append(decoded)
-    intervals = [line for line in lines if "interval_start_s" in line]
-    if intervals:
-        lines = intervals
+        captures.append(decoded)
+    lines = intervals or captures
     presents = sum(line.get("presents", 0) for line in lines)
     seconds = sum(line.get("window", {}).get("ms", 0) / 1000 for line in lines)
     fps = presents / seconds if seconds else 0.0
@@ -400,6 +417,7 @@ def read_report(path):
     functions = [entry for entry in functions if isinstance(entry, dict)] if isinstance(functions, list) else functions
     unsupported = [entry for entry in unsupported if isinstance(entry, dict)] if isinstance(unsupported, list) else unsupported
     return {"averageFps": run.get("averageFps"),
+            "incomplete": run.get("incomplete") if type(run.get("incomplete")) is bool else None,
             "frameMs": section(run, "frameMs") or None,
             "shaders": {name: shaders.get(name) for name in SHADER_COUNTS} if coverage.get("shaders") is True else None,
             "missing": functions if coverage.get("missing") is True and isinstance(functions, list) else None,
@@ -578,6 +596,11 @@ def red_zone_unframed(title):
     return rz.get("unframed") if isinstance(rz, dict) and type(rz.get("unframed")) is int else None
 
 
+def report_incomplete(run):
+    value = report_field(run, "incomplete")
+    return value if type(value) is bool else None
+
+
 def compare_runs(summary, previous):
     compared = {}
     for title_id in sorted(set(summary["titles"]) & set(previous["titles"])):
@@ -586,6 +609,7 @@ def compare_runs(summary, previous):
         now_frames = section(now.get("report") or {}, "frameMs")
         entry = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
                  "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
+                 "reportIncomplete": pair(report_incomplete(before), report_incomplete(now)),
                  "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                  "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
                  "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
@@ -607,6 +631,10 @@ def display(value):
     if value is None:
         return "not recorded"
     return f"{value:.1f}" if isinstance(value, float) else str(value)
+
+
+def display_incomplete(value):
+    return "yes" if value is True else "no" if value is False else "not recorded"
 
 
 def label(entry):
@@ -635,6 +663,7 @@ def render_compare(compared):
         measures = [
             ("FPS", title["fps"]),
             ("Average FPS (report)", title["averageFps"]),
+            ("Native report incomplete", title["reportIncomplete"]),
             *((f"Frame time {name} (ms)", title["frameMs"][name]) for name in FRAME_PERCENTILES),
             ("Shaders compiled", title["shaders"]["compiled"]),
             ("Shaders failed", title["shaders"]["failed"]),
@@ -661,8 +690,14 @@ def render_compare(compared):
                 details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: "
                                f"only before: {before}; only now: {now}; in both: {both}")
         for label, values in measures:
-            row = [title["name"], title_id, label, display(values["before"]), display(values["now"])]
+            format_value = display_incomplete if label == "Native report incomplete" else display
+            row = [title["name"], title_id, label, format_value(values["before"]), format_value(values["now"])]
             lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+        incomplete_sides = [side for side, key in (("baseline", "before"), ("candidate", "now"))
+                            if title["reportIncomplete"][key] is True]
+        if incomplete_sides:
+            details.append(f"{title['name']} ({title_id}), native report incomplete on "
+                           f"{', '.join(incomplete_sides)}; compared metrics may be partial.")
     return lines + [""] + details
 
 
@@ -1549,7 +1584,7 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
             deadline = time.monotonic() + CLOSE_SECONDS
             while session.alive() and time.monotonic() < deadline:
                 time.sleep(0.5)
-    text = "".join((run_dir / name).read_text(encoding="utf-8", errors="replace") for name in ("stdout.log", "stderr.log"))
+    text = read_run_logs(run_dir)
     summary_path = run_dir / "aps5-summary.jsonl"
     summary = read_summary(summary_path)
     report = take_report(work, run_dir)
