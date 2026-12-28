@@ -989,32 +989,32 @@ int APS5_VABI sceNpUtilJsonGetOneChar(char* dst, std::size_t dstSize, const char
     std::array<char, JSON_SURROGATE_PAIR_LENGTH> sourceBuffer{};
     const std::size_t fetch = std::min<std::size_t>(srcLength, JSON_SURROGATE_PAIR_LENGTH);
     if (!GuestCopyIn_nid_no_patch(sourceBuffer.data(), src, fetch)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    src = sourceBuffer.data();
+    const char* source = sourceBuffer.data();
     std::size_t decoded = 1;
     std::size_t used = 1;
     int status = 0;
     char encoded[4] = {};
-    const auto lead = static_cast<unsigned char>(src[0]);
+    const auto lead = static_cast<unsigned char>(source[0]);
     if (lead == '\\') {
         used = 2;
         if (srcLength < 2) {
             status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-        } else if (const char simple = JsonShortUnescape(src[1])) {
+        } else if (const char simple = JsonShortUnescape(source[1])) {
             encoded[0] = simple;
-        } else if (src[1] != 'u') {
+        } else if (source[1] != 'u') {
             used = 1;
             encoded[0] = '\\';
         } else {
             used = JSON_UNICODE_ESCAPE_LENGTH;
             std::uint32_t unit = 0;
-            if (srcLength < JSON_UNICODE_ESCAPE_LENGTH || ParseUtf16Unit(src + 2, &unit) < 0) {
+            if (srcLength < JSON_UNICODE_ESCAPE_LENGTH || ParseUtf16Unit(source + 2, &unit) < 0) {
                 status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
             } else if ((unit & SURROGATE_MASK) != HIGH_SURROGATE) {
                 decoded = EncodeUtf8(unit, encoded);
             } else {
                 used = JSON_SURROGATE_PAIR_LENGTH;
                 std::uint32_t low = 0;
-                if (srcLength < JSON_SURROGATE_PAIR_LENGTH || src[6] != '\\' || src[7] != 'u' || ParseUtf16Unit(src + 8, &low) < 0
+                if (srcLength < JSON_SURROGATE_PAIR_LENGTH || source[6] != '\\' || source[7] != 'u' || ParseUtf16Unit(source + 8, &low) < 0
                     || (low & SURROGATE_MASK) != LOW_SURROGATE) {
                     status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
                 } else {
@@ -1026,12 +1026,12 @@ int APS5_VABI sceNpUtilJsonGetOneChar(char* dst, std::size_t dstSize, const char
         decoded = 0;
         used = length;
         status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-    } else if (length != 0 && IsValidSequence(src, length)) {
+    } else if (length != 0 && IsValidSequence(source, length)) {
         decoded = length;
         used = length;
-        std::memcpy(encoded, src, length);
+        std::memcpy(encoded, source, length);
     } else {
-        encoded[0] = src[0];
+        encoded[0] = source[0];
     }
     if (status == 0 && dst != nullptr && dstSize < decoded) status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
     if (status == 0 && dst != nullptr && !GuestCopyOut_nid_no_patch(dst, encoded, decoded)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
