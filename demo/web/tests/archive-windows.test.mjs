@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { register } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
@@ -6,8 +7,8 @@ import path from "node:path";
 register("./cdn-loader.mjs", import.meta.url, { data: { url: process.env.ANYPS5_TEST_ZIP_URL, path: process.env.ANYPS5_TEST_ZIP_PATH } });
 const webRoot = process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url));
 const { Archive, packageArchive, validPath } = await import(pathToFileURL(path.join(webRoot, "archive.mjs")));
-const { BlobReader, BlobWriter, Uint8ArrayReader, ZipReader, ZipWriter } = await import(process.env.ANYPS5_TEST_ZIP_URL);
-const header = new Uint8Array([127, 69, 76, 70]);
+const { BlobReader, BlobWriter, Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter } = await import(process.env.ANYPS5_TEST_ZIP_URL);
+const header = process.argv[3] ? new Uint8Array(await readFile(process.argv[3])) : new Uint8Array([127, 69, 76, 70]);
 const dos = { versionMadeBy: 0x14, externalFileAttributes: 0x20 };
 
 async function zipped(entries, options) {
@@ -61,6 +62,42 @@ finally { await longestFolder.close(); }
 const overlongZip = new Archive(await zipped([["title/main.elf", false], ["title/" + "a".repeat(256) + "/", true]], dos));
 try { await assert.rejects(overlongZip.inspect(() => {}), /Unsafe ZIP path/); }
 finally { await overlongZip.close(); }
+
+const outputNameCases = [
+  ["a".repeat(251), "a".repeat(251)],
+  ["a".repeat(252), "a".repeat(251)],
+  ["\u4e2d".repeat(84), "\u4e2d".repeat(83)],
+  ["program.pkg", "program"]
+];
+for (const [sourceName, expectedStem] of outputNameCases) {
+  for (const sourceType of ["folder", "zip"]) {
+    const archive = new Archive(sourceType === "folder"
+      ? [{ path: sourceName, file: new Blob([header]) }]
+      : await zipped([[sourceName, false]], dos));
+    try {
+      await archive.inspect(() => {});
+      for (const [target, suffix] of [["linux", ".elf"], ["windows", ".exe"]]) {
+        const input = await archive.conversionInput(target, false, () => {});
+        assert.equal(input.outputName, expectedStem + suffix);
+        assert.ok(new TextEncoder().encode(input.outputName).length <= 255);
+        const libraryWriter = new ZipWriter(new BlobWriter(), { useWebWorkers: false, useCompressionStream: false });
+        await libraryWriter.add("libs/libc.prx", new Uint8ArrayReader(header));
+        const chunks = [];
+        await packageArchive(archive, { executable: header, modules: [] }, input.outputName, await libraryWriter.close(),
+          new WritableStream({ write(chunk) { chunks.push(chunk.slice()); } }), () => {});
+        const result = new ZipReader(new BlobReader(new Blob(chunks)));
+        try {
+          const entries = (await result.getEntries()).filter(entry => !entry.directory);
+          const names = entries.map(entry => entry.filename);
+          assert.ok(names.includes("app0/" + sourceName));
+          assert.ok(names.includes(input.outputName));
+          assert.deepEqual(await entries.find(entry => entry.filename === "app0/" + sourceName).getData(new Uint8ArrayWriter()), header);
+          assert.deepEqual(await entries.find(entry => entry.filename === input.outputName).getData(new Uint8ArrayWriter()), header);
+        } finally { await result.close(); }
+      }
+    } finally { await archive.close(); }
+  }
+}
 
 const longExecutable = "a".repeat(255);
 const longSource = new Archive([{ path: longExecutable, file: new Blob([header]) }, { path: "sce_sys/param.json", file: new Blob(["{}"]) }]);
