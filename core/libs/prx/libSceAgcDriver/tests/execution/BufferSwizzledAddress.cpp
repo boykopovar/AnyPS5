@@ -26,6 +26,7 @@ constexpr std::uint32_t GcnFormat = 0x000a4facu;
 constexpr std::uint32_t AddTid = 1u << 23u;
 constexpr std::uint32_t SourceBytes = 8192u;
 constexpr std::size_t LowBytes = 65536u;
+constexpr std::uintptr_t GcnAddressLimit = std::uintptr_t{1} << 44u;
 alignas(256) std::array<std::uint8_t, SourceBytes> Source{};
 alignas(256) std::array<std::uint8_t, SourceBytes> Target{};
 alignas(256) std::array<std::uint32_t, Threads * 4u> Output{};
@@ -154,6 +155,13 @@ std::uint8_t* LowBlock() {
         return memory;
     }();
     return block;
+}
+
+bool GcnAddressable() {
+    if (reinterpret_cast<std::uintptr_t>(LowBlock()) + LowBytes <= GcnAddressLimit) return true;
+    Require(GuestArena::GuestAddressOffset != 0, "swizzled buffer: the guest arena block lies above the 44-bit GCN V# address range");
+    std::puts("GCN cases left out, the ASan guest arena offset places the block above the 44-bit GCN V# address range");
+    return false;
 }
 
 void Dispatch(AgcDriver::VulkanDevice& device, const Case& test, std::uint32_t wave) {
@@ -300,9 +308,10 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto cases = Cases();
+        const auto gcnAddressable = GcnAddressable();
         for (const auto wave : {32u, 64u}) {
             for (const auto& test : cases) {
-                if (!test.gcn || wave == 64u) Run(*device, test, wave);
+                if (!test.gcn || (wave == 64u && gcnAddressable)) Run(*device, test, wave);
             }
         }
         Require(Failures == 0u, "swizzled buffer addresses differ from the expected layout");

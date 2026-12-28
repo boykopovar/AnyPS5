@@ -308,7 +308,10 @@ std::optional<Header> ParseHeader(std::span<const std::uint8_t> png) {
         const std::uint8_t* type = &png[offset + 4];
         if (length > png.size() - offset - CHUNK_OVERHEAD) break;
         if (isChunkType(type, "tRNS")) header.hasTransparency = true;
-        if (isChunkType(type, "tRNS") || isChunkType(type, "IDAT") || isChunkType(type, "IEND")) break;
+        if (isChunkType(type, "cICP") && length == 4) {
+            header.colorInformation = ColorInformation{png[offset + 8], png[offset + 9], png[offset + 10], png[offset + 11] != 0};
+        }
+        if (isChunkType(type, "IDAT") || isChunkType(type, "IEND")) break;
         offset += CHUNK_OVERHEAD + length;
     }
     return header;

@@ -1721,94 +1721,6 @@ void VerifyLiftedOffsets() {
     }
 }
 
-void VerifyVersion69GcnFixture() {
-    // Frozen version 69 replay, written before the pixel order existed.
-    const ShaderRecompiler::RequestSerializer serializer;
-    const std::string encoded = "NVNQQUUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAAQAP//8AAP//AAD//wAA//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAEANAwABAAAAAAAAAAAAAAAAAAAAABAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI=";
-    const auto replay = serializer.Deserialize(encoded);
-    const auto& pixel = replay.request.context.pixel;
-    Require(replay.request.gcnGuestShaders == true && pixel && pixel->ditheredAlphaToCoverage && pixel->ditheredAlphaSamples == 8u && pixel->ditheredAlphaPixelOrder == 0xe4u);
-    Require(serializer.Serialize(replay.request) == encoded);
-}
-
-void VerifyVersion87PixelOrderFixture() {
-    // Frozen version 87 replays: a format change that breaks them must bump the version.
-    const ShaderRecompiler::RequestSerializer serializer;
-    const struct {
-        const char* encoded;
-        bool single;
-    } fixtures[]{
-        {"NVNQQVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAgY0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAA==", false},
-        {"NVNQQVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIAhI0AD///AAD//wAA//8AAP//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAABADQMAAQAAAAAAAAAAAAAAAAAAAAAQAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAA==", true},
-    };
-    for (const auto& fixture : fixtures) {
-        const auto replay = serializer.Deserialize(fixture.encoded);
-        const auto& pixel = replay.request.context.pixel;
-        Require(pixel && pixel->alphaToCoverage && pixel->ditheredAlphaToCoverage && pixel->ditheredAlphaPixelOrder == 0x8du);
-        Require(pixel->ditheredAlphaSamples == (fixture.single ? 1u : 8u));
-        Require(pixel->singleSampleDither == (fixture.single ? ShaderRecompiler::SingleSampleDither::Rounded18701 : ShaderRecompiler::SingleSampleDither::None));
-        Require(serializer.Serialize(replay.request) == fixture.encoded);
-    }
-}
-
-void VerifyDitheredAlphaPixelOrder() {
-    const ShaderRecompiler::RequestSerializer serializer;
-    ShaderRecompiler::RecompileRequest request{};
-    request.context.pixel.emplace();
-    request.context.pixel->alphaToCoverage = true;
-    request.context.pixel->ditheredAlphaToCoverage = true;
-    const auto identity = DecodeBase64(serializer.Serialize(request));
-    for (const auto single : {false, true}) {
-        request.context.pixel->ditheredAlphaSamples = single ? 1u : 8u;
-        request.context.pixel->singleSampleDither = single ? ShaderRecompiler::SingleSampleDither::Rounded18701 : ShaderRecompiler::SingleSampleDither::None;
-        request.context.pixel->ditheredAlphaPixelOrder = 0x8du;
-        const auto encoded = serializer.Serialize(request);
-        const auto replay = serializer.Deserialize(encoded);
-        Require(replay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du && replay.request.context.pixel->singleSampleDither == request.context.pixel->singleSampleDither);
-        Require(serializer.Serialize(replay.request) == encoded);
-        auto bytes = DecodeBase64(encoded);
-        Require(identity[4] == 68u && bytes[4] == 87u && bytes.size() == identity.size() + 15u && bytes[bytes.size() - 14u] == 0u && bytes.back() == 0u);
-        for (const std::uint8_t older : {68u, 69u}) {
-            bytes[4] = older;
-            bool rejected = false;
-            try {
-                static_cast<void>(serializer.Deserialize(EncodeBase64(bytes)));
-            } catch (const std::runtime_error&) {
-                rejected = true;
-            }
-            Require(rejected);
-        }
-    }
-    for (const bool shared : {false, true}) {
-        auto coupled = request;
-        coupled.target.coupledF16F64Denorms = true;
-        coupled.target.sharedInt64Atomics = shared;
-        const auto encoded = serializer.Serialize(coupled);
-        const auto replay = serializer.Deserialize(encoded);
-        Require(ShaderRecompiler::RequestSerializer::Version(encoded) == 87u && replay.request.target.coupledF16F64Denorms && replay.request.target.sharedInt64Atomics == shared && replay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
-        Require(serializer.Serialize(replay.request) == encoded);
-    }
-    request.gcnGuestShaders = true;
-    request.target.bindlessImages = true;
-    const auto both = serializer.Serialize(request);
-    const auto bothReplay = serializer.Deserialize(both);
-    const auto bothBytes = DecodeBase64(both);
-    Require(bothBytes[bothBytes.size() - 14u] == 2u && bothReplay.request.target.bindlessImages && bothReplay.request.gcnGuestShaders == true && bothReplay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
-    request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
-    const auto limited = serializer.Serialize(request);
-    Require(ShaderRecompiler::RequestSerializer::Version(limited) == 87u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
-    Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
-    request.context.pixel->ditheredAlphaSamples = 2u;
-    request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::None;
-    bool rejected = false;
-    try {
-        static_cast<void>(serializer.Serialize(request));
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    Require(rejected);
-}
-
 void VerifyCoupledF16F64Denorms() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2107,17 +2019,6 @@ void VerifyGraphicsFields() {
     Require(RequestSerializer::Version(liftedText) == GraphicsFieldsRequestVersion && std::ranges::equal(liftedReplay.request.context.splitState, state));
     Require(std::ranges::equal(liftedReplay.request.context.liftedOffsets, lifted) && liftedReplay.request.graphics->emulateBarycentrics);
     Require(serializer.Serialize(liftedReplay.request) == liftedText && replay.request.context.liftedOffsets.empty());
-    RecompileRequest ordered{};
-    ordered.graphics.emplace();
-    ordered.graphics->specializedImageSelectors = true;
-    ordered.context.pixel.emplace();
-    ordered.context.pixel->alphaToCoverage = true;
-    ordered.context.pixel->ditheredAlphaToCoverage = true;
-    ordered.context.pixel->ditheredAlphaPixelOrder = 0x8du;
-    const auto orderedText = serializer.Serialize(ordered);
-    const auto orderedReplay = serializer.Deserialize(orderedText);
-    Require(RequestSerializer::Version(orderedText) == GraphicsFieldsRequestVersion && orderedReplay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
-    Require(serializer.Serialize(orderedReplay.request) == orderedText);
 }
 
 bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
@@ -2129,7 +2030,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 87u, 89u, 92u, 93u, 95u, 112u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 106u, 112u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;
@@ -2252,6 +2153,60 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyDitheredAlphaPixelOrder() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const auto refused = [&](const RecompileRequest& request) {
+        try {
+            static_cast<void>(serializer.Serialize(request));
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const bool single : {false, true}) {
+        for (const bool shared : {false, true}) {
+            for (const bool coupled : {false, true}) {
+                for (const bool selectors : {false, true}) {
+                    RecompileRequest request{};
+                    request.target.sharedInt64Atomics = shared;
+                    request.target.coupledF16F64Denorms = coupled;
+                    request.graphics.emplace();
+                    request.graphics->specializedImageSelectors = selectors;
+                    auto& pixel = request.context.pixel.emplace();
+                    pixel.alphaToCoverage = true;
+                    pixel.ditheredAlphaToCoverage = true;
+                    pixel.ditheredAlphaSamples = single ? 1u : 8u;
+                    pixel.singleSampleDither = single ? SingleSampleDither::Rounded18701 : SingleSampleDither::None;
+                    Require(RequestSerializer::Version(serializer.Serialize(request)) != FieldListRequestVersion);
+                    pixel.ditheredAlphaPixelOrder = 0x8du;
+                    const auto encoded = serializer.Serialize(request);
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(RequestSerializer::Version(encoded) == FieldListRequestVersion && replay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
+                    Require(replay.request.target.sharedInt64Atomics == shared && replay.request.target.coupledF16F64Denorms == coupled && replay.request.graphics->specializedImageSelectors == selectors);
+                    Require(serializer.Serialize(replay.request) == encoded);
+                    auto defaultOrder = DecodeBase64(encoded);
+                    Require(defaultOrder.back() == 0x8du);
+                    defaultOrder.back() = 0xe4u;
+                    Require(Refused(defaultOrder, "RequestSerializer: invalid dithered alpha pixel order"));
+                }
+            }
+        }
+    }
+    RecompileRequest request{};
+    auto& pixel = request.context.pixel.emplace();
+    pixel.alphaToCoverage = true;
+    pixel.ditheredAlphaPixelOrder = 0x8du;
+    Require(refused(request));
+    pixel.ditheredAlphaToCoverage = true;
+    Require(!refused(request));
+    pixel.ditheredAlphaSamples = 2u;
+    Require(refused(request));
+    pixel.ditheredAlphaSamples = 1u;
+    pixel.singleSampleDither = SingleSampleDither::E701;
+    Require(refused(request));
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
@@ -2260,8 +2215,6 @@ int main(int argc, char** argv) {
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
     VerifyDitheredAlphaPixelOrder();
-    VerifyVersion69GcnFixture();
-    VerifyVersion87PixelOrderFixture();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();

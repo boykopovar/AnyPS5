@@ -44,6 +44,8 @@
 #include "Optimization/ResourceProgram.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "ImageTableAbi.hpp"
@@ -10984,6 +10986,192 @@ void imageTableTemplateRefreshTests() {
     Require(mock.live == 0, "image table template refresh resources leaked Vulkan objects");
 }
 
+class TableMemory {
+public:
+    static constexpr std::size_t Granule = 65536;
+
+    explicit TableMemory(std::size_t requested) : bytes((requested + Granule - 1u) / Granule * Granule) {
+#ifdef _WIN32
+        base = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Granule));
+        if (base != nullptr) GuestArena::GuestArenaCommit_nid_postfix(base, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + Granule, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Granule - 1u) / Granule * Granule;
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            munmap(reinterpret_cast<void*>(aligned + bytes), begin + Granule - aligned);
+            base = reinterpret_cast<std::byte*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+        }
+#endif
+        Require(base != nullptr, "cannot allocate watched texture memory");
+        GuestAllocations::Mutation().Add(base, bytes, true, true, false);
+    }
+
+    ~TableMemory() {
+        GuestAllocations::Mutation().Remove(base);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
+#else
+        munmap(base, bytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
+#endif
+    }
+
+    TableMemory(const TableMemory&) = delete;
+    TableMemory& operator=(const TableMemory&) = delete;
+
+    std::uint64_t Address(std::size_t offset = 0) const { return reinterpret_cast<std::uint64_t>(base) + offset; }
+
+    void LeaveWatch() const { AgcDriver::GuestMemory::UnwatchImportBookkeeping(Address(), bytes); }
+
+    void ReturnToWatch() const {
+#ifdef _WIN32
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{Address(), Address(bytes)}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+#else
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
+#endif
+    }
+
+private:
+    std::size_t bytes;
+    std::byte* base = nullptr;
+};
+
+class ComparedTable {
+public:
+    static constexpr std::size_t TexelBytes = 4096;
+
+    explicit ComparedTable(std::vector<std::uint64_t> textures) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
+        namespace Abi = ShaderRecompiler::ImageTableAbi;
+        context.detiler = &detiler;
+        cache.emplace(context);
+        context.textureCache = &*cache;
+        const auto count = static_cast<std::uint32_t>(addresses.size());
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
+        map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
+        map.guestDescriptor[Abi::HeaderElementCount] = count;
+        map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
+        map.guestDescriptor[Abi::HeaderSamplerFaults] = Abi::HeaderWords + count;
+        program.bindings.push_back(std::move(map));
+        std::vector<std::uint32_t> words;
+        for (const auto address : addresses) {
+            constexpr std::uint32_t Format32Float = 22;
+            constexpr std::uint32_t Type2D = 9;
+            constexpr std::uint32_t Width = 64;
+            constexpr std::uint32_t Height = 16;
+            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+            words.insert(words.end(), image.begin(), image.end());
+        }
+        auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
+        images.kind = Kind::SampledImage;
+        images.imageShapes.assign(count, ShaderRecompiler::DescriptorImageShape::Image2D);
+        images.imageDepthCompare.resize(count);
+        images.imageSamplers.resize(count);
+        program.bindings.push_back(std::move(images));
+    }
+
+    ~ComparedTable() {
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        cache.reset();
+        AgcDriver::Graphics::DestroyRecordingPools(context);
+    }
+
+    ComparedTable(const ComparedTable&) = delete;
+    ComparedTable& operator=(const ComparedTable&) = delete;
+
+    struct Build {
+        std::vector<std::shared_ptr<AgcDriver::Graphics::Texture>> textures;
+        std::uint64_t precompared = 0;
+    };
+
+    Build Use() {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        AgcDriver::Graphics::ShaderResources resources(context, shader);
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.precompared - before.precompared};
+        Require(build.textures.size() == addresses.size(), "an image table did not bind one texture per entry");
+        return build;
+    }
+
+    Build UseInNextEpoch() {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return Use();
+    }
+
+private:
+    static AgcDriver::Graphics::Context makeContext(std::uint32_t count) {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = mockDepthCopyProc;
+        context.formatProperties = mockFormatProperties;
+        context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryHeapCount = 1;
+        context.memory.memoryHeaps[0] = {std::uint64_t{4} << 30u, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.limits.maxMemoryAllocationCount = 4096;
+        context.imageTableCapacity = count;
+        context.limits.maxDescriptorSetSampledImages = count;
+        context.limits.maxPerStageDescriptorSampledImages = count;
+        context.limits.maxPerStageResources = count + 128u;
+        return context;
+    }
+
+    std::vector<std::uint64_t> addresses;
+    AgcDriver::Graphics::Context context;
+    AgcDriver::Graphics::TextureDetiler detiler;
+    std::optional<AgcDriver::Graphics::TextureCache> cache;
+    ShaderRecompiler::RecompileResult program;
+};
+
+std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count) {
+    std::vector<std::uint64_t> addresses(count);
+    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * ComparedTable::TexelBytes);
+    return addresses;
+}
+
+void storeTexel(std::uint64_t address, std::uint32_t value) {
+    *reinterpret_cast<volatile std::uint32_t*>(address) = value;
+}
+
+std::uint64_t storeDuringLookup = 0;
+
+void storeAtFirstCollect(int point) {
+    if (point != 1 || storeDuringLookup == 0) return;
+    storeTexel(std::exchange(storeDuringLookup, 0u), 0x3f000000u);
+}
+
+bool comparedTableTrackingTests() {
+    constexpr std::size_t Count = 320;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
+    TableMemory memory(Count * ComparedTable::TexelBytes);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count));
+        const auto first = table.UseInNextEpoch();
+        const auto second = table.UseInNextEpoch();
+        Require(second.textures == first.textures, "an unchanged table outside the write watch got other textures");
+        memory.ReturnToWatch();
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        storeDuringLookup = memory.Address((Count - 1u) * ComparedTable::TexelBytes);
+        AgcDriver::GuestMemory::SetObservationHookForTest(&storeAtFirstCollect);
+        const auto racing = table.Use();
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        Require(storeDuringLookup == 0u && racing.precompared == Count, "the store did not land between the early compares and the lookups that start tracking the textures");
+        const auto after = table.UseInNextEpoch();
+        Require(after.textures.back() != first.textures.back(), "a store between a texture's early compare and the lookup that started tracking it stayed hidden");
+        Require(std::equal(after.textures.begin(), after.textures.end() - 1, first.textures.begin()), "a store into one texture replaced the others of its table");
+    }
+    Require(mock.live == 0, "the compared table leaked Vulkan objects");
+    std::puts("compared table tracking tests passed");
+    return true;
+}
+
 struct ModuleShape {
     bool fragment = false;
     std::optional<std::uint32_t> fragmentMode;
@@ -19312,6 +19500,118 @@ void recordedDrawRetentionTests() {
     Require(released(), "recorded owners survived the completion of the last batch that used them");
 }
 
+std::map<VkImageView, VkImage> recycledViewImages;
+std::map<VkFramebuffer, std::vector<VkImage>> recycledFramebufferImages;
+std::vector<VkImageView> recycledViews;
+std::set<VkImage> recycledDestroyedImages;
+std::vector<VkFramebuffer> recycledPasses;
+
+VKAPI_ATTR void VKAPI_CALL recycledDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
+    recycledDestroyedImages.insert(image);
+    depthOrderDestroyImage(device, image, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+    const auto result = depthOrderCreateView(device, info, allocator, view);
+    if (!recycledViews.empty()) {
+        *view = recycledViews.back();
+        recycledViews.pop_back();
+    }
+    recycledViewImages[*view] = info->image;
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledDestroyView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+    recycledViews.push_back(view);
+    depthOrderDestroyView(device, view, allocator);
+}
+VKAPI_ATTR VkResult VKAPI_CALL recycledCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer) {
+    const auto result = sampleLocationCreateFramebuffer(device, info, allocator, framebuffer);
+    auto& images = recycledFramebufferImages[*framebuffer];
+    for (std::uint32_t index = 0; index < info->attachmentCount; ++index) images.push_back(recycledViewImages.at(info->pAttachments[index]));
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL recycledBeginPass(VkCommandBuffer, const VkRenderPassBeginInfo* begin, VkSubpassContents) { recycledPasses.push_back(begin->framebuffer); }
+VKAPI_ATTR void VKAPI_CALL recycledClearDepth(VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, std::uint32_t, const VkImageSubresourceRange*) {}
+
+PFN_vkVoidFunction VKAPI_CALL recycledViewProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkDestroyImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyImage);
+    if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateView);
+    if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledDestroyView);
+    if (std::strcmp(name, "vkCreateFramebuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledCreateFramebuffer);
+    if (std::strcmp(name, "vkCmdBeginRenderPass") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledBeginPass);
+    if (std::strcmp(name, "vkCmdClearDepthStencilImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recycledClearDepth);
+    return depthOrderProc(device, name);
+}
+
+void recycledDepthViewTests() {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{16, 16};
+    constexpr std::size_t planeBytes = 0x10000;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.deviceProc = recycledViewProc;
+    context.memory.memoryTypes[0].propertyFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.formatProperties = sampleOrderFormatProperties;
+    context.imageFormatProperties = sampleOrderImageProperties;
+    context.limits.framebufferNoAttachmentsSampleCounts = context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferLayers = context.limits.maxViewports = 1;
+    context.limits.maxViewportDimensions[0] = context.limits.maxViewportDimensions[1] = 64;
+    context.limits.viewportBoundsRange[0] = -64;
+    context.limits.viewportBoundsRange[1] = 64;
+    context.limits.maxPushConstantsSize = PipelinePushConstantBytes;
+    context.limits.maxFramebufferWidth = context.limits.maxFramebufferHeight = 64;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    recorder.Activate();
+    DescriptorCache descriptors(context);
+    context.descriptorCache = &descriptors;
+    std::vector<std::byte> memory(3 * planeBytes);
+    const auto planes = (reinterpret_cast<std::uint64_t>(memory.data()) + planeBytes - 1) & ~std::uint64_t{planeBytes - 1};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.renderExtent = extent;
+    state.scissor = {{0, 0}, extent};
+    state.viewport = {0, 0, 16, 16, 0, 1};
+    state.depth = DepthTarget{planes, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    state.depthTest = state.depthWrite = true;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 5003;
+    fragment.variantId = 5004;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}};
+    const AgcDriver::Pm4::DrawParameters draw{0, 3, 0, 1, 0, false};
+    const auto passImage = [] {
+        const auto& images = recycledFramebufferImages.at(recycledPasses.back());
+        Require(images.size() == 1, "the depth-only pass does not have one attachment");
+        return images.front();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, draw, shaders, {}, &recipe);
+    Require(recipe != nullptr && recycledPasses.size() == 1, "the depth draw was not recorded with a recipe");
+    recorder.Sync();
+    const auto firstImage = passImage();
+    Require(DrawWithRecipe(context, state, draw, shaders, {}, *recipe).recorded && recycledPasses.size() == 2 && passImage() == firstImage, "the depth draw did not repeat from its recipe");
+    recorder.Sync();
+
+    RetireDepthSurfaces(context.device, state.depth->address, DepthSliceBytes(extent, 4u));
+    auto other = *state.depth;
+    other.address += planeBytes;
+    DepthSurfaceView(context, other);
+    recorder.Sync();
+    Require(recycledDestroyedImages.contains(firstImage) && std::ranges::count(recycledViews, recipe->targetViews.back()) == 1, "the released depth surface did not give its view handle back");
+
+    const auto passes = recycledPasses.size();
+    const auto repeated = DrawWithRecipe(context, state, draw, shaders, {}, *recipe);
+    Require(DepthSurfaceView(context, *state.depth) == recipe->targetViews.back(), "the new depth surface did not get the recycled view handle");
+    Require(repeated.recorded && recycledPasses.size() == passes + 1, "the depth draw on the new surface did not record from its recipe");
+    Require(!recycledDestroyedImages.contains(passImage()), "a depth draw repeated from its recipe rendered into the released surface's destroyed image");
+    recorder.Sync();
+    ClearDepthSurfaces(context.device);
+    ClearCachedPipelines(context.device);
+    SharedResourceCache().Clear();
+}
+
 void faultOnlyTemplateRecordTests() {
     const bool keep = std::getenv("APS5_KEEP_TEMPLATE_RECORDS") != nullptr;
     const bool guarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
@@ -20146,6 +20446,11 @@ int main(int argc, char** argv) {
             std::cout << "Texture tiling checks passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-tracking") {
+            if (comparedTableTrackingTests()) return 0;
+            std::puts("skipped, guest writes are not watched: compared table tracking not tested");
+            return 77;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
@@ -20225,6 +20530,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--deferred-past-pass-barriers") {
             deferredPastPassBarrierTests();
             std::cout << "work deferred past a render pass runs behind the pass's barrier and covers the next dispatch\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recycled-depth-view") {
+            recycledDepthViewTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
