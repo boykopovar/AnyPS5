@@ -1707,7 +1707,7 @@ static void CheckConnectTimeoutExpiry() {
 }
 
 #ifdef _WIN32
-static void CheckConnectEndsWithItsSocket(bool close) {
+static void CheckConnectEndsWithItsSocket(bool close, bool abortedBefore = false) {
     const int listener = sceNetSocket("connect-abort", 2, 1, 6);
     Require(listener >= 0);
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
@@ -1719,6 +1719,7 @@ static void CheckConnectEndsWithItsSocket(bool close) {
         Require(queued.size() < 64);
         const int client = sceNetSocket("connect-abort-client", 2, 1, 6);
         Require(client >= 0);
+        if (abortedBefore) Require(sceNetSocketAbort(client, 0) == 0);
         auto attempt = std::async(std::launch::async, [client, &address] { return sceNetConnect(client, address.data(), address.size()); });
         if (attempt.wait_for(std::chrono::milliseconds(150)) == std::future_status::ready) {
             Require(attempt.get() == 0);
@@ -1730,7 +1731,7 @@ static void CheckConnectEndsWithItsSocket(bool close) {
         const int result = attempt.get();
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
         std::fprintf(stderr, "blocking connect after %s: 0x%x, %lld ms\n", close ? "close" : "abort", static_cast<unsigned>(result), static_cast<long long>(waited.count()));
-        Require(result < 0 && waited < std::chrono::milliseconds(1000));
+        Require(result == static_cast<int>(0x80410135) && waited < std::chrono::milliseconds(1000));
         if (!close) Require(sceNetSocketClose(client) == 0);
         break;
     }
@@ -4787,6 +4788,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--connect-abort") == 0) {
         CheckConnectEndsWithItsSocket(false);
         CheckConnectEndsWithItsSocket(true);
+        CheckConnectEndsWithItsSocket(false, true);
         return 0;
     }
 #endif

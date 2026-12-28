@@ -428,6 +428,7 @@ struct Sock {
     std::uint64_t connectAttempt = 0;
 #endif
     bool aborted = false;
+    std::uint32_t aborts = 0;
     bool unboundReceiveStopped = false;
     bool oobInline = false;
     int reported_error = 0;
@@ -1025,7 +1026,7 @@ constexpr int CONNECT_ENDED = -2;
 bool connect_ended(int s, const Sock& socket) {
     std::lock_guard lock(g_mutex);
     const auto current = g_socks.find(s);
-    return current == g_socks.end() || current->second.native != socket.native || (current->second.aborted && !socket.aborted);
+    return current == g_socks.end() || current->second.native != socket.native || current->second.aborts != socket.aborts;
 }
 
 int wait_for_connect(int s, const Sock& socket, int microseconds) {
@@ -1829,6 +1830,7 @@ int APS5_VABI sceNetSocketAbort(int s, int flags) {
         auto it = g_socks.find(s);
         if (it == g_socks.end()) return fail(NET_EBADF);
         it->second.aborted = true;
+        ++it->second.aborts;
         native = it->second.native;
     }
 #ifdef _WIN32
