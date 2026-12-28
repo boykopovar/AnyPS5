@@ -153,6 +153,7 @@ public:
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
         std::uint64_t surfaceRebuilds = 0;
+        std::uint64_t surfaceLookups = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;
@@ -221,6 +222,7 @@ public:
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
+    struct Entry;
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -238,6 +240,7 @@ private:
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;
+        std::vector<Entry*> surfaceEntries;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
         std::uint64_t registeredAt = 0;
         std::uint64_t primerNanoseconds = 0;
@@ -290,7 +293,7 @@ private:
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
-    void scanProducers(std::span<const DeviceImageKeys::Key> keys);
+    void scanProducers(std::span<Entry* const> scanned);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
