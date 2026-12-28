@@ -736,10 +736,15 @@ def discover(directories, wanted=(), packages=None):
             localized = data.get("localizedParameters", {})
             if not isinstance(localized, dict):
                 raise ValueError(f"{param}: localizedParameters must be an object")
-            language = localized.get("defaultLanguage", "en-US")
+            language = localized.get("defaultLanguage", data.get("defaultLanguage", ""))
             if not isinstance(language, str):
                 raise ValueError(f"{param}: defaultLanguage must be a string")
-            details = localized.get(language, {})
+            if not language or language not in localized:
+                language = "en-US"
+            if language in localized:
+                details = localized[language]
+            else:
+                details = next((entry for entry in localized.values() if isinstance(entry, dict)), {})
             if not isinstance(details, dict):
                 raise ValueError(f"{param}: localized entry must be an object")
             version = data.get("contentVersion", "")
