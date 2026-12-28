@@ -11,6 +11,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_vulkan.h>
 #include <windows.h>
 #endif
 #include <algorithm>
@@ -211,6 +214,45 @@ void DrawableSize(void*, std::uint32_t* width, std::uint32_t* height) {
     *height = Height;
 }
 
+#ifdef _WIN32
+struct HiddenWindow {
+    SDL_Window* window = nullptr;
+    std::vector<const char*> extensions;
+
+    HiddenWindow() {
+        SDL_SetMainReady();
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return;
+        window = SDL_CreateWindow("present lock wait", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 360, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+        unsigned count = 0;
+        if (window == nullptr || !SDL_Vulkan_GetInstanceExtensions(window, &count, nullptr)) return;
+        extensions.resize(count);
+        if (!SDL_Vulkan_GetInstanceExtensions(window, &count, extensions.data())) extensions.clear();
+    }
+
+    ~HiddenWindow() {
+        if (window != nullptr) SDL_DestroyWindow(window);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+
+    HiddenWindow(const HiddenWindow&) = delete;
+    HiddenWindow& operator=(const HiddenWindow&) = delete;
+};
+
+VkSurfaceKHR CreateWindowSurface(void* context, VkInstance instance) {
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    Require(SDL_Vulkan_CreateSurface(static_cast<HiddenWindow*>(context)->window, instance, &surface) == SDL_TRUE, "present lock wait: the hidden window's surface was not created");
+    return surface;
+}
+
+void WindowDrawableSize(void* context, std::uint32_t* width, std::uint32_t* height) {
+    int w = 0;
+    int h = 0;
+    SDL_Vulkan_GetDrawableSize(static_cast<HiddenWindow*>(context)->window, &w, &h);
+    *width = static_cast<std::uint32_t>(w);
+    *height = static_cast<std::uint32_t>(h);
+}
+#endif
+
 bool HeadlessSurfaceAvailable() {
 #ifdef _WIN32
     void* loader = SDL_LoadObject("vulkan-1.dll");
@@ -272,16 +314,9 @@ Measured PresentBesideLockWaits(GuestBlock& block, const AgcDriver::Presentation
     return measured;
 }
 
-int Run() {
-    if (!HeadlessSurfaceAvailable()) {
-        std::cout << "skipped, the device has no VK_EXT_headless_surface for a presentation window\n";
-        return VulkanTestSkipped;
-    }
+int Measure(const AgcDriver::PresentationWindow& window) {
     FrameDumps dumps;
     GuestBlock block;
-    static constexpr std::array<const char*, 2> extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
-    static int context = 0;
-    const AgcDriver::PresentationWindow window{&context, extensions, CreateHeadlessSurface, DrawableSize, Width, Height, nullptr};
     AgcDriverAttachWindow_nid_postfix(window);
     const AgcDriver::DisplayBuffer buffer{reinterpret_cast<std::uintptr_t>(block.Display()), Bgra8, Width, Height, 1u, Width};
     AgcDriverPresentBuffer_nid_postfix(window, buffer, nullptr, NoGpuReady, &ReadyContext);
@@ -313,6 +348,23 @@ int Run() {
     Require(best.longestLockWait < spin / 4, "present lock wait: the device lock was held for " + std::to_string(best.longestLockWait) + " ms while the present waited for the display buffer's GPU writer (" + std::to_string(spin) + " ms)");
     std::cout << "present lock wait test passed\n";
     return 0;
+}
+
+int Run() {
+    if (HeadlessSurfaceAvailable()) {
+        static constexpr std::array<const char*, 2> extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+        static int context = 0;
+        return Measure({&context, extensions, CreateHeadlessSurface, DrawableSize, Width, Height, nullptr});
+    }
+#ifdef _WIN32
+    static HiddenWindow hidden;
+    if (!hidden.extensions.empty()) {
+        std::cout << "no VK_EXT_headless_surface, presenting to a hidden window\n";
+        return Measure({&hidden, hidden.extensions, CreateWindowSurface, WindowDrawableSize, Width, Height, nullptr});
+    }
+#endif
+    std::cout << "skipped, neither VK_EXT_headless_surface nor a hidden window surface is available for a presentation window\n";
+    return VulkanTestSkipped;
 }
 
 }
