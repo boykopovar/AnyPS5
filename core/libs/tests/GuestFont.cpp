@@ -496,6 +496,9 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t arabicNumericPrefixLatin[]{0x0667, ' ', 'A', 0x05D0};
     const std::uint32_t hebrewLatinCodes[]{0x05D0, 'A'};
     const std::uint32_t latinHebrewCodes[]{'A', 0x05D0};
+    const std::uint32_t punctuationLatin[]{0x060C, 'A'};
+    const std::uint32_t combiningHebrew[]{0x0301, 0x05D0};
+    const std::uint32_t romanHebrew[]{0x2160, 0x05D0};
     const std::uint32_t rlmLatinCodes[]{0x200F, 'A'};
     const std::uint32_t lrmHebrewCodes[]{0x200E, 0x05D0};
     const std::uint32_t embeddingCodes[]{0x202B, 'A'};
@@ -522,6 +525,9 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         {arabicNumericPrefixLatin, 4, 0x10, 0x12},
         {hebrewLatinCodes, 2, 0x10, 0x11},
         {latinHebrewCodes, 2, 0x10, 0x12},
+        {punctuationLatin, 2, 0x10, 0x12},
+        {combiningHebrew, 2, 0x10, 0x11},
+        {romanHebrew, 2, 0x10, 0x12},
         {rlmLatinCodes, 2, 0x10, 0x11},
         {lrmHebrewCodes, 2, 0x10, 0x12},
         {embeddingCodes, 2, 0x10, 0x12},
@@ -607,6 +613,9 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned iconOrder[]{3, 2, 1, 0};
     checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
+    const std::uint32_t leadingIcon[]{0x1F680, 0x641, 0x62D, 0x635};
+    const std::uint32_t leadingIconVisual[]{0xFEBA, 0xFEA4, 0xFED3, 0x1F680};
+    checkArabic(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
     const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
     const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
     checkArabic(enter, enterVisual, iconOrder, 4, 0x11);

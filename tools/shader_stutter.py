@@ -38,14 +38,15 @@ def category(name):
     if name in ("Vulkan.GraphicsPipeline.create", "Vulkan.GraphicsPipelineLibrary",
                 "Vulkan.GraphicsPipelineLink") or name.endswith(".pipeline_create"):
         return "create"
-    if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild", "Vulkan.ComputePipeline"):
+    if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild",
+                "Vulkan.GraphicsPipeline.modules_and_state", "Vulkan.ComputePipeline"):
         return "prepare"
     if "wait" in name.lower() and any(word in name.lower() for word in ("shader", "pipeline")):
         return "wait"
     return None
 
 
-def analyze_stutter(trace, budget, jobs=(), report=None):
+def analyze_stutter(trace, budget, jobs=(), report=None, *, jobs_path=None):
     if not math.isfinite(budget) or budget <= 0:
         raise ValueError("expected a positive frame budget")
     frames = trace.frames(None)
@@ -82,13 +83,18 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     queue = []
     hits = 0
     longest = {}
-    for job in jobs:
+    for index, job in enumerate(jobs, 1):
+        if not isinstance(job, dict):
+            raise ValueError(f"{jobs_path or 'jobs'}: job {index}: expected an object")
+        for field in ("shader", "queued_us", "start_us", "end_us", "cache"):
+            if field not in job:
+                raise ValueError(f"{jobs_path or 'jobs'}: job {index}: missing {field}")
         key = job["shader"]
         q, start, end = (job[k] for k in ("queued_us", "start_us", "end_us"))
         if (not isinstance(key, str) or not key or job["cache"] not in ("hit", "miss")
                 or not all(type(x) in (int, float) and math.isfinite(x) for x in (q, start, end))
                 or not q <= start <= end):
-            raise ValueError("invalid shader job")
+            raise ValueError(f"{jobs_path or 'jobs'}: job {index}: invalid shader job")
         if job["cache"] == "hit":
             hits += 1
             continue
@@ -165,13 +171,13 @@ def main():
     def analyze(path, jobs, report):
         records = read_report(jobs) if jobs else []
         if not isinstance(records, list):
-            raise ValueError("expected a JSON array of jobs")
+            raise ValueError(f"{jobs}: expected a JSON array of jobs")
         try:
-            trace = load_trace(path)
+            trace = load_trace(path, include_batches=False)
         except zlib.error as error:
             raise ValueError(f"{path}: invalid gzip data: {error}") from error
         return analyze_stutter(trace, args.budget_ms, records,
-                               read_report(report) if report else None)
+                               read_report(report) if report else None, jobs_path=jobs)
 
     try:
         result = {"first": analyze(args.trace, args.jobs, args.report)}

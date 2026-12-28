@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "../WatchedBlock.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -36,6 +37,7 @@ constexpr std::size_t GuestStride = 65536;
 constexpr std::uint32_t Side = 8;
 constexpr std::uint32_t Levels = 4;
 constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t MinLodOfOne = 0x100;
 
 class GuestBlock {
@@ -62,6 +64,30 @@ public:
 
     GuestBlock(const GuestBlock&) = delete;
     GuestBlock& operator=(const GuestBlock&) = delete;
+
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); }
+
+private:
+    void* data = nullptr;
+};
+
+class WatchedGuest {
+public:
+    WatchedGuest() : data(AllocateWatched(GuestStride, GuestStride)) {
+        if (data == nullptr) return;
+        std::memset(data, 0x35, GuestStride);
+        GuestAllocations::Mutation().Add(data, GuestStride, true, true, true);
+        AgcDriver::GuestMemory::CollectWritesUncached(Address(), GuestStride);
+    }
+
+    ~WatchedGuest() {
+        if (data == nullptr) return;
+        GuestAllocations::Mutation().Remove(data);
+        ReleaseWatched(data, GuestStride);
+    }
+
+    WatchedGuest(const WatchedGuest&) = delete;
+    WatchedGuest& operator=(const WatchedGuest&) = delete;
 
     std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); }
 
@@ -151,6 +177,24 @@ bool DeviceHasExtensionWithoutEnvironment(const Context& deviceContext) {
     return has;
 }
 
+void CheckUnormViewBesideClampedTable(const Context& lane) {
+    WatchedGuest guest;
+    if (guest.Address() == 0) {
+        std::puts("image table min LOD: UNORM view case skipped, guest writes are not watched");
+        return;
+    }
+    auto srgb = Resource(guest.Address());
+    srgb.format = Format8888Srgb;
+    auto words = EncodeTextureResource(srgb);
+    words[1] |= MinLodOfOne << 8u;
+    const auto table = CachedSampledTableTexture(lane, words);
+    Require(table != nullptr && CachedSampledTableTexture(lane, words) == table, "image table min LOD: the second lookup of a clamped sRGB table entry returned another texture");
+    const auto direct = CachedSampledTexture(lane, words, VK_IMAGE_VIEW_TYPE_2D, true);
+    Require(direct != nullptr && direct != table && direct->HasUnormView() && !table->HasUnormView(), "image table min LOD: a UNORM view lookup was served the clamped table texture of the same T#");
+    Require(CachedSampledTableTexture(lane, words) == table && CachedSampledTexture(lane, words, VK_IMAGE_VIEW_TYPE_2D, true) == direct, "image table min LOD: a clamped table entry and a UNORM view of the same T# do not keep their own textures");
+    ClearCachedTextures(lane.device);
+}
+
 void Run(const Context& deviceContext, bool extensionExpected) {
     GuestBlock guest;
     Require(DescribeSurface(Resource(guest.Address())).guestBytes <= GuestStride, "image table min LOD: the mip chain does not fit the guest block");
@@ -207,6 +251,8 @@ void Run(const Context& deviceContext, bool extensionExpected) {
         table.reset();
         flat.reset();
     }
+    release();
+    CheckUnormViewBesideClampedTable(lane);
     release();
 
     setLane(true, true, false);

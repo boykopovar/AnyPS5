@@ -55,13 +55,19 @@ def main():
     for start in range(0, len(names), 10):
         lines.append("    " + ", ".join(names[start:start + 10]) + ",")
     lines += ["};", "", "}", ""]
+    rendered = "\n".join(lines).encode("ascii")
+    try:
+        if args.output.read_bytes() == rendered:
+            return
+    except OSError:
+        pass
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=args.output.parent,
                                          prefix=f".{args.output.name}.", suffix=".tmp",
                                          delete=False) as staged:
             temporary = Path(staged.name)
-            staged.write("\n".join(lines).encode("ascii"))
+            staged.write(rendered)
         os.chmod(temporary, output_mode(args.output))
         os.replace(temporary, args.output)
         temporary = None
