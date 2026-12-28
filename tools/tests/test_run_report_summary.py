@@ -103,6 +103,21 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_summary_lists_graphics_warnings(self):
+        report = self.report("stop-none.json")
+        summary = render(report)
+        self.assertIn("Graphics warnings: 2 kinds", summary)
+        self.assertIn("  - image-results-dropped (214 times, first after 31.2 seconds)", summary)
+        self.assertIn("  - snapshot-changed (1 time, first after 44.75 seconds)", summary)
+        report["graphics"]["warnings"] = []
+        self.assertIn("Graphics warnings: none", render(report))
+        del report["graphics"]
+        self.assertNotIn("Graphics warnings", render(report))
+        for malformed in ([], {}, {"warnings": 3}, {"warnings": ["image-results-dropped"]}):
+            report["graphics"] = malformed
+            with self.assertRaises(ValueError):
+                render(report)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False
