@@ -17,6 +17,14 @@
 
 namespace AgcDriver::DriverDetail {
 
+void AddActiveLabelWaiter() {
+    activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void RemoveActiveLabelWaiter() {
+    activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed);
+}
+
 DeferredLabels& deferredLabels() {
     struct Slot {};
     auto* deferred = HostThreadSlot<DeferredLabels*, Slot>::Get();
@@ -85,7 +93,7 @@ std::chrono::microseconds Driver::labelFlushDeadline() {
 }
 
 std::chrono::microseconds Driver::labelIdleDeadline() {
-    return labelDeadlines().idle;
+    return EffectiveLabelIdleDeadline(labelDeadlines());
 }
 
 std::chrono::microseconds Driver::labelIdleFallbackDeadline() {
@@ -351,6 +359,19 @@ Driver::RecaptureScope::RecaptureScope() {
 
 Driver::RecaptureScope::~RecaptureScope() {
     Recapturing::Set(false);
+}
+
+bool& Driver::specializedImageSelectors() {
+    thread_local bool specialized = false;
+    return specialized;
+}
+
+Driver::SpecializedSelectorsScope::SpecializedSelectorsScope() : previous(specializedImageSelectors()) {
+    specializedImageSelectors() = true;
+}
+
+Driver::SpecializedSelectorsScope::~SpecializedSelectorsScope() {
+    specializedImageSelectors() = previous;
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {

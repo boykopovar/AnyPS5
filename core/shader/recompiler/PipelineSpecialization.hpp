@@ -74,6 +74,7 @@ inline constexpr std::uint32_t FmaskFormatBase = 58048u;
 inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
+inline constexpr std::uint32_t VolumeFilterBase = 59008u;
 inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 59968u;
 inline constexpr std::uint32_t UnnormalizedScaledBase = 60096u;
 inline constexpr std::uint32_t PointRoundCoordBase = 58752u;
@@ -86,6 +87,8 @@ inline constexpr std::uint32_t PointRoundCoordFixedLevel = 1u << 27u;
 inline constexpr std::uint32_t PointRoundCoordGuestBiasBeyond = 1u << 28u;
 inline constexpr std::uint32_t ScaleUnnormalizedBase = 58880u;
 inline constexpr std::uint32_t GatherBorderBase = 59328u;
+inline constexpr std::uint32_t PackedGatherClampBase = 60224u;
+inline constexpr std::uint32_t PackedGatherClampToEdge = 0x92u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
     return DescriptorIndexBase + binding * DescriptorIndexStride + element;
@@ -103,11 +106,6 @@ inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
 }
 
-inline bool RuntimeBufferStride(bool compute) {
-    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
-    return compute && enabled;
-}
-
 inline bool SwitchValueOn(const char* value) {
     return value != nullptr && std::string_view(value) != "" && std::string_view(value) != "0";
 }
@@ -117,10 +115,40 @@ inline bool SwitchOn(const char* name) {
 }
 
 inline constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
+inline constexpr const char* RuntimeGraphicsFieldsSwitch = "APS5_RUNTIME_GRAPHICS_FIELDS";
 
 inline bool RuntimeDescriptorFields(bool compute) {
     static const bool enabled = SwitchOn(RuntimeDescriptorFieldsSwitch);
     return compute && enabled;
+}
+
+inline constexpr std::string_view RuntimeGraphicsStrideValue = "stride";
+
+inline const char* RuntimeGraphicsFieldsValue(const char* value) {
+    if (!SwitchValueOn(value)) return nullptr;
+    return std::string_view(value) == RuntimeGraphicsStrideValue ? RuntimeGraphicsStrideValue.data() : "1";
+}
+
+inline bool RuntimeGraphicsFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeGraphicsFieldsSwitch);
+    return !compute && enabled;
+}
+
+inline bool RuntimeGraphicsFormats(bool compute) {
+    static const bool enabled = [] {
+        const char* value = RuntimeGraphicsFieldsValue(std::getenv(RuntimeGraphicsFieldsSwitch));
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return !compute && enabled;
+}
+
+inline bool RuntimeBufferWords(bool compute) {
+    return compute || RuntimeGraphicsFields(compute);
+}
+
+inline bool RuntimeBufferStride(bool compute) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return RuntimeBufferWords(compute) && enabled;
 }
 
 inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
@@ -128,15 +156,15 @@ inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typ
     static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
     static const bool writtenFormattedFormat = std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
-    if (!compute || !enabled) return false;
-    if (descriptorFormatted) return formattedFormat && (readOnly || writtenFormattedFormat);
-    return !typed || typedFormat;
+    if (!RuntimeBufferWords(compute) || !enabled) return false;
+    if (descriptorFormatted) return compute ? formattedFormat && (readOnly || writtenFormattedFormat) : RuntimeGraphicsFormats(compute) && readOnly;
+    return !typed || (compute ? typedFormat : RuntimeGraphicsFormats(compute));
 }
 
 inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
     static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
-    return compute && enabled && (readOnly || written);
+    return RuntimeBufferWords(compute) && enabled && (readOnly || written);
 }
 
 inline constexpr bool IsSampleCounter(std::uint32_t id) {
