@@ -856,6 +856,12 @@ bool Pad::IsConnected(int port) {
     return slots[port].connected;
 }
 
+std::uint8_t Pad::DeviceKind(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return 0;
+    std::lock_guard lock(stateMutex);
+    return slots[port].state.deviceKind;
+}
+
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& published) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);

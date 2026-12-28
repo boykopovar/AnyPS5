@@ -1381,8 +1381,9 @@ bool APS5_VABI scePadIsValidHandle(std::int32_t handle, std::int32_t portType) {
 }
 
 bool APS5_VABI scePadIsDS4Connected(std::int32_t handle) {
-    (void)handle;
-    return false;
+    if (!Pad::IsInitialized() || !KnownHandle(handle) || SpecialHandle(handle)) return false;
+    const int port = PortOf(handle);
+    return port >= 0 && Pad::IsConnected(port) && Pad::DeviceKind(port) == PAD_DEVICE_TYPE_DUAL_SHOCK_4;
 }
 
 bool APS5_VABI scePadIsBlasterConnected(std::int32_t handle) {

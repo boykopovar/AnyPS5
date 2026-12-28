@@ -88,6 +88,7 @@ void SetAngularVelocityDeadband(int port, bool enabled);
 void SetAngularVelocityDeadband(bool enabled);
 void SetConnected(int port, bool connected);
 bool IsConnected(int port);
+std::uint8_t DeviceKind(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
