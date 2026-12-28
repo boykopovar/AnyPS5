@@ -226,8 +226,10 @@ selector per input.
 
 ## Reading a saturated benchmark interval
 
-Before comparing runs, inspect a retained interval with
-`python tools/benchmark_compare.py summarize capture.json.gz --intervals 0:1 --json`.
+Inspect the same retained intervals you plan to compare for each capture. For example,
+`python tools/benchmark_compare.py summarize capture.json.gz --intervals 0:1 --json`
+checks only the first retained interval. Replace `0:1` with the run's `START:COUNT` selection
+or omit `--intervals` if the comparison uses all retained intervals.
 Check `metrics.saturated_frames` alongside `metrics.frame_ms`. For example, if the last two
 values in a sorted sample of 100 frames are saturated, p50 and p90 still have recorded durations.
 The p99 sample falls in the saturated tail, so p99, max and `mean_frame_ms` are `null`.
