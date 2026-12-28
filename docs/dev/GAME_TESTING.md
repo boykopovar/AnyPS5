@@ -224,6 +224,18 @@ Each trace selector must match exactly one row. For periodic summaries with an e
 row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
 selector per input.
 
+### Numbers for a perf pull request
+
+`tools/performance_pair.py` builds a pull request and the `main` commit it is based on, captures the same scene with both, and writes the numbers that remove the `perf numbers missing` label:
+
+```sh
+python tools/performance_pair.py PPSA00001 --games games --pull 1234 --trace-seconds 30:10 --seconds 120 --scene "Level and position, fixed camera, default settings" --out pair
+```
+
+It builds and runs the code of the pull request, so review it first. The sources and builds stay under `--out` and are reused by the next run. Pass compiler settings with `--cmake-arg`. `--builds <main> <change>` uses two finished build directories instead.
+
+Each build is captured `--rounds` times (default 2) with the performance profile above, in the order main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. The tool stops when a capture is incomplete, ran another commit, had local changes, or differs from the first in its recorded configuration. `report.md` holds a table and every summary line, and is meant to be pasted into the description. The tool also prints the traces to attach and writes a digest of each. A row marked `overlap` shows no difference larger than the variation between runs of one build.
+
 ## Reading a saturated benchmark interval
 
 Inspect the same retained intervals you plan to compare for each capture. For example,
