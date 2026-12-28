@@ -17,8 +17,13 @@ struct PerformanceTraceTestAccess {
 int main() {
     const auto before = AgcDriver::PerformanceTrace::SubmitWaits();
     AgcDriver::PerformanceTraceTestAccess::AddGpuWriteWait(std::chrono::steady_clock::duration{-1});
+    AgcDriver::PerformanceTraceTestAccess::AddGpuWriteWait(std::chrono::steady_clock::duration::zero());
+    const auto positive = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds{250});
+    if (std::chrono::duration_cast<std::chrono::nanoseconds>(positive).count() != 250)
+        throw std::runtime_error("submit accounting: the steady clock cannot represent the 250 ns test duration");
+    AgcDriver::PerformanceTraceTestAccess::AddGpuWriteWait(positive);
     const auto counts = AgcDriver::SubmitWaitCountsSince(AgcDriver::PerformanceTrace::SubmitWaits(), before);
-    if (counts.gpuWriteWaits != 1 || counts.gpuWriteWaitNs != 0 || counts.submits != decltype(counts.submits){})
-        throw std::runtime_error("submit accounting: a negative GPU write wait was not counted with zero duration");
-    std::cout << "submit accounting: a negative GPU write wait was counted with zero duration\n";
+    if (counts.gpuWriteWaits != 3 || counts.gpuWriteWaitNs != 250 || counts.submits != decltype(counts.submits){})
+        throw std::runtime_error("submit accounting: negative, zero and positive GPU write waits did not produce three events totaling 250 ns");
+    std::cout << "submit accounting: negative, zero and positive GPU write waits produced three events totaling 250 ns\n";
 }
