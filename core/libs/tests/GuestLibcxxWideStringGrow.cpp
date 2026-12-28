@@ -54,7 +54,7 @@ std::uintptr_t descriptorAddress = 0;
 bool descriptorHookFired = false;
 
 void ThrowingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
-    if (address == descriptorAddress && bytes == sizeof(Representation) && !descriptorHookFired) {
+    if (address == descriptorAddress && bytes == sizeof(std::uintptr_t) && !descriptorHookFired) {
         descriptorHookFired = true;
         throw std::runtime_error("descriptor write hook");
     }
@@ -64,8 +64,10 @@ void* secondPage = nullptr;
 std::uintptr_t straddlingDescriptor = 0;
 bool straddlingProtected = false;
 
-void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
-    if (address != straddlingDescriptor || bytes != sizeof(Representation) || straddlingProtected) return;
+void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t) {
+    if (straddlingProtected || address < straddlingDescriptor ||
+        address >= straddlingDescriptor + sizeof(Representation))
+        return;
     straddlingProtected = true;
 #ifdef _WIN32
     DWORD oldProtect = 0;
