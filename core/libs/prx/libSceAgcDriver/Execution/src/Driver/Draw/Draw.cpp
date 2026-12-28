@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
@@ -677,6 +678,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         throw;
     }
     const auto& graphics = decode->state;
+    if (std::ranges::any_of(decode->programs, [](const DrawProgram& program) { return SkippedShader(program.binary.codeAddress); })) {
+        NoteResultWarning(ResultWarning::DrawSkipped);
+        return drawn();
+    }
     const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
     if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
         split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
@@ -690,7 +695,6 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     for (const auto& patch : userPatches) writablePrograms[patch.program].userData[patch.index] = patch.value;
     tail.programs = writesPrograms ? &writablePrograms : &decode->programs;
     const auto& programs = *tail.programs;
-    if (std::any_of(programs.begin(), programs.end(), [](const DrawProgram& program) { return SkippedShader(program.binary.codeAddress); })) return drawn();
     const bool emptyIndirectSkip = EmptyIndirectSkip();
     auto& cpuIndirectPrograms = CpuIndirectPrograms();
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
@@ -765,6 +769,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         const auto descriptor = Graphics::MeshIndexBufferDescriptor(parameters);
         std::copy(descriptor.begin(), descriptor.end(), words.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     };
+    if (graphics.stages.mesh) drawParameters.indexCount = tail.resolvedParameters.indexCount = drawParameters.GuestIndexCount();
+    if (graphics.stages.tessellation) drawParameters.indexCount = tail.resolvedParameters.indexCount = drawParameters.PatchIndexCount(graphics.stages.tessellation->inputControlPoints);
     if (!drawParameters.indirect) setMeshIndexBuffer(drawParameters);
     else if (graphics.stages.mesh) setMeshIndexBuffer(Pm4::DrawParameters{drawParameters.indexAddress, std::max(drawParameters.indexCount, 1u), drawParameters.indexSize, 1, 0, drawParameters.indexed});
     const std::vector<Role>& roles = decode->roles;
@@ -887,6 +893,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 }
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
+                NoteResultWarning(ResultWarning::DrawNotCompiled);
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
             } catch (const RefusedDraw& refused) {
                 CaptureTrace::Log("draw-refused submission=%llu offset=%zu finisher=1 reason=%.256s", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset, refused.what());

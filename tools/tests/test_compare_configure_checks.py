@@ -187,6 +187,22 @@ class Tests(unittest.TestCase):
             }],
         })
 
+    def test_nul_cache_input_is_rejected_in_either_operand(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        valid = b"//Test FIRST\nFIRST:INTERNAL=1\n"
+        invalid = valid + b"//Test SECOND\nSECOND:INTERNAL=a\0b\n"
+        for path in (baseline, candidate):
+            with self.subTest(path=path):
+                baseline.write_bytes(valid)
+                candidate.write_bytes(valid)
+                path.write_bytes(invalid)
+                result = self.run_tool(baseline, candidate)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{path}:4", result.stderr)
+                self.assertIn("NUL byte", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

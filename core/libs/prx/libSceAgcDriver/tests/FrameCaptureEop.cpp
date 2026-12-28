@@ -53,8 +53,11 @@ struct DriverTestAccess {
     }
     static void Complete(std::uint64_t serial) {
         auto& driver = Driver::Get();
-        std::lock_guard lock(driver.mutex);
-        driver.markCompleted(serial);
+        {
+            std::lock_guard lock(driver.mutex);
+            driver.markCompleted(serial);
+        }
+        driver.changed.notify_all();
     }
 };
 
@@ -299,6 +302,65 @@ void testClockHeldWhileStoring() {
     for (std::size_t frame = 0; frame < times.size(); ++frame) {
         check(times[frame] <= clock[frame] && (frame == 0 || times[frame] >= clock[frame - 1]), "the title time of frame boundary " + std::to_string(frame) + " lies outside the call that ended the frame");
     }
+}
+
+std::int64_t clockRunWhile(const std::function<void()>& body) {
+    const auto before = sceKernelGetProcessTime();
+    body();
+    return static_cast<std::int64_t>(sceKernelGetProcessTime() - before);
+}
+
+void testClockHeldWhileRecorderWaits() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::chrono::milliseconds Wait(50);
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const std::filesystem::path directory(captureDirectory());
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    auto* const display = allocate();
+    AgcDriverWaitIdle_nid_postfix();
+    const auto pause = [&] { std::this_thread::sleep_for(Wait); };
+    std::int64_t startRan = -1;
+    AgcDriver::FrameRecorder::SetStartIdleWaitForTest([&] {
+        startRan = clockRunWhile(pause);
+        return true;
+    });
+    struct Restore {
+        AgcDriver::FrameRecorder& recorder;
+        ~Restore() {
+            AgcDriver::FrameRecorder::SetStartIdleWaitForTest({});
+            recorder.SetSettlementWaitObserverForTest({});
+        }
+    } restore{*recorder};
+    recorder->FrameBoundary();
+    check(std::filesystem::exists(directory / FrameCaptureWriter::MemoryName), "the capture did not start at the first frame boundary");
+    check(startRan == 0, "the title's clock ran " + std::to_string(startRan) + " us while the recorder waited for the driver to go idle before its snapshot");
+
+    block[0] = std::byte{1};
+    const auto settling = DriverTestAccess::Accept(1) + 1;
+    std::int64_t settleRan = -1;
+    recorder->SetSettlementWaitObserverForTest([&] {
+        if (settleRan < 0) settleRan = clockRunWhile(pause);
+        DriverTestAccess::Complete(settling);
+    });
+    recorder->Suspend([] {});
+    recorder->SetSettlementWaitObserverForTest({});
+    check(settleRan >= 0, "the recorder did not wait for submitted GPU work before storing a title write");
+    check(settleRan == 0, "the title's clock ran " + std::to_string(settleRan) + " us while the recorder waited for submitted GPU work before storing a title write");
+
+    recorder->PresentBuffer(AgcDriver::DisplayBuffer{reinterpret_cast<std::uintptr_t>(display), 0x8000000000000000ull, 64, 64, 1, 64});
+    const auto drawing = DriverTestAccess::Accept(1) + 1;
+    std::int64_t referenceRan = -1;
+    std::thread completer([&] {
+        std::this_thread::sleep_for(Wait * 4);
+        referenceRan = clockRunWhile(pause);
+        DriverTestAccess::Complete(drawing);
+    });
+    recorder->FrameBoundary();
+    completer.join();
+    check(std::filesystem::exists(directory / FrameCaptureWriter::HeaderName), "the capture did not finish at the second frame boundary");
+    check(referenceRan == 0, "the title's clock ran " + std::to_string(referenceRan) + " us while the recorder waited for the driver to go idle before storing the reference frames");
 }
 
 void testRewindTailFramesCount() {
@@ -858,6 +920,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "clock") {
             testClockHeldWhileStoring();
             std::puts("frame capture clock tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "clock_waits") {
+            testClockHeldWhileRecorderWaits();
+            std::puts("frame capture clock wait tests passed");
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "rewind") {

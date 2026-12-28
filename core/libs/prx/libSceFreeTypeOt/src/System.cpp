@@ -8,6 +8,7 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,10 +122,12 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
     std::filesystem::path hostPath;
     if (ResolvePathError_nid_no_patch(path.c_str(), hostPath) != 0) return CannotOpenResource;
     std::error_code error;
-    const auto status = std::filesystem::status(hostPath, error);
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
+    if (error) return CannotOpenResource;
+    const auto status = std::filesystem::status(nativePath, error);
     if (error || !std::filesystem::exists(status)) return CannotOpenResource;
     if (!std::filesystem::is_regular_file(status)) NotImplemented_nid_no_patch(__func__);
-    auto file = std::make_unique<std::ifstream>(hostPath, std::ios::binary);
+    auto file = std::make_unique<std::ifstream>(nativePath, std::ios::binary);
     if (!*file) return CannotOpenResource;
     file->seekg(0, std::ios::end);
     const std::streamoff size = file->tellg();

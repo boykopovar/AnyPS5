@@ -31,6 +31,7 @@ constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP = 0x10000;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_FORCE = 0x1;
 constexpr std::uint32_t SAVE_DATA_UMOUNT_MODE_INVALIDATE = 0x2;
 constexpr std::uint32_t SAVE_DATA_PREPARE_MODE_MASK = 0x3;
+constexpr std::uint32_t SAVE_DATA_MEMORY_SYNC_BLOCKING = 1;
 constexpr std::uint32_t SAVE_DATA_COMMIT_MODE_BACKUP = 0x1;
 
 constexpr std::uint64_t SAVE_DATA_BLOCKS_MIN2 = 96;

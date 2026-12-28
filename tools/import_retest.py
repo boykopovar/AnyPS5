@@ -33,7 +33,26 @@ def read_input(path):
 def tracker_rows(text):
     rows = {}
     for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+        row = raw.strip()
+        cells = []
+        separators = []
+        start = 0
+        backslashes = 0
+        for index, character in enumerate(row):
+            if character == "\\":
+                backslashes += 1
+                continue
+            if character == "|" and backslashes % 2 == 0:
+                cells.append(row[start:index])
+                separators.append(index)
+                start = index + 1
+            backslashes = 0
+        cells.append(row[start:])
+        if separators and separators[0] == 0:
+            cells.pop(0)
+        if separators and separators[-1] == len(row) - 1:
+            cells.pop()
+        cells = [cell.strip() for cell in cells]
         if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
             raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):

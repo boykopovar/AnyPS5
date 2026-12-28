@@ -113,7 +113,7 @@ void writeLibcHandle(int* handle, int value) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(handle, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
+    if (!copied) GuestFault_nid_no_patch("sceSysmoduleMapLibcForLibkernel");
 }
 
 int loadLibcForLibkernel(const char* path, int* handle, KernelModule (*loader)(const char*)) {
@@ -567,9 +567,7 @@ int APS5_VABI sceSysmoduleMapLibcForLibkernel(int* handle) {
         writable = guard.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle));
     }
     errno = savedErrno;
-    if (!writable) {
-        throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");
-    }
+    if (!writable) GuestFault_nid_no_patch(__func__);
     bool preloaded;
     KernelModule (*loader)(const char*);
     const char* (*sandboxSource)();

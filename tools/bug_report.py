@@ -87,18 +87,26 @@ def redact(text, *, home, user, host):
     return IPV4.sub("<ip>", text)
 
 
-def redact_report(value, identity):
+def redact_report(value, identity, schema=None):
+    if schema is None:
+        schema = {}
+        if (isinstance(value, dict) and value.get("format") == "anyps5-report"
+                and type(value.get("version")) is int and value["version"] == 1):
+            path = Path(__file__).resolve().parents[1] / "docs/run-report.schema.json"
+            with suppress(FileNotFoundError):
+                schema = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(value, str):
         return redact(value, **identity)
     if isinstance(value, list):
-        return [redact_report(item, identity) for item in value]
+        return [redact_report(item, identity, schema.get("items", {})) for item in value]
     if isinstance(value, dict):
+        properties = schema.get("properties", {})
         result = {}
         for key, item in value.items():
-            redacted_key = redact_report(key, identity)
+            redacted_key = key if key in properties else redact(key, **identity)
             if redacted_key in result:
                 raise ValueError("duplicate JSON object keys after redaction")
-            result[redacted_key] = redact_report(item, identity)
+            result[redacted_key] = redact_report(item, identity, properties.get(key, {}))
         return result
     return value
 

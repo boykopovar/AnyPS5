@@ -22,6 +22,7 @@
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 namespace {
 
@@ -225,7 +226,10 @@ int BeginOpen(FontLibrary library, FontHandle* pFontHandle, std::uint32_t& libra
 }
 
 std::shared_ptr<const std::vector<unsigned char>> ReadFileBytes(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
+    std::error_code error;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(path, error);
+    if (error) return nullptr;
+    std::ifstream file(nativePath, std::ios::binary);
     if (!file) return nullptr;
     std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     if (file.bad()) return nullptr;
