@@ -4305,15 +4305,50 @@ std::map<std::uint64_t, HtileFillState>& htileFillStates() {
 
 std::uint64_t htileFillSerial = 0u;
 
-struct HeldHtile {
-    std::size_t bytes = 0u;
-    std::uint64_t serial = 0u;
-};
+class ClearedHtileUse {
+public:
+    ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target);
+    ClearedHtileUse(const ClearedHtileUse&) = delete;
+    ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
+    ~ClearedHtileUse() { Release(true); }
+    bool Cleared() const { return !record.empty(); }
+    void Consume() { Release(false); }
+    static bool Holds(std::uint64_t address) {
+        for (const auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() == address) return true;
+        }
+        return false;
+    }
+    static void ForgetWritten(std::uint64_t begin, std::uint64_t end) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->record.key() < end && begin < use->record.key() + use->record.mapped()) use->restorable = false;
+        }
+    }
+    static void ForgetFill(std::uint64_t serial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial == serial) use->restorable = false;
+        }
+    }
+    static bool RevertFill(std::uint64_t serial, std::size_t previousBytes, std::uint64_t previousSerial) {
+        for (auto* use = first; use != nullptr; use = use->next) {
+            if (use->serial != serial) continue;
+            use->record.mapped() = previousBytes;
+            use->serial = previousSerial;
+            return true;
+        }
+        return false;
+    }
 
-std::map<std::uint64_t, HeldHtile>& heldHtiles() {
-    static auto* held = new std::map<std::uint64_t, HeldHtile>();
-    return *held;
-}
+private:
+    void Release(bool restore);
+
+    inline static ClearedHtileUse* first = nullptr;
+    std::unique_lock<std::recursive_mutex>& lock;
+    std::map<std::uint64_t, std::size_t>::node_type record;
+    std::uint64_t serial = 0u;
+    bool restorable = true;
+    ClearedHtileUse* next = nullptr;
+};
 
 bool pendingHtileFill(std::uint64_t address) {
     const auto& states = htileFillStates();
@@ -4323,7 +4358,7 @@ bool pendingHtileFill(std::uint64_t address) {
 
 void publishRegisteredHtileFills() {
     const auto& cleared = clearedHtiles();
-    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first) && !heldHtiles().contains(state.first); });
+    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first) && !ClearedHtileUse::Holds(state.first); });
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
@@ -4346,41 +4381,26 @@ std::vector<bool> takeClearedHtiles(std::span<const DepthTarget> targets) {
     return taken;
 }
 
-class ClearedHtileUse {
-public:
-    ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
-        const auto found = findClearedHtile(target);
-        if (found == clearedHtiles().end()) return;
-        const auto taken = htileFillStates()[found->first].serial;
-        heldHtiles()[found->first] = {found->second, taken};
-        address = found->first;
-        serial = taken;
-        clearedHtiles().erase(found);
-    }
-    ClearedHtileUse(const ClearedHtileUse&) = delete;
-    ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
-    ~ClearedHtileUse() { Release(true); }
-    bool Cleared() const { return address != 0u; }
-    void Consume() { Release(false); }
+ClearedHtileUse::ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
+    const auto found = findClearedHtile(target);
+    if (found == clearedHtiles().end()) return;
+    const auto state = htileFillStates().find(found->first);
+    if (state != htileFillStates().end()) serial = state->second.serial;
+    record = clearedHtiles().extract(found);
+    next = std::exchange(first, this);
+}
 
-private:
-    void Release(bool restore) {
-        if (address == 0u) return;
-        if (!lock.owns_lock()) lock.lock();
-        const auto held = heldHtiles().find(address);
-        if (held != heldHtiles().end() && held->second.serial == serial) {
-            const auto state = htileFillStates().find(address);
-            if (restore && state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().try_emplace(address, held->second.bytes);
-            heldHtiles().erase(held);
-        }
-        address = 0u;
-        publishRegisteredHtileFills();
-    }
-
-    std::unique_lock<std::recursive_mutex>& lock;
-    std::uint64_t address = 0u;
-    std::uint64_t serial = 0u;
-};
+void ClearedHtileUse::Release(bool restore) {
+    if (record.empty()) return;
+    if (!lock.owns_lock()) lock.lock();
+    auto** link = &first;
+    while (*link != this) link = &(*link)->next;
+    *link = next;
+    const auto state = htileFillStates().find(record.key());
+    if (restore && restorable && state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().insert(std::move(record));
+    record = {};
+    publishRegisteredHtileFills();
+}
 
 std::vector<DepthSurface*> drawnDepths;
 
@@ -6005,7 +6025,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     forgetHtileReads(address, bytes);
     forgetReplacedCopies(address, end);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
-    std::erase_if(heldHtiles(), [&](const auto& held) { return held.first < end && address < held.first + held.second.bytes; });
+    ClearedHtileUse::ForgetWritten(address, end);
     publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
@@ -7561,11 +7581,11 @@ void DropHtileFill(HtileFillNote& note) noexcept {
         auto& states = htileFillStates();
         if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) {
             if (note.previousBytes.has_value()) {
-                clearedHtiles()[note.address] = *note.previousBytes;
+                if (!ClearedHtileUse::RevertFill(note.serial, *note.previousBytes, note.previousSerial)) clearedHtiles()[note.address] = *note.previousBytes;
                 found->second = {note.previousSerial, note.previousPending};
             } else {
                 clearedHtiles().erase(note.address);
-                heldHtiles().erase(note.address);
+                ClearedHtileUse::ForgetFill(note.serial);
             }
             publishRegisteredHtileFills();
         }
