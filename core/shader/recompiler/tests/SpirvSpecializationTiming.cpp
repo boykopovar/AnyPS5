@@ -143,6 +143,7 @@ int main() {
                 i, offset, static_cast<unsigned long long>(result.specializationId), result.pushConstants.size(), static_cast<unsigned long long>(result.userDataRegisterReads));
             return 1;
         }
+        spirvWords = result.spirv.size();
     }
     const double total = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     std::sort(times.begin(), times.end());
