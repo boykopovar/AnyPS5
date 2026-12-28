@@ -3861,24 +3861,28 @@ struct RegistrationColumn {
     std::uint32_t stride;
     std::uint32_t offset;
     std::uint32_t dwords;
+    std::uint32_t keys;
     bool indirect;
     bool pointer;
     bool pointerKeyed;
+    bool layoutOnly;
+    bool lazyLinear;
     std::weak_ptr<const void> codes;
     std::weak_ptr<const void> words;
     std::vector<std::uint64_t> addresses;
 
     RegistrationColumn(std::uint32_t index, const ImageTableColumnSnapshot& column)
         : index(index), base(column.base), size(column.size), addend(column.addend), stride(column.stride), offset(column.offset),
-          dwords(column.dwords), indirect(column.indirect), pointer(column.pointer), pointerKeyed(column.pointerKeyed),
-          codes(column.codes.Identity()), words(column.words.Identity()) {
+          dwords(column.dwords), keys(column.keys), indirect(column.indirect), pointer(column.pointer), pointerKeyed(column.pointerKeyed),
+          layoutOnly(column.layoutOnly), lazyLinear(column.lazyLinear), codes(column.codes.Identity()), words(column.words.Identity()) {
         if (indirect) addresses = column.addresses;
     }
 
     bool Matches(const ImageTableColumnSnapshot& column) const {
         return column.codes.Shares(codes) && column.words.Shares(words) && base == column.base && size == column.size &&
-               addend == column.addend && stride == column.stride && offset == column.offset && dwords == column.dwords &&
-               indirect == column.indirect && pointer == column.pointer && pointerKeyed == column.pointerKeyed && (!indirect || addresses == column.addresses);
+               addend == column.addend && stride == column.stride && offset == column.offset && dwords == column.dwords && keys == column.keys &&
+               indirect == column.indirect && pointer == column.pointer && pointerKeyed == column.pointerKeyed &&
+               layoutOnly == column.layoutOnly && lazyLinear == column.lazyLinear && (!indirect || addresses == column.addresses);
     }
 };
 
