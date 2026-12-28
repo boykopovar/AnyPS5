@@ -147,16 +147,16 @@ TextStream& Double(TextStream& stream, double value) {
 }
 
 bool HasFlag(const TextStream& stream, unsigned flag) {
-    return (stream.formattingFlags & flag) != 0;
+    return (NKWebKit::WtfAbi::FormattingFlags(stream) & flag) != 0;
 }
 
 TextStream& RespectingIntegers(TextStream& stream, double value) {
     struct Restore {
         TextStream& stream;
         unsigned flags;
-        ~Restore() { stream.formattingFlags = flags; }
-    } restore{stream, stream.formattingFlags};
-    stream.formattingFlags |= NumberRespectingIntegers;
+        ~Restore() { NKWebKit::WtfAbi::SetFormattingFlags(stream, flags); }
+    } restore{stream, NKWebKit::WtfAbi::FormattingFlags(stream)};
+    NKWebKit::WtfAbi::SetFormattingFlags(stream, restore.flags | NumberRespectingIntegers);
     return Double(stream, value);
 }
 
@@ -572,8 +572,8 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_15
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(TextStream& stream, const WebCore::TransformationMatrix& value) {
     struct IndentScope {
         TextStream& stream;
-        explicit IndentScope(TextStream& s) : stream(s) { ++stream.indent; }
-        ~IndentScope() { --stream.indent; }
+        explicit IndentScope(TextStream& s) : stream(s) { ++NKWebKit::WtfAbi::Indent(stream); }
+        ~IndentScope() { --NKWebKit::WtfAbi::Indent(stream); }
     } scope{stream};
     Text(stream, "\n");
     for (int row = 0; row < 4; ++row) {
@@ -666,16 +666,11 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6
         if (!GuestCopyIn_nid_no_patch(items.data() + index, vector.buffer + index, chunk * sizeof(items[0]))) APS5_INVALID_ARG_EX;
         index += chunk;
     }
-    Text(stream, "[");
-    unsigned count = 0;
     for (unsigned index = 0; index < vector.size; ++index) {
-        if (count) Text(stream, ", ");
+        if (index) Text(stream, " ");
         _ZN3WTF10TextStreamlsEm(&stream, items[index]);
-        ++count;
-        if (count == stream.containerSizeLimit) break;
     }
-    if (count != vector.size) Text(stream, ", ...");
-    return Text(stream, "]");
+    return stream;
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_24ScrollableAreaParametersE(TextStream& stream, WebCore::ScrollableAreaParameters value) {

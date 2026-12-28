@@ -20,6 +20,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -754,7 +755,7 @@ public:
         GuestMemory::CheckRange(reinterpret_cast<const void*>(target.address), bytes, 1u, true);
         Require(!Recorder::SnapshotWriteOverlaps(target.address, bytes), "pending guest writes overlap native color publication");
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{target.address, end}}};
-        Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
+        Require(!StorageTexture::AnyPendingInside(ranges), "pending storage image results overlap native color publication");
         const auto used = use->writes.load(std::memory_order_acquire);
         Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && (snapshot.kept.empty() ? !GuestMemory::StoredOver(target.address, bytes, used) : GuestMemory::DriverStoredRanges_nid_no_patch(target.address, static_cast<std::size_t>(guardedColorBytes(target)), used) == snapshot.kept)), "guest color was written before native multisample publication");
         GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
@@ -799,7 +800,7 @@ public:
         });
         const std::array<std::uint32_t, 5> key{static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a), static_cast<std::uint32_t>(viewType)};
         auto& texture = textures[key];
-        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, 0, std::shared_ptr<OwnedImage>{}, orderFormat != VK_FORMAT_UNDEFINED ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{0});
+        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, 0, std::shared_ptr<OwnedImage>{}, VK_IMAGE_USAGE_SAMPLED_BIT);
         return {shared_from_this(), texture.get()};
     }
 
@@ -2478,8 +2479,7 @@ void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std
     try {
         publishColorOwners(overlapping, false);
     } catch (const std::runtime_error& error) {
-        static std::atomic<bool> reported{false};
-        if (!reported.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[gpu] a multisampled color target under a GPU read of 0x%llx+0x%zx was not published: %s\n", static_cast<unsigned long long>(address), bytes, error.what());
+        if (NoteResultWarning(ResultWarning::MultisampleTargetNotPublished) == 0) std::fprintf(stderr, "[gpu] a multisampled color target under a GPU read of 0x%llx+0x%zx was not published: %s\n", static_cast<unsigned long long>(address), bytes, error.what());
     }
 }
 

@@ -84,16 +84,22 @@ def measure(sha, require_shaders=True):
     ]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
-        if hasattr(tarfile, "data_filter"):
-            archive.extractall(root, filter="data")
-        else:
-            archive.extractall(root)
+        try:
+            archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(root, filter="data")
+            else:
+                archive.extractall(root)
+        except OSError as error:
+            raise ValueError(f"{sha}: could not extract source archive: {error}") from error
         saved = progress.PRX, progress.OPCODES
         progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
         legacy = None
         try:
-            libraries = progress.collect_libraries()
+            try:
+                libraries = progress.collect_libraries()
+            except OSError as error:
+                raise ValueError(f"{sha}: could not scan library sources: {error}") from error
             try:
                 shader_source = progress.collect_shader_source(root)
             except (OSError, AttributeError, progress.shader_scan.ScanError):
@@ -371,11 +377,14 @@ def daily(points):
             for q, p in zip(points, points[1:])]
     if not bars:
         return ""
-    step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
-    lowest = min(min(change for _, _, change, _ in bars), 0)
+    highest, lowest = max(change for _, _, change, _ in bars), min(change for _, _, change, _ in bars)
+    step, magnitude = scale(max(highest, -lowest, 1))
+    axis_min = -((abs(lowest) + step - 1) // step * step) if lowest < 0 else 0
+    axis_max = ((highest + step - 1) // step * step) if highest > 0 else (0 if lowest < 0 else magnitude)
     height, top, plot_height = 214, 34, 150
-    base = top + plot_height * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * plot_height
+    axis_span = axis_max - axis_min
+    py = lambda v: top + (axis_max - v) / axis_span * plot_height
+    base = py(0)
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
     period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
     heading = f"System library functions implemented {period}"
@@ -384,16 +393,16 @@ def daily(points):
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
            f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{heading}</text>']
-    for tick in range(0, peak + 1, step):
+    for tick in range(axis_min, axis_max + 1, step):
         out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
     for index, (start, day, change, days) in enumerate(bars):
-        span = day if days == 1 else f"{start} to {day}"
+        interval = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
                    f'fill="{LIBRARY_SERIES[2]}"/>')
         out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
-                   f'<title>{span}: {change:+,} implemented</title></rect>')
+                   f'<title>{interval}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
