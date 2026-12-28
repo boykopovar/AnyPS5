@@ -1108,7 +1108,7 @@ static bool running_title(const SceSaveDataTitleId* titleId) {
 
 static constexpr std::size_t BACKUP_READ_CHUNK = 65536;
 
-static bool backup_file_readable(const std::string& path) {
+static bool backup_file_readable(const std::filesystem::path& path) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(path, error) || error) {
         return false;
@@ -1136,36 +1136,46 @@ static bool backup_payload_intact(const std::string& backup) {
         if (entry_is_directory(*it)) {
             continue;
         }
-        if (!it->is_regular_file(error) || error || !backup_file_readable(it->path().string())) {
+        if (!it->is_regular_file(error) || error || !backup_file_readable(it->path())) {
             return false;
         }
     }
     return !error;
 }
 
-static bool parse_backup_blocks(const std::string& path) {
-    std::ifstream file(path);
+static bool parse_backup_blocks(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
     if (!file) {
         return false;
     }
     file >> std::ws;
+    if (file.bad()) {
+        return false;
+    }
     const auto first = file.peek();
-    if (first < '0' || first > '9') {
+    if (file.bad() || first < '0' || first > '9') {
         return false;
     }
     std::uint64_t blocks = 0;
     while (file.peek() >= '0' && file.peek() <= '9') {
+        if (file.bad()) {
+            return false;
+        }
         const auto digit = static_cast<std::uint64_t>(file.get() - '0');
-        if (blocks > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+        if (file.bad() || blocks > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
             return false;
         }
         blocks = blocks * 10 + digit;
     }
-    if (blocks == 0) {
+    if (blocks == 0 || file.bad()) {
         return false;
     }
     file >> std::ws;
-    return file.peek() == std::ifstream::traits_type::eof();
+    if (file.bad()) {
+        return false;
+    }
+    const auto trailing = file.peek();
+    return !file.bad() && trailing == std::ifstream::traits_type::eof() && file.eof();
 }
 
 static bool backup_blocks_intact(const std::string& backup) {
@@ -1183,7 +1193,7 @@ static bool backup_blocks_intact(const std::string& backup) {
     return parse_backup_blocks(blocks_path(backup));
 }
 
-static bool same_file_bytes(const std::string& left, const std::string& right) {
+static bool same_file_bytes(const std::filesystem::path& left, const std::filesystem::path& right) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(left, error) || error || !std::filesystem::is_regular_file(right, error) || error) {
         return false;
@@ -1219,7 +1229,7 @@ static bool same_backup_copy(const std::string& left, const std::string& right) 
             continue;
         }
         const auto relative = entry.path().lexically_relative(left);
-        if (!same_file_bytes(entry.path().string(), (std::filesystem::path(right) / relative).string())) {
+        if (!same_file_bytes(entry.path(), std::filesystem::path(right) / relative)) {
             return false;
         }
     }

@@ -727,6 +727,26 @@ void Integrity(const std::filesystem::path& executable) {
     Write(Backup / "save.blocks", blocks);
     Require(Run(executable, {"check", "old"}) == 0);
 
+    Write(Backup / "save.blocks", std::string("1\x1ax", 3));
+    const auto ctrlZBlocks = Tree(Backup);
+    Require(Run(executable, {"check", "invalid"}) == 0);
+    Require(Tree(Backup) == ctrlZBlocks);
+    Require(Run(executable, {"restore-failed", "old"}) == 0);
+    Require(Tree("_sd/kept") == live && Read("_sd/kept.param") == param && Read("_sd/kept.blocks") == liveBlocks);
+    Write(Backup / "save.blocks", blocks + "\r");
+    Require(Run(executable, {"check", "old"}) == 0);
+    Write(Backup / "save.blocks", blocks);
+
+    const auto unicodePayload = Backup / "save" / std::filesystem::path(u8"café.bin");
+    Write(unicodePayload, "unicode-payload");
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Run(executable, {"restore", "old"}) == 0);
+    Require(Read(std::filesystem::path("_sd/kept") / std::filesystem::path(u8"café.bin")) == "unicode-payload");
+    Require(std::filesystem::remove(unicodePayload));
+    Require(std::filesystem::remove(std::filesystem::path("_sd/kept") / std::filesystem::path(u8"café.bin")));
+    Require(Run(executable, {"check", "old"}) == 0);
+    Require(Tree(Backup) == original);
+
     Require(std::filesystem::remove(Backup / "save.blocks"));
     Require(!std::filesystem::exists(Backup / "save.blocks"));
     Require(Run(executable, {"check", "old"}) == 0);
