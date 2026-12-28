@@ -71,6 +71,7 @@ struct SpirvTargetOptions {
     bool nativeMinMaxF32 = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
 };
 

@@ -104,6 +104,16 @@ class CaptureEnvironment(unittest.TestCase):
         self.assertTrue(environment.keys().isdisjoint(removed))
         self.assertEqual(environment["APS5_TRACE_SECONDS"], "30:10")
 
+    def test_performance_excludes_pipeline_recording_and_skip_dump_overrides(self):
+        overrides = {"APS5_PIPELINE_INPUTS": "1", "APS5_SKIP_REQUEST_DUMPS": "-1"}
+        for base, recipe in ((overrides, {}), ({}, {name.lower(): value for name, value in overrides.items()})):
+            with self.subTest(base=base, recipe=recipe):
+                child, removed = performance_capture.clean_environment(
+                    base, {**recipe, "APS5_PIPELINE_INPUTS_MAX_MIB": "64"}, ".", "frames", (3, 2))
+                self.assertEqual(set(removed), set(base) | set(recipe))
+                self.assertTrue(child.keys().isdisjoint(removed))
+                self.assertEqual(child["APS5_PIPELINE_INPUTS_MAX_MIB"], "64")
+
     def test_videoout_telemetry_is_removed_from_inherited_and_recipe_settings(self):
         base = {"APS5_VIDEOOUT_TELEMETRY_DIR": "diagnostics"}
         recipe = {"aps5_videoout_flip_timing": "601:600"}
@@ -251,6 +261,7 @@ class InvalidSummaries(CaptureFixture):
         self.write_trace()
         for name, value in (("APS5_PROFILE_GPU", "0"), ("APS5_TRACE_BENCH", "0"), ("APS5_TRACE_SUMMARY_EVERY", "0"),
                             ("APS5_DUMP_FRAMES", "0"), ("APS5_SAMPLE_WORKER", "0"), ("APS5_FRAME_CAPTURE", "0"),
+                            ("APS5_PIPELINE_INPUTS", "1"), ("APS5_SKIP_REQUEST_DUMPS", "-1"),
                             ("APS5_PIPELINE_STATS", "0"), ("ANYPS5_LOG_FILE", "0"),
                             ("APS5_LOG_SYNC", "0"), ("APS5_LOG_TIMESTAMPS", "1"), ("APS5_SAVEDATA_TRACE", "1"),
                             ("APS5_VIDEOOUT_TELEMETRY_DIR", "<path>"), ("APS5_VIDEOOUT_FLIP_TIMING", "601:600")):
@@ -443,6 +454,34 @@ class LossEvidence(CaptureFixture):
                     expected = {"events": "unknown", "totals": "unknown"}
                 self.assertEqual(result["completeness"], expected)
                 self.assertTrue(result["warnings"])
+
+    def test_unbound_counts_do_not_imply_event_or_total_loss(self):
+        self.write_trace()
+        for draw, storage in ((7, 0), (0, 3), (7, 3), (0, 0)):
+            for totals in (False, True):
+                with self.subTest(draw=draw, storage=storage, totals=totals):
+                    summary = dict(self.summary, trace_dropped=bool(draw or storage or totals),
+                                   owned_draw_counts={"OwnedDraw.unbound": draw},
+                                   owned_storage_counts={"OwnedStorage.unbound": storage})
+                    if totals:
+                        summary["trace_dropped_threads"] = {"presenter": {"totals_full": True}}
+                    self.write_summary(summary)
+                    result = self.capture_fixture()
+                    self.assertEqual(result["state"], "complete", result)
+                    expected = {"events": "complete", "totals": "incomplete" if totals else "complete"}
+                    self.assertEqual(result["completeness"], expected)
+                    self.assertEqual("7 unbound draw counts could not be attributed." in result["warnings"], bool(draw))
+                    self.assertEqual("3 unbound storage counts could not be attributed." in result["warnings"], bool(storage))
+                    self.assertEqual(len(result["warnings"]), bool(draw) + bool(storage) + totals)
+
+    def test_invalid_unbound_counts(self):
+        self.write_trace()
+        for field, key in (("owned_draw_counts", "OwnedDraw.unbound"), ("owned_storage_counts", "OwnedStorage.unbound")):
+            for counts, dropped in (({key: 7}, False), ({key: True}, True), ({key: -1}, True), ({key: "7"}, True), ([], True)):
+                with self.subTest(field=field, counts=counts, dropped=dropped):
+                    self.write_summary(dict(self.summary, trace_dropped=dropped, **{field: counts}))
+                    for metadata_only in (False, True):
+                        self.assertEqual(self.capture_fixture(metadata_only=metadata_only)["state"], "invalid")
 
     def test_gpu_loss_without_first_loss_marker(self):
         self.summary["trace_dropped"] = True

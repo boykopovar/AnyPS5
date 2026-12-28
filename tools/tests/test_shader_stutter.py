@@ -65,6 +65,26 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(subject.category("Vulkan.ShaderWait"), "wait")
         self.assertEqual(subject.category("Vulkan.PipelineBarrierWait"), "wait")
 
+    def test_graphics_module_preparation_across_presents(self):
+        presents = [dict(ph="i", name="present", ts=t, args=dict(present=i))
+                    for i, t in enumerate([0, 20000, 40000])]
+        preparation = dict(ph="X", tid=1, ts=12000, dur=9000, name="Vulkan.GraphicsPipeline.modules_and_state")
+        trace = Trace(presents + [
+            dict(ph="X", tid=1, ts=12000, dur=11000, name="Vulkan.GraphicsPipeline"),
+            preparation,
+            dict(ph="X", tid=1, ts=21000, dur=2000, name="Vulkan.GraphicsPipeline.create"),
+            dict(ph="X", tid=2, ts=0, dur=1000, name="unrelated.modules_and_state")])
+        result = subject.analyze_stutter(trace, 16)
+        self.assertEqual(result["frames_with_activity"], 2)
+        self.assertEqual([row["by_phase_ms"] for row in result["slow"]],
+                         [{"prepare": 8}, {"prepare": 1, "create": 2}])
+        self.assertEqual(result["slow_overlap_ms"], 11)
+
+        prebuild = dict(ph="X", tid=1, ts=11000, dur=12000, name="Vulkan.GraphicsPipelinePrebuild")
+        nested = subject.analyze_stutter(Trace(presents + [prebuild, preparation]), 16)
+        self.assertEqual(nested["slow_overlap_ms"], 12)
+        self.assertEqual([row["by_phase_ms"] for row in nested["slow"]], [{"prepare": 9}, {"prepare": 3}])
+
     def test_union_of_intervals(self):
         self.assertEqual(subject.union_ms([(0, 1000), (500, 2000), (3000, 4000)]), 3.0)
         self.assertEqual(subject.union_ms([(5000, 6000), (0, 1000)]), 2.0)
@@ -140,6 +160,29 @@ class StutterTests(unittest.TestCase):
         self.assertEqual([first["overlap_ms"], second["overlap_ms"]], [5, 7])
         self.assertEqual(result["slow_overlap_ms"], 12)
 
+    def test_cli_comparison_keeps_job_inputs_and_delta_direction(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, end, cache in (("cold", 20000, "miss"), ("warm", 16000, "hit")):
+                events = [dict(ph="i", name="present", ts=t, args=dict(present=i))
+                          for i, t in enumerate((0, end))]
+                job = dict(shader="vs", queued_us=0, start_us=1000, end_us=4000, cache=cache)
+                (root / name).write_text(json.dumps(events), encoding="utf-8")
+                (root / (name + ".jobs")).write_text(json.dumps([job]), encoding="utf-8")
+            run = subprocess.run([sys.executable, subject.__file__, root / "cold", "--compare", root / "warm",
+                                  "--jobs", root / "cold.jobs", "--compare-jobs", root / "warm.jobs",
+                                  "--budget-ms", "16"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            result = json.loads(run.stdout)
+            self.assertEqual(result["first"]["hit_rate"], 0)
+            self.assertEqual(result["second"]["hit_rate"], 1)
+            self.assertEqual(result["slow_count_delta"], -1)
+            self.assertEqual(result["overlap_delta_ms"], -3)
+
+
     def test_queue(self):
         job = dict(shader="a", queued_us=0, start_us=1000, end_us=2000, cache="miss")
         result = subject.analyze_stutter(self.trace(), 16, [job, job, dict(job, cache="hit")])
@@ -162,6 +205,24 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(slow["by_phase_ms"], {"job": 3})
         self.assertEqual(result["slow_overlap_ms"], 3)
 
+
+    def test_incomplete_comparison_job_names_the_file_and_position(self):
+        import subprocess
+        import tempfile
+
+        job = dict(shader="vs", queued_us=0, start_us=1, end_us=2, cache="hit")
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            jobs = Path(directory) / "warm.json"
+            for broken, detail in ((None, "expected an object"), (dict(shader="vs"), "missing queued_us"),
+                                   (dict(job, cache="?"), "invalid shader job")):
+                jobs.write_text(json.dumps([job, broken]), encoding="utf-8")
+                run = subprocess.run([sys.executable, subject.__file__, trace, "--compare", trace,
+                                      "--compare-jobs", jobs], capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("warm.json: job 2: " + detail, run.stderr)
+                self.assertEqual(run.stdout, "")
 
     def test_unknown(self):
         self.assertIsNone(subject.category("DrawPipeline.Drain.packet"))

@@ -27,6 +27,7 @@ namespace {
 struct TargetFlag {
     const char* name;
     bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
 };
 
 constexpr std::array<TargetFlag, 15> targetFlags{{
@@ -39,17 +40,18 @@ constexpr std::array<TargetFlag, 15> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
     {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
-    {"nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32},
 }};
 
-constexpr std::array<TargetFlag, 2> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
@@ -1404,9 +1406,9 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
-        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
-        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
-        target.*flag.member = *recordedValue == 1u;
+        if (!recordedValue && !flag.offWhenAbsent) return std::string("incompatible: input missing: target ") + flag.name;
+        if (recordedValue.value_or(0u) > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue.value_or(0u) == 1u;
     }
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
         const auto recordedValue = value(storageReadFormatNames[index]);
