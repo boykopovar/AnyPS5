@@ -432,9 +432,14 @@ CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, g
 CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned count, int timeout, int* ready, bool poll) {
     if (timeout < 0) return CURLM_BAD_FUNCTION_ARGUMENT;
     if (count && !extra) NotImplemented_nid_no_patch("libcurl: null extra socket array");
-    GuestArena::HostWrite extraAccess(extra, static_cast<std::size_t>(count) * sizeof(*extra));
-    GuestArena::HostWrite readyAccess(ready, ready ? sizeof(*ready) : 0);
     try {
+        std::vector<guest_curl_waitfd> guestExtra(count);
+        if (count) {
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(guestExtra.data(), extra, static_cast<std::size_t>(count) * sizeof(*extra));
+            errno = savedErrno;
+            if (!copied) GuestFault_nid_no_patch(__func__);
+        }
         std::vector<curl_waitfd> native;
         std::vector<unsigned> indices;
         std::vector<std::shared_ptr<void>> held;
@@ -446,16 +451,16 @@ CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned cou
             std::shared_ptr<void> owner;
             std::uintptr_t socket = 0;
             curl_socket_t descriptor = CURL_SOCKET_BAD;
-            if (extra[index].fd < 0) descriptor = static_cast<curl_socket_t>(extra[index].fd);
-            else if (KernelLookupSocketNative_nid_no_patch(extra[index].fd, &owner, &socket)) {
+            if (guestExtra[index].fd < 0) descriptor = static_cast<curl_socket_t>(guestExtra[index].fd);
+            else if (KernelLookupSocketNative_nid_no_patch(guestExtra[index].fd, &owner, &socket)) {
                 descriptor = static_cast<curl_socket_t>(socket);
                 held.push_back(std::move(owner));
             } else {
 #ifdef __APPLE__
                 struct stat charStatus{};
-                if (::fstat(extra[index].fd, &charStatus) == 0 && S_ISCHR(charStatus.st_mode)) NotImplemented_nid_no_patch(__func__);
+                if (::fstat(guestExtra[index].fd, &charStatus) == 0 && S_ISCHR(charStatus.st_mode)) NotImplemented_nid_no_patch(__func__);
 #endif
-                GuestPollDescriptor probe{extra[index].fd, static_cast<short>(extra[index].events & 7), 0};
+                GuestPollDescriptor probe{guestExtra[index].fd, static_cast<short>(guestExtra[index].events & 7), 0};
                 if (poll_nid_postfix(&probe, 1, 0) < 0) NotImplemented_nid_no_patch("libcurl: extra descriptor probe failure");
                 if (probe.revents & 0x20) {
                     ++invalid;
@@ -465,17 +470,17 @@ CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned cou
                 NotImplemented_nid_no_patch("libcurl: non-socket extra descriptors on Windows");
 #else
                 struct stat status{};
-                if (::fstat(extra[index].fd, &status) != 0) NotImplemented_nid_no_patch("libcurl: extra descriptor identity failure");
+                if (::fstat(guestExtra[index].fd, &status) != 0) NotImplemented_nid_no_patch("libcurl: extra descriptor identity failure");
                 if (!S_ISFIFO(status.st_mode) && !S_ISREG(status.st_mode) && !S_ISCHR(status.st_mode))
                     NotImplemented_nid_no_patch("libcurl: virtual extra descriptor");
                 auto lease = std::make_unique<NativeGuard>(CURL_SOCKET_BAD);
-                lease->socket = ::fcntl(extra[index].fd, F_DUPFD_CLOEXEC, 0);
+                lease->socket = ::fcntl(guestExtra[index].fd, F_DUPFD_CLOEXEC, 0);
                 if (lease->socket == CURL_SOCKET_BAD) NotImplemented_nid_no_patch("libcurl: extra descriptor lease failure");
                 descriptor = lease->socket;
                 files.push_back(std::move(lease));
 #endif
             }
-            native.push_back({descriptor, extra[index].events, extra[index].revents});
+            native.push_back({descriptor, guestExtra[index].events, guestExtra[index].revents});
             indices.push_back(index);
         }
         if (invalid)
@@ -485,9 +490,21 @@ CURLMcode Wait_nid_no_patch(CURLM* multi, guest_curl_waitfd* extra, unsigned cou
                                  : ::curl_multi_wait(multi, native.data(), static_cast<unsigned>(native.size()), invalid ? 0 : timeout, &nativeReady);
         if (result == CURLM_OK) {
             if (invalid || nativeReady > 0)
-                for (unsigned index = 0; index < count; ++index) extra[index].revents = 0;
-            for (std::size_t index = 0; index < native.size(); ++index) extra[indices[index]].revents = native[index].revents;
-            if (ready) *ready = nativeReady + static_cast<int>(invalid);
+                for (unsigned index = 0; index < count; ++index) guestExtra[index].revents = 0;
+            for (std::size_t index = 0; index < native.size(); ++index) guestExtra[indices[index]].revents = native[index].revents;
+            if (count) {
+                const int savedErrno = errno;
+                const bool copied = GuestCopyOut_nid_no_patch(extra, guestExtra.data(), static_cast<std::size_t>(count) * sizeof(*extra));
+                errno = savedErrno;
+                if (!copied) GuestFault_nid_no_patch(__func__);
+            }
+            if (ready) {
+                const int totalReady = nativeReady + static_cast<int>(invalid);
+                const int savedErrno = errno;
+                const bool copied = GuestCopyOut_nid_no_patch(ready, &totalReady, sizeof(totalReady));
+                errno = savedErrno;
+                if (!copied) GuestFault_nid_no_patch(__func__);
+            }
         }
         return result;
     } catch (const std::bad_alloc&) {
