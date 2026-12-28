@@ -116,6 +116,8 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
+#include "prx/libSceNKWebKit/include/SecurityOriginFromStringExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityPolicyExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
@@ -322,6 +324,19 @@ std::vector<OriginAccessAllowlist>::iterator FindAllowlist(const SecurityOrigin&
 }
 
 namespace NKWebKit::WebCoreAbi {
+
+NKWebKit::WtfAbi::String SecurityPolicyReferrerToOriginString(const NKWebKit::WtfAbi::String& referrer) {
+    const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(&referrer);
+    const auto serialized = _ZNK7WebCore14SecurityOrigin8toStringEv(origin.get());
+    const auto view = NKWebKit::WtfAbi::ViewOf(serialized.impl);
+    std::u16string text;
+    for (unsigned i = 0; i < view.length; ++i) text.push_back(NKWebKit::WtfAbi::CodeUnitAt(view, i));
+    if (text == u"null") return {};
+    text.push_back(u'/');
+    if (view.length && !view.is8Bit) return _ZN3WTF10StringImpl6createEPKDsj(text.data(), static_cast<unsigned>(text.size()));
+    const std::string narrow(text.begin(), text.end());
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(narrow.data()), static_cast<unsigned>(narrow.size()));
+}
 
 bool SecurityPolicyRestrictAccessToLocal() {
     return localLoadPolicy != AllowLocalLoadsForAll;

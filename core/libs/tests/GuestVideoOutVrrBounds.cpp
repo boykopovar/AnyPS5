@@ -10,6 +10,8 @@
 static constexpr int SYSTEM_USER = 255;
 static constexpr int MAIN_BUS = 0;
 static constexpr int NEVER_OPENED_HANDLE = 2;
+static constexpr int INVALID_HANDLE = static_cast<int>(0x8029000Bu);
+static constexpr int UNKNOWN_HANDLE = 0x7ffffff0;
 
 static void Require(bool value) {
     if (!value) {
@@ -26,24 +28,10 @@ static bool RejectsPeg(int handle, std::uint64_t arg1, std::uint64_t arg2) {
     return false;
 }
 
-static bool RejectsUnpeg(int handle) {
-    try {
-        sceVideoOutVrrUnpegFromFixedRate(handle);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 int main() {
     VideoOutTestEnvironment environment;
 
     Require(sceVideoOutAddVrrStatusFlagsPrivilege() == 0);
-
-    Require(RejectsPeg(0, 0, 0));
-    Require(RejectsPeg(NEVER_OPENED_HANDLE, 0, 0));
-    Require(RejectsUnpeg(0));
-    Require(RejectsUnpeg(NEVER_OPENED_HANDLE));
 
     int handle = 0;
     try {
@@ -57,6 +45,11 @@ int main() {
     }
     Require(handle > 0);
 
+    for (const int unopened : {-1, 0, NEVER_OPENED_HANDLE, UNKNOWN_HANDLE}) {
+        Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 0) == INVALID_HANDLE);
+        Require(sceVideoOutVrrUnpegFromFixedRate(unopened) == INVALID_HANDLE);
+    }
+
     Require(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == 0);
     Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
 
@@ -69,8 +62,8 @@ int main() {
 
     Require(sceVideoOutClose(handle) == 0);
 
-    Require(RejectsPeg(handle, 0, 0));
-    Require(RejectsUnpeg(handle));
+    Require(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == INVALID_HANDLE);
+    Require(sceVideoOutVrrUnpegFromFixedRate(handle) == INVALID_HANDLE);
 
     LibcRunShutdown_nid_postfix();
     return 0;

@@ -129,7 +129,7 @@ bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::timed_mutex& native) 
     return spinAcquire(mutex, native);
 }
 
-bool MutexOperations::SpinAcquire(PthreadMutex mutex, std::recursive_timed_mutex& native) {
+bool MutexOperations::SpinAcquire(PthreadMutex mutex, RecursiveTimedMutex& native) {
     return spinAcquire(mutex, native);
 }
 
@@ -333,9 +333,9 @@ bool MutexOperations::ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value) 
         }();
         bool copied = false;
         for (int attempt = 0; attempt < 2 && !copied; ++attempt) {
-            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first);
+            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first, false);
             if ((last & pageMask) != (first & pageMask))
-                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last) || resolved;
+                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last, false) || resolved;
             if (!resolved)
                 return false;
             copied = copyIn();

@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -25,7 +26,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -236,6 +239,68 @@ void testEopFramesCountOnce() {
     checkCapturedFrames(directory);
 }
 
+void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
+    std::memcpy(at, words.data(), words.size_bytes());
+    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
+}
+
+void testClockHeldWhileStoring() {
+    constexpr std::size_t StoredBlocks = 96;
+    const auto directory = captureDirectory();
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    std::vector<std::byte*> stored(StoredBlocks);
+    for (auto& data : stored) data = allocate();
+    std::mt19937_64 random(1);
+    const auto fill = [&] {
+        for (auto* const data : stored) {
+            for (std::size_t offset = 0; offset < BlockBytes; offset += sizeof(std::uint64_t)) {
+                const auto value = random();
+                std::memcpy(data + offset, &value, sizeof(value));
+            }
+        }
+    };
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    std::vector<std::uint64_t> clock;
+    const auto submit = [&](std::size_t frame) {
+        fill();
+        AgcDriverWaitIdle_nid_postfix();
+        const auto host = std::chrono::steady_clock::now();
+        const auto title = sceKernelGetProcessTime();
+        submitEopFrame(block, frame);
+        clock.push_back(sceKernelGetProcessTime());
+        const auto hostMicros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - host).count();
+        const auto titleMicros = static_cast<std::int64_t>(clock.back() - title);
+        check(titleMicros * 2 < hostMicros, "the title's clock ran " + std::to_string(titleMicros) + " us of the " + std::to_string(hostMicros) + " us in which the recorder stored memory at frame " + std::to_string(frame));
+    };
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+    submitWords(nop, block + 2048);
+    AgcDriverWaitIdle_nid_postfix();
+    for (std::size_t frame = 0; frame <= CapturedFrames; ++frame) submit(frame);
+    AgcDriverWaitIdle_nid_postfix();
+    for (std::size_t frame = 1; frame < clock.size(); ++frame) {
+        check(clock[frame] > clock[frame - 1], "the title's clock stood still from the store of frame " + std::to_string(frame - 1) + " to the store of frame " + std::to_string(frame));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(sceKernelGetProcessTime() > clock.back(), "the title's clock stood still after the store of the last frame");
+    const FrameCaptureReader reader{directory};
+    const std::string key = "\"guest_clock_us\":[";
+    const auto begin = reader.Header().find(key);
+    check(begin != std::string::npos, "the capture header has no title clock: " + reader.Header());
+    std::istringstream list(reader.Header().substr(begin + key.size()));
+    std::vector<std::uint64_t> times;
+    for (std::uint64_t time = 0; list >> time;) {
+        times.push_back(time);
+        if (list.get() != ',') break;
+    }
+    check(times.size() == CapturedFrames + 1, "the capture header holds " + std::to_string(times.size()) + " title times for " + std::to_string(CapturedFrames) + " frames");
+    for (std::size_t frame = 0; frame < times.size(); ++frame) {
+        check(times[frame] <= clock[frame] && (frame == 0 || times[frame] >= clock[frame - 1]), "the title time of frame boundary " + std::to_string(frame) + " lies outside the call that ended the frame");
+    }
+}
+
 void testRewindTailFramesCount() {
     const auto directory = captureDirectory();
     std::filesystem::remove_all(directory);
@@ -319,12 +384,6 @@ void testSettledHoldsAdmissions() {
     submitter.join();
     AgcDriverWaitIdle_nid_postfix();
     check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
-}
-
-void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
-    std::memcpy(at, words.data(), words.size_bytes());
-    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
-    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
@@ -794,6 +853,11 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "waiting_log") {
             testWaitingRecorderReportsProgress();
             std::puts("frame capture waiting log tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "clock") {
+            testClockHeldWhileStoring();
+            std::puts("frame capture clock tests passed");
             return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "rewind") {
