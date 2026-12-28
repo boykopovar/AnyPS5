@@ -1828,7 +1828,22 @@ export function apply(locale) {
 export function current() {
     let saved;
     try { saved = localStorage.getItem(STORAGE_KEY); } catch { saved = null; }
-    return locales.some(item => item.code === saved) ? saved : "en";
+  if (locales.some(item => item.code === saved)) return saved;
+  try {
+    const preferences = globalThis.navigator?.languages;
+    const languageTags = Array.isArray(preferences) && preferences.length ? preferences : [globalThis.navigator?.language];
+    for (const preference of languageTags) {
+      if (typeof preference !== "string") continue;
+      const code = preference.trim().replace(/_/gu, "-").toLowerCase();
+      if (!code) continue;
+      const exact = locales.find(item => item.code.toLowerCase() === code);
+      if (exact) return exact.code;
+      const base = code.split("-")[0];
+      const language = locales.find(item => item.code.split("-")[0].toLowerCase() === base);
+      if (language) return language.code;
+    }
+  } catch {}
+  return "en";
 }
 
 export function set(locale) {
