@@ -765,14 +765,10 @@ void TestDoubleHelpers() {
         Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fabs(result - std::exp(x)) <= std::fabs(std::exp(x)) * 1e-13, "_Exp finite sweep");
     }
 
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = 1.0;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::denorm_min(), 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp subnormal result classification");
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = -740.0;
-    Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp negative exponent subnormal result");
+    CheckExp(1.0, std::numeric_limits<double>::denorm_min(), 0, std::bit_cast<double>(std::uint64_t{2}),
+              Finite, 0, FE_UNDERFLOW | FE_INEXACT, "_Exp preserves the tiny product flags");
+    CheckExp(-740.0, 1.0, 0, std::bit_cast<double>(std::uint64_t{85}),
+              Finite, 0, FE_INEXACT, "_Exp keeps inexact when scaling to a nonzero subnormal");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = 1.0;
@@ -788,11 +784,8 @@ void TestDoubleHelpers() {
     std::feclearexcept(FE_ALL_EXCEPT);
     result = -710.0;
     Require(_Exp_nid_postfix(&result, 1e300, 0) == Finite && std::isfinite(result) && std::fabs(result - smallExpected) <= smallExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp small exponent stays finite");
-    const double multiplierExpected = std::exp(-0.5) * std::numeric_limits<double>::max();
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = -0.5;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Finite && std::isfinite(result) && std::fabs(result - multiplierExpected) <= multiplierExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large multiplier stays finite");
+    CheckExp(-0.5, std::numeric_limits<double>::max(), 0, INFINITY,
+              Infinite, ERANGE, FE_OVERFLOW | FE_INEXACT, "_Exp multiplier overflows before scaling");
 
     const float ef = 0x1.5bf0a8p+1f;
     CheckFExp(1.0f, 1.0f, 0, ef, Finite, 0, 0, "_FExp e");
@@ -873,14 +866,10 @@ void TestDoubleHelpers() {
         Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fabs(resultf - std::exp(x)) <= std::fabs(std::exp(x)) * 1e-6f, "_FExp finite sweep");
     }
 
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = 1.0f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::denorm_min(), 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp subnormal result classification");
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = -100.0f;
-    Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp negative exponent subnormal result");
+    CheckFExp(1.0f, std::numeric_limits<float>::denorm_min(), 0, std::bit_cast<float>(std::uint32_t{2}),
+              Finite, 0, FE_UNDERFLOW | FE_INEXACT, "_FExp preserves the tiny product flags");
+    CheckFExp(-100.0f, 1.0f, 0, std::bit_cast<float>(std::uint32_t{27}),
+              Finite, 0, FE_INEXACT, "_FExp keeps inexact when scaling to a nonzero subnormal");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = 1.0f;
@@ -896,11 +885,8 @@ void TestDoubleHelpers() {
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = -100.0f;
     Require(_FExp_nid_postfix(&resultf, 1e30f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - smallExpectedf) <= smallExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp small exponent stays finite");
-    const float multiplierExpectedf = static_cast<float>(std::exp(-0.5) * std::numeric_limits<float>::max());
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = -0.5f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - multiplierExpectedf) <= multiplierExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large multiplier stays finite");
+    CheckFExp(-0.5f, std::numeric_limits<float>::max(), 0, INFINITY,
+              Infinite, ERANGE, FE_OVERFLOW | FE_INEXACT, "_FExp multiplier overflows before scaling");
 }
 
 void TestDispatch() {

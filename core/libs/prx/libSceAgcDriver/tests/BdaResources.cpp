@@ -69,6 +69,37 @@ void addressTableKeyTests() {
     Require(AddressTableKey(written, {}, true) != AddressTableKey(written, {}), "BDA table keys of builds that differ only in storing through addresses are equal");
 }
 
+void addressTableInputTests() {
+    using ShaderRecompiler::BdaAbi::Range;
+    using Pieces = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    constexpr auto Read = ShaderRecompiler::BdaAbi::Read;
+    constexpr auto ReadWrite = Read | ShaderRecompiler::BdaAbi::Write;
+    const std::array<Range, 4> space{{
+        {0x1000, 0x2000, 0x10001000, ReadWrite, 0},
+        {0x2000, 0x3000, 0x20002000, ReadWrite, 0},
+        {0x3000, 0x4000, 0x30003000, Read, 0},
+        {0x6000, 0x7000, 0x60006000, ReadWrite, 0},
+    }};
+    const AddressTableRegion inside{{0x1800, 0x2800, 0x70000000, ReadWrite, 0}, false};
+    const AddressTableRegion overlay{{0x1800, 0x2800, 0x70000000, ReadWrite, 0}, true};
+    const AddressTableRegion outside{{0x9000, 0x9100, 0x71000000, Read, 0}, false};
+    const AddressTableRegion crossing{{0x3f00, 0x4100, 0x72000000, Read, 0}, false};
+    const auto check = [&](const Pieces& writes, const std::vector<AddressTableRegion>& regions, const Pieces& expectedWrites, const std::vector<AddressTableRegion>& expectedRegions, const char* what) {
+        const auto inputs = AddressTableInputsOver(space, writes, regions);
+        const bool sameRegions = std::equal(inputs.regions.begin(), inputs.regions.end(), expectedRegions.begin(), expectedRegions.end(), [](const Range& range, const AddressTableRegion& region) { return std::memcmp(&range, &region.range, sizeof(range)) == 0; });
+        Require(inputs.writes == expectedWrites && sameRegions, std::string("the inputs of a BDA table are wrong: ") + what);
+    };
+    check({}, {}, {}, {}, "an empty build has some");
+    check({{0x1100, 0x1200}, {0x1f00, 0x2100}, {0x6000, 0x7000}}, {}, {}, {}, "a write inside writable ranges counts");
+    check({{0x2f00, 0x3100}}, {}, {{0x2f00, 0x3100}}, {}, "a write that reaches a read-only range does not count");
+    check({{0x4000, 0x6000}, {0x8000, 0x8100}}, {}, {}, {}, "a write outside every range counts");
+    check({{0x1900, 0x1a00}}, {inside}, {}, {}, "a region the space covers counts");
+    check({}, {inside, overlay, outside, crossing}, {}, {overlay, outside, crossing}, "an overlay or a region the space does not cover is missing");
+    check({{0x1100, 0x1200}}, {outside}, {}, {outside}, "a write beside the build's own region counts");
+    check({{0x1100, 0x1200}, {0x9000, 0x9010}}, {inside, outside}, {{0x9000, 0x9010}}, {inside, outside}, "a write in an uncovered region does not count, or loses the build's regions");
+    check({{0x2700, 0x2900}}, {overlay}, {{0x2700, 0x2900}}, {overlay}, "a write that reaches an overlay does not count");
+}
+
 void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t piece = 65536;
     void* block = ::operator new(piece, std::align_val_t{piece});
@@ -2892,6 +2923,18 @@ void importDeviceBudgetTests() {
     Require(HostImportBudgetWith(5888 * MiB, false, 8 * GiB, true, 0) == 5888 * MiB, "a higher host heap report raised the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, unreported, true, 0) == 5888 * MiB, "a device without a memory budget report changed the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 4480 * MiB, true, 3000 * MiB) == 3000 * MiB, "the ceiling below a host heap report did not hold the default import budget");
+    using AgcDriver::Graphics::GrownHostImportBudget;
+#ifdef _WIN32
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 4086 * MiB, 3663 * MiB) == 4864 * MiB, "a host heap with free memory did not raise the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 16 * GiB, 0, 0) == 6 * GiB, "the raised default import budget passed 6 GiB");
+#else
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 4086 * MiB, 3663 * MiB) == 4001 * MiB, "the default import budget was raised outside Windows");
+#endif
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 6 * GiB, 4001 * MiB) == 4001 * MiB, "a host heap without 2 GiB free changed the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 2 * GiB, 2 * GiB, 0) == 4001 * MiB, "a host heap under its reserve lowered the default import budget");
+    Require(GrownHostImportBudget(12 * GiB, 14 * GiB, GiB, GiB) == 12 * GiB, "a default import budget past 6 GiB was changed");
+    Require(GrownHostImportBudget(4001 * MiB, 0, 0, 0) == 4001 * MiB, "a missing report changed the default import budget");
+    Require(GrownHostImportBudget(4001 * MiB, 7346 * MiB, 500 * MiB, 3663 * MiB) == 4001 * MiB, "a report that leaves the imports out of its usage raised the default import budget");
     Require(HostImportBudgetWith(5888 * MiB, false, 0, true, 0) != 0, "a host heap report that leaves imports no room made the default import budget 0, which the refusal memory reads as no budget");
 }
 
@@ -3033,6 +3076,38 @@ void VKAPI_PTR reportHostHeap(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties
         auto* reported = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
         reported->heapBudget[1] = reportedHostHeapBudget;
         reported->heapUsage[1] = reportedHostHeapUsage;
+    }
+}
+
+void importReportGrowthTests(const Context& context) {
+    constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
+    auto importing = context;
+    importing.memory.memoryHeapCount = 2;
+    importing.memory.memoryHeaps[0] = {4 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    importing.memory.memoryHeaps[1] = {8 * GiB, 0};
+    importing.memoryProperties2 = reportHostHeap;
+    importing.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0xf00000});
+    SetHostImportBudget(0);
+    ClearHostImports(importing.device);
+    reportedHostHeapBudget = 7 * GiB;
+    reportedHostHeapUsage = HostImportLiveBytes();
+#ifdef _WIN32
+    constexpr std::uint64_t expected = 5 * GiB;
+#else
+    constexpr std::uint64_t expected = 4 * GiB;
+#endif
+    const auto remaining = HostImportBudgetRemaining(importing);
+    Require(remaining == expected, "a host heap report with 7 GiB free left imports " + std::to_string(remaining >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
+    SetHostImportBudget(GiB);
+    Require(HostImportBudgetRemaining(importing) == GiB, "a host heap report raised a set import budget");
+    auto physical = std::uintptr_t{0xf00000};
+    for (const auto set : {GiB / 1024, 64 * GiB}) {
+        importing.physical = reinterpret_cast<VkPhysicalDevice>(physical += 0x10);
+        SetHostImportBudget(set);
+        Require(HostImportBudgetRemaining(importing) == set, "a host heap report changed a set import budget");
+        SetHostImportBudget(0);
+        const auto restored = HostImportBudgetRemaining(importing);
+        Require(restored == expected, "a removed import budget of " + std::to_string(set >> 20u) + " MiB left imports " + std::to_string(restored >> 20u) + " MiB instead of " + std::to_string(expected >> 20u) + " MiB");
     }
 }
 
@@ -6744,6 +6819,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
 #endif
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
+    addressTableInputTests();
     snapshotTableTests(context, access);
     importSpanTests(context);
     importRunGrowthTests(context);
@@ -6810,6 +6886,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         importReportFloorTests(context, true, failure);
         importReportFloorTests(context, false, failure);
     }
+    importReportGrowthTests(context);
     importReportRefusalMemoryTests(context, access);
     sparseImportedHeapTests(context, access, true);
     sparseImportedHeapTests(context, access, false);

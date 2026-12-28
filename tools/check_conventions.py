@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
@@ -371,15 +371,10 @@ class Check:
         fragments = [path for path in sorted(self.tree) if is_debt_fragment(path)]
         if fragments:
             import debt_fold
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                for path in list(texts) + fragments:
-                    (root / path).parent.mkdir(parents=True, exist_ok=True)
-                    (root / path).write_bytes(self.blob(path))
-                try:
-                    folded, _ = debt_fold.fold(root, write=False)
-                except debt_fold.FoldError:
-                    folded = {}
+            try:
+                folded = debt_fold.fold_blobs({path: self.blob(path) for path in list(texts) + fragments})
+            except debt_fold.FoldError:
+                folded = {}
             texts.update({debt_fold.debt_file(library): text for library, text in folded.items()})
         return [entry for path, text in texts.items() for entry in silent_stub_debt(text, path)]
 
@@ -684,50 +679,40 @@ class Check:
                 else:
                     merged[path] = self.merged_with_target(path, target.get(path))
 
-        def write(root, files):
-            for path, data in files.items():
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / path).write_bytes(data)
-
-        def problems(root):
+        def problems(files):
             try:
-                debt_fold.fold(root, write=False)
+                debt_fold.fold_blobs(files)
             except debt_fold.FoldError as error:
                 return str(error).split("\n")
             return []
 
-        with tempfile.TemporaryDirectory() as directory:
-            write(Path(directory), target)
-            already = set(problems(Path(directory)))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            write(root, merged)
-            for problem in problems(root):
-                found = [(path, int(line)) for path, line in re.findall(r"(\S+\.md):(\d+)", problem)]
-                ours = [place for place in found if place[0] in changed]
-                if ours:
-                    self.report("debt-fragment", ours[0][0], ours[0][1], problem)
-                elif found and problem not in already:
-                    self.report("debt-fragment", found[0][0], found[0][1], problem)
-            for path in sorted(changed):
-                try:
-                    operations = debt_fold.parse(root / path, root)
-                except debt_fold.FoldError:
-                    continue
-                for operation in operations:
-                    for entry in debt_fold.units(operation.body).values():
-                        if not entry.startswith("- "):
-                            continue
-                        name = debt_name(entry)
-                        expected = f"{DEBT_DIR}{name}.md" if name else DEBT
-                        if expected != debt_fold.debt_file(operation.library):
-                            self.report("debt-file", path, operation.line, expected)
-                        first = entry.split("\n")[0]
-                        if long_debt_entry(first):
-                            self.report("debt-length", path, operation.line, f"{len(first)} characters")
-                        for label in debt_labels(entry):
-                            if label not in known:
-                                self.report("debt-labels", path, operation.line, label)
+        already = set(problems(target))
+        for problem in problems(merged):
+            found = [(path, int(line)) for path, line in re.findall(r"(\S+\.md):(\d+)", problem)]
+            ours = [place for place in found if place[0] in changed]
+            if ours:
+                self.report("debt-fragment", ours[0][0], ours[0][1], problem)
+            elif found and problem not in already:
+                self.report("debt-fragment", found[0][0], found[0][1], problem)
+        for path in sorted(changed):
+            try:
+                operations = debt_fold.parse_fragment(merged, path)
+            except debt_fold.FoldError:
+                continue
+            for operation in operations:
+                for entry in debt_fold.units(operation.body).values():
+                    if not entry.startswith("- "):
+                        continue
+                    name = debt_name(entry)
+                    expected = f"{DEBT_DIR}{name}.md" if name else DEBT
+                    if expected != debt_fold.debt_file(operation.library):
+                        self.report("debt-file", path, operation.line, expected)
+                    first = entry.split("\n")[0]
+                    if long_debt_entry(first):
+                        self.report("debt-length", path, operation.line, f"{len(first)} characters")
+                    for label in debt_labels(entry):
+                        if label not in known:
+                            self.report("debt-labels", path, operation.line, label)
 
     def workflows(self):
         for path in sorted(self.status):
@@ -770,9 +755,18 @@ class Check:
                     reads.setdefault(match.group("name"), (path, text.count("\n", 0, match.start()) + 1))
         return reads
 
+    def multiline_getenv_reads(self, source):
+        text = env_reference.cpp_reads(source)
+        reads = []
+        for reader, match in env_reference.line_reads(text):
+            call = text[match.start():match.end()]
+            if reader == "getenv" and "\n" in call:
+                reads.append((re.sub(r"\s+", "", call), match.group("name"), text.count("\n", 0, match.start()) + 1))
+        return reads
+
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
-        added, removed, dropped = {}, set(), set()
+        added, removed = {}, set()
         path, number, in_hunk = "", 0, False
         for line in git("diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
                         "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests", f":(top){doc}").split("\n"):
@@ -781,11 +775,8 @@ class Check:
             elif line.startswith("@@"):
                 number = int(re.search(r"\+(\d+)", line).group(1)) - 1
                 in_hunk = True
-            elif in_hunk:
-                if path == doc:
-                    if line.startswith("-"):
-                        dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
-                elif line.startswith("+"):
+            elif in_hunk and path != doc:
+                if line.startswith("+"):
                     number += 1
                     for reader, match in env_reference.line_reads(line[1:]):
                         if reader != "SwitchOn":
@@ -795,6 +786,25 @@ class Check:
                                    if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        base_has_doc = git("ls-tree", "--full-tree", "--name-only", self.base, "--", doc).strip() == doc
+        base_documented = set(env_reference.documented_names(git("show", f"{self.base}:{doc}"))) if base_has_doc else set()
+        documented = set(env_reference.documented_names(self.show(doc))) if doc in self.tree else set()
+        dropped = base_documented - documented
+        changed_cpp = {path for path in self.status.keys() | self.renamed_from
+                       if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
+        if changed_cpp:
+            base_paths = set(git("ls-tree", "-r", "--full-tree", "--name-only", self.base).splitlines())
+            for source in sorted(changed_cpp):
+                old_reads = self.multiline_getenv_reads(git("show", f"{self.base}:{source}")) if source in base_paths else []
+                new_reads = self.multiline_getenv_reads(self.show(source)) if source in self.objects else []
+                old_counts = Counter(signature for signature, _, _ in old_reads)
+                old_names = {signature: name for signature, name, _ in old_reads}
+                for signature, name, line in new_reads:
+                    if old_counts[signature]:
+                        old_counts[signature] -= 1
+                    else:
+                        added.setdefault(name, (source, line))
+                removed.update(old_names[signature] for signature, count in old_counts.items() if count)
         changed_core = {path for path in self.status.keys() | self.renamed_from
                         if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
         head_switches = self.environment_source_paths(self.head, ("SwitchOn",), ENV_CPP) if changed_core or dropped else set()
@@ -832,10 +842,8 @@ class Check:
             candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
-        pattern = env_reference.documented_pattern(env_reference.PREFIXES)
-        documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
-            documented |= set(pattern.findall(git("show", f"{self.target}:{doc}"))) - dropped
+            documented |= set(env_reference.documented_names(git("show", f"{self.target}:{doc}"))) - dropped
         for name, (source, line) in sorted(added.items()):
             if name not in documented:
                 self.report("env-reference", source, line, f"{name} is read here but has no row in {doc}")
