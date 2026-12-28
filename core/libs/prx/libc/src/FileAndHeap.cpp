@@ -1463,6 +1463,12 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
+#ifdef _WIN32
+        if (!WritableForHostTransfer(buffer, 1)) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+#endif
         result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError);
     }
     const int nativeError = errno;
