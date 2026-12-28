@@ -969,6 +969,24 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             replay_json.write_text(json.dumps({"frame_ms": {"each": [16.0, 17.0, 20.0]}}), encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(replay_json), [16.0, 17.0, 20.0])
 
+            quoted_jsonl = Path(directory) / "quoted.jsonl"
+            quoted_jsonl.write_text(
+                '{"frame_ms": 16.0, "log": "[FrameTiming] frame=9 flip_interval_ms=160.0"}\n'
+                '{"frame_ms": 18.0}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(performance_compare.load_frame_intervals(quoted_jsonl), [16.0, 18.0])
+
+            quoted_array = Path(directory) / "quoted.json"
+            quoted_array.write_text(json.dumps([{"frame_ms": 16.0, "log": "[FrameTiming] flip_interval_ms=160.0"}]),
+                                    encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "interval\\[0\\] must be a number"):
+                performance_compare.load_frame_intervals(quoted_array)
+
+            prefixed_log = Path(directory) / "prefixed.log"
+            prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
+
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             empty_path = Path(directory) / "empty.txt"
