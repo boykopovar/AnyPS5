@@ -34,6 +34,14 @@ bool Implies(const IrValue* left, const IrValue* right, unsigned depth = 0) {
     return false;
 }
 
+bool ImpliesNot(const IrValue* left, const IrValue* right) {
+    if (left == nullptr || right == nullptr) return false;
+    left = left->Resolve();
+    right = right->Resolve();
+    return (left->Opcode() == IrOpcode::LogicalNot && left->ArgumentCount() == 1u && left->Argument(0)->Resolve() == right) ||
+           (right->Opcode() == IrOpcode::LogicalNot && right->ArgumentCount() == 1u && right->Argument(0)->Resolve() == left);
+}
+
 struct ReplayMask {
     const IrValue* low = nullptr;
     const IrValue* high = nullptr;
@@ -1253,6 +1261,7 @@ std::optional<std::set<std::uint32_t>> Values(const IrProgram& program, const Ir
         if (value->Opcode() == IrOpcode::CompositeConstructU32x4 && *component < value->ArgumentCount()) return finish(child(value->Argument(*component)));
         if (value->Opcode() == IrOpcode::Select && value->ArgumentCount() == 3u) {
             if (active != nullptr && (Implies(active, value->Argument(0)) || GuardImplies(program, active, value->Argument(0)))) return finish(child(value->Argument(1), component));
+            if (active != nullptr && ImpliesNot(active, value->Argument(0))) return finish(child(value->Argument(2), component));
             auto left = child(value->Argument(1), component);
             auto right = child(value->Argument(2), component);
             if (!left || !right) return finish(std::nullopt);
@@ -1266,6 +1275,7 @@ std::optional<std::set<std::uint32_t>> Values(const IrProgram& program, const Ir
     if (value->Opcode() == IrOpcode::SelectU32 || value->Opcode() == IrOpcode::Select) {
         if (value->ArgumentCount() != 3u) return finish(std::nullopt);
         if (active != nullptr && (Implies(active, value->Argument(0)) || GuardImplies(program, active, value->Argument(0)))) return finish(child(value->Argument(1)));
+        if (active != nullptr && ImpliesNot(active, value->Argument(0))) return finish(child(value->Argument(2)));
         auto left = child(value->Argument(1));
         auto right = child(value->Argument(2));
         if (!left || !right) return finish(std::nullopt);
