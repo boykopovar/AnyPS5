@@ -429,6 +429,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
@@ -437,6 +438,7 @@ private:
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
         if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
         append(key, value.inlineNanRepairs);

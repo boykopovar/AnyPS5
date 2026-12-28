@@ -1,3 +1,4 @@
+import ast
 import io
 import os
 import shutil
@@ -77,6 +78,16 @@ The Import Tables (interpreted .idata section contents):
 class ImportedFromTests(unittest.TestCase):
     def test_libgcc_import(self):
         self.assertEqual(check_emutls_imports.imported_from(IMPORTS), "libgcc_s_seh-1.dll")
+
+    def test_libgcc_dll_name_is_case_insensitive_and_preserves_spelling(self):
+        imports = IMPORTS.replace("libgcc_s_seh-1.dll", "LIBGCC_S_SEH-1.DLL")
+        self.assertEqual(check_emutls_imports.imported_from(imports), "LIBGCC_S_SEH-1.DLL")
+
+    def test_emutls_symbol_match_requires_exact_case_and_boundaries(self):
+        for symbol in ("x__emutls_get_address", "__emutls_get_address_debug", "__EMUTLS_GET_ADDRESS"):
+            with self.subTest(symbol=symbol):
+                imports = IMPORTS.replace("__emutls_get_address", symbol)
+                self.assertIsNone(check_emutls_imports.imported_from(imports))
 
     def test_other_dll(self):
         self.assertIsNone(check_emutls_imports.imported_from(OTHER_DLL))
@@ -164,6 +175,30 @@ class ModuleImportsTests(unittest.TestCase):
                              "libgcc_s_seh-1.dll")
 
 
+class AllowedListTests(unittest.TestCase):
+    def test_print_allowed_emits_a_set_for_empty_and_populated_inventories(self):
+        cases = (({"clean.prx": None}, set()),
+                 ({"first.prx": "libgcc_s_seh-1.dll", "second.prx": "libgcc_s_seh-1.dll"},
+                  {"first.prx", "second.prx"}))
+        for imports, expected in cases:
+            with self.subTest(modules=imports), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for module in imports:
+                    (root / module).write_bytes(b"MZ")
+                output = io.StringIO()
+                with patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                        patch.object(check_emutls_imports, "module_imports",
+                                     side_effect=lambda path, _: imports.get(path.name)), \
+                        patch.object(check_emutls_imports.sys, "stdout", output):
+                    self.assertEqual(check_emutls_imports.main([directory, "--print-allowed"]), 0)
+                assignment = ast.parse(output.getvalue()).body[0]
+                allowed = ast.literal_eval(assignment.value)
+                self.assertIsInstance(allowed, set)
+                self.assertEqual(allowed, expected)
+                self.assertEqual(allowed & {"first.prx"}, expected & {"first.prx"})
+                self.assertEqual(expected - allowed, set())
+
+
 class StaleNoteTests(unittest.TestCase):
     def test_names_only_modules_that_were_built(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -178,6 +213,30 @@ class StaleNoteTests(unittest.TestCase):
                     patch.object(check_emutls_imports.sys, "stdout", output):
                 self.assertEqual(check_emutls_imports.main([directory]), 0)
             self.assertIn("no longer import __emutls_get_address: clean.prx\n", output.getvalue())
+
+    def test_new_and_stale_imports_are_reported_together(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("current.prx", "clean.prx", "new.prx"):
+                (root / name).write_bytes(b"MZ")
+            output = io.StringIO()
+            errors = io.StringIO()
+            imports = {"current.prx": "libgcc_s_seh-1.dll", "clean.prx": None,
+                       "new.prx": "libgcc_s_seh-1.dll"}
+            with patch.object(check_emutls_imports, "ALLOWED",
+                              {"current.prx", "clean.prx", "unbuilt.prx"}), \
+                    patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                    patch.object(check_emutls_imports, "module_imports",
+                                 side_effect=lambda path, _: imports[path.name]), \
+                    patch.object(check_emutls_imports.sys, "stdout", output), \
+                    patch.object(check_emutls_imports.sys, "stderr", errors):
+                self.assertEqual(check_emutls_imports.main([directory]), 1)
+            self.assertEqual(output.getvalue(),
+                             "note: allow-listed modules that no longer import __emutls_get_address: clean.prx\n")
+            self.assertIn("new.prx imports __emutls_get_address from libgcc_s_seh-1.dll", errors.getvalue())
+            self.assertNotIn("current.prx", errors.getvalue())
+            self.assertNotIn("unbuilt.prx", output.getvalue())
+            self.assertNotIn("all are allow-listed", output.getvalue())
 
 
 def minimal_pe():

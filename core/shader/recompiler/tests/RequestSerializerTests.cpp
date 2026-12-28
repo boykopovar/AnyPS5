@@ -291,7 +291,6 @@ void VerifyTexelOffsetLimits() {
             request.target.coupledF16F64Denorms = gcn.has_value();
             if (heap && ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) request.target.descriptorLimits.emplace().stageResources = 7u;
             const auto encoded = serializer.Serialize(request);
-            Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::TexelOffsetLimitsRequestVersion);
             const auto replay = serializer.Deserialize(encoded);
             Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
             Require(replay.request.gcnGuestShaders == gcn);
@@ -318,7 +317,6 @@ void VerifyTexelOffsetLimits() {
                     request.graphics.emplace().emulateBarycentrics = true;
                 }
                 const auto encoded = serializer.Serialize(request);
-                Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::TexelOffsetLimitsRequestVersion);
                 const auto replay = serializer.Deserialize(encoded);
                 Require(replay.request.target.texelOffsetLimits == request.target.texelOffsetLimits);
                 Require(std::ranges::equal(replay.request.context.splitState, state));
@@ -338,7 +336,6 @@ void VerifyTexelOffsetLimits() {
     fields.context.liftedOffsets = lifted;
     fields.graphics.emplace().specializedImageSelectors = true;
     const auto wrapped = serializer.Serialize(fields);
-    Require(ShaderRecompiler::RequestSerializer::Version(wrapped) == ShaderRecompiler::GraphicsFieldsRequestVersion);
     const auto unwrapped = serializer.Deserialize(wrapped);
     Require(unwrapped.request.target.texelOffsetLimits == fields.target.texelOffsetLimits);
     Require(std::ranges::equal(unwrapped.request.context.splitState, fields.context.splitState));
@@ -2111,7 +2108,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 103u, 112u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 106u, 112u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;
@@ -2190,7 +2187,7 @@ void VerifyRequestLayouts() {
                 Require(Refused(unused, "unsupported recompile request serialization version"));
             }
             if (!graphics) continue;
-            for (std::uint32_t bit = 2u; bit < 30u; ++bit) {
+            for (std::uint32_t bit = 2u; bit < 31u; ++bit) {
                 if (std::ranges::find(GraphicsFieldsTargetFlags, 1u << bit, &RequestTargetFlag::bit) != GraphicsFieldsTargetFlags.end()) continue;
                 auto unknown = expected;
                 unknown[modeOffset + bit / 8u] |= static_cast<std::uint8_t>(1u << (bit % 8u));

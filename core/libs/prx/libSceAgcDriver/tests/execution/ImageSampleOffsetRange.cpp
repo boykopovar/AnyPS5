@@ -24,7 +24,7 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Words = 128;
-constexpr std::uint32_t ResultWord = 8;
+constexpr std::uint32_t ResultWord = 10;
 constexpr std::uint32_t Size = 16;
 constexpr std::uint32_t Levels = 5;
 constexpr std::uint32_t Width = 64;
@@ -83,7 +83,7 @@ struct Assembler {
 std::vector<std::uint32_t> ComputeCode() {
     Assembler code;
     code.words.push_back(0x34020089u);
-    for (const auto& [vgpr, word] : std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{{21, 0}, {22, 1}, {30, 7}, {31, 0}, {32, 1}, {34, 7}, {35, 2}, {36, 3}, {37, 4}, {40, 7}, {41, 5}, {42, 6}, {43, 6}, {44, 5}, {45, 2}, {46, 3}, {51, 2}, {52, 3}, {53, 4}}) code.Load(vgpr, word);
+    for (const auto& [vgpr, word] : std::initializer_list<std::pair<std::uint32_t, std::uint32_t>>{{21, 0}, {22, 1}, {30, 7}, {31, 0}, {32, 1}, {34, 7}, {35, 2}, {36, 3}, {37, 4}, {40, 7}, {41, 5}, {42, 6}, {43, 6}, {44, 5}, {45, 2}, {46, 3}, {51, 2}, {52, 3}, {53, 4}, {54, 7}, {55, 8}, {56, 9}}) code.Load(vgpr, word);
     code.words.push_back(0xbf8c3f70u);
     for (const auto& offset : Offsets) {
         code.Move(20u, Packed(offset));
@@ -91,7 +91,7 @@ std::vector<std::uint32_t> ComputeCode() {
     }
     code.Sample(SampleLzO, 30u);
     code.Sample(SampleLO, 34u);
-    code.Sample(SampleO, 30u);
+    code.Sample(SampleO, 54u);
     code.Sample(SampleDO, 40u);
     code.Move(50u, Packed(FixedOffset));
     code.Sample(SampleLO, 50u);
@@ -191,11 +191,23 @@ std::int32_t ThreadY(std::uint32_t tid, std::uint32_t level) {
     return static_cast<std::int32_t>((tid * 5u + 1u) % (Size >> level));
 }
 
-void FillInput(float samplerBias, float overshoot) {
+std::uint32_t ImplicitLevel(const ShaderRecompiler::SpirvTarget& target, float samplerBias) {
+    return samplerBias == 0.0f && TargetHasCapability(target, spv::CapabilityComputeDerivativeGroupLinearKHR) ? 1u : 0u;
+}
+
+std::int32_t QuadX(std::uint32_t tid, std::uint32_t level) {
+    return static_cast<std::int32_t>((tid / 4u) % ((Size >> level) - 1u) + (tid & 1u));
+}
+
+std::int32_t QuadY(std::uint32_t tid, std::uint32_t level) {
+    return static_cast<std::int32_t>((tid / 4u * 2u + 1u) % ((Size >> level) - 1u) + ((tid >> 1u) & 1u));
+}
+
+void FillInput(float samplerBias, float overshoot, std::uint32_t implicitLevel) {
     Buffer.fill(0xdeadbeefu);
     const auto centre = [](std::int32_t texel, std::uint32_t level) { return std::bit_cast<std::uint32_t>((static_cast<float>(texel) + 0.5f) / static_cast<float>(Size >> level)); };
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::array<std::uint32_t, ResultWord> input{centre(ThreadX(tid, 0u), 0u), centre(ThreadY(tid, 0u), 0u), centre(ThreadX(tid, 1u), 1u), centre(ThreadY(tid, 1u), 1u), std::bit_cast<std::uint32_t>(1.0f - samplerBias + overshoot), std::bit_cast<std::uint32_t>(std::exp2(overshoot - samplerBias) * 2.0f / Size), 0u, Packed(Offsets[tid % Offsets.size()])};
+        const std::array<std::uint32_t, ResultWord> input{centre(ThreadX(tid, 0u), 0u), centre(ThreadY(tid, 0u), 0u), centre(ThreadX(tid, 1u), 1u), centre(ThreadY(tid, 1u), 1u), std::bit_cast<std::uint32_t>(1.0f - samplerBias + overshoot), std::bit_cast<std::uint32_t>(std::exp2(overshoot - samplerBias) * 2.0f / Size), 0u, Packed(Offsets[tid % Offsets.size()]), centre(QuadX(tid, implicitLevel), implicitLevel), centre(QuadY(tid, implicitLevel), implicitLevel)};
         std::copy(input.begin(), input.end(), Buffer.begin() + tid * Words);
     }
 }
@@ -215,7 +227,8 @@ void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTa
     Require(words.size() <= code.size(), "image sample offset range: the compute program does not fit");
     std::copy(words.begin(), words.end(), code.begin());
     const auto program = std::span<const std::uint32_t>(code).first(words.size());
-    FillInput(samplerBias, overshoot);
+    const auto implicitLevel = ImplicitLevel(target, samplerBias);
+    FillInput(samplerBias, overshoot, implicitLevel);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), 0u, static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = TextureDescriptor();
@@ -256,7 +269,7 @@ void RunCompute(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTa
         for (const auto& offset : Offsets) check("image_sample_lz_o constant", 0u, offset);
         check("image_sample_lz_o computed", 0u, computed);
         check("image_sample_l_o computed", 1u, computed);
-        check("image_sample_o computed", 0u, computed);
+        RequireTexel(label + " image_sample_o computed thread " + std::to_string(tid), read(), Texel(implicitLevel, QuadX(tid, implicitLevel), QuadY(tid, implicitLevel), computed, clamp));
         check("image_sample_d_o computed", 1u, computed);
         check("image_sample_l_o constant", 1u, FixedOffset);
         for (const std::uint32_t component : {1u, 2u}) {

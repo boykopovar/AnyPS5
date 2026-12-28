@@ -274,18 +274,22 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
         throw std::runtime_error("Jpeg::DecodeScaled: the decoder refused the scaling factor");
     }
 
-    outWidth = ScaledDimension(static_cast<std::uint32_t>(width), denominator);
-    outHeight = ScaledDimension(static_cast<std::uint32_t>(height), denominator);
-    outSourceChannels = colorspace == TJCS_GRAY ? 1u : 3u;
+    const std::uint32_t decodedWidth = ScaledDimension(static_cast<std::uint32_t>(width), denominator);
+    const std::uint32_t decodedHeight = ScaledDimension(static_cast<std::uint32_t>(height), denominator);
+    const std::uint32_t decodedSourceChannels = colorspace == TJCS_GRAY ? 1u : 3u;
 
     int pixelFormat = TJPF_RGB;
     std::size_t bpp = 3;
     toTurboFormat(format, pixelFormat, bpp);
-    const std::size_t rowBytes = static_cast<std::size_t>(outWidth) * bpp;
+    const std::size_t rowBytes = static_cast<std::size_t>(decodedWidth) * bpp;
     const std::size_t effectivePitch = pitch == 0 ? rowBytes : pitch;
-    if (effectivePitch < rowBytes || effectivePitch > INT_MAX || output.size() < effectivePitch * outHeight) return false;
+    if (effectivePitch < rowBytes || effectivePitch > INT_MAX || output.size() < effectivePitch * decodedHeight) return false;
 
-    return tj3Decompress8(handle, jpeg.data(), jpeg.size(), output.data(), static_cast<int>(pitch), pixelFormat) == 0;
+    if (tj3Decompress8(handle, jpeg.data(), jpeg.size(), output.data(), static_cast<int>(pitch), pixelFormat) != 0) return false;
+    outWidth = decodedWidth;
+    outHeight = decodedHeight;
+    outSourceChannels = decodedSourceChannels;
+    return true;
 }
 
 std::optional<Image> DecodeScaled(std::span<const std::uint8_t> jpeg, std::uint32_t denominator) {

@@ -2,6 +2,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libSceNKWebKit/src/ResourceResponseAbi.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedPair.hpp"
 
 extern "C" {
 
@@ -13,11 +14,11 @@ const NKWebKit::WebCoreAbi::StringSlot& APS5_VABI _ZNK7WebCore20ResourceResponse
 const NKWebKit::WebCoreAbi::StringSlot& APS5_VABI _ZNK7WebCore20ResourceResponseBase11httpVersionEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 const NKWebKit::WebCoreAbi::ResponseHeaderStorage& APS5_VABI _ZNK7WebCore20ResourceResponseBase16httpHeaderFieldsEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase14isInHTTPFamilyEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::HTTPHeaderName name, const NKWebKit::WtfAbi::String& value);
+void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::ProgramHeaderName name, const NKWebKit::WtfAbi::String& value);
 void APS5_VABI _ZN7WebCore20ResourceResponseBase18addHTTPHeaderFieldERKN3WTF6StringES4_(NKWebKit::WebCoreAbi::ResourceResponseBase* self, const NKWebKit::WtfAbi::String& name, const NKWebKit::WtfAbi::String& value);
-void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::HTTPHeaderName name, const NKWebKit::WtfAbi::String& value);
+void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::ProgramHeaderName name, const NKWebKit::WtfAbi::String& value);
 void APS5_VABI _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldERKN3WTF6StringES4_(NKWebKit::WebCoreAbi::ResourceResponseBase* self, const NKWebKit::WtfAbi::String& name, const NKWebKit::WtfAbi::String& value);
-NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(const NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::HTTPHeaderName name);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(const NKWebKit::WebCoreAbi::ResourceResponseBase* self, NKWebKit::HttpAbi::ProgramHeaderName name);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase8isHTTP09Ev(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase12isAttachmentEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase24isAttachmentWithFilenameEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
@@ -28,11 +29,11 @@ bool APS5_VABI _ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoCacheEv
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase27cacheControlContainsNoStoreEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase29cacheControlContainsImmutableEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
 bool APS5_VABI _ZNK7WebCore20ResourceResponseBase34cacheControlContainsMustRevalidateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
-NKWebKit::WebCoreAbi::ResponseOptionalTime APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(const NKWebKit::WebCoreAbi::ResourceResponseBase* self);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase18cacheControlMaxAgeEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase32cacheControlStaleWhileRevalidateEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase4dateEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase7expiresEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase12lastModifiedEv(void* first, const void* second);
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZNK7WebCore20ResourceResponseBase3ageEv(void* first, const void* second);
 
 }

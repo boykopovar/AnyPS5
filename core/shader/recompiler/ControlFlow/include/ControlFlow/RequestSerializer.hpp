@@ -51,8 +51,8 @@ namespace ShaderRecompiler {
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 83u;
     inline constexpr std::uint32_t SharedInt64AtomicsRequestVersion = 89u;
     inline constexpr std::uint32_t CoupledDenormsRequestVersion = 92u;
-    inline constexpr std::uint32_t TexelOffsetLimitsRequestVersion = 103u;
     inline constexpr std::uint32_t LiftedOffsetsRequestVersion = 112u;
+    inline constexpr std::uint32_t FieldListRequestVersion = 106u;
 
     struct RequestTargetFlag {
         std::uint32_t bit;
@@ -65,7 +65,6 @@ namespace ShaderRecompiler {
         RequestTargetFlag{1u << 9u, &SpirvTarget::coupledF16F64Denorms},
     };
     inline constexpr std::uint32_t GraphicsFieldsLiftedOffsets = 1u << 31u;
-    inline constexpr std::uint32_t GraphicsFieldsTexelOffsetLimits = 1u << 30u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
     inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;
