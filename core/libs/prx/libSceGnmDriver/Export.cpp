@@ -156,12 +156,16 @@ std::uint32_t* DefaultState(std::uint32_t* at, std::uint32_t scModeCntl1) {
 
 std::uint32_t WriteDrawDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size, std::uint32_t scModeCntl1) {
     if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpContextControl, {0x80000000u, 0x80000000u});
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = Emit(local.data(), OpContextControl, {0x80000000u, 0x80000000u});
     at = Emit(at, OpClearState, {0});
     at = Emit(at, OpAcquireMem, {0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10});
     at = DefaultState(at, scModeCntl1);
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 constexpr std::array<std::uint32_t, 124> BaseHardwareState350 = [] {
@@ -251,12 +255,30 @@ bool g_frameStarted = false;
 std::atomic<bool> g_workQueued{false};
 std::atomic<bool> g_computeQueued{false};
 
-int CheckSubmission(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
-    if (count != 0 && (!dcbs || !dcbBytes)) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+struct SubmissionBuffer {
+    std::uint32_t* dcb = nullptr;
+    std::uint32_t dcbBytes = 0;
+    std::uint32_t* ccb = nullptr;
+    std::uint32_t ccbBytes = 0;
+};
+
+int CopySubmission(const char* func, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes, std::vector<SubmissionBuffer>& out) {
+    if (count == 0) return 0;
+    if (!dcbs || !dcbBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+    out.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (!dcbs[i] || dcbBytes[i] == 0 || dcbBytes[i] % 4 != 0 || dcbBytes[i] > MaxCommandBufferBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
-        const auto constantBytes = ccbBytes ? ccbBytes[i] : 0;
-        if (constantBytes % 4 != 0 || constantBytes > MaxCommandBufferBytes || (constantBytes != 0 && (!ccbs || !ccbs[i]))) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+        SubmissionBuffer entry{};
+        if (!GuestCopyIn_nid_no_patch(&entry.dcb, dcbs + i, sizeof(entry.dcb))) GuestFault_nid_no_patch(func);
+        if (!GuestCopyIn_nid_no_patch(&entry.dcbBytes, dcbBytes + i, sizeof(entry.dcbBytes))) GuestFault_nid_no_patch(func);
+        if (!entry.dcb || entry.dcbBytes == 0 || entry.dcbBytes % 4 != 0 || entry.dcbBytes > MaxCommandBufferBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+        if (ccbBytes && !GuestCopyIn_nid_no_patch(&entry.ccbBytes, ccbBytes + i, sizeof(entry.ccbBytes))) GuestFault_nid_no_patch(func);
+        if (entry.ccbBytes % 4 != 0 || entry.ccbBytes > MaxCommandBufferBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+        if (entry.ccbBytes != 0) {
+            if (!ccbs) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+            if (!GuestCopyIn_nid_no_patch(&entry.ccb, ccbs + i, sizeof(entry.ccb))) GuestFault_nid_no_patch(func);
+            if (!entry.ccb) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
+        }
+        out.push_back(entry);
     }
     return 0;
 }
@@ -434,7 +456,7 @@ ComputeRing& MappedRing(std::uint32_t id, const char* unmapped) {
     return g_rings[id - 1];
 }
 
-void SubmitLocked(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
+void SubmitLocked(const char* func, std::span<const SubmissionBuffer> buffers) {
     static FrameStart frameStart;
     static const bool waitIdle = std::getenv("APS5_GNM_SUBMIT_WAIT_IDLE") != nullptr;
     static const bool orderCompute = std::getenv("APS5_GNM_ORDER_COMPUTE_GRAPHICS") != nullptr;
@@ -444,9 +466,16 @@ void SubmitLocked(std::uint32_t count, std::uint32_t* const* dcbs, const std::ui
     }
     if (orderCompute && g_computeQueued.exchange(false, std::memory_order_acq_rel)) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
     std::vector<std::vector<std::uint32_t>> merged;
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const auto constantWords = ccbBytes ? ccbBytes[i] / 4 : 0;
-        merged.push_back(GnmDriver::MergeEngines({dcbs[i], dcbBytes[i] / 4}, {constantWords != 0 ? ccbs[i] : nullptr, constantWords}));
+    merged.reserve(buffers.size());
+    for (const auto& entry : buffers) {
+        std::vector<std::uint32_t> drawWords(entry.dcbBytes / 4);
+        if (!GuestCopyIn_nid_no_patch(drawWords.data(), entry.dcb, entry.dcbBytes)) GuestFault_nid_no_patch(func);
+        std::vector<std::uint32_t> constantWords;
+        if (entry.ccbBytes != 0) {
+            constantWords.resize(entry.ccbBytes / 4);
+            if (!GuestCopyIn_nid_no_patch(constantWords.data(), entry.ccb, entry.ccbBytes)) GuestFault_nid_no_patch(func);
+        }
+        merged.push_back(GnmDriver::MergeEngines(drawWords, constantWords));
     }
     if (!g_frameStarted) {
         UseGcnShaders();
@@ -461,15 +490,16 @@ std::uintptr_t BufferLabel(std::uint32_t handle, std::uint32_t index) {
     return (VideoOutBufferLabelAddress_nid_postfix(static_cast<int>(handle)) + index * sizeof(std::uint64_t)) & ~std::uintptr_t{3};
 }
 
-void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg) {
-    if (reserve[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
-    const std::uint32_t kind = reserve[1];
-    const std::uint32_t labelLow = reserve[2];
-    const std::uint32_t labelHigh = reserve[3];
-    const std::uint32_t labelValue = reserve[4];
+void PatchFlip(const char* func, std::uint32_t* reserve, std::span<const std::uint32_t, FlipReserveWords> original, std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg) {
+    if (original[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
+    const std::uint32_t kind = original[1];
+    const std::uint32_t labelLow = original[2];
+    const std::uint32_t labelHigh = original[3];
+    const std::uint32_t labelValue = original[4];
     if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
         NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an unknown flip reservation kind");
-    auto* at = reserve;
+    std::array<std::uint32_t, FlipReserveWords> patched{};
+    auto* at = patched.data();
     if (static_cast<std::int32_t>(index) >= 0) {
         const auto bufferLabel = BufferLabel(handle, index);
         at = Emit(at, OpWriteData, {WriteDataToMemory, static_cast<std::uint32_t>(bufferLabel), static_cast<std::uint32_t>(bufferLabel >> 32), 1});
@@ -482,7 +512,10 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     *at++ = static_cast<std::uint32_t>(argument);
     *at++ = static_cast<std::uint32_t>(argument >> 32);
     if (kind == PrepareFlipLabel || kind == PrepareFlipLabelInterrupt) at = Emit(at, OpWriteData, {WriteDataToMemory, labelLow & ~3u, labelHigh, labelValue});
-    Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
+    Nop(at, static_cast<std::uint32_t>(patched.data() + patched.size() - at) - 1);
+    const GuestArena::HostWrite scope(reserve, sizeof(patched));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(reserve, sizeof(patched)) || !GuestCopyOut_nid_no_patch(reserve, patched.data(), sizeof(patched)))
+        GuestFault_nid_no_patch(func);
 }
 
 bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) {
@@ -736,27 +769,32 @@ int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, s
 
 int APS5_VABI sceGnmSubmitCommandBuffers(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes) {
     if (!dcbs || !dcbBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
-    if (const int error = CheckSubmission(count, dcbs, dcbBytes, ccbs, ccbBytes)) return error;
+    std::vector<SubmissionBuffer> buffers;
+    if (const int error = CopySubmission(__func__, count, dcbs, dcbBytes, ccbs, ccbBytes, buffers)) return error;
     std::lock_guard lock(g_submitMutex);
-    SubmitLocked(count, dcbs, dcbBytes, ccbs, ccbBytes);
+    SubmitLocked(__func__, buffers);
     return 0;
 }
 
 int APS5_VABI sceGnmSubmitAndFlipCommandBuffers(std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes,
     std::uint32_t handle, std::uint32_t index, std::uint32_t flipMode, std::int64_t flipArg) {
     if (count == 0) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
-    if (const int error = CheckSubmission(count, dcbs, dcbBytes, ccbs, ccbBytes)) return error;
-    if (dcbBytes[count - 1] < FlipReserveWords * 4) throw std::runtime_error("GnmDriver: the last command buffer has no room for a flip reservation");
-    std::uint32_t* reserve = dcbs[count - 1] + dcbBytes[count - 1] / 4 - FlipReserveWords;
-    if (reserve[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
-    const std::uint32_t kind = reserve[1];
+    std::vector<SubmissionBuffer> buffers;
+    if (const int error = CopySubmission(__func__, count, dcbs, dcbBytes, ccbs, ccbBytes, buffers)) return error;
+    const auto& last = buffers.back();
+    if (last.dcbBytes < FlipReserveWords * 4) throw std::runtime_error("GnmDriver: the last command buffer has no room for a flip reservation");
+    std::uint32_t* reserve = last.dcb + last.dcbBytes / 4 - FlipReserveWords;
+    std::array<std::uint32_t, FlipReserveWords> reserveWords{};
+    if (!GuestCopyIn_nid_no_patch(reserveWords.data(), reserve, sizeof(reserveWords))) GuestFault_nid_no_patch(__func__);
+    if (reserveWords[0] != PrepareFlipHeader) throw std::runtime_error("GnmDriver: the command buffer does not end with a flip reservation");
+    const std::uint32_t kind = reserveWords[1];
     if (kind != PrepareFlip && kind != PrepareFlipLabel && kind != PrepareFlipInterrupt && kind != PrepareFlipLabelInterrupt)
         return GNM_ERROR_FLIP_RESERVATION_INVALID;
     if (!VideoOutBufferRegistered_nid_postfix(static_cast<int>(handle), static_cast<int>(index))) return GNM_ERROR_FLIP_REQUEST_FAILED;
     if (kind == PrepareFlipInterrupt || kind == PrepareFlipLabelInterrupt) NotImplemented_nid_no_patch("sceGnmSubmitAndFlipCommandBuffers with an interrupt flip reservation kind");
     std::lock_guard lock(g_submitMutex);
-    PatchFlip(reserve, handle, index, flipMode, flipArg);
-    SubmitLocked(count, dcbs, dcbBytes, ccbs, ccbBytes);
+    PatchFlip(__func__, reserve, reserveWords, handle, index, flipMode, flipArg);
+    SubmitLocked(__func__, buffers);
     return 0;
 }
 
