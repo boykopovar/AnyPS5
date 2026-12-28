@@ -21,6 +21,7 @@
 #include <vector>
 #ifdef _WIN32
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <windows.h>
 #endif
 
@@ -277,7 +278,10 @@ void CloseMappedFile(FT_Stream stream) {
 }
 
 FT_Error OpenFileFace(FT_Library library, const char* path, FT_Long subFontIndex, FT_Face* face) {
-    const HANDLE file = CreateFileW(std::filesystem::path(reinterpret_cast<const char8_t*>(path)).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::error_code pathError;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(path)), pathError);
+    if (pathError) return FT_Err_Cannot_Open_Resource;
+    const HANDLE file = CreateFileW(nativePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return FT_Err_Cannot_Open_Resource;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > std::numeric_limits<long>::max()) {

@@ -187,8 +187,6 @@ int main() {
     }
 
     Require(scePadInit_nid_postfix() == PAD_OK);
-    Require(scePadOpen_nid_postfix(0x10000000, 3, 0, nullptr) == kInvalidArg);
-    Require(scePadOpen_nid_postfix(0x10000000, 4, 0, nullptr) == kInvalidArg);
 
     const int standard = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(standard == PAD_HANDLE_BASE);

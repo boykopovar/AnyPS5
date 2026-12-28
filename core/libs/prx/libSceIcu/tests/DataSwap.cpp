@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "udataswp.h"
+#include "uresdata.h"
 #include "utrie.h"
 #include "utrie2_impl.h"
 #include "ucptrie_impl.h"
@@ -283,6 +284,30 @@ void ExpectUtrie(bool is32, bool latin1Linear) {
     Require(utrie_swap_nid_postfix(ds, out.data(), size, back.data(), &status) == size && back == data, label + " round trip");
 }
 
+void ExpectResource(const std::string& name, const std::vector<std::uint8_t>& data, std::uint8_t outCharset) {
+    const std::string label = "ures_swap " + name + (outCharset == U_EBCDIC_FAMILY ? " ebcdic" : "");
+    const auto size = static_cast<std::int32_t>(data.size());
+    const UDataSwapper* ds = Open(true, false, outCharset);
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    std::vector<std::uint8_t> expected(data.size(), 0xa5);
+    const std::int32_t swapped = ures_swap(Reference, data.data(), size, expected.data(), &hostStatus);
+    Require(U_SUCCESS(hostStatus) && swapped > 0 && swapped <= size, label + " host");
+    std::int32_t status = U_ZERO_ERROR;
+    Require(ures_swap_nid_postfix(ds, data.data(), -1, nullptr, &status) == swapped && status == U_ZERO_ERROR, label + " preflight");
+    std::vector<std::uint8_t> out(data.size(), 0xa5);
+    Require(ures_swap_nid_postfix(ds, data.data(), size, out.data(), &status) == swapped && status == U_ZERO_ERROR, label + " length");
+    Require(out == expected && out != data, label + " bytes differ from host ures_swap");
+    Require(Calls > 0 && !Mismatch && Messages.empty(), label + " guest swapper calls");
+    std::vector<std::uint8_t> inPlace(data);
+    Require(ures_swap_nid_postfix(ds, inPlace.data(), size, inPlace.data(), &status) == swapped &&
+        std::memcmp(inPlace.data(), expected.data(), swapped) == 0, label + " in place");
+    if (outCharset != U_ASCII_FAMILY) return;
+    ds = Open(false, true, U_ASCII_FAMILY);
+    std::vector<std::uint8_t> back(data.size(), 0xa5);
+    Require(ures_swap_nid_postfix(ds, out.data(), size, back.data(), &status) == swapped && status == U_ZERO_ERROR &&
+        std::memcmp(back.data(), data.data(), swapped) == 0, label + " round trip");
+}
+
 void ExpectError(const char* name, SwapFunction swap, const UDataSwapper* ds, const std::vector<std::uint8_t>& data,
     std::int32_t length, std::int32_t expected, const std::string& message) {
     std::vector<std::uint8_t> out(data.size(), 0xa5);
@@ -399,6 +424,23 @@ int main() {
     std::memcpy(shortLinear.data() + 12, &tooShort, sizeof(tooShort));
     ExpectError("utrie_swap linear Latin-1 too short", utrie_swap_nid_postfix, ds, shortLinear, -1, U_INVALID_FORMAT_ERROR, "");
     ExpectError("utrie_swap null swapper", utrie_swap_nid_postfix, nullptr, trie, static_cast<std::int32_t>(trie.size()), U_ILLEGAL_ARGUMENT_ERROR, "");
+
+    const auto german = Load(data + "de.res");
+    for (const char* file : {"de.res", "de_AT.res", "root.res", "supplementalData.res"}) ExpectResource(file, Load(data + file), U_ASCII_FAMILY);
+    ExpectResource("supplementalData.res", Load(data + "supplementalData.res"), U_EBCDIC_FAMILY);
+    ds = Open(true, false, U_ASCII_FAMILY);
+    ExpectError("ures_swap on a dictionary", ures_swap_nid_postfix, ds, thai, static_cast<std::int32_t>(thai.size()), U_UNSUPPORTED_ERROR,
+        "ures_swap(): data format 44.69.63.74 (format version 01.00) is not a resource bundle\n");
+    ExpectError("ures_swap short", ures_swap_nid_postfix, ds, german, 40, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ures_swap(): too few bytes (8 after header) for a resource bundle\n");
+    ExpectError("ures_swap null swapper", ures_swap_nid_postfix, nullptr, german, static_cast<std::int32_t>(german.size()),
+        U_ILLEGAL_ARGUMENT_ERROR, "");
+    std::vector<std::uint8_t> untouchedBundle(german.size(), 0xa5);
+    status = U_BUFFER_OVERFLOW_ERROR;
+    Require(ures_swap_nid_postfix(ds, german.data(), static_cast<std::int32_t>(german.size()), untouchedBundle.data(), &status) == 0 &&
+        status == U_BUFFER_OVERFLOW_ERROR && untouchedBundle[0] == 0xa5, "ures_swap ran after a failure");
+    Require(ures_swap_nid_postfix(ds, german.data(), static_cast<std::int32_t>(german.size()), untouchedBundle.data(), nullptr) == 0 &&
+        untouchedBundle[0] == 0xa5, "ures_swap ran with a null status");
 
     const std::string cnv = j + "/charset/src/main/resources/com/ibm/icu/impl/data/icudata/";
     struct Converter {
