@@ -153,6 +153,7 @@ void Check(const char* name, const MemoryPolicy& got, const MemoryPolicy& want) 
     mismatch("readTrapsOverHostPointerImports", got.readTrapsOverHostPointerImports, want.readTrapsOverHostPointerImports);
     mismatch("writtenShadowMax", got.writtenShadowMax, want.writtenShadowMax);
     mismatch("sweptShadowMax", got.sweptShadowMax, want.sweptShadowMax);
+    mismatch("residentBudget", got.residentBudget, want.residentBudget);
     mismatch("stridedWritesSwept", got.stridedWritesSwept, want.stridedWritesSwept);
     mismatch("residentOnlyStaging", got.residentOnlyStaging, want.residentOnlyStaging);
     mismatch("stagingPoolInSystemMemory", got.stagingPoolInSystemMemory, want.stagingPoolInSystemMemory);
@@ -267,6 +268,24 @@ void WrittenShadowOverrides() {
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on an APU", ChooseWith(amdApu, zero), IntegratedDecisions(true, 0, true, true));
 }
 
+void ResidentBudgets() {
+    const auto device = Device(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, SmallBarMemory());
+    const auto check = [&](const char* name, const char* setting, std::uint64_t want) {
+        const std::pair<const char*, const char*> entries[]{{"APS5_RESIDENT_BUDGET_MIB", setting}};
+        if (const auto got = ChooseWith(device, entries).residentBudget; got != want) {
+            std::fprintf(stderr, "%s: the resident budget is %llu, expected %llu\n", name, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
+            ++failures;
+        }
+    };
+    check("no APS5_RESIDENT_BUDGET_MIB", nullptr, 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=0", "0", 256 * MiB);
+    check("an empty APS5_RESIDENT_BUDGET_MIB", "", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=max", "max", 256 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=1", "1", MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=384", "384", 384 * MiB);
+    check("APS5_RESIDENT_BUDGET_MIB=65536 on 16 GiB", "65536", 64 * GiB);
+}
+
 void ClassificationEdges() {
     VkPhysicalDeviceMemoryProperties empty{};
     if (ClassifyMemoryDevice(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, empty)) != MemoryDeviceClass::Discrete) {
@@ -309,6 +328,7 @@ int main() {
     ImportableGds();
     DrawInputOverrides();
     WrittenShadowOverrides();
+    ResidentBudgets();
     ClassificationEdges();
     return failures == 0 ? 0 : 1;
 }

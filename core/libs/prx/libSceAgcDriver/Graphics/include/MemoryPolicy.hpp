@@ -34,6 +34,7 @@ struct MemoryPolicy {
     bool readTrapsOverHostPointerImports = false;
     std::uint64_t writtenShadowMax = std::uint64_t{2} << 20u;
     std::uint64_t sweptShadowMax = std::uint64_t{16} << 20u;
+    std::uint64_t residentBudget = std::uint64_t{256} << 20u;
     bool stridedWritesSwept = false;
     bool residentOnlyStaging = false;
     bool stagingPoolInSystemMemory = false;
@@ -108,6 +109,9 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     const std::uint64_t writtenSetting = writtenKib != nullptr ? std::strtoull(writtenKib, nullptr, 10) << 10u : 0;
     policy.writtenShadowMax = writtenSetting != 0 ? writtenSetting : discrete ? std::uint64_t{8} << 20u : std::uint64_t{2} << 20u;
     policy.sweptShadowMax = std::max(policy.writtenShadowMax, discrete ? std::uint64_t{256} << 20u : std::uint64_t{16} << 20u);
+    const char* residentMib = getenv("APS5_RESIDENT_BUDGET_MIB");
+    const std::uint64_t residentSetting = residentMib != nullptr ? std::strtoull(residentMib, nullptr, 10) << 20u : 0;
+    if (residentSetting != 0) policy.residentBudget = residentSetting;
     policy.stridedWritesSwept = discrete;
     policy.residentOnlyStaging = discrete;
     policy.stagingPoolInSystemMemory = integrated;
