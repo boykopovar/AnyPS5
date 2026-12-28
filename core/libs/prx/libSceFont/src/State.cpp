@@ -235,17 +235,27 @@ int Font::ReleaseFontObjectsForHandle(FontHandleNative* font) {
     return SCE_FONT_OK;
 }
 
-Font::FontState* Font::TryGetState(FontHandle handle) {
+Font::FontState* Font::TryGetState(FontHandle handle, std::uint64_t* generation) {
     if (!handle) return nullptr;
     std::lock_guard lock(stateMutex);
     const auto it = fontStates.find(handle);
-    return it == fontStates.end() ? nullptr : it->second.get();
+    if (it == fontStates.end()) return nullptr;
+    if (generation) *generation = it->second->generation;
+    return it->second.get();
+}
+
+Font::FontState* Font::TryGetGlyphOwner(const GeneratedGlyph& glyph) {
+    std::uint64_t generation = 0;
+    auto* state = TryGetState(glyph.owner, &generation);
+    return generation == glyph.ownerGeneration ? state : nullptr;
 }
 
 Font::FontState& Font::ResetState(FontHandle handle) {
     std::lock_guard lock(stateMutex);
+    static std::uint64_t nextGeneration = 1;
     auto& slot = fontStates[handle];
     slot = std::make_unique<FontState>();
+    slot->generation = nextGeneration++;
     return *slot;
 }
 

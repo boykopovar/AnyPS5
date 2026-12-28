@@ -6,6 +6,16 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -133,6 +143,46 @@ void GuestPointers(const Pair& pair) {
     RequireThrows([&] { udat_format_nid_postfix(pair.guest.get(), 0, bad, 64, nullptr, &status); });
     RequireThrows([&] { udat_format_nid_postfix(pair.guest.get(), 0, nullptr, 0,
                                                reinterpret_cast<UFieldPosition*>(bad), &status); });
+    {
+        const std::size_t pageSize =
+#ifdef _WIN32
+            4096;
+#else
+            static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+#endif
+        void* pages = nullptr;
+#ifdef _WIN32
+        pages = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(pages != nullptr);
+#else
+        pages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(pages != MAP_FAILED);
+#endif
+        auto* const bands = static_cast<unsigned char*>(pages);
+        auto* const position = reinterpret_cast<UFieldPosition*>(bands + pageSize - sizeof(std::int32_t));
+        position->field = UDAT_YEAR_FIELD;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(bands, pageSize, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(bands, pageSize, PROT_READ) == 0);
+#endif
+        UFieldPosition expected{UDAT_YEAR_FIELD, 0, 0};
+        std::array<char16_t, 64> actual{};
+        std::array<char16_t, 64> wanted{};
+        std::int32_t formatStatus = 0;
+        UErrorCode error = U_ZERO_ERROR;
+        const int length = udat_format_nid_postfix(pair.guest.get(), 0.0, actual.data(), 64, position, &formatStatus);
+        const int expectedLength = udat_format(pair.reference.get(), 0.0, wanted.data(), 64, &expected, &error);
+        Require(length == expectedLength && formatStatus == 0 && U_SUCCESS(error));
+        Require(position->beginIndex == expected.beginIndex && position->endIndex == expected.endIndex);
+        Require(position->field == UDAT_YEAR_FIELD && actual == wanted);
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, pageSize * 2);
+#endif
+    }
     status = 0;
     Require(udat_getSymbols_nid_postfix(pair.guest.get(), UDAT_MONTHS, 0, bad, 1, &status) == 7);
     Require(status == U_BUFFER_OVERFLOW_ERROR);

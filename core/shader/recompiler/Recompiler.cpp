@@ -207,10 +207,10 @@ std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, 
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
-std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint64_t threads, bool computeDerivatives) {
+std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint64_t threads) {
     const auto waveSize = request.context.waveSize;
     const auto subgroupSize = request.target.subgroupSize;
-    if (computeDerivatives || (waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
+    if ((waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
 std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool hasOrderedExchange) {
@@ -233,11 +233,6 @@ std::uint32_t SpannedWaveWorkgroupBytes(const RecompileRequest& request, const S
 
 bool BindlessLowering(const RecompileRequest& request) {
     if (!request.target.bindlessImages) return false;
-    if (GcnGuestShaders()) {
-        static std::atomic_flag logged;
-        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless GCN sampling uses conventional image tables until heap keys preserve GCN descriptors\n", stderr);
-        return false;
-    }
     if (request.shader.stage != ShaderStage::Fragment) return true;
     const auto& capabilities = request.target.supportedCapabilities;
     const auto supports = [&](std::uint32_t capability) { return std::ranges::find(capabilities, capability) != capabilities.end(); };
@@ -373,7 +368,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     const auto supports = [&](spv::Capability capability) { return std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != request.target.supportedCapabilities.end(); };
     translateOptions.nativeFloat16 = supports(spv::CapabilityFloat16) && supports(spv::CapabilityRoundingModeRTE) && supports(spv::CapabilityDenormPreserve);
     translateOptions.interpolationFunctions = supports(spv::CapabilityInterpolationFunction);
-    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && supports(spv::CapabilityFMAKHR);
+    translateOptions.hostInterpolationOffsets = hostInterpolationFirst || !request.target.fragmentBarycentricBuiltins;
+    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && (supports(spv::CapabilityFMAKHR) || request.target.float16FusedFma);
     translateOptions.float16HostNans = translateOptions.nativeFloat16 && request.target.float16HostNans;
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
     translateOptions.floatMode = request.context.floatMode;
@@ -421,7 +417,11 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr MaskedSelectEliminator maskedSelectEliminator;
     constexpr VectorWindowIndexNarrower vectorWindowIndexNarrower;
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
+    const bool computeQuads = inputInfo.compute != nullptr && !inputInfo.compute->partialGroups && supports(spv::CapabilityComputeDerivativeGroupLinearKHR) &&
+        std::ranges::any_of(request.target.supportedExtensions, [](std::string_view extension) { return extension == "SPV_KHR_compute_shader_derivatives" || extension == "SPV_NV_compute_shader_derivatives"; }) &&
+        std::uint64_t{std::max(inputInfo.compute->threadsNum[0], 1u)} * std::max(inputInfo.compute->threadsNum[1], 1u) * std::max(inputInfo.compute->threadsNum[2], 1u) % 4u == 0u;
     const auto simplify = [&] {
+        program.Metadata().computeSamplesBaseLevel = stageKind == ShaderStageKind::Compute && !computeQuads;
         dumpIr("translate");
         ssaBuilder.Rewrite(program);
         dumpIr("ssa");
@@ -533,7 +533,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
     }
     const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
-    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
+    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
     const auto spannedBytes = inputInfo.compute != nullptr ? SpannedWaveWorkgroupBytes(request, *inputInfo.compute, computeDerivatives, liveSpannedBallot, liveSpannedShuffle, !hasSplitBlocker) : 0u;
     const auto reservedWorkgroupBytes = exchangeBytes + spannedBytes;
     if (translateOptions.sharedMemoryBytes == 0u && reservedWorkgroupBytes != 0u && DeviceMemoryLdsBytes(request, reservedWorkgroupBytes) != 0u) {
@@ -603,6 +603,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
+    if (stageKind == ShaderStageKind::Compute) {
+        const auto baseLevel = [&](const IrValue* value) {
+            if (value->Opcode() != IrOpcode::ImageSampleRaw) return false;
+            const auto& memory = program.Resources().memoryInfo.at(value->Flags<MemoryFlags>().index);
+            return !ImageSampleExplicitLod(memory.imageSampleFlags, IrShaderStage::Compute) && SampleExplicitLod(program, memory);
+        };
+        if (std::ranges::any_of(program.BlockOrder(), [&](const IrBlock* block) { return std::ranges::any_of(block->Instructions(), baseLevel); })) {
+            std::fprintf(stderr, "[recompile] compute shader 0x%llx samples without a LOD at LOD 0: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), program.Metadata().computeSamplesBaseLevel ? "no complete derivative quads" : "descriptor table");
+        }
+    }
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
     if (request.context.convertedSamples) {
@@ -1078,19 +1088,32 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     }
 }
 
+bool ObservesVertexIndex(const IrProgram& program) {
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* value : block->Instructions()) {
+            if (value->Opcode() != IrOpcode::GetBuiltin || !value->HasUses()) continue;
+            const auto* kind = value->Argument(0)->Resolve();
+            if (kind != nullptr && kind->HasImmediate() && kind->ImmediateU32() == static_cast<std::uint32_t>(StageInputKind::VertexIndex)) return true;
+        }
+    }
+    return false;
+}
+
 bool incoherentReadOnlyLoads() {
     static const bool enabled = std::getenv("APS5_INCOHERENT_READ_ONLY_LOADS") != nullptr;
     return enabled;
 }
 
 CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program) {
+    const bool vertexIndexObserved = ObservesVertexIndex(program);
     const auto inputInfo = RequestInputInfo(request);
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
+    const bool imageState = !request.graphics || !request.graphics->specializedImageSelectors;
     const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();
-    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask);
+    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, imageState);
     const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
@@ -1110,7 +1133,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             static std::set<std::uint64_t> logged;
             if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
             program.Metadata().bindingLayoutComplete = false;
-            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask);
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState);
         }
         if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
             throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
@@ -1196,8 +1219,10 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.laneReadShuffle = request.target.laneReadShuffle;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.float16FusedFma = request.target.float16FusedFma;
     targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;
@@ -1228,7 +1253,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
@@ -1269,6 +1294,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
     result.vertexOffsetShared = program.Info().vertexOffsetShared;
     result.instanceOffsetShared = program.Info().instanceOffsetShared;
+    result.observesVertexIndex = vertexIndexObserved;
     result.vertexOffsetConflict = program.Info().vertexOffsetConflict;
     result.instanceOffsetConflict = program.Info().instanceOffsetConflict;
     for (const auto& output : program.Info().outputs) {
@@ -2053,6 +2079,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .runtimeImageCount = artifact.runtimeImageCount,
         .runtimeImageResources = artifact.runtimeImageResources,
         .registrationModule = artifact.registrationModule,
+        .observesVertexIndex = artifact.observesVertexIndex,
         .bdaAbiVersion = artifact.bdaAbiVersion,
         .windowLaneGuards = artifact.windowLaneGuards,
         .descriptorFaults = artifact.descriptorFaults,
@@ -2289,7 +2316,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (!tables.poison.empty()) {
         result.imageTablePoison.reserve(tables.poison.size());
         for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
-        result.imageTableRanges = snapshot.tables.ranges;
+        auto ranges = snapshot.tables.ranges;
+        ResourceMaterializer::MergeRanges(ranges);
+        result.imageTableRanges = {ranges.begin(), ranges.end()};
         result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
         for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
         result.imageTableRecords.reserve(snapshot.tables.tables.size());

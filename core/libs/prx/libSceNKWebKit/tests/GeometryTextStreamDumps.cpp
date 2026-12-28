@@ -30,7 +30,6 @@ void Check(bool condition, std::source_location location = std::source_location:
 TextStream NewStream(unsigned flags, bool multiLine, int indent) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = flags;
     stream.multiLineMode = multiLine;

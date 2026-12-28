@@ -157,9 +157,15 @@ int main() {
     thread.join();
     auto jthread = Libc::StartHostJThread([&](std::stop_token) { jthreadWorker.store(_mm_getcsr(), std::memory_order_relaxed); });
     jthread.join();
+    std::atomic<std::uint32_t> detachedWorker{0};
+    Libc::StartDetachedHostThread([&detachedWorker](std::uint32_t added) {
+        detachedWorker.store(_mm_getcsr() + added, std::memory_order_release);
+        detachedWorker.notify_one();
+    }, 1u);
+    detachedWorker.wait(0, std::memory_order_acquire);
     const auto caller = _mm_getcsr();
     _mm_setcsr(initial);
-    if (caller != 0x9fc0u || threadWorker.load(std::memory_order_relaxed) != 0x1f80u || jthreadWorker.load(std::memory_order_relaxed) != 0x1f80u)
+    if (caller != 0x9fc0u || threadWorker.load(std::memory_order_relaxed) != 0x1f80u || jthreadWorker.load(std::memory_order_relaxed) != 0x1f80u || detachedWorker.load(std::memory_order_relaxed) != 0x1f81u)
         throw std::runtime_error("a host worker inherited guest MXCSR");
 
     const int freeSlots = ProbeFreeFailureReportSlots();
