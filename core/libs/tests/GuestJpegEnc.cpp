@@ -479,6 +479,15 @@ int main() {
         Require(width == stillImage->width && height == stillImage->height && channels == stillImage->channels);
         Require(packed == stillImage->pixels);
 
+        const auto original = Decoder::Jpeg::Decode({jpeg, still.size});
+        Require(original.has_value());
+        std::vector<std::uint8_t> complete(jpeg, jpeg + still.size);
+        std::copy(aviHeader.begin(), aviHeader.end(), complete.begin());
+        const auto withTables = Decoder::Jpeg::Decode(complete);
+        Require(withTables && withTables->pixels == original->pixels);
+        Require(Decoder::Jpeg::DecodeInto(complete, 1, format, packed, 0, width, height, channels));
+        Require(packed == original->pixels);
+
         --p.jpeg_size;
         frame = {123, 456};
         std::fill(motion.begin(), motion.end(), 0xA5);
