@@ -62,7 +62,7 @@ def main(argv=None):
             environment = dict(os.environ, ANYPS5_TEST_ZIP_URL=url, ANYPS5_TEST_ZIP_PATH=library.as_uri())
             web = str(build / "web")
             subprocess.run(["node", str(ROOT / "demo/web/tests/archive-root.test.mjs"), web], env=environment, check=True)
-            subprocess.run(["node", str(ROOT / "demo/web/tests/archive-windows.test.mjs"), web], env=environment, check=True)
+            subprocess.run(["node", str(ROOT / "demo/web/tests/archive-windows.test.mjs"), web, str(fixture / "main.elf")], env=environment, check=True)
             subprocess.run(["node", str(ROOT / "demo/web/tests/archive-reserved.test.mjs"), web], env=environment, check=True)
             subprocess.run(["node", str(ROOT / "demo/web/tests/archive.test.mjs"), web, str(fixture)], env=environment, check=True)
     except (subprocess.CalledProcessError, urllib.error.URLError, OSError, UnicodeDecodeError) as error:
