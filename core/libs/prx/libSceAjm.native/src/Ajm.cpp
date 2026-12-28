@@ -88,7 +88,11 @@ bool TraceEnabled() {
 
 #define AJM_TRACE(...) \
     do { \
-        if (TraceEnabled()) std::fprintf(stderr, __VA_ARGS__); \
+        if (TraceEnabled()) { \
+            const int traceErrno = errno; \
+            std::fprintf(stderr, __VA_ARGS__); \
+            errno = traceErrno; \
+        } \
     } while (0)
 
 constexpr std::uint64_t RUN_GET_CODEC_INFO = 1ull << 11;
@@ -1134,6 +1138,8 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 
         EmitFrame(instance, pcmOutputs, pcm.data(), frameSamples, channels, sampleBytes);
         if (job.console && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        const bool nativeGapless = !job.console && (job.flags & RUN_MULTIPLE_FRAMES) != 0 && instance.gapless.totalSamples != 0;
+        if (measured && nativeGapless && consumed == input.size() && instance.frameInSuperframe == framesInSuperframe && pcmOutputs.Room() >= frameSamples * channels * sampleBytes) break;
     }
 
     if (TraceEnabled()) {
@@ -1734,18 +1740,19 @@ void OpenAac(Instance& instance) {
     static const bool quiet = (av_log_set_level(TraceEnabled() ? AV_LOG_WARNING : AV_LOG_QUIET), true);
     (void)quiet;
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
-    if (instance.aac) avcodec_free_context(&instance.aac);
-    instance.aac = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!instance.aac) throw std::runtime_error("AJM: cannot allocate the FFmpeg AAC decoder");
+    std::unique_ptr<AVCodecContext, void (*)(AVCodecContext*)> context(codec ? avcodec_alloc_context3(codec) : nullptr, [](AVCodecContext* c) { avcodec_free_context(&c); });
+    if (!context) throw std::runtime_error("AJM: cannot allocate the FFmpeg AAC decoder");
     if (instance.aacConfig == M4AAC_CONFIG_RAW) {
         const std::uint32_t config = (2u << 11u) | (instance.aacFrequencyIndex << 7u) | (AacRawChannels(instance) << 3u);
-        instance.aac->extradata = static_cast<std::uint8_t*>(av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE));
-        if (!instance.aac->extradata) throw std::bad_alloc();
-        instance.aac->extradata[0] = static_cast<std::uint8_t>(config >> 8u);
-        instance.aac->extradata[1] = static_cast<std::uint8_t>(config);
-        instance.aac->extradata_size = 2;
+        context->extradata = static_cast<std::uint8_t*>(av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!context->extradata) throw std::bad_alloc();
+        context->extradata[0] = static_cast<std::uint8_t>(config >> 8u);
+        context->extradata[1] = static_cast<std::uint8_t>(config);
+        context->extradata_size = 2;
     }
-    if (avcodec_open2(instance.aac, codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg AAC decoder");
+    if (avcodec_open2(context.get(), codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg AAC decoder");
+    if (instance.aac) avcodec_free_context(&instance.aac);
+    instance.aac = context.release();
 }
 
 std::int32_t InitializeAac(Instance& instance, const std::uint8_t* parameters, std::uint64_t size) {
@@ -1871,6 +1878,8 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         packet->size = static_cast<int>(frameBytes);
         int status = avcodec_send_packet(instance.aac, packet.get());
         std::size_t received = 0;
+        const bool lengthUnknown = instance.aacFrameSamples == 0;
+        bool noRoomForFirstFrame = false;
         while (status >= 0 && (status = avcodec_receive_frame(instance.aac, decoded.get())) == 0) {
             if (++received > 1) throw std::runtime_error("AJM M4AAC: one input frame decoded to more than one output frame (raw input holding several access units is not implemented)");
             const auto format = static_cast<AVSampleFormat>(decoded->format);
@@ -1890,10 +1899,17 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
                 for (std::size_t sample = 0; sample < samples; ++sample) {
                     for (std::size_t channel = 0; channel < channels; ++channel) StorePcm(reinterpret_cast<const float*>(decoded->extended_data[channel])[sample], pcm.data() + (sample * channels + channel) * sampleBytes, encoding);
                 }
-                if (!Resampling(instance) && EmittedSamples(instance, samples) * channels * sampleBytes > pcmOutputs.Room()) throw std::runtime_error("AJM M4AAC: a decoded frame of " + std::to_string(samples) + " samples does not fit the " + std::to_string(pcmOutputs.Room()) + " output bytes left (a change of the frame length is not implemented)");
+                noRoomForFirstFrame = !Resampling(instance) && EmittedSamples(instance, samples) * channels * sampleBytes > pcmOutputs.Room();
+                if (noRoomForFirstFrame && !lengthUnknown) throw std::runtime_error("AJM M4AAC: a decoded frame of " + std::to_string(samples) + " samples does not fit the " + std::to_string(pcmOutputs.Room()) + " output bytes left (a change of the frame length is not implemented)");
+                if (noRoomForFirstFrame) break;
                 EmitFrame(instance, pcmOutputs, pcm.data(), samples, channels, sampleBytes);
             }
             av_frame_unref(decoded.get());
+        }
+        if (noRoomForFirstFrame) {
+            OpenAac(instance);
+            result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+            break;
         }
         if (status != AVERROR(EAGAIN)) {
             avcodec_flush_buffers(instance.aac);
@@ -2120,6 +2136,7 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
     SidebandResampleParameters resample{1.0f, 0};
     if (resampleSize) {
         std::memcpy(&resample, input + gaplessSize, sizeof(resample));
+        AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample flags 0x%x ratio %.9g\n", job.instance, static_cast<unsigned long long>(job.flags), resample.flags, static_cast<double>(resample.ratio));
         if (!ValidResampleRatio(resample.ratio)) {
             AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample ratio %f refused\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<double>(resample.ratio));
             WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
@@ -2833,7 +2850,7 @@ int APS5_VABI sceAjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t 
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t instance, float ratio, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g\n", instance, __func__, flags, static_cast<double>(ratio));
     if (!ValidResampleRatio(ratio)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     std::memcpy(header.parameters, &ratio, sizeof(ratio));
@@ -2842,7 +2859,7 @@ int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t i
 }
 
 int APS5_VABI sceAjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_t instance, float ratio_start, float ratio_change_per_sample, uint32_t flags, void* result) {
-    (void)flags;
+    AJM_TRACE("[ajm] instance %u call %s: resample flags 0x%x ratio %.9g change %.9g\n", instance, __func__, flags, static_cast<double>(ratio_start), static_cast<double>(ratio_change_per_sample));
     if (!ValidResampleRatio(ratio_start) || !std::isfinite(ratio_change_per_sample)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     const float parameters[2] = {ratio_start, ratio_change_per_sample};

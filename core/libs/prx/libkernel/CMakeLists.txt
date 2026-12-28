@@ -63,6 +63,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/Socket.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/Udp.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/SocketOptions.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/HostInterfaces.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/AddressConversion.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Socket/src/SocketConnect.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/EventFlag/src/EventFlag.cpp
@@ -1541,22 +1542,19 @@ if(BUILD_TESTING)
     add_test(NAME guest_semaphore COMMAND guest_semaphore_tests)
     set_tests_properties(guest_semaphore PROPERTIES TIMEOUT 20)
     if(Python3_Interpreter_FOUND)
-        add_test_executable(semaphore_trace_tests
-            ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp
+        find_package(Threads REQUIRED)
+        add_library(semaphore_trace_objects OBJECT
             ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
-        target_include_directories(semaphore_trace_tests PRIVATE ${LIBS_INCLUDE_DIR})
-        find_package(Threads REQUIRED)
-        target_link_libraries(semaphore_trace_tests PRIVATE Threads::Threads libc)
+        target_include_directories(semaphore_trace_objects PUBLIC ${LIBS_INCLUDE_DIR})
+        target_link_libraries(semaphore_trace_objects PUBLIC Threads::Threads libc)
+        add_test_executable(semaphore_trace_tests ${LIBS_INCLUDE_DIR}/tests/SemaphoreTrace.cpp)
+        target_link_libraries(semaphore_trace_tests PRIVATE semaphore_trace_objects)
         add_test(NAME guest_semaphore_trace COMMAND ${Python3_EXECUTABLE}
             ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace.py $<TARGET_FILE:semaphore_trace_tests>)
         set_tests_properties(guest_semaphore_trace PROPERTIES TIMEOUT 20)
-        add_test_executable(semaphore_trace_ring_tests
-            ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/Semaphore/src/Semaphore.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
-        target_include_directories(semaphore_trace_ring_tests PRIVATE ${LIBS_INCLUDE_DIR})
-        target_link_libraries(semaphore_trace_ring_tests PRIVATE Threads::Threads libc)
+        add_test_executable(semaphore_trace_ring_tests ${LIBS_INCLUDE_DIR}/tests/SemaphoreTraceRing.cpp)
+        target_link_libraries(semaphore_trace_ring_tests PRIVATE semaphore_trace_objects)
         add_test(NAME guest_semaphore_trace_ring COMMAND ${Python3_EXECUTABLE}
             ${LIBS_INCLUDE_DIR}/tests/test_semaphore_trace_ring.py $<TARGET_FILE:semaphore_trace_ring_tests>)
         set_tests_properties(guest_semaphore_trace_ring PROPERTIES TIMEOUT 20)

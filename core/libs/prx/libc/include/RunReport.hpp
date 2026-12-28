@@ -25,6 +25,11 @@ struct RunReportGame {
     char name[320];
 };
 
+struct RunReportGraphicsWarning {
+    std::atomic<unsigned long long> count{0};
+    std::atomic<long long> first{0};
+};
+
 extern "C" void LibcRunReportSetGameProvider_nid_no_patch(bool (*provider)(RunReportGame*));
 extern "C" void LibcRunReportFinishExit_nid_no_patch(int exitCode) noexcept;
 extern "C" void LibcRunReportTerminate_nid_no_patch(const char* what) noexcept;
@@ -41,6 +46,7 @@ extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const cha
 extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int usage) noexcept;
 extern "C" void LibcRunReportSetDescriptorCounters_nid_no_patch(const std::atomic<unsigned long long>* counters) noexcept;
 extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<unsigned long long>* counters, unsigned count) noexcept;
+extern "C" RunReportGraphicsWarning* LibcRunReportGraphicsWarnings_nid_no_patch(const char* const* ids, unsigned count) noexcept;
 extern "C" void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* name, const char* driver, unsigned apiVersion) noexcept;
 extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept;
 
@@ -49,6 +55,7 @@ namespace RunReport {
 inline constexpr std::size_t MaxBytes = 65536;
 inline constexpr std::size_t MaxListedFunctions = 200;
 inline constexpr std::size_t MaxListedFormats = 100;
+inline constexpr std::size_t MaxListedWarnings = 100;
 inline constexpr std::size_t MaxTextCharacters = 300;
 inline constexpr std::size_t FrameTimeWindow = 2048;
 inline constexpr std::size_t PadInputLimit = 4u << 20;
@@ -128,6 +135,12 @@ struct DescriptorEntry {
     std::int64_t count = 0;
 };
 
+struct GraphicsWarning {
+    std::string id;
+    std::int64_t count = 0;
+    double firstSeconds = 0.0;
+};
+
 struct Coverage {
     bool milestones = false, missing = false, shaders = false, unsupported = false, imageFormats = false, descriptors = false;
 };
@@ -154,6 +167,7 @@ struct Observations {
     std::vector<UnsupportedEntry> unsupported;
     std::vector<FormatEntry> imageFormats;
     std::vector<DescriptorEntry> descriptors;
+    std::optional<std::vector<GraphicsWarning>> graphicsWarnings;
     Coverage coverage;
     Truncated truncated;
     bool lostObservations = false;
@@ -324,6 +338,7 @@ public:
     void NoteDescriptor(int type, Status status, int usage);
     void NoteGpu(GpuInfo gpu);
     void SetDescriptorCounters(const std::atomic<unsigned long long>* counters);
+    void SetGraphicsWarnings(std::vector<std::string> ids, const RunReportGraphicsWarning* warnings);
     void SetFormatCounters(const std::atomic<unsigned long long>* counters, unsigned count);
     void NoteGame();
     std::unique_lock<std::timed_mutex> LockTablesForTest();
@@ -366,6 +381,9 @@ private:
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};
     std::atomic<const std::atomic<unsigned long long>*> formatCounters{nullptr};
     std::atomic<unsigned> formatCounterCount{0};
+    mutable std::mutex graphicsWarningsMutex;
+    std::vector<std::string> graphicsWarningIds;
+    const RunReportGraphicsWarning* graphicsWarnings = nullptr;
     HostIdentifiers host;
 };
 

@@ -227,10 +227,10 @@ void RunColorTargetLayoutTests() {
             for (std::uint32_t bit = 0; bit < 16u; ++bit) offset |= static_cast<std::size_t>(std::popcount((x & equation->bits[bit] & 0xfffu) ^ ((y << 12u) & equation->bits[bit] & 0xfff000u)) & 1) << bit;
             return offset;
         };
-        const ColorTargetLayout xor4Kb(40, 20, mode, 4, 0xa00);
-        Require(xor4Kb.Alignment() == 4096u && xor4Kb.Bytes() == 64u * 32u * 4u && xor4Kb.BlocksPerRow() == 2u, "the 4 KiB XOR color layout has the wrong block geometry");
-        for (const auto& [x, y] : {std::pair{0u, 0u}, std::pair{1u, 0u}, std::pair{0u, 1u}, std::pair{31u, 19u}, std::pair{32u, 0u}, std::pair{39u, 19u}}) {
-            Require(xor4Kb.Offset(x, y) == (x / 32u) * 4096u + (expected(x % 32u, y) ^ 0xa00u), "a 4 KiB XOR color offset does not follow its swizzle equation and pipe/bank XOR");
+        const ColorTargetLayout xor4Kb(40, 40, mode, 4, 0xa00);
+        Require(xor4Kb.Alignment() == 4096u && xor4Kb.Bytes() == 64u * 64u * 4u && xor4Kb.BlocksPerRow() == 2u, "the 4 KiB XOR color layout has the wrong block geometry");
+        for (const auto& [x, y] : {std::pair{0u, 0u}, std::pair{1u, 0u}, std::pair{0u, 1u}, std::pair{31u, 19u}, std::pair{32u, 0u}, std::pair{39u, 19u}, std::pair{0u, 32u}, std::pair{39u, 39u}}) {
+            Require(xor4Kb.Offset(x, y) == (y / 32u * 2u + x / 32u) * 4096u + (expected(x, y) ^ 0xa00u), "a 4 KiB XOR color offset does not follow its swizzle equation and pipe/bank XOR");
         }
         std::vector<std::byte> source(xor4Kb.LinearBytes());
         for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::byte>((i * 13u) & 255u);
@@ -239,7 +239,7 @@ void RunColorTargetLayoutTests() {
         xor4Kb.Tile(source, tiled4Kb);
         xor4Kb.Detile(tiled4Kb, back);
         Require(back == source, "4 KiB XOR color tiling round trip lost pixels");
-        reject([mode] { static_cast<void>(ColorTargetLayout(40, 20, mode, 4, 0x1000)); });
+        reject([mode] { static_cast<void>(ColorTargetLayout(40, 40, mode, 4, 0x1000)); });
     }
 
     Require(DecodeColorTileMode(0x0dc68000u) == ColorTileMode::D64KBX, "the observed SW_64KB_D_X color descriptor was rejected");
