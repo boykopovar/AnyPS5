@@ -593,6 +593,110 @@ for (const result of ['success', 'failure']) {
     });
 }
 
+test('clipboard failure reports an unchanged valid empty configuration', async t => {
+    const app = await setup(t, 'copy-empty-failure');
+    viewLink('configuration').dispatchEvent(viewClick());
+    const preview = app.get('preview');
+    const writes = [];
+    preview.select = () => {};
+    navigator.clipboard.writeText = async text => {
+        writes.push(text);
+        throw new Error('Clipboard unavailable');
+    };
+    assert.equal(app.get('copy').disabled, false);
+    app.get('copy').click();
+    await setImmediate();
+
+    assert.deepEqual(writes, ['']);
+    assert.equal(app.get('status').textContent, translate('en', 'clipboardFailed'));
+});
+
+for (const result of ['success', 'failure']) {
+    test(`a late clipboard ${result} ignores an invalidated empty configuration`, async t => {
+        const app = await setup(t, `copy-empty-invalid-${result}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['']);
+        inputSetting(app, 'LeftStickDeadzone').focus();
+        editInputSetting(app, 'LeftStickDeadzone', '91');
+        assert.equal(app.get('copy').disabled, true);
+        assert.equal(preview.value, '');
+        const status = app.get('status').textContent;
+        const focus = document.activeElement;
+        if (result === 'success') clipboard.resolve();
+        else clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        assert.deepEqual(selections, []);
+        assert.equal(document.activeElement, focus);
+        assert.equal(app.get('status').textContent, status);
+    });
+}
+
+for (const scenario of ['edited', 'invalid', 'hidden', 'unchanged']) {
+    test(`clipboard failure when the preview is ${scenario}`, async t => {
+        const app = await setup(t, `copy-preview-${scenario}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        editInputSetting(app, 'LeftStickDeadzone', '20');
+        const clipboard = Promise.withResolvers();
+        const writes = [];
+        navigator.clipboard.writeText = text => {
+            writes.push(text);
+            return clipboard.promise;
+        };
+        const preview = app.get('preview');
+        const selections = [];
+        preview.select = () => selections.push(preview.value);
+        app.get('copy').click();
+        assert.deepEqual(writes, ['LeftStickDeadzone = 20\n']);
+
+        if (scenario === 'edited' || scenario === 'invalid') {
+            inputSetting(app, 'LeftStickDeadzone').focus();
+            editInputSetting(app, 'LeftStickDeadzone', scenario === 'edited' ? '40' : '91');
+        } else if (scenario === 'hidden') {
+            viewLink('controls').dispatchEvent(viewClick());
+        }
+        const focus = document.activeElement;
+        const status = app.get('status').textContent;
+        clipboard.reject(new Error('Clipboard unavailable'));
+        await setImmediate();
+
+        const fallback = scenario === 'unchanged';
+        assert.deepEqual(selections, fallback ? writes : []);
+        assert.equal(document.activeElement, fallback ? preview : focus);
+        assert.equal(app.get('status').textContent, fallback ? translate('en', 'clipboardFailed') : status);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    });
+}
+
+test('a delayed clipboard success saves only the setting value sent to the clipboard', async t => {
+    const app = await setup(t, 'copy-preview-success');
+    viewLink('configuration').dispatchEvent(viewClick());
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    const clipboard = Promise.withResolvers();
+    navigator.clipboard.writeText = () => clipboard.promise;
+    app.get('copy').click();
+    editInputSetting(app, 'LeftStickDeadzone', '40');
+    const status = app.get('status').textContent;
+    clipboard.resolve();
+    await setImmediate();
+
+    assert.equal(app.get('status').textContent, status);
+    assert.equal(app.get('preview').value, 'LeftStickDeadzone = 40\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+    editInputSetting(app, 'LeftStickDeadzone', '20');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
 test('a late clipboard failure leaves focus on a newer import report', async t => {
     const app = await setup(t, 'late-copy-report');
     const clipboard = Promise.withResolvers();
@@ -778,6 +882,63 @@ test('controller slot scopes display independent remaps and preserve them when e
     scope.dispatchEvent(new Event('change'));
     assert.equal(control('controller-remaps', 'SDLButton:P4:a').value, '');
     assert.equal(control('axis-remaps', 'SDLAxis:P4:righty').value, '');
+});
+
+test('player remaps show all-controller assignments without creating overrides', async t => {
+    const app = await setup(t, 'player-remap-hints');
+    const ini = 'SDLButton:a = Circle\nSDLAxis:righty = -RightStickY\nSDLAxis:lefttrigger = None\n';
+    await app.importFile('anyps5-input.ini', ini);
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    const axes = app.get('axis-remaps');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(axes.querySelector('.hint'), null);
+
+    changeValue(scope, 'P2');
+    const row = (rows, name) => rows.children.find(item => item.querySelector('span').textContent === name);
+    for (const [rows, name, destination] of [
+        [buttons, 'SDLButton:P2:a', 'Circle'],
+        [axes, 'SDLAxis:P2:righty', '-RightStickY'],
+        [axes, 'SDLAxis:P2:lefttrigger', 'None']
+    ]) {
+        const remap = row(rows, name);
+        const select = remap.querySelector('select');
+        const hint = remap.querySelector('.hint');
+        assert.equal(hint?.textContent, `All controllers: \u2066${destination}\u2069`);
+        assert.equal(select.getAttribute('aria-labelledby'), remap.querySelector('span').id);
+        assert.equal(select.getAttribute('aria-describedby'), hint.id);
+        assert.equal(select.value, '');
+    }
+    assert.equal(row(buttons, 'SDLButton:P2:b').querySelector('.hint'), null);
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+
+    const button = row(buttons, 'SDLButton:P2:a').querySelector('select');
+    changeValue(button, 'None');
+    assert.match(app.get('preview').value, /SDLButton:P2:a = None\n/u);
+    changeValue(button, '');
+    assert.equal(app.get('preview').value, ini);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('player hints follow changes to the all-controller mapping and interface language', async t => {
+    const app = await setup(t, 'player-remap-hint-updates');
+    const scope = app.get('controller-remap-scope');
+    const buttons = app.get('controller-remaps');
+    await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:P4:a = Cross\n');
+    changeValue(buttons.querySelector('select'), 'Cross');
+    changeValue(scope, 'P4');
+    changeValue(app.get('language-control').querySelector('select'), 'de');
+    assert.equal(buttons.querySelector('.hint')?.textContent, 'Alle Controller: \u2066Cross\u2069');
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:a = Cross\nSDLButton:P4:a = Cross\n');
+
+    changeValue(scope, '');
+    changeValue(buttons.querySelector('select'), '');
+    changeValue(scope, 'P4');
+    assert.equal(buttons.querySelector('.hint'), null);
+    assert.equal(buttons.querySelector('select').value, 'Cross');
+    assert.equal(app.get('preview').value, 'SDLButton:P4:a = Cross\n');
 });
 
 test('restoring an imported controller override clears the discard prompt', async t => {

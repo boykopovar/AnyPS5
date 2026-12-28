@@ -1166,6 +1166,12 @@ enum class RdnaOpcode : std::uint16_t {
     DsGwsBarrier,
     DsOrderedCount,
     VRsqClampF32,
+    VMinLegacyF32,
+    VMaxLegacyF32,
+    VRcpClampF32,
+    VRcpLegacyF32,
+    VRsqLegacyF32,
+    VLogClampF32,
     Count
 };
 
