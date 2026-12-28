@@ -568,10 +568,14 @@ int APS5_VABI sceAmprAprCommandBufferReadFileGather(Apr::CommandBufferObject* bu
     if ((local.recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
     if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    const std::uint32_t bytes = Apr::ReadFileGatherBytes(offset);
+    const std::uint32_t offsetField = bytes == sizeof(Apr::CompactReadFileGatherCommand)
+        ? static_cast<std::uint32_t>(offset >> 32u) << 8u
+        : Apr::CompactInlineOffset | static_cast<std::uint32_t>(offset) << 8u;
     const Apr::CompactReadFileGatherCommand command{
-        static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | static_cast<std::uint32_t>(offset >> 32u) << 8u,
+        static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | offsetField,
         static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(offset)};
-    return Append(buffer, &command, sizeof(command));
+    return Append(buffer, &command, bytes);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFileGatherScatter(Apr::CommandBufferObject* buffer, std::uint64_t* mapState, std::uint64_t* scatterGatherState, void* destination, std::uint64_t size, std::uint64_t offset) {
@@ -861,7 +865,7 @@ uint32_t APS5_VABI sceAmprMeasureCommandSizeReadFile(std::uint32_t fileId, const
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileGather(std::uint64_t size, std::uint64_t offset) {
     if (!ValidReadLength(size) || !ValidReadOffset(offset)) return MeasureInvalid;
-    return sizeof(Apr::CompactReadFileGatherCommand);
+    return Apr::ReadFileGatherBytes(offset);
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileGatherScatter(void* destination, std::uint64_t size, std::uint64_t offset) {
