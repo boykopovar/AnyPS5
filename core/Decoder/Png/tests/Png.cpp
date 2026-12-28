@@ -465,6 +465,35 @@ static std::vector<std::uint8_t> MakeFilterTestPixels(std::uint32_t width, std::
     return pixels;
 }
 
+static void RequirePaddedEncodeMatches(std::uint32_t width, std::uint32_t height, std::uint32_t channels,
+                                       std::uint8_t bitDepth) {
+    const std::size_t rowSize = static_cast<std::size_t>(width) * channels * (bitDepth / 8);
+    const std::size_t rowStride = rowSize + 5;
+    const auto packed = MakeFilterTestPixels(width, height, channels, bitDepth);
+    std::vector<std::uint8_t> padded(rowStride * height, 0xA5);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        std::copy_n(packed.data() + rowSize * y, rowSize, padded.data() + rowStride * y);
+    }
+
+    for (const std::uint8_t filters : {Decoder::Png::FILTER_NONE, Decoder::Png::FILTER_ALL}) {
+        Decoder::Png::EncodeOptions packedOptions{0, filters, bitDepth};
+        Decoder::Png::EncodeOptions paddedOptions = packedOptions;
+        paddedOptions.rowStride = rowStride;
+        const auto expected = Decoder::Png::Encode(packed, width, height, channels, packedOptions);
+        const auto actual = Decoder::Png::Encode(padded, width, height, channels, paddedOptions);
+        Require(actual == expected);
+    }
+
+    Decoder::Png::EncodeOptions shortStrideOptions{0, Decoder::Png::FILTER_NONE, bitDepth};
+    shortStrideOptions.rowStride = rowSize - 1;
+    Require(ThrowsInvalidArgument([&] { Decoder::Png::Encode(padded, width, height, channels, shortStrideOptions); }));
+
+    Decoder::Png::EncodeOptions shortBufferOptions{0, Decoder::Png::FILTER_NONE, bitDepth};
+    shortBufferOptions.rowStride = rowStride;
+    const std::vector<std::uint8_t> shortBuffer(rowStride * (height - 1) + rowSize - 1);
+    Require(ThrowsInvalidArgument([&] { Decoder::Png::Encode(shortBuffer, width, height, channels, shortBufferOptions); }));
+}
+
 static void RequireFilterParity() {
     const std::uint8_t filterMasks[] = {
         Decoder::Png::FILTER_NONE,
@@ -642,6 +671,8 @@ int main() {
         Require(image.has_value() && image->width == 64 && image->height == 64);
         for (std::size_t pixel = 0; pixel < 64 * 64; ++pixel) Require(image->pixels[pixel * 4] == gradient[pixel * 3]);
     }
+    RequirePaddedEncodeMatches(5, 3, 3, 8);
+    RequirePaddedEncodeMatches(5, 3, 4, 16);
 
     return 0;
 }
