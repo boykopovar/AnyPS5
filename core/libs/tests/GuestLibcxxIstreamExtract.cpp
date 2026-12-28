@@ -445,7 +445,7 @@ void TestFloats() {
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
     {
-        TestStream s("x");
+        TestStream s("q");
         long double value = 9.0L;
         _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(&s.stream, &value);
         Require(value == 0.0L);
