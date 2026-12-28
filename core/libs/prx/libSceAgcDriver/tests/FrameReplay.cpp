@@ -1331,20 +1331,33 @@ void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool termina
     check(replayed(tool, capture, layout.firstTarget, DataBytes) == copied, "the replay of the stopped capture did not run the recorded copy");
 }
 
+std::string multilineFailure() {
+    return std::string(CaptureFailure) + "\nRecompileRequest:\n" + std::string(8192, 'Q');
+}
+
+std::string longFailure() {
+    std::string failure = std::string(CaptureFailure) + " ";
+    for (std::size_t index = 0; index < 4096; ++index) failure += "\xc3\xa9";
+    return failure;
+}
+
+std::string injectedFailure(std::string_view mode) {
+    if (mode == "capture_driver_failure") return CaptureFailure;
+    if (mode == "capture_multiline_failure") return multilineFailure();
+    if (mode == "capture_long_failure") return longFailure();
+    return {};
+}
+
 void testCaptureStoppedByMultilineFailure(const std::filesystem::path& tool) {
-    testCaptureStoppedByFailure(tool, false, std::string(CaptureFailure) + "\nRecompileRequest:\n" + std::string(8192, 'Q'));
+    testCaptureStoppedByFailure(tool, false, multilineFailure());
 }
 
 void testCaptureStoppedByLongFailure(const std::filesystem::path& tool) {
     constexpr std::size_t WarningBytes = 4096;
     const std::string prefix = "stopped: driver failure: ";
     std::string warning = std::string(CaptureFailure) + " ";
-    std::string failure = warning;
-    for (std::size_t index = 0; index < WarningBytes; ++index) {
-        failure += "\xc3\xa9";
-        if (prefix.size() + warning.size() + 2 <= WarningBytes) warning += "\xc3\xa9";
-    }
-    testCaptureStoppedByFailure(tool, false, failure, warning);
+    while (prefix.size() + warning.size() + 2 <= WarningBytes) warning += "\xc3\xa9";
+    testCaptureStoppedByFailure(tool, false, longFailure(), warning);
 }
 
 void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
@@ -2815,15 +2828,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         status = 1;
     }
-    const bool injected = mode == "capture_driver_failure" || mode == "capture_multiline_failure" || mode == "capture_long_failure";
+    const std::string injected = injectedFailure(mode);
     try {
         AgcDriverShutdown_nid_postfix();
-        if (injected && status == 0) {
+        if (!injected.empty() && status == 0) {
             std::fprintf(stderr, "FAILED shutdown: the injected driver failure was not propagated\n");
             return 1;
         }
     } catch (const std::exception& error) {
-        if (!injected || !std::string_view(error.what()).starts_with(CaptureFailure)) {
+        if (injected.empty() || error.what() != injected) {
             std::fprintf(stderr, "FAILED shutdown: %s\n", error.what());
             return 1;
         }

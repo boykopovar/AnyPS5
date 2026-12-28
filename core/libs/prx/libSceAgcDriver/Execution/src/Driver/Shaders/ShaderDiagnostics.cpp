@@ -110,6 +110,8 @@ std::string CapRequestDump(std::uint64_t shader, const std::string& what, int li
     const auto request = what.find("\nRecompileRequest");
     if (request == std::string::npos || limit < 0) return what;
     const auto reason = what.substr(0, request);
+    const auto leftOut = reason + " (request left out; APS5_SKIP_REQUEST_DUMPS=-1 prints all, APS5_DUMP_SHADERS=failed writes failed requests to files)";
+    if (limit == 0) return leftOut;
     static AgcDriver::Mutex mutex;
     static auto& printed = *new std::map<std::string, std::set<std::uint64_t>>;
     {
@@ -117,7 +119,7 @@ std::string CapRequestDump(std::uint64_t shader, const std::string& what, int li
         auto& shaders = printed[requestDumpKey(reason)];
         if (shaders.size() < static_cast<std::size_t>(limit) && shaders.insert(shader).second) return what;
     }
-    return reason + " (request left out; APS5_SKIP_REQUEST_DUMPS=-1 prints all, APS5_DUMP_SHADERS=failed writes failed requests to files)";
+    return leftOut;
 }
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation) {
