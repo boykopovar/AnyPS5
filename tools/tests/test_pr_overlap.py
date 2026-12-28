@@ -1060,7 +1060,7 @@ class CommitGraphTests(unittest.TestCase):
                 steps = (workflows / name).read_text(encoding="utf-8").split("\n      - ")
                 checkout = next(i for i, step in enumerate(steps) if step.startswith("uses: actions/checkout@"))
                 self.assertIn("fetch-depth: 0", steps[checkout])
-                self.assertEqual(steps[checkout + 1].strip(), "run: git commit-graph write --reachable")
+                self.assertEqual(steps[checkout + 1].split(), ["run:", "git", "commit-graph", "write", "--reachable", "continue-on-error:", "true"])
                 self.assertGreater(next(i for i, step in enumerate(steps) if f"python3 {tool}" in step), checkout + 1)
 
 
