@@ -636,6 +636,8 @@ void TestPinRefusedPointerRestore() {
     std::uintptr_t pointerField = 0;
     std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
     Require(pointerField == snapshotDataAddress);
+    Require(IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+    _ZdlPv_nid_postfix(reinterpret_cast<void*>(snapshotDataAddress));
     for (std::size_t index = 0; index < 24; ++index) Require(characters[index] == static_cast<Character>(0x600 + index));
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
