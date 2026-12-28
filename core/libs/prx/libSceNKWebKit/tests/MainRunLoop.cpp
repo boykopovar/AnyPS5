@@ -1,7 +1,9 @@
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/RunLoop.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -18,6 +20,13 @@ void APS5_VABI Stop(void* context) {
     *static_cast<std::thread::id*>(context) = std::this_thread::get_id();
     WKRunLoopStopMain();
 }
+
+struct FailsWhenDestroyed {
+    ~FailsWhenDestroyed() {
+        std::fputs("libSceNKWebKit main run loop: a waiting task was destroyed at exit\n", stderr);
+        std::_Exit(1);
+    }
+};
 
 }  // namespace
 
@@ -46,4 +55,5 @@ int main() {
     WKRunLoopRunMain();
     Require(ranOn == std::this_thread::get_id(), "the main thread did not run the waiting task");
     WKRelease(text);
+    NKWebKit::DispatchOnMainRunLoop([held = std::make_shared<FailsWhenDestroyed>()] {});
 }
