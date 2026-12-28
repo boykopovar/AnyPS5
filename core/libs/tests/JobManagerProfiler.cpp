@@ -313,8 +313,7 @@ void ShutdownWithComputeWait(Fixture& fixture, ISequence* sequence, std::uint32_
         wait.submit.store(true);
         Await(wait.submitted);
     }
-    const auto delay = std::chrono::milliseconds(skipWait ? 100 : 0);
-    const bool pending = gateAtStop.wait_for(delay) == std::future_status::timeout;
+    const bool pending = gateAtStop.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
     Require(!wait.returned.load() && !canceled.entered.load());
     std::atomic_ref<std::uint32_t>(gate).store(1);
     shutdown.join();
