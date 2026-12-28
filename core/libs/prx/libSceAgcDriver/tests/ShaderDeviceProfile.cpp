@@ -86,6 +86,19 @@ void CheckProfile() {
     invalid([](auto& value) { value.core.shaderInt64 = VK_FALSE; }, "shaderInt64");
     invalid([](auto& value) { value.capabilities.push_back(spv::CapabilityGeometry); }, "geometryShader");
     invalid([](auto& value) { value.bytes.storageBuffer8BitAccess = VK_FALSE; }, "storageBuffer8BitAccess");
+    static constexpr std::array<std::string_view, 3> storage16Extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_16bit_storage"};
+    ProfileInput storage16Disabled;
+    storage16Disabled.capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+    storage16Disabled.extensions.assign(storage16Extensions.begin(), storage16Extensions.end());
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(storage16Disabled.Target(), storage16Disabled.device, storage16Disabled.limits); }, "storageBuffer16BitAccess");
+    ProfileInput storage16Enabled;
+    storage16Enabled.capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+    storage16Enabled.extensions.assign(storage16Extensions.begin(), storage16Extensions.end());
+    VkPhysicalDevice16BitStorageFeatures storage16Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &storage16Enabled.bda, VK_TRUE};
+    storage16Enabled.device.pNext = &storage16Features;
+    const AgcDriver::ShaderDeviceProfile storage16Profile(storage16Enabled.Target(), storage16Enabled.device, storage16Enabled.limits);
+    Require(std::ranges::find(storage16Profile.Target().supportedCapabilities, spv::CapabilityStorageBuffer16BitAccess) != storage16Profile.Target().supportedCapabilities.end() &&
+            std::ranges::find(storage16Profile.Target().supportedExtensions, "SPV_KHR_16bit_storage") != storage16Profile.Target().supportedExtensions.end(), "enabled storageBuffer16BitAccess was rejected");
     ProfileInput withoutNull;
     withoutNull.robustness.nullDescriptor = VK_FALSE;
     Require(!AgcDriver::ShaderDeviceProfile(withoutNull.Target(), withoutNull.device, withoutNull.limits).NullDescriptors(), "a device without nullDescriptor was profiled with it");

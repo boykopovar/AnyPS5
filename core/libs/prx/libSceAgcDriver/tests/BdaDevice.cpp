@@ -164,6 +164,15 @@ public:
             Check(extensions(context.physical, nullptr, &count, available.data()), "vkEnumerateDeviceExtensionProperties");
             auto bytes = AgcDriver::QueryBdaByteFeatures(context.physical, function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), available);
             auto address = AgcDriver::QueryBdaFeatures(context.physical, function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), available);
+            VkPhysicalDevice16BitStorageFeatures storage16Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+            {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &storage16Features};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
+            }
+            storage16 = storage16Features.storageBuffer16BitAccess == VK_TRUE;
+            storage16Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+            storage16Features.storageBuffer16BitAccess = storage16 ? VK_TRUE : VK_FALSE;
+            context.storageBuffer16BitAccess = storage16;
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
             queues(context.physical, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
@@ -179,6 +188,10 @@ public:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             address.pNext = &bytes;
+            if (storage16) {
+                storage16Features.pNext = address.pNext;
+                address.pNext = &storage16Features;
+            }
             std::vector<const char*> extensionsEnabled{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME};
             const bool externalHost = importHostMemory && std::any_of(available.begin(), available.end(), [](const auto& item) { return std::strcmp(item.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0; });
             if (externalHost) extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
@@ -217,6 +230,7 @@ public:
     ~Device() { release(); }
     const Context& GetContext() const { return context; }
     bool RunsOnCpu() const { return cpu; }
+    bool Storage16() const { return storage16; }
 
 private:
     template<typename TFunction>
@@ -239,6 +253,7 @@ private:
     VkInstance instance = VK_NULL_HANDLE;
     Context context{};
     bool cpu = false;
+    bool storage16 = false;
 };
 
 }
@@ -281,9 +296,9 @@ int main(int argc, char** argv) {
         if (device->RunsOnCpu()) {
             std::cout << "CPU Vulkan device: BDA read and multi-dword write execution not tested\n";
         } else {
-            RunBdaExecutionTests(device->GetContext());
+            RunBdaExecutionTests(device->GetContext(), device->Storage16());
         }
-        RunBdaStoreExecutionTests(device->GetContext());
+        RunBdaStoreExecutionTests(device->GetContext(), device->Storage16());
         std::cout << "BDA store boundary tests passed\n";
         RunBdaFaultSlotExecutionTests(device->GetContext());
         std::cout << "BDA report-only fault slot tests passed\n";

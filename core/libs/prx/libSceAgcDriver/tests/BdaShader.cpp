@@ -3,6 +3,8 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
+#include <array>
+#include <string_view>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -10,7 +12,7 @@
 namespace {
 
 template<typename TEmit>
-std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool stops, const TEmit& emit, std::uint32_t extracted = 0, bool writes = false) {
+std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool stops, const TEmit& emit, std::uint32_t extracted = 0, bool writes = false, bool storage16 = false) {
     using namespace ShaderRecompiler;
     IrProgram program;
     program.Resources().stage = IrShaderStage::Compute;
@@ -22,6 +24,12 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
         program.Resources().memoryInfo = {memory};
     }
     SpirvEmitterState state(program, {});
+    if (storage16) {
+        static constexpr std::array<std::uint32_t, 1> capabilities{spv::CapabilityStorageBuffer16BitAccess};
+        static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
+        state.supportedCapabilities = capabilities;
+        state.supportedExtensions = extensions;
+    }
     EmitBaseHeader(state.module, program);
     const auto define = [&](std::uint32_t binding) {
         const auto variable = state.module.DefineGlobalVariable(TypeStorageBufferPointer(state), spv::StorageClassStorageBuffer);
@@ -71,12 +79,12 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
 
 }
 
-std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset) {
+std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset, bool storage16) {
     using namespace ShaderRecompiler;
     return MakeShader(address, false, true, [&](SpirvValueEmitContext& ctx, const IrValue& instruction, std::uint32_t base) {
         if (offset != 0) base = AddBdaAddress(ctx, instruction, base, BdaConstant(ctx.state, offset < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(offset) : static_cast<std::uint64_t>(offset)), offset < 0);
         return std::vector<std::uint32_t>{EmitBdaRead(ctx, instruction, base, bits)};
-    });
+    }, 0u, false, storage16);
 }
 
 std::vector<std::uint32_t> MakeBdaSpanReadTestShader(std::uint64_t address, std::uint32_t offset, std::uint32_t extracted, bool coherent, bool stops) {
@@ -110,24 +118,24 @@ std::vector<std::uint32_t> MakeBdaDwordReadTestShader(std::uint64_t address, std
     });
 }
 
-std::vector<std::uint32_t> MakeBdaStoreTestShader(std::uint64_t address, std::uint32_t value, std::uint32_t bits, bool coherent) {
+std::vector<std::uint32_t> MakeBdaStoreTestShader(std::uint64_t address, std::uint32_t value, std::uint32_t bits, bool coherent, bool storage16) {
     using namespace ShaderRecompiler;
     auto shader = MakeShader(address, coherent, true, [&](SpirvValueEmitContext& ctx, const IrValue& instruction, std::uint32_t base) {
         EmitBdaStore(ctx, instruction, base, ConstantU32(ctx.state, value), bits);
         return std::vector<std::uint32_t>{ConstantU32(ctx.state, 1u)};
-    }, 0u, true);
+    }, 0u, true, storage16);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     shader = ValidateAndOptimizeSpirv(shader, VK_API_VERSION_1_1, shader[1], false, false);
 #endif
     return shader;
 }
 
-std::vector<std::uint32_t> MakeBdaWriteTestShader(std::uint64_t address, std::uint32_t value, std::uint32_t bits, bool coherent) {
+std::vector<std::uint32_t> MakeBdaWriteTestShader(std::uint64_t address, std::uint32_t value, std::uint32_t bits, bool coherent, bool storage16) {
     using namespace ShaderRecompiler;
     auto shader = MakeShader(address, coherent, true, [&](SpirvValueEmitContext& ctx, const IrValue& instruction, std::uint32_t base) {
         EmitBdaWrite(ctx, instruction, base, ConstantU32(ctx.state, value), bits);
         return std::vector<std::uint32_t>{ConstantU32(ctx.state, 1u)};
-    }, 0u, true);
+    }, 0u, true, storage16);
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     shader = ValidateAndOptimizeSpirv(shader, VK_API_VERSION_1_1, shader[1], false, false);
 #endif
@@ -165,6 +173,12 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
         program.Resources().memoryInfo = {memory};
     }
     SpirvEmitterState state(program, {});
+    if (reads.storage16) {
+        static constexpr std::array<std::uint32_t, 1> capabilities{spv::CapabilityStorageBuffer16BitAccess};
+        static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_16bit_storage"};
+        state.supportedCapabilities = capabilities;
+        state.supportedExtensions = extensions;
+    }
     EmitBaseHeader(state.module, program);
     if (reads.elect) {
         state.module.EmitCapability(spv::CapabilityGroupNonUniform);
