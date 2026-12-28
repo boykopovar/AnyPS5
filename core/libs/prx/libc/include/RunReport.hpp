@@ -185,6 +185,12 @@ struct GameInfo {
     std::optional<std::string> name;
 };
 
+struct RedZoneInfo {
+    std::uint32_t leaves = 0;
+    std::uint32_t unframed = 0;
+    std::uint32_t imagesWithoutBounds = 0;
+};
+
 struct Report {
     std::string generated;
     BuildInfo build;
@@ -195,6 +201,7 @@ struct Report {
     double seconds = 0.0;
     Exit exit = Exit::Clean;
     std::optional<std::int64_t> exitCode;
+    std::optional<RedZoneInfo> redZone;
     bool recovered = false;
     bool incomplete = false;
     Stop stop;
@@ -259,6 +266,7 @@ struct Settings {
     EnvironmentVariables environment;
     std::vector<std::string> configFiles;
     InputSetup input;
+    std::optional<RedZoneInfo> redZone;
 };
 
 bool RecipeVariableAllowed(std::string_view name);
@@ -270,6 +278,8 @@ InputSetup ProcessInputSetup();
 
 void RegisterComponent(std::string_view name, std::string_view commit, int modified);
 std::optional<std::string> SourceOf(std::string_view file, int line);
+std::optional<RedZoneInfo> ParseRedZoneRecord(const std::uint8_t* data, std::size_t size) noexcept;
+std::optional<RedZoneInfo> ReadExecutableRedZoneRecord() noexcept;
 SystemInfo ProbeHost();
 std::string GenerateRunId();
 std::string FormatUtc(std::chrono::system_clock::time_point time);
@@ -320,7 +330,7 @@ public:
     struct Tables;
 
 private:
-    void RefreshGame(bool force = false);
+    void RefreshGame(bool force = false, bool wait = true);
     BuildInfo Provenance() const;
     Observations Observe() const;
     void NoteLost(int section);
@@ -335,7 +345,7 @@ private:
     std::atomic<int> state{0};
     bool quitRequested = false;
     bool quitWithoutWindowClose = false;
-    bool started_ = false;
+    std::atomic<bool> started_{false};
     struct GameState;
     std::shared_ptr<GameState> game;
     mutable std::mutex machineMutex;

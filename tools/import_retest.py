@@ -23,14 +23,36 @@ def read_input(path):
         source = gzip.GzipFile(fileobj=stream) if compressed else stream
         data = source.read(4194305)
     if len(data) > 4194304:
-        raise ValueError("input exceeds 4 MiB")
-    return data.decode("utf-8-sig")
+        raise ValueError(f"{path}: input exceeds 4 MiB")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def tracker_rows(text):
     rows = {}
     for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+        row = raw.strip()
+        cells = []
+        separators = []
+        start = 0
+        backslashes = 0
+        for index, character in enumerate(row):
+            if character == "\\":
+                backslashes += 1
+                continue
+            if character == "|" and backslashes % 2 == 0:
+                cells.append(row[start:index])
+                separators.append(index)
+                start = index + 1
+            backslashes = 0
+        cells.append(row[start:])
+        if separators and separators[0] == 0:
+            cells.pop(0)
+        if separators and separators[-1] == len(row) - 1:
+            cells.pop()
+        cells = [cell.strip() for cell in cells]
         if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
             raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):

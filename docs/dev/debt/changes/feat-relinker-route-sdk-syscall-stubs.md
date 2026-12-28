@@ -1,0 +1,5 @@
+# relinker
+
+## change [SDK pathconf syscall routing]
+
+- [SDK syscall stub routing](../../../core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp) changes the failure result of SDK `link`, `symlink`, `readlink` and `pathconf` ([libc/syscalls.c](https://github.com/ps5-payload-dev/sdk/blob/6dfb63e804/libc/syscalls.c), stubs 9, 57, 58, 191): with no carry test, a PS5 returns the positive errno, the route -1 and the `__error()` errno SDK `errno` reads. The exports can throw (`symlink` to an absolute target). Exact stubs at decoded instructions in executables and [bundled guest modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) become `FF 25 <disp32>` + 7 NOPs through a reachable zero-addend libkernel import, or a `libkernel_sys.prx` NID `GLOB_DAT` import in the last 4 KiB page of a writable `PT_LOAD` outside RELRO. With no import, a stub is refused (`UD2` with `--trap-sdk-syscall-stubs`) when no slot fits or, in a module, a `libkernel_sys` file name, Soname or alias is bundled; other stubs stay refused or trapped.

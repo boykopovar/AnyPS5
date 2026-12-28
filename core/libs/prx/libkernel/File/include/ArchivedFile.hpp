@@ -10,6 +10,9 @@
 
 namespace File {
 
+inline constexpr int SeekData = 3;
+inline constexpr int SeekHole = 4;
+
 std::optional<int> OpenArchivedFile(const std::filesystem::path& native, int flags);
 bool IsArchivedFile(int fd);
 void RefuseArchivedFile(int fd, const char* operation);

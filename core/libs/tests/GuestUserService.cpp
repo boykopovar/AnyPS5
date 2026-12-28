@@ -21,6 +21,16 @@ void Require(bool value) {
     }
 }
 
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
+
 void SetLanguage(const char* value) {
 #ifdef _WIN32
     Require(_putenv_s("ANYPS5_LANGUAGE", value != nullptr ? value : "") == 0);
@@ -52,7 +62,7 @@ void VerifyLoggedOutUser(int userId) {
     int32_t privacy = 0x5a5a;
     Require(sceUserServiceGetPlatformPrivacyWs1(userId, &privacy) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
     Require(privacy == 0x5a5a);
-    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(sceUserServiceGetPlatformPrivacyWs1(userId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
     std::uint64_t accountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(userId, &accountId) == USER_SERVICE_ERROR_NO_SUCH_USER);
@@ -219,7 +229,7 @@ int main() {
         Require(number == i + 1);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(userId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(userId, nullptr); }));
         Require(sceUserServiceGetUserColor(userId, &color) == USER_SERVICE_OK);
         Require(color == i);
 
@@ -260,8 +270,8 @@ int main() {
         Require(number == -1);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetUserColor(invalidId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, &color); }));
         Require(color == -1);
 
         int32_t keyboardType = -1;
@@ -437,17 +447,12 @@ int main() {
         std::int32_t value = 0x5a5a5a5a;
         Require(get(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         for (int user_id : absent_users) {
-            Require(get(user_id, &value) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(get(user_id, &value) == USER_SERVICE_ERROR_UNKNOWN_USER);
             Require(value == 0x5a5a5a5a);
             Require(get(user_id, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         }
-        bool threw = false;
-        try {
-            get(USER_SERVICE_INITIAL_USER_ID, &value);
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        Require(threw);
+        Require(get(USER_SERVICE_INITIAL_USER_ID, &value) == USER_SERVICE_OK);
+        Require(value == 0);
     }
 
     VerifyLoggedInUser(USER_SERVICE_INITIAL_USER_ID);

@@ -1,5 +1,5 @@
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from heapq import nlargest
 import json
 import os
@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_mingw_host_only_tests as host_only
 from check_test_registration import testfile_commands
-from select_tests import chunks, ctest_index_file, paths, real_path
+from select_tests import changed_verdict_test_names, chunks, ctest_index_file, ctest_tests, fixture_consumers, paths, real_path
 
 BROAD_CHANGES = {
     "CMakeLists.txt",
@@ -125,20 +125,13 @@ def script_test_patterns(changed):
     return [pattern for check, pattern in ((checks_public_headers, PUBLIC_HEADER_TESTS), (checks_nid, NID_TESTS)) if check(changed)]
 
 
-def ctest_tests(build_dir, *arguments):
-    result = subprocess.run(
-        ["ctest", "--test-dir", str(build_dir), "--show-only=json-v1", *arguments],
-        capture_output=True, text=True, encoding="utf-8", check=True)
-    return json.loads(result.stdout).get("tests", [])
-
-
 def script_test_indices(build_dir, patterns, changed_wrappers=()):
     tests = ctest_tests(build_dir)
     indices = {
         index for index, test in enumerate(tests, 1)
         if changed_wrappers and any(
-            Path(part).suffix == ".py" and Path(part).is_absolute() and Path(part).resolve() in changed_wrappers
-            for part in test.get("command", [])[1:]
+            Path(part).suffix == ".py" and Path(part).resolve() in changed_wrappers
+            for part in paths(test.get("command", [])[1:])
         )
     }
     for pattern in patterns:
@@ -215,18 +208,25 @@ def library_build_plan(source_root, targets, changed_paths):
 def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
     changed = {Path(path).as_posix() for path in changed_paths or () if path}
     broad = changed_paths is None or broad_guest_change(changed)
-    if not broad and not any(host_only.is_core_libs_test_source(source_root / path, source_root / "core/libs") for path in changed):
+    changed_sources = {path for path in changed if path.startswith("core/libs/")}
+    if not broad and not changed_sources:
         return set(), set()
     libraries = set()
     for target in targets.values():
         if target.get("type") not in {"SHARED_LIBRARY", "MODULE_LIBRARY"}:
             continue
         for source in target.get("sources", []):
+            if source.get("isGenerated"):
+                continue
             path = source_root / source["path"]
-            if not source.get("isGenerated") and (broad or host_only.source_relative_path(source_root, path) in changed):
-                if host_only.is_core_libs_test_source(path, source_root / "core/libs"):
-                    libraries.add(target["name"])
-                    break
+            modified = host_only.source_relative_path(source_root, path) in changed_sources
+            if not broad and not modified:
+                continue
+            if host_only.is_core_libs_test_source(path, source_root / "core/libs") or (
+                modified and host_only.is_product_library(target, source_root)
+            ):
+                libraries.add(target["name"])
+                break
     cases, required = set(), set()
     if libraries:
         root = build_dir.resolve()
@@ -320,25 +320,6 @@ def test_owner(command, targets_by_name):
         if target is not None:
             return target
     return None
-
-
-def fixture_consumers(tests, selected):
-    setups = {}
-    consumers = defaultdict(list)
-    for index, test in enumerate(tests, 1):
-        properties = {item["name"]: item["value"] for item in test.get("properties", [])}
-        setups[index] = properties.get("FIXTURES_SETUP", [])
-        for fixture in properties.get("FIXTURES_REQUIRED", []):
-            consumers[fixture].append(index)
-    added = set()
-    pending = list(selected)
-    while pending:
-        for fixture in setups[pending.pop()]:
-            for consumer in consumers[fixture]:
-                if consumer not in selected and consumer not in added:
-                    added.add(consumer)
-                    pending.append(consumer)
-    return sorted(added)
 
 
 def ctest_resolutions(build_dir, targets_by_name, selected=None):
@@ -449,10 +430,11 @@ def main(argv=None):
                 print("No changed core/libs tests require a run")
                 return 0
         source_root, targets = host_only.read_reply(Path(os.path.realpath(args.build_dir)))
-        selected = core_lib_test_targets(source_root, targets, changed_paths)
+        verdict_tests = changed_verdict_test_names(args.build_dir, source_root, changed_paths)
+        selected = [] if verdict_tests else core_lib_test_targets(source_root, targets, changed_paths)
         library_tests, required_inputs = shared_library_test_inputs(args.build_dir, source_root, targets, changed_paths)
         changed_wrappers = changed_python_wrappers(source_root, changed_paths or [])
-        if not selected and not library_tests and not changed_wrappers:
+        if not selected and not library_tests and not changed_wrappers and not verdict_tests:
             print("No core/libs test sources changed")
         if selected:
             print("Core/libs tests:")
@@ -468,6 +450,9 @@ def main(argv=None):
                 targets_by_name[name.casefold()] = name
         script_tests = script_test_patterns(changed_paths) if changed_paths is not None else []
         script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests))
+        if verdict_tests:
+            script_tests.extend(re.compile(re.escape(name) + r"\Z") for name in sorted(verdict_tests))
+            print("CTest verdict selection: " + ", ".join(sorted(verdict_tests)))
         run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
             library_build_plan(source_root, targets, changed_paths))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:

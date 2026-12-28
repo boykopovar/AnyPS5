@@ -151,7 +151,7 @@ int APS5_VABI libSceVideoOutUnknown_99wK8O6hGtY_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_9ho7J3ihMlg_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_BIfepC2zRH4_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_Ek7XQBAkFYA_nid_no_patch();
-int APS5_VABI libSceVideoOutUnknown_F3cj7Bea07w_nid_no_patch();
+int APS5_VABI sceVideoOutDebugReadCrc2();
 int APS5_VABI libSceVideoOutUnknown_IQMqDChUkMM_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_InORxXcUzR8_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_JDjWoYVTvdk_nid_no_patch();

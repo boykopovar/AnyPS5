@@ -287,6 +287,38 @@ std::int64_t WholeGiB(std::uint64_t bytes) {
 
 }
 
+std::optional<RedZoneInfo> ParseRedZoneRecord(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size < 12u) return std::nullopt;
+    const auto readLeU32 = [](const std::uint8_t* bytes) noexcept {
+        return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8u)
+            | (static_cast<std::uint32_t>(bytes[2]) << 16u) | (static_cast<std::uint32_t>(bytes[3]) << 24u);
+    };
+    return RedZoneInfo{readLeU32(data), readLeU32(data + 4u), readLeU32(data + 8u)};
+}
+
+std::optional<RedZoneInfo> ReadExecutableRedZoneRecord() noexcept {
+#ifdef _WIN32
+    const auto* base = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+    if (base == nullptr) return std::nullopt;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return std::nullopt;
+    const auto ntOffset = static_cast<std::size_t>(dos->e_lfanew);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + ntOffset);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return std::nullopt;
+    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        const auto& section = sections[index];
+        if (std::memcmp(section.Name, ".rzframe", 8u) != 0) continue;
+        if (section.VirtualAddress > imageSize || imageSize - section.VirtualAddress < 12u) return std::nullopt;
+        const std::size_t sectionSize = std::max<std::size_t>(section.Misc.VirtualSize, section.SizeOfRawData);
+        if (sectionSize < 12u) return std::nullopt;
+        return ParseRedZoneRecord(base + section.VirtualAddress, 12u);
+    }
+#endif
+    return std::nullopt;
+}
+
 SystemInfo ProbeHost() {
     SystemInfo info;
     info.cpu = CpuBrand();
@@ -457,6 +489,27 @@ std::vector<std::string> OsIdentityFromOsRelease(std::istream& stream) {
     return words;
 }
 
+namespace {
+
+std::optional<std::string> EnvironmentValue(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::strlen(name));
+    const wchar_t* value = _wgetenv(wideName.c_str());
+    if (value == nullptr) return std::nullopt;
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 1) return std::string();
+    std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
+    return utf8;
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr) return std::nullopt;
+    return std::string(value);
+#endif
+}
+
+}
+
 HostIdentifiers CurrentHostIdentifiers() {
     HostIdentifiers host;
     const auto add = [&](std::vector<std::string>& category, std::string value) {
@@ -465,10 +518,10 @@ HostIdentifiers CurrentHostIdentifiers() {
         category.push_back(std::move(value));
     };
     for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.users, value);
+        if (auto value = EnvironmentValue(name)) add(host.users, std::move(*value));
     }
     for (const char* name : {"HOSTNAME", "COMPUTERNAME"}) {
-        if (const char* value = std::getenv(name); value != nullptr && *value != '\0') add(host.hosts, value);
+        if (auto value = EnvironmentValue(name)) add(host.hosts, std::move(*value));
     }
 #ifdef _WIN32
     wchar_t account[257] = {};
@@ -697,22 +750,7 @@ InputSetup InputSetupFrom(const std::function<std::optional<std::string>(const c
 }
 
 InputSetup ProcessInputSetup() {
-    return InputSetupFrom([](const char* name) -> std::optional<std::string> {
-#if defined(_WIN32)
-        const std::wstring wideName(name, name + std::strlen(name));
-        const wchar_t* value = _wgetenv(wideName.c_str());
-        if (value == nullptr) return std::nullopt;
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
-        if (bytes <= 1) return std::string();
-        std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, value, -1, utf8.data(), bytes, nullptr, nullptr);
-        return utf8;
-#else
-        const char* value = std::getenv(name);
-        if (value == nullptr) return std::nullopt;
-        return std::string(value);
-#endif
-    });
+    return InputSetupFrom(EnvironmentValue);
 }
 
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
@@ -752,7 +790,7 @@ fs::path ExecutableDirectory() {
 
 fs::path UserStateDirectory() {
 #if defined(_WIN32)
-    if (const char* base = std::getenv("LOCALAPPDATA"); base != nullptr && *base != '\0') return fs::path(base) / "AnyPS5";
+    if (const wchar_t* base = _wgetenv(L"LOCALAPPDATA"); base != nullptr && *base != L'\0') return fs::path(base) / "AnyPS5";
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') return fs::path(home) / "Library" / "Application Support" / "AnyPS5";
 #else
@@ -999,6 +1037,13 @@ std::string RenderReport(const Report& report) {
         json.Null("frameMs");
     }
     if (o.longestFrameMs) json.Number("longestFrameMs", *o.longestFrameMs); else json.Null("longestFrameMs");
+    if (report.redZone) {
+        json.BeginObject("redZone");
+        json.Int("leaves", static_cast<std::int64_t>(report.redZone->leaves));
+        json.Int("unframed", static_cast<std::int64_t>(report.redZone->unframed));
+        json.Int("imagesWithoutBounds", static_cast<std::int64_t>(report.redZone->imagesWithoutBounds));
+        json.EndObject();
+    }
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -1466,6 +1511,7 @@ struct Collector::GameState {
     bool known = false;
     int attempts = 0;
     int pending = 0;
+    bool again = false;
 };
 
 constexpr std::size_t TrackedEntries = 512;
@@ -1514,35 +1560,42 @@ bool Collector::Start() {
 
 void Collector::NoteGame() {
     try {
-        RefreshGame();
+        RefreshGame(false, false);
     } catch (...) {
     }
 }
 
-void Collector::RefreshGame(bool force) {
+void Collector::RefreshGame(bool force, bool wait) {
     const auto current = game;
     std::unique_lock guard(current->mutex);
     if (current->known || !settings.game) return;
     if (current->pending == 0) {
         if (!force && current->attempts >= 5) return;
+        std::thread([provider = settings.game, current] {
+            for (;;) {
+                GameInfo fields;
+                try {
+                    fields = provider();
+                } catch (...) {
+                }
+                std::lock_guard guard(current->mutex);
+                if (fields.titleId) {
+                    current->cache = std::move(fields);
+                    current->known = true;
+                }
+                if (!current->known && std::exchange(current->again, false)) continue;
+                --current->pending;
+                current->done.notify_all();
+                return;
+            }
+        }).detach();
         ++current->attempts;
         ++current->pending;
-        std::thread([provider = settings.game, current] {
-            GameInfo fields;
-            try {
-                fields = provider();
-            } catch (...) {
-            }
-            std::lock_guard guard(current->mutex);
-            if (fields.titleId) {
-                current->cache = std::move(fields);
-                current->known = true;
-            }
-            --current->pending;
-            current->done.notify_all();
-        }).detach();
+        current->again = false;
+    } else {
+        current->again = true;
     }
-    current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
+    if (wait) current->done.wait_for(guard, std::chrono::seconds(1), [&current] { return current->pending == 0; });
 }
 
 Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exitCode) const {
@@ -1577,6 +1630,7 @@ Report Collector::Snapshot(Exit exit, Stop stop, std::optional<std::int64_t> exi
     report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     report.exit = exit;
     report.exitCode = exitCode;
+    report.redZone = settings.redZone;
     report.stop = std::move(stop);
     report.observed = Observe();
     if (report.observed.lostObservations) report.incomplete = true;
@@ -1860,7 +1914,12 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
             }
         }
-        if (exit == Exit::Clean) RefreshGame(true);
+        if (exit == Exit::Clean) {
+            RefreshGame(true);
+        } else {
+            std::unique_lock guard(game->mutex);
+            game->done.wait_for(guard, std::chrono::seconds(1), [this] { return game->pending == 0; });
+        }
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
             Recipe recipe;
@@ -2004,6 +2063,7 @@ bool StartRunReport() noexcept {
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
         settings.input = RunReport::ProcessInputSetup();
+        settings.redZone = RunReport::ReadExecutableRedZoneRecord();
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;
