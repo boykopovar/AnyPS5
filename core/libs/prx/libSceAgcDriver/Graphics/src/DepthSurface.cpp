@@ -4336,13 +4336,36 @@ std::vector<bool> takeClearedHtiles(std::span<const DepthTarget> targets) {
     return taken;
 }
 
-bool takeClearedHtile(const DepthTarget& target) {
-    const auto found = findClearedHtile(target);
-    if (found == clearedHtiles().end()) return false;
-    clearedHtiles().erase(found);
-    publishRegisteredHtileFills();
-    return true;
-}
+class ClearedHtileUse {
+public:
+    ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
+        const auto found = findClearedHtile(target);
+        if (found == clearedHtiles().end()) return;
+        const auto state = htileFillStates().find(found->first);
+        if (state != htileFillStates().end()) serial = state->second.serial;
+        record = clearedHtiles().extract(found);
+    }
+    ClearedHtileUse(const ClearedHtileUse&) = delete;
+    ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
+    ~ClearedHtileUse() {
+        if (record.empty()) return;
+        if (!lock.owns_lock()) lock.lock();
+        const auto state = htileFillStates().find(record.key());
+        if (state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().insert(std::move(record));
+        publishRegisteredHtileFills();
+    }
+    bool Cleared() const { return !record.empty(); }
+    void Consume() {
+        if (record.empty()) return;
+        record = {};
+        publishRegisteredHtileFills();
+    }
+
+private:
+    std::unique_lock<std::recursive_mutex>& lock;
+    std::map<std::uint64_t, std::size_t>::node_type record;
+    std::uint64_t serial = 0;
+};
 
 std::vector<DepthSurface*> drawnDepths;
 
@@ -6320,7 +6343,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
-    const bool cleared = findClearedHtile(target) != clearedHtiles().end();
+    ClearedHtileUse clearedHtile(lock, target);
+    const bool cleared = clearedHtile.Cleared();
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
@@ -6391,7 +6415,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
-    if (cleared) takeClearedHtile(target);
+    clearedHtile.Consume();
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
     return surface->view;
