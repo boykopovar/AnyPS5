@@ -104,6 +104,16 @@ class CaptureEnvironment(unittest.TestCase):
         self.assertTrue(environment.keys().isdisjoint(removed))
         self.assertEqual(environment["APS5_TRACE_SECONDS"], "30:10")
 
+    def test_performance_excludes_pipeline_recording_and_skip_dump_overrides(self):
+        overrides = {"APS5_PIPELINE_INPUTS": "1", "APS5_SKIP_REQUEST_DUMPS": "-1"}
+        for base, recipe in ((overrides, {}), ({}, {name.lower(): value for name, value in overrides.items()})):
+            with self.subTest(base=base, recipe=recipe):
+                child, removed = performance_capture.clean_environment(
+                    base, {**recipe, "APS5_PIPELINE_INPUTS_MAX_MIB": "64"}, ".", "frames", (3, 2))
+                self.assertEqual(set(removed), set(base) | set(recipe))
+                self.assertTrue(child.keys().isdisjoint(removed))
+                self.assertEqual(child["APS5_PIPELINE_INPUTS_MAX_MIB"], "64")
+
     def test_videoout_telemetry_is_removed_from_inherited_and_recipe_settings(self):
         base = {"APS5_VIDEOOUT_TELEMETRY_DIR": "diagnostics"}
         recipe = {"aps5_videoout_flip_timing": "601:600"}
@@ -251,6 +261,7 @@ class InvalidSummaries(CaptureFixture):
         self.write_trace()
         for name, value in (("APS5_PROFILE_GPU", "0"), ("APS5_TRACE_BENCH", "0"), ("APS5_TRACE_SUMMARY_EVERY", "0"),
                             ("APS5_DUMP_FRAMES", "0"), ("APS5_SAMPLE_WORKER", "0"), ("APS5_FRAME_CAPTURE", "0"),
+                            ("APS5_PIPELINE_INPUTS", "1"), ("APS5_SKIP_REQUEST_DUMPS", "-1"),
                             ("APS5_PIPELINE_STATS", "0"), ("ANYPS5_LOG_FILE", "0"),
                             ("APS5_LOG_SYNC", "0"), ("APS5_LOG_TIMESTAMPS", "1"), ("APS5_SAVEDATA_TRACE", "1"),
                             ("APS5_VIDEOOUT_TELEMETRY_DIR", "<path>"), ("APS5_VIDEOOUT_FLIP_TIMING", "601:600")):
