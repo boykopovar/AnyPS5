@@ -265,7 +265,6 @@ struct SubmissionBuffer {
 int CopySubmission(const char* func, std::uint32_t count, std::uint32_t* const* dcbs, const std::uint32_t* dcbBytes, std::uint32_t* const* ccbs, const std::uint32_t* ccbBytes, std::vector<SubmissionBuffer>& out) {
     if (count == 0) return 0;
     if (!dcbs || !dcbBytes) return GNM_ERROR_SUBMISSION_FAILED_INVALID_ARGUMENT;
-    out.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         SubmissionBuffer entry{};
         if (!GuestCopyIn_nid_no_patch(&entry.dcb, dcbs + i, sizeof(entry.dcb))) GuestFault_nid_no_patch(func);
