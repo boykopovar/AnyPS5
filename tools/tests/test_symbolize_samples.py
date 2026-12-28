@@ -1455,6 +1455,15 @@ class CandidateModuleTests(unittest.TestCase):
                 symbolizer = symbolize_samples.Symbolizer(directories, self.headers, warn=lambda message: None)
                 self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
 
+    def test_candidate_selection_reuses_each_parsed_module(self):
+        parser = symbolize_samples.PeModule
+        with patch.object(symbolize_samples, "PeModule", wraps=parser) as parse:
+            symbolizer = symbolize_samples.Symbolizer([self.old, self.current], self.headers,
+                                                      warn=lambda message: None)
+            self.assertEqual(symbolizer.frame(self.frame), "example.prx!short")
+        self.assertCountEqual([call.args[0] for call in parse.call_args_list],
+                              [self.old / "example.prx", self.current / "example.prx"])
+
     def test_multiple_matching_candidates_stay_unsymbolized(self):
         build_pe(self.old / "example.prx")
         data = (self.old / "example.prx").read_bytes().replace(b"short\0", b"other\0")
@@ -1528,6 +1537,54 @@ class CandidateModuleTests(unittest.TestCase):
             with self.subTest(unverified=unverified):
                 symbolizer = symbolize_samples.Symbolizer([self.old, self.current], {}, unverified=unverified, warn=lambda message: None)
                 self.assertEqual(symbolizer.frame(self.frame), self.frame)
+
+
+class FrameOffsetDelimiterTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.libs = self.root / "libs"
+        self.libs.mkdir()
+        self.name = "game+0x2.dll"
+        build_pe(self.libs / self.name)
+        self.header = f"# module {self.name} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
+
+    def test_collapsed_frames_keep_module_names_with_offset_delimiters(self):
+        path = self.root / "collapsed.txt"
+        path.write_text(self.header + f"{self.name}+0x1010 1\n", encoding="utf-8")
+        samples = symbolize_samples.load(path)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers)
+        total, self_counts, _ = symbolize_samples.sample_counts(symbolizer, samples)
+        self.assertEqual(total, 1)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+
+    def test_address_rows_keep_module_names_with_offset_delimiters(self):
+        path = self.root / "addresses.txt"
+        path.write_text(self.header + f"{self.name} 0x1010 1 1\n", encoding="utf-8")
+        samples = symbolize_samples.load(path)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers)
+        _, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+        self.assertEqual(inclusive, {"game+0x2.dll!short": 1})
+
+    def test_matching_window_collects_the_complete_module_name(self):
+        earlier_path = self.root / "earlier.txt"
+        later_path = self.root / "later.txt"
+        frame = f"{self.name}+0x1010"
+        earlier_path.write_text(self.header + f"{frame} 1\n", encoding="utf-8")
+        later_path.write_text(self.header + f"{frame} 2\n", encoding="utf-8")
+        earlier = symbolize_samples.load(earlier_path)
+        later = symbolize_samples.load(later_path)
+        result = symbolize_samples.window(later, earlier, require_matching=True)
+        symbolizer = symbolize_samples.Symbolizer([self.libs], result.headers)
+        total, self_counts, _ = symbolize_samples.sample_counts(symbolizer, result)
+        self.assertEqual(total, 1)
+        self.assertEqual(self_counts, {"game+0x2.dll!short": 1})
+        later_path.write_text(self.header.replace(f"{TIMESTAMP:#x}", f"{TIMESTAMP + 1:#x}") + f"{frame} 2\n",
+                              encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "module identity differs between captures"):
+            symbolize_samples.window(symbolize_samples.load(later_path), earlier, require_matching=True)
 
 
 class ThreadFilterInputTests(unittest.TestCase):

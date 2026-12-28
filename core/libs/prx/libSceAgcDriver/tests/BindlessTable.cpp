@@ -537,6 +537,18 @@ void keyTests() {
     const auto imageHalf = Abi::MakeImageKey(plain, {InterfaceId, Abi::TableSamplerClass, sampler});
     Require(imageHalf == Abi::MakeImageKey(plain, {InterfaceId, Abi::TableSamplerClass, otherSampler}) && imageHalf == Abi::MakeImageKey(noisy, {InterfaceId, Abi::TableSamplerClass, sampler}), "the image half of a table sampler's key depends on the S# or the T# feedback bits");
     Require(imageHalf != Abi::MakeImageKey(other, {InterfaceId, Abi::TableSamplerClass, sampler}) && imageHalf != Abi::MakeImageKey(plain, {InterfaceId + 1u, Abi::TableSamplerClass, sampler}) && imageHalf != Abi::MakeKey(plain, InterfaceId, Abi::NoSamplerClass), "the image half of a table sampler's key drops a view field, the interface id or its class");
+    auto ps4 = plain;
+    ps4[5] = 2u << 13u;
+    auto ps4Ignored = ps4;
+    ps4Ignored[6] = 0x12345678u;
+    ps4Ignored[7] = 0x9abcdef0u;
+    auto ps4Layers = ps4;
+    ps4Layers[5] = 5u << 13u;
+    for (const auto samplerClass : {Abi::TableSamplerClass, Abi::DirectSamplerClass}) {
+        const Abi::TableUse use{InterfaceId, samplerClass, sampler};
+        Require(Abi::MakeImageKey(ps4, use, true) == Abi::MakeImageKey(ps4Ignored, use, true), "the image half of a PS4 T# keeps the words its translation ignores");
+        Require(Abi::MakeImageKey(ps4, use, true) != Abi::MakeImageKey(ps4Layers, use, true), "the image half of a PS4 T# drops its last array layer");
+    }
     Require(Abi::MakeImageKey(plain, {InterfaceId, Abi::DirectSamplerClass, sampler}) == Abi::MakeKey(plain, InterfaceId, Abi::DirectSamplerClass, sampler), "a direct sampler's key no longer holds its S#");
     std::set<Table::Key> samplerHalves;
     for (std::uint32_t variant = 0; variant < 2u * Abi::SamplerVariant::NoSampler; ++variant) {

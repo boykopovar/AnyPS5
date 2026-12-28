@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <cctype>
@@ -274,7 +275,7 @@ std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& trac
     std::vector<DeviceImageKeys::Key> keys;
     keys.reserve(tracked.keyUses.size());
     const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
-    for (const auto& use : tracked.keyUses) keys.push_back(Heap::MakeImageKey(descriptor, use));
+    for (const auto& use : tracked.keyUses) keys.push_back(Heap::MakeImageKey(descriptor, use, ShaderRecompiler::GcnGuestShaders()));
     return keys;
 }
 
