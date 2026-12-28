@@ -372,6 +372,14 @@ DinkumwareCondition* ResolveCondition(void** handle, const char* function) {
     return condition;
 }
 
+bool DestroyedMutex(void** handle) {
+    return handle && __atomic_load_n(handle, __ATOMIC_ACQUIRE) == &destroyedMutexMarker;
+}
+
+bool DestroyedCondition(void** handle) {
+    return handle && reinterpret_cast<std::uintptr_t>(__atomic_load_n(handle, __ATOMIC_ACQUIRE)) == destroyedConditionHandle;
+}
+
 template<class TObject>
 bool CreateInZeroedHandle(void** handle) {
     if (!handle || __atomic_load_n(handle, __ATOMIC_ACQUIRE)) return true;
@@ -440,7 +448,7 @@ void APS5_VABI _Mtx_destroy_nid_no_patch(void** handle) {
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
     if (mutex->count != 0)
-        throw std::logic_error("_Mtx_destroy: mutex destroyed while locked");
+        return;
     void* const destroyed = &destroyedMutexMarker;
     const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
     errno = savedErrno;
@@ -456,7 +464,7 @@ void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_lock_nid_no_patch(void** handle) {
-    if (!CreateInZeroedHandle<DinkumwareMutex>(handle))
+    if (DestroyedMutex(handle) || !CreateInZeroedHandle<DinkumwareMutex>(handle))
         return threadError;
     auto* mutex = ResolveMutex(handle, "_Mtx_lock");
     const auto self = std::this_thread::get_id();
@@ -564,7 +572,7 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
 }
 
 int APS5_VABI _Mtx_unlock_nid_no_patch(void** handle) {
-    if (!CreateInZeroedHandle<DinkumwareMutex>(handle))
+    if (DestroyedMutex(handle) || !CreateInZeroedHandle<DinkumwareMutex>(handle))
         return threadSuccess;
     auto* mutex = ResolveMutex(handle, "_Mtx_unlock");
     if (!IsOwnedByCaller(mutex))
@@ -637,7 +645,8 @@ void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Cnd_wait_nid_no_patch(void** conditionHandle, void** mutexHandle) {
-    if (!CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
+    if (DestroyedCondition(conditionHandle) || DestroyedMutex(mutexHandle) ||
+        !CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
         return threadSuccess;
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_wait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_wait");
@@ -663,7 +672,8 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 }
 
 int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
-    if (!CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
+    if (DestroyedCondition(conditionHandle) || DestroyedMutex(mutexHandle) ||
+        !CreateInZeroedHandle<DinkumwareCondition>(conditionHandle) || !CreateInZeroedHandle<DinkumwareMutex>(mutexHandle))
         return threadError;
     if (!target)
         APS5_INVALID_ARG_EX;
@@ -693,7 +703,7 @@ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHan
 }
 
 int APS5_VABI _Cnd_broadcast_nid_no_patch(void** handle) {
-    if (!CreateInZeroedHandle<DinkumwareCondition>(handle))
+    if (DestroyedCondition(handle) || !CreateInZeroedHandle<DinkumwareCondition>(handle))
         return threadSuccess;
     ResolveCondition(handle, "_Cnd_broadcast")->native.notify_all();
     return threadSuccess;
@@ -705,7 +715,7 @@ int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle) {
 }
 
 int SignalCondition_nid_no_patch(void** handle) {
-    if (!CreateInZeroedHandle<DinkumwareCondition>(handle))
+    if (DestroyedCondition(handle) || !CreateInZeroedHandle<DinkumwareCondition>(handle))
         return threadSuccess;
     ResolveCondition(handle, "_Cnd_signal")->native.notify_one();
     return threadSuccess;
@@ -952,6 +962,7 @@ void APS5_VABI _ZNSt4_PadC2EPKc_nid_postfix(GuestPad* pad, const char* name) {
 void APS5_VABI _ZNSt4_PadD2Ev_nid_postfix(GuestPad* pad) {
     if (!pad || !pad->mutex) APS5_INVALID_ARG_EX;
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::~_Pad: _Mtx_unlock");
+    if (ResolveMutex(&pad->mutex, "_Pad::~_Pad")->count != 0) throw std::logic_error("_Pad::~_Pad: another thread holds the mutex");
     _Mtx_destroy_nid_postfix(&pad->mutex);
     pad->mutex = nullptr;
     _Cnd_destroy_nid_postfix(&pad->condition);

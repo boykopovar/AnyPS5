@@ -71,7 +71,9 @@ static void MutexBasics() {
     void* mutex = CreateMutex(tryable);
     Require(_Mtx_lock_nid_postfix(&mutex) == success);
     Require(_Mtx_lock_nid_postfix(&mutex) == busy);
-    RequireThrows<std::logic_error>([&] { _Mtx_destroy_nid_postfix(&mutex); });
+    void* const locked = mutex;
+    _Mtx_destroy_nid_postfix(&mutex);
+    Require(mutex == locked && _Mtx_lock_nid_postfix(&mutex) == busy);
     std::thread([&] { Require(_Mtx_unlock_nid_postfix(&mutex) == success); }).join();
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
@@ -88,7 +90,8 @@ static void MutexBasics() {
     _Mtx_destroy_nid_postfix(&mutex);
 
     Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
-    RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&mutex); });
+    Require(_Mtx_lock_nid_postfix(&mutex) == 4);
+    Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     void* emptyMutex = nullptr;
     _Mtx_destroy_nid_postfix(&emptyMutex);
 
@@ -285,9 +288,11 @@ static void ConditionBroadcast() {
     _Cnd_destroy_nid_postfix(&condition);
 
     Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
-    RequireThrows<std::invalid_argument>([&] { _Cnd_broadcast_nid_postfix(&condition); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&condition); });
-    RequireThrows<std::invalid_argument>([&] { _Cnd_wait_nid_postfix(&condition, &mutex); });
+    Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+    Require(_Cnd_signal_nid_postfix(&condition) == success);
+    Require(_Cnd_wait_nid_postfix(&condition, &mutex) == success);
+    const Xtime passed{0, 0};
+    Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &passed) == 4);
     _Cnd_destroy_nid_postfix(&condition);
     Require(condition == reinterpret_cast<void*>(std::uintptr_t{1}));
     Require(_Cnd_init_nid_postfix(&condition) == success && _Cnd_signal_nid_postfix(&condition) == success);
