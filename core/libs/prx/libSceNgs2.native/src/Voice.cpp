@@ -224,11 +224,11 @@ static void ValidateDeferredEvent(const Ngs2Voice& voice, std::uint32_t event) {
     if (PS4_LIBRARY && event == 0) return;
     if (PS4_LIBRARY && event != 0 && (event & ~0x3fu) == 0) {
         if ((event & SCE_NGS2_VOICE_EVENT_PLAY) != 0 && PendingChannels(voice) == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_ACCESS};
-        if (!voice.IsSampler() && !voice.IsMixer()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
+        if (!voice.IsSampler() && !voice.IsMixer() && !voice.IsReverb()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
         return;
     }
     if (event == SCE_NGS2_VOICE_EVENT_PLAY && PendingChannels(voice) == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_ACCESS};
-    if (!voice.IsSampler() && !voice.IsMixer()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
+    if (!voice.IsSampler() && !voice.IsMixer() && !voice.IsReverb()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
     switch (event) {
         case SCE_NGS2_VOICE_EVENT_PLAY:
         case SCE_NGS2_VOICE_EVENT_STOP:
@@ -784,6 +784,12 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         CheckPeakMeterMode(meter.detect_type);
         return meter;
     }
+    if (voice.IsReverb() && param.id == SCE_NGS2_REVERB_VOICE_PARAM_I3DL2) {
+        Ngs2CheckReverbParams(ParamAs<Ngs2ReverbVoiceI3DL2Param>(param).i3dl2);
+        return CopyParam(param);
+    }
+    if (voice.IsSampler() && (param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP || param.id == SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_EXIT_LOOP) && (param.id >> 16) == voice.rack->rackId)
+        return CopyParam(param);
     if (IsMasteringEffect(voice, param.id)) {
         CheckMasteringEffect(param);
         return CopyParam(param);
@@ -915,13 +921,13 @@ void Ngs2Voice::ApplyPendingControls() {
             pause = 0;
         } else if (event == SCE_NGS2_VOICE_EVENT_STOP || event == SCE_NGS2_VOICE_EVENT_STOP_IMM) {
             stop = true;
-            if (PS4_LIBRARY) stopEvent = event;
+            if (PS4_LIBRARY || IsReverb()) stopEvent = event;
         } else if (event != 0) pause = event;
     };
     const auto applyEvents = [&] {
         if (kill) {
             SetEvent(SCE_NGS2_VOICE_EVENT_KILL);
-            outputTransition = Ngs2VoiceTransition::Kill;
+            if (!IsReverb()) outputTransition = Ngs2VoiceTransition::Kill;
         } else {
             if (restart) {
                 if (state != Ngs2PlayState::Empty) state = Ngs2PlayState::Stopped;
