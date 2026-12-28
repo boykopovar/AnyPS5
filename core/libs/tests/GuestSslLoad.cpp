@@ -172,7 +172,7 @@ void AtomicIdentityFailures() {
     Check(certOnly != rootCertOnly, "fixture certificates share pool size");
     Check(sceSslLoadCert(id, 0, nullptr, nullptr, &key) == 0, "initial client key load failed");
     const auto before = Stats(id).currentInuseSize;
-    Check(before > certOnly, "client key was not accounted in pool");
+    Check(before > certOnly && rootCertOnly != before, "client key or fixture size check failed");
 
     Throws([&] { sceSslLoadCert(id, 0, nullptr, &badCert, nullptr); });
     Check(Stats(id).currentInuseSize == before, "malformed certificate replaced previous identity");
