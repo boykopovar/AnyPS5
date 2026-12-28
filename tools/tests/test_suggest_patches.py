@@ -702,6 +702,28 @@ class PatchAdvisorTests(unittest.TestCase):
         run.assert_not_called()
 
     @patch.object(suggest_patches.subprocess, "run")
+    def test_skip_module_conflicts_are_rejected_before_catalog_lookup(self, run):
+        conflicts = (
+            ("--module-dir", "Media/Modules"),
+            ("--executable", "eboot.bin"),
+        )
+        for catalog_entries in ([], [self.entry]):
+            self.write_index(catalog_entries)
+            for option, value in conflicts:
+                for args in (("--skip-sce-module", option, value), (option, value, "--skip-sce-module")):
+                    with self.subTest(catalog=bool(catalog_entries), args=args):
+                        errors = io.StringIO()
+                        run.reset_mock()
+                        with contextlib.redirect_stderr(errors):
+                            result = suggest_patches.main([
+                                "--catalog", str(self.catalog), "--param-json", str(self.param),
+                                "--input", str(self.input), "--relinker", str(self.relinker), *args,
+                            ])
+                        self.assertEqual(result, 2)
+                        self.assertIn(f"--skip-sce-module conflicts with {option}", errors.getvalue())
+                        run.assert_not_called()
+
+    @patch.object(suggest_patches.subprocess, "run")
     def test_uppercase_digest_and_conversion_options(self, run):
         self.additional_executable()
         self.entry["targets"]["picker/picker.bin"] = self.entry["targets"]["picker/picker.bin"].upper()
