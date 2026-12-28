@@ -60,15 +60,23 @@ bool _slotUsable(PthreadMutex* mutex, const char* funcName) {
     return GuestCopyOut_nid_no_patch(mutex, &current, sizeof(current));
 }
 
-void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
+bool _initializeStatic(PthreadMutex* mutex, const char* funcName) {
     if (!mutex) GuestFault_nid_no_patch(funcName);
+    PthreadMutex current = nullptr;
+    {
+        ErrnoGuard errnoGuard;
+        if (!MutexOperations::ProbeSlot(mutex, &current)) GuestFault_nid_no_patch(funcName);
+    }
+    if (!_isStaticInitializer(current)) return true;
+    if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return false;
     std::atomic_ref<PthreadMutex> slot(*mutex);
-    PthreadMutex current = slot.load(std::memory_order_acquire);
-    if (!_isStaticInitializer(current)) return;
+    current = slot.load(std::memory_order_acquire);
+    if (!_isStaticInitializer(current)) return true;
     auto* created = new PthreadMutexPrivate();
     created->SetType(reinterpret_cast<std::uintptr_t>(current) == POSIX_ADAPTIVE_MUTEX_INITIALIZER ? MutexType::Adaptive : MutexType::ErrorCheck);
     if (!slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
         delete created;
+    return true;
 }
 
 }
@@ -105,21 +113,21 @@ int APS5_VABI pthread_mutex_init_nid_postfix(PthreadMutex* mutex, const PthreadM
 }
 
 int APS5_VABI pthread_mutex_lock_nid_postfix(PthreadMutex* mutex) {
-    _initializeStatic(mutex, __func__);
+    if (!_initializeStatic(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     return PosixThread::ToErrno(scePthreadMutexLock(mutex));
 }
 
 int APS5_VABI pthread_mutex_timedlock_nid_postfix(PthreadMutex* mutex, const KernelTimespec* abstime) {
     if (!abstime) return pthread_mutex_lock_nid_postfix(mutex);
-    _initializeStatic(mutex, __func__);
+    if (!_initializeStatic(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     if (scePthreadMutexTrylock(mutex) == 0) return 0;
     std::uint64_t deadlineNanos = 0;
     if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return POSIX_EINVAL;
-    return PosixThread::ToErrno(MutexOperations::LockUntil(mutex, deadlineNanos));
+    return PosixThread::ToErrno(MutexOperations::LockUntil(mutex, deadlineNanos, __func__));
 }
 
 int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
-    _initializeStatic(mutex, __func__);
+    if (!_initializeStatic(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     return PosixThread::ToErrno(scePthreadMutexTrylock(mutex));
 }
 
@@ -135,7 +143,7 @@ int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, KernelUseconds usec) {
-    _initializeStatic(mutex, __func__);
+    if (!_initializeStatic(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     return PosixThread::ToErrno(scePthreadMutexTimedlock(mutex, usec));
 }
 
