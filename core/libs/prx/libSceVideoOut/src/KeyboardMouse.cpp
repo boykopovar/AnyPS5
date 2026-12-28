@@ -228,9 +228,10 @@ bool Pad::KeyboardMouse::bindingHeld(std::size_t index) const {
 
 bool Pad::KeyboardMouse::turboOn(std::size_t index) const {
     if (!pressed[index]) return false;
-    const double period = 1.0 / configuration.settings.turboRateHz;
-    const double elapsed = std::max(std::chrono::duration<double>(lastAdvance - pressedAt[index]).count(), 0.0);
-    return std::fmod(elapsed, period) < period / 2.0;
+    const auto elapsed = std::max(lastAdvance - pressedAt[index], Clock::duration::zero());
+    const auto subsecond = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed % std::chrono::seconds{1}).count();
+    const auto phase = (subsecond * configuration.settings.turboRateHz) % 1'000'000'000;
+    return phase < 500'000'000;
 }
 
 std::array<double, 2> Pad::KeyboardMouse::triggerTargets() const {
