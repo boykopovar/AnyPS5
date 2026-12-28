@@ -193,6 +193,16 @@ void TestSwap(void (APS5_VABI* swap)(LibcxxBasicStreambuf<TChar>*, LibcxxBasicSt
     RequireInvalid([&] { swap(guarded, &first); });
     RequireInvalid([&] { swap(&first, nullptr); });
     Require(same(first, expectedFirst) && same(*guarded, expectedSecond));
+
+    GuardedBuffer edge;
+    edge.ReadableAfter();
+    auto* const start = edge.At<void*>(4);
+    std::memset(start, 0, 4 * sizeof(void*));
+    auto* const partial = reinterpret_cast<LibcxxBasicStreambuf<TChar>*>(start);
+    RequireInvalid([&] { swap(&first, partial); });
+    RequireInvalid([&] { swap(partial, &first); });
+    const LibcxxBasicStreambuf<TChar> empty{};
+    Require(same(first, expectedFirst) && same(*partial, empty));
 }
 
 }

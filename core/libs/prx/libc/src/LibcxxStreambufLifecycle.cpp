@@ -110,12 +110,12 @@ void Swap(LibcxxBasicStreambuf<TChar>* self, LibcxxBasicStreambuf<TChar>* other)
     LibcxxBasicStreambuf<TChar> second{};
     if (!left.CopyIn(first) || !right.CopyIn(second)) APS5_INVALID_ARG_EX;
     std::swap(first.vtable, second.vtable);
-    if (!left.CopyOut(second)) APS5_INVALID_ARG_EX;
-    if (!right.CopyOut(first)) {
-        std::swap(first.vtable, second.vtable);
-        left.CopyOut(first);
-        APS5_INVALID_ARG_EX;
-    }
+    const bool leftWritten = left.CopyOut(second);
+    if (leftWritten && right.CopyOut(first)) return;
+    std::swap(first.vtable, second.vtable);
+    if (leftWritten) right.CopyOut(second);
+    left.CopyOut(first);
+    APS5_INVALID_ARG_EX;
 }
 
 }
