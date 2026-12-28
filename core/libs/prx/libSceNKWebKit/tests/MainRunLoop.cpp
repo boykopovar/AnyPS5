@@ -55,5 +55,14 @@ int main() {
     WKRunLoopRunMain();
     Require(ranOn == std::this_thread::get_id(), "the main thread did not run the waiting task");
     WKRelease(text);
+    NKWebKit::DispatchOnMainRunLoop([] { throw std::runtime_error("a task fails"); });
+    NKWebKit::DispatchOnMainRunLoop([held = std::make_shared<FailsWhenDestroyed>()] {});
+    std::string failure;
+    try {
+        WKRunLoopRunMain();
+    } catch (const std::runtime_error& error) {
+        failure = error.what();
+    }
+    Require(failure == "a task fails", "the error of a task did not leave the run loop");
     NKWebKit::DispatchOnMainRunLoop([held = std::make_shared<FailsWhenDestroyed>()] {});
 }

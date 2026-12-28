@@ -77,6 +77,7 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -325,15 +326,17 @@ bool EqualsLiteral(const StringImpl* string, std::string_view literal) {
     return string && EqualUnits(ViewOfImpl(string), {literal.data(), static_cast<unsigned>(literal.size()), true});
 }
 
-bool EqualsLettersIgnoringAsciiCase(const StringImpl* string, std::string_view lowercaseLetters) {
-    if (!string || string->length != lowercaseLetters.size()) return false;
+bool EqualsIgnoringAsciiCase(const StringImpl* string, std::string_view lowercase) {
+    if (!string || string->length != lowercase.size()) return false;
     const StringView view = ViewOfImpl(string);
     for (unsigned index = 0; index < view.length; ++index) {
-        const char16_t unit = UnitAt(view, index);
-        const char16_t lower = unit >= 'A' && unit <= 'Z' ? unit + ('a' - 'A') : unit;
-        if (lower != static_cast<unsigned char>(lowercaseLetters[index])) return false;
+        if (ToASCIILower(UnitAt(view, index)) != static_cast<unsigned char>(lowercase[index])) return false;
     }
     return true;
+}
+
+bool EqualsLettersIgnoringAsciiCase(const StringImpl* string, std::string_view lowercaseLetters) {
+    return string && EqualLettersIgnoringASCIICase(ViewOfImpl(string), lowercaseLetters);
 }
 
 }  // namespace NKWebKit::WtfAbi

@@ -134,6 +134,7 @@ void TestCrossOrigin() {
         {u"crossorigin=Use-Credentials", "use-credentials"},
         {u"crossorigin=' use-credentials'", "anonymous"},
         {u"crossorigin=use-credentialsx", "anonymous"},
+        {u"crossorigin=use&#13;credentials", "anonymous"},
         {u"crossorigin=use-credential", "anonymous"},
         {u"crossorigin=u\u017fe-credentials", "anonymous"},
         {u"crossorigin=use&#13;credentials", "anonymous"},

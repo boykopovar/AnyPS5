@@ -110,6 +110,7 @@ static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP = 0x10000000;
 static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS = 0x10000001;
 static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP = 0x10000004;
 static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_PITCH = 0x10000005;
+static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX = 0x10000008;
 static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_FILTER = 0x1000000a;
 static constexpr std::uint32_t SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER = 0x10000009;
 static constexpr std::uint32_t SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP = 0x20000000;
@@ -683,6 +684,8 @@ struct Ngs2SubmixerVoiceUserFxParam {
 };
 static_assert(sizeof(Ngs2SubmixerVoiceUserFxParam) == 40);
 
+using Ngs2SamplerVoiceUserFxParam = Ngs2SubmixerVoiceUserFxParam;
+
 struct Ngs2CustomSubmixerVoiceSetupParam {
     Ngs2VoiceParamHeader header;
     std::uint32_t num_input_channels;
@@ -894,6 +897,18 @@ struct Ngs2SamplerVoiceState {
     const void* waveform_data;
 };
 static_assert(sizeof(Ngs2SamplerVoiceState) == 56);
+
+struct Ngs2Ps4SamplerVoiceState {
+    std::uint32_t state_flags;
+    float envelope_height;
+    float peak_height;
+    std::uint32_t reserved;
+    std::uint64_t num_decoded_samples;
+    std::uint64_t decoded_data_size;
+    std::uintptr_t user_data;
+    const void* waveform_data;
+};
+static_assert(sizeof(Ngs2Ps4SamplerVoiceState) == 48);
 
 struct Ngs2CustomSamplerVoiceState {
     Ngs2VoiceState voice_state;
