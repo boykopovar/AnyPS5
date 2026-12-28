@@ -901,7 +901,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     const bool samplerFresh = freshSamplerSlot(fresh.sampler);
     try {
         const auto inserted = table.Insert(key, value);
-        Require(inserted == DeviceImageKeys::Insertion::Updated, "the texture service replaced an absent bindless key");
+        Require(inserted != DeviceImageKeys::Insertion::Full, "the bindless key table has no room for a replaced key that an interrupted retirement removed");
     } catch (...) {
         restoreUse();
         auto partial = fresh;

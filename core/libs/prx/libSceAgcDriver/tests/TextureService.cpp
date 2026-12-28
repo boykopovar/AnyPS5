@@ -3065,6 +3065,52 @@ void failedRetirementTests(const Device& device) {
     std::cout << "failed retirement: the key installed again from its miss and the keys the retirement had not reached yet were all served after the next serve\n";
 }
 
+void staleRetirementTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.budgetBytes = 2u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 4u))};
+    service.Serve(served, recorder);
+    Advance(recorder);
+    Advance(recorder);
+    recorder.Sync();
+    Recorder::FailNextOpensForTest(1u);
+    bool failed = false;
+    try {
+        service.Revalidate(recorder);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Recorder::FailNextOpensForTest(0u);
+    Require(failed, "the fixture did not fail the budget eviction's retirement");
+    std::uint32_t interrupted = 0u;
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        if (!service.Find(fixture.Key(record)).has_value() || fixture.table->Find(fixture.Key(record)).has_value()) continue;
+        fixture.resolver->reused.insert(fixture.records[record].image);
+        fixture.memory->Touch(fixture.resolver->Surface(fixture.records[record].image), TextureService::PageBytes);
+        ++interrupted;
+    }
+    Require(interrupted != 0u, "the failed retirement left no entry that the shader's table had already dropped");
+    const auto stale = service.Totals().stale;
+    service.Revalidate(recorder);
+    Require(service.Totals().stale == stale + interrupted, "the present did not replace every rewritten entry of the failed retirement");
+    for (std::uint32_t record = 0; record < 4u; ++record)
+        Require(service.Find(fixture.Key(record)) == fixture.table->Find(fixture.Key(record)), "the service and the shader's table disagree on a key after a rewritten entry of a failed retirement was replaced");
+    service.Serve(served, recorder);
+    for (std::uint32_t record = 0; record < 4u; ++record) {
+        const auto found = service.Find(fixture.Key(record));
+        Require(found.has_value() && found->fault == 0u && found == fixture.table->Find(fixture.Key(record)), "a key of the served table was missing after a failed retirement and a rewrite");
+    }
+    recorder.Sync();
+    std::cout << "failed retirement, rewritten surfaces: " << interrupted << " entries that the shader's table had dropped were replaced at the next present\n";
+}
+
 void fixedBudgetAllocationTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -4592,6 +4638,7 @@ int main(int argc, char** argv) {
         workerRetirementTests(*device);
         allocationCutoffTests(*device);
         failedRetirementTests(*device);
+        staleRetirementTests(*device);
         fixedBudgetAllocationTests(*device);
         keepRecentTests(*device);
         lazyLiveBudgetTests(*device);
