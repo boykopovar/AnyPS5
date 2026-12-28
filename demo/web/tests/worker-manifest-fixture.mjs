@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { PATCH_LIMIT } from "../batch.mjs";
+import { batchOutputDirectory, PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
+import { releaseAsset } from "../release-manifest.mjs";
 
 const bytes = new Uint8Array([1, 2, 3]);
 const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
@@ -13,23 +14,39 @@ async function load(release, options = {}) {
   const requests = [];
   const progress = [];
   let cancelled = false;
-  const context = vm.createContext({ console, Uint8Array, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
+  const context = vm.createContext({ console, Uint8Array, TextDecoder, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
     self: { postMessage(event) { progress.push(event); } }, fetch: async url => {
       requests.push(url);
+      if (options.fetchFailure) throw options.fetchFailure;
       if (url === "./release.json") return { ok: true, json: async () => release };
       if (url.startsWith("https:")) return options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
       if (options.noBody) return new Response(null, { status: 204 });
       const contents = options.contents ?? bytes;
-      return { ok: true, body: new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
+      if (options.readerChunks || options.readerFailure) {
+        let index = 0;
+        return { ok: true, body: { getReader() { return {
+          async read() {
+            if (options.readerFailure) throw options.readerFailure;
+            return index < options.readerChunks.length ? { value: options.readerChunks[index++], done: false } : { done: true };
+          },
+          async cancel() { options.readerStats.cancelled = true; },
+          releaseLock() { options.readerStats.released = true; }
+        }; } } };
+      }
+      return { ok: true, body: options.streamFailure
+        ? new ReadableStream({ pull() { throw options.streamFailure; }, cancel() { cancelled = true; } })
+        : new ReadableStream({ start(controller) { for (const chunk of options.chunks ?? [contents]) controller.enqueue(chunk); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
     } });
   const module = new vm.SourceTextModule(readFileSync(new URL("../worker.mjs", import.meta.url), "utf8"), {
     context
   });
   await module.link(async name => {
-    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
+    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
+      : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
           async loadRelinker() {
+            if (options.loadRelinkerFailure) throw options.loadRelinkerFailure;
             if (!options.native) throw new Error("fixture-stop");
             return options.native;
           },
@@ -54,6 +71,42 @@ for (const release of invalid) {
 const unsupported = await load(valid("linux"));
 await assert.rejects(unsupported.api.downloadLibraries("macos"), /Invalid library target/);
 assert.deepEqual(unsupported.requests, []);
+const localTypeError = await load(valid("linux"), { Archive: class {
+  async inspect() { throw new TypeError("invalid local archive metadata"); }
+  async close() {}
+} });
+await localTypeError.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "broken.zip" }] } });
+assert.deepEqual(localTypeError.requests, []);
+assert.equal(localTypeError.progress.find(item => item.type === "error")?.message,
+  translate("en", "converterFailure", { message: "invalid local archive metadata" }));
+const networkArchive = class {
+  async inspect() { return { selectedBytes: 0 }; }
+  async conversionInput() { return { outputName: "app.elf" }; }
+  async close() {}
+};
+const rejectedFetch = await load(valid("linux"), { fetchFailure: new TypeError("network unavailable"), Archive: networkArchive, native: { Convert() { return { ok: true }; } } });
+await rejectedFetch.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await rejectedFetch.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(rejectedFetch.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
+const streamReaderStats = { cancelled: false, released: false };
+const rejectedStream = await load(valid("linux"), {
+  readerChunks: [], readerFailure: new TypeError("stream disconnected"), readerStats: streamReaderStats,
+  Archive: networkArchive, native: { Convert() { return { ok: true }; } }
+});
+await rejectedStream.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await rejectedStream.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(rejectedStream.progress.find(item => item.type === "error")?.message, translate("en", "cannotReachReleaseFiles"));
+assert.equal(streamReaderStats.cancelled, true);
+assert.equal(streamReaderStats.released, true);
+const localConverterTypeError = await load(valid("linux"), {
+  Archive: networkArchive,
+  loadRelinkerFailure: new TypeError("converter module failed to load")
+});
+await localConverterTypeError.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "game.zip" }] } });
+await localConverterTypeError.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+assert.equal(localConverterTypeError.progress.find(item => item.type === "error")?.message,
+  translate("en", "converterFailure", { message: "converter module failed to load" }));
+assert.equal(localConverterTypeError.requests.length, 3);
 const workerProgress = await load(valid("linux"), { Archive: class {
   async inspect(report) {
     report({ phase: translate("en", "inspectingFiles"), phaseKey: "inspectingFiles", input: "main.elf", completed: 1, total: 2 });
@@ -109,14 +162,150 @@ for (const [revision, expectedRevision, target, toIntel] of [
   await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
   await conversion.self.onmessage({ data: { type: "convert", target, toIntel, mode: "memory" } });
   const complete = conversion.progress.find(item => item.type === "complete");
+  const verified = conversion.progress.find(item => item.type === "verified-release");
   assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.ok(verified, JSON.stringify(conversion.progress));
+  assert.equal(verified.release.tag, release.tag);
+  assert.equal(verified.release.revision, expectedRevision);
   assert.equal(complete.release, release.tag);
   assert.equal(archiveOptions.length, 1);
   assert.equal(complete.revision, expectedRevision);
   assert.deepEqual(JSON.parse(JSON.stringify(archiveOptions[0].receipt)), {
-    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel
+    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel, patchSupplied: false
   });
 }
+for (const patchText of [undefined, "", "private patch text must not enter the receipt"]) {
+  const archiveOptions = [];
+  const nativeInputs = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert(input) { nativeInputs.push(input); return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  const patchFile = patchText === undefined ? undefined : {
+    name: "private patch.toml",
+    size: new TextEncoder().encode(patchText).length,
+    async arrayBuffer() { return new TextEncoder().encode(patchText).buffer; }
+  };
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile } });
+  const complete = conversion.progress.find(item => item.type === "complete");
+  assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.equal(archiveOptions.length, 1);
+  assert.equal(archiveOptions[0].receipt.patchSupplied, patchText !== undefined);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patch"), false);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patchFile"), false);
+  assert.doesNotMatch(JSON.stringify(archiveOptions[0].receipt), /private patch|private source/u);
+  assert.equal(nativeInputs[0].patch, patchText);
+}
+{
+  const archiveOptions = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert() { return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile: {
+    name: "private patch.toml", size: 10, async arrayBuffer() { throw new Error("read failed"); }
+  } } });
+  assert.equal(conversion.progress.some(item => item.type === "complete"), false);
+  assert.equal(archiveOptions.length, 0);
+}
+{
+  let closes = 0;
+  const inspection = await load(valid("linux"), { Archive: class {
+    async inspect() { throw new Error("bad input"); }
+    async close() { closes++; throw new Error("close failed"); }
+  } });
+  await inspection.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "broken.zip" }] } });
+  const errors = inspection.progress.filter(item => item.type === "error");
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].message, translate("en", "errorPrefixed", {
+    name: "broken.zip",
+    message: `bad input\n${translate("en", "archiveCloseFailed", { message: "close failed" })}`
+  }));
+  assert.equal(closes, 1);
+}
+for (const primaryError of ["conversion failed", null]) {
+  let closes = 0;
+  const archiveOptions = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() {
+        if (primaryError) throw new Error(primaryError);
+        return { outputName: "app.elf" };
+      }
+      async close() { closes++; throw new Error("close failed"); }
+    },
+    native: { Convert() { return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "broken.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory" } });
+  const errors = conversion.progress.filter(item => item.type === "error");
+  assert.equal(errors.length, 1);
+  const message = primaryError
+    ? `${primaryError}\n${translate("en", "archiveCloseFailed", { message: "close failed" })}`
+    : translate("en", "archiveCloseFailed", { message: "close failed" });
+  assert.equal(errors[0].message, translate("en", "errorPrefixed", { name: "broken.zip", message }));
+  assert.equal(conversion.progress.some(item => item.type === "complete"), false);
+  assert.equal(closes, 1);
+  assert.equal(archiveOptions.length, primaryError ? 0 : 1);
+}
+{
+  let closes = 0;
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() { closes++; }
+    },
+    native: { Convert() { return { ok: true }; } }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "app.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory" } });
+  assert.equal(conversion.progress.filter(item => item.type === "complete").length, 1);
+  assert.equal(conversion.progress.some(item => item.type === "error"), false);
+  assert.equal(closes, 1);
+}
+const batchFolders = [];
+const batchResult = await load(valid("linux"), {
+  Archive: class {
+    async inspect() { return { selectedBytes: 0, windowsSelectedBytes: 0 }; }
+    async conversionInput() { return { outputName: "app.elf", selectedBytes: 0 }; }
+    async close() {}
+  },
+  native: { Convert() { return { ok: true }; } },
+  async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+    batchFolders.push(options.prefix);
+  }
+});
+const batchInputs = [{ name: "game.zip" }, { name: "game.zip" }, { name: "...zip" }];
+await batchResult.self.onmessage({ data: { type: "inspect", locale: "en", inputs: batchInputs } });
+await batchResult.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
+const batchComplete = batchResult.progress.find(item => item.type === "complete");
+assert.deepEqual(batchFolders, ["01-game/", "02-game/", "03-app/"]);
+assert.deepEqual(JSON.parse(JSON.stringify(batchComplete.outputFolders)), [
+  { inputName: "game.zip", folderName: "01-game" },
+  { inputName: "game.zip", folderName: "02-game" },
+  { inputName: "...zip", folderName: "03-app" }
+]);
 let validCount = 0;
 for (const target of ["linux", "windows"]) {
   for (const rateLimit of [false, true]) {
@@ -148,6 +337,23 @@ await assert.rejects(denied.api.downloadLibraries("linux"), /Cannot verify the l
 assert.deepEqual(denied.requests, ["./release.json", "https://api.github.com/repos/boykopovar/AnyPS5/releases/latest"]);
 const corrupt = await load(valid("linux"), { contents: new Uint8Array([3, 2, 1]) });
 await assert.rejects(corrupt.api.downloadLibraries("linux"), /checksum mismatch/);
+const readerStats = { cancelled: false, released: false };
+const unevenChunks = await load(valid("linux"), { readerChunks: [new Uint8Array([1]), new Uint8Array([2, 3]), new Uint8Array()], readerStats });
+const unevenDownload = await unevenChunks.api.downloadLibraries("linux");
+assert.deepEqual(new Uint8Array(await unevenDownload.file.arrayBuffer()), bytes);
+assert.equal(readerStats.cancelled, false);
+assert.equal(readerStats.released, true);
+assert.equal(unevenChunks.progress.some(event => event.completed === 3 && event.total === 3), true);
+for (const [chunks, expectedError] of [
+  [[new Uint8Array([1, 2, 3, 4])], /download is incomplete/],
+  [[new Uint8Array([1, 2])], /download is incomplete/]
+]) {
+  const stats = { cancelled: false, released: false };
+  const failedDownload = await load(valid("linux"), { readerChunks: chunks, readerStats: stats });
+  await assert.rejects(failedDownload.api.downloadLibraries("linux"), expectedError);
+  assert.equal(stats.cancelled, true);
+  assert.equal(stats.released, true);
+}
 const oversized = await load(valid("linux"), { contents: new Uint8Array([1, 2, 3, 4]), keepOpen: true });
 await assert.rejects(oversized.api.downloadLibraries("linux"), /download is incomplete/);
 assert.equal(oversized.cancelled(), true);
