@@ -299,6 +299,7 @@ void DumpDeviceFaultVendorBinary(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fa
         const auto result = faultInfo(device, &counts, &info);
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
         const auto bytes = static_cast<std::size_t>(std::min<VkDeviceSize>(counts.vendorBinarySize, binary.size()));
+        if (bytes == 0) return;
         if (!WriteDeviceFaultVendorBinary(path, binary.data(), bytes)) {
             std::fprintf(stderr, "[device-fault] vendor binary dump to %s failed\n", path);
             return;
