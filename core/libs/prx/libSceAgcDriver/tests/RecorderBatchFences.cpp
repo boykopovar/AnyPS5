@@ -1112,9 +1112,15 @@ void TeardownAfterHelperBatchDrainLoss(Mode mode) {
         mock.queueIdleResult = VK_ERROR_DEVICE_LOST;
         {
             AgcDriver::Graphics::CommandBatch helper(context);
-            helper.Submit();
+            const auto submits = mock.submits;
+            bool refused = false;
+            try {
+                helper.Submit();
+            } catch (const std::runtime_error&) {
+                refused = true;
+            }
             mock.queueIdleResult = VK_SUCCESS;
-            helper.Wait();
+            Expect(mode, refused && mock.submits == submits, what + ": the helper batch was submitted to the lost device");
         }
         Expect(mode, DeferredObjects(context.device) == 0, what + ": the deferred objects were not drained");
         Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder), what + ": the recorder did not take the loss");

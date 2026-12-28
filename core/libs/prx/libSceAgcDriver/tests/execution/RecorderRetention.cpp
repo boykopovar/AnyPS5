@@ -378,8 +378,10 @@ std::atomic<unsigned> failedWaits{0};
 std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
 std::atomic<bool> idleSettled{false};
+std::atomic<bool> loseFenceStatus{false};
 std::atomic<unsigned> missingLookups{0};
 PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
+PFN_vkGetFenceStatus originalGetFenceStatus = nullptr;
 std::atomic<bool> failQueryResults{false};
 std::atomic<unsigned> failedQueryResults{0};
 std::atomic<std::thread::id> failingThread{};
@@ -430,6 +432,13 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t coun
     return originalWaitForFences(device, count, fences, waitAll, timeout);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice device, VkFence fence) {
+    if (!loseFenceStatus.load()) return originalGetFenceStatus(device, fence);
+    const auto result = originalWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ull);
+    if (result != VK_SUCCESS) Fail("the wait before an injected device loss failed (Vulkan result " + std::to_string(static_cast<int>(result)) + ")");
+    return VK_ERROR_DEVICE_LOST;
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
     if (view == watchedView) watchedViewDestroyed = true;
     originalDestroyImageView(device, view, allocator);
@@ -475,6 +484,7 @@ PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DeviceWaitIdle);
     if (std::strcmp(name, "vkGetQueryPoolResults") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&GetQueryPoolResults);
     if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
+    if (std::strcmp(name, "vkGetFenceStatus") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&GetFenceStatus);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitForFences);
     if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitSemaphores);
     return originalProc(device, name);
@@ -487,6 +497,7 @@ Graphics::Context Probed(const Graphics::Context& context) {
     originalDestroyImageView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     originalDeviceWaitIdle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
     originalGetQueryPoolResults = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+    originalGetFenceStatus = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
     auto probed = context;
     probed.functions = nullptr;
     probed.deviceProc = &Resolve;
@@ -879,6 +890,21 @@ void IdleProvedWait(const Graphics::Context& probed) {
     }
     if (!first.expired()) Fail(what + ": the batch's objects outlived their recorder");
     std::printf("%s: finished with its completion run once\n", what.c_str());
+}
+
+void LossInCommandBatch(const Graphics::Context& context, const Graphics::Context& probed) {
+    Graphics::Recorder recorder(context, true);
+    recorder.Activate();
+    auto detached = probed;
+    detached.recorder = nullptr;
+    {
+        Graphics::CommandBatch batch(detached);
+        batch.Submit();
+        loseFenceStatus.store(true);
+    }
+    loseFenceStatus.store(false);
+    if (!recorder.DeviceLost()) Fail("a command batch without a recorder in its context: the active recorder did not note the device loss");
+    std::printf("a command batch: its device loss reached the active recorder\n");
 }
 
 void ProfiledWaitSweep(const Graphics::Context& context) {
@@ -1396,6 +1422,7 @@ int main(int argc, char** argv) {
             Timed("failed wait, no later batch", [&] { FailedWait(context, probed, false, false); });
             Timed("missing wait function", [&] { FailedWait(context, probed, true, true); });
             Timed("failed wait, idle proves completion", [&] { IdleProvedWait(probed); });
+            Timed("device loss in a command batch", [&] { LossInCommandBatch(context, probed); });
         }
         if (part == "profile") {
             ran = true;

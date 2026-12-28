@@ -4811,7 +4811,14 @@ void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
         return bytes;
     };
     if (open != nullptr) count(*open);
-    for (auto& batch : inFlight) inFlightKeptBytes += count(*batch);
+    for (auto& batch : inFlight) {
+        inFlightKeptBytes += count(*batch);
+        for (auto* parked = batch->parked.get(); parked != nullptr; parked = parked->parked.get()) {
+            const auto counted = count(*parked);
+            batch->parkedBytes += counted;
+            inFlightKeptBytes += counted;
+        }
+    }
 }
 
 void Recorder::ForgetKeptBytes(const void* owner) {
@@ -4826,7 +4833,14 @@ void Recorder::ForgetKeptBytes(const void* owner) {
         return bytes;
     };
     if (open != nullptr) forget(*open);
-    for (auto& batch : inFlight) inFlightKeptBytes -= forget(*batch);
+    for (auto& batch : inFlight) {
+        inFlightKeptBytes -= forget(*batch);
+        for (auto* parked = batch->parked.get(); parked != nullptr; parked = parked->parked.get()) {
+            const auto forgotten = forget(*parked);
+            batch->parkedBytes -= forgotten;
+            inFlightKeptBytes -= forgotten;
+        }
+    }
 }
 
 void Recorder::BoundKeptBytes() {
