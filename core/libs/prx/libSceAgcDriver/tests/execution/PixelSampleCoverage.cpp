@@ -337,6 +337,11 @@ std::vector<std::uint8_t> ReadTiledBack(AgcDriver::VulkanDevice& device, const A
     return texels;
 }
 
+void StoreTexels(const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint8_t> texels) {
+    std::vector<std::byte> before(texels.size());
+    AgcDriver::Graphics::WriteColorTarget(color, std::as_bytes(texels), AgcDriver::Graphics::ReadColorTarget(color, before));
+}
+
 std::string DrawsTruncated(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t samples, const std::function<void()>& draw) {
     try {
         draw();
@@ -441,7 +446,7 @@ std::string ExpectTruncatedBlend(AgcDriver::VulkanDevice& device, std::uint32_t 
     }
     const auto color = DecodeTarget(block, Rgba8UnormInfo, 0u, TiledAttrib3);
     Require(color.format == VK_FORMAT_R8G8B8A8_UNORM && color.elementBytes == texelBytes && color.bytes == BlockBytes, "truncated coverage with blending: the target decoded to the wrong format");
-    AgcDriver::Graphics::WriteColorTarget(color, std::as_bytes(std::span(initial)));
+    StoreTexels(color, initial);
     const auto add = AddStep();
     for (const auto* triangle : {&HalfTriangle, &OtherHalfTriangle, &HalfTriangle}) {
         if (const auto skipped = DrawsTruncated(device, color, samples, [&] { Draw(device, color, ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage), Program(0u), *triangle, samples, &depth, false, &add); }); !skipped.empty()) return skipped;
@@ -474,7 +479,7 @@ std::string ExpectTruncatedReload(AgcDriver::VulkanDevice& device, std::uint32_t
     std::vector<std::uint8_t> expected(bytes);
     const auto fill = [&](std::uint32_t seed) {
         for (std::size_t at = 0; at < bytes; ++at) expected[at] = static_cast<std::uint8_t>((at * 7u + seed) % 128u);
-        AgcDriver::Graphics::WriteColorTarget(color, std::as_bytes(std::span(expected)));
+        StoreTexels(color, expected);
     };
     const auto addStep = [&] {
         for (std::size_t at = 0; at < bytes; at += texelBytes) {
