@@ -1011,7 +1011,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
             ordered.push_back(std::move(item));
         }
     }
-    if (runningWorkers.load(std::memory_order_seq_cst) != 0) {
+    if (completed < accepted && runningWorkers.load(std::memory_order_seq_cst) != 0) {
         refusal = "a queue worker passed its wait while the boundary was held";
         return false;
     }
@@ -1089,9 +1089,11 @@ void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
 }
 
 void Driver::waitFlipWork(std::uint64_t workSerial) {
-    if (workSerial == 0) return;
-    auto localDevice = device.Load();
-    if (localDevice == nullptr) return;
+    waitRecordedWork(device.Load(), workSerial);
+}
+
+void Driver::waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial) {
+    if (localDevice == nullptr || workSerial == 0) return;
     if (localDevice->CanWaitUnlocked()) {
         try {
             localDevice->WaitRecorded(workSerial);

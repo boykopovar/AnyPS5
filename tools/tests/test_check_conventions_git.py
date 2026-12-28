@@ -1,4 +1,6 @@
 
+import contextlib
+import io
 import os
 import re
 import subprocess
@@ -8,6 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_conventions
 from nid_names import compute_nid
 
 
@@ -155,9 +158,33 @@ class UserDiffConfigurationTests(unittest.TestCase):
         for index, (key, value) in enumerate(settings):
             environment[f"GIT_CONFIG_KEY_{index}"] = key
             environment[f"GIT_CONFIG_VALUE_{index}"] = value
-        result = subprocess.run([sys.executable, str(CHECKER), "--base", "base"], cwd=directory, capture_output=True,
-                                encoding="utf-8", errors="replace", env=environment)
-        return result.returncode, result.stdout, result.stderr
+        previous_cwd = Path.cwd()
+        previous_env = os.environ.copy()
+        captured = io.StringIO()
+        stderr = io.StringIO()
+        try:
+            os.environ.clear()
+            os.environ.update(environment)
+            os.chdir(directory)
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(stderr):
+                check = check_conventions.Check("base", "HEAD")
+                check.code()
+                check.build()
+                check.shaders()
+                check.assembly()
+                check.repository()
+                check.docs()
+                check.debt_entries()
+                check.debt_fragments()
+                check.workflows()
+                check.commits()
+                check.env_reference()
+                code = check_conventions.output(check, "boykopovar/AnyPS5")
+        finally:
+            os.chdir(previous_cwd)
+            os.environ.clear()
+            os.environ.update(previous_env)
+        return code, captured.getvalue(), stderr.getvalue()
 
     def assert_findings_unchanged(self, *settings):
         self.assertEqual(self.check(self.repo / "core", settings), self.default)

@@ -734,6 +734,63 @@ void ReleaseThatFitsTheRunWithItsOwnImportRebuilds() {
     Expect(counted.rebuiltGrowth == 1 && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that made room for the refused run through its own import did not wake one growth rebuild: " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
 }
 
+#ifndef __APPLE__
+struct ReadTrap {
+    explicit ReadTrap(std::uint64_t address) : address(static_cast<std::uintptr_t>(address)) {
+        static_cast<void>(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(begin, end - begin); }));
+        held = GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(this->address, Bytes);
+    }
+    ~ReadTrap() { Release(); }
+    ReadTrap(const ReadTrap&) = delete;
+    ReadTrap& operator=(const ReadTrap&) = delete;
+    void Release() {
+        if (held) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, Bytes);
+        held = false;
+    }
+    static constexpr std::size_t Bytes = 4096;
+    std::uintptr_t address;
+    bool held = false;
+};
+
+void ReleasedReadTrapWakesTheRefusedRun() {
+    if (!HeapsWatched("read trap release")) return;
+    const WatchHeaps watching;
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heap;
+    ActiveRecorder active;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto promoted = [&] { return ExistingHostImportFor(context, heap.Address(), 2 * RangeBytes) != nullptr; };
+    Expect(HostImportFor(context, heap.Address(), 4096) != nullptr, "the first range was not imported");
+    ReadTrap blocking(heap.Address());
+    ReadTrap elsewhere(heap.Address(3 * RangeBytes));
+    if (!blocking.held || !elsewhere.held) {
+        std::printf("skipped the read trap release case: read traps are unavailable here\n");
+        return;
+    }
+    heap.Grow();
+    PromoteThroughBuild(context);
+    Expect(!promoted(), "a run was imported over a read trap");
+    PromoteThroughBuild(context);
+    const auto refused = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == refused.hits + 1 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth, "a run refused over a read trap that still stands rebuilt the address space");
+    elsewhere.Release();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == refused.hits + 2 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth, "a read trap released outside the refused run rebuilt the address space");
+    blocking.Release();
+    Expect(!promoted(), "the refused run was imported before a build");
+    PromoteThroughBuild(context);
+    Expect(promoted(), "the run refused over a read trap was not imported by the next build after the trap was released");
+    Expect(AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth + 1, "the released read trap did not wake the cached address space as one growth rebuild");
+    PromoteThroughBuild(context);
+    const auto settled = AddressSpaceCounters();
+    PromoteThroughBuild(context);
+    Expect(AddressSpaceCounters().hits == settled.hits + 1 && AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth + 1, "the address space was rebuilt again after the refused run was imported");
+    ClearHostImports(context.device);
+}
+#endif
+
 void RepeatedPromotionsStayInTheBudget() {
     constexpr std::uint64_t budget = 4 * RangeBytes;
     const RestoreBudget restore;
@@ -845,6 +902,9 @@ int main() {
         ReleaseThatFitsOnlyAPieceRebuilds();
         ReleaseBesideAFailedPieceKeepsTheSpace();
         ReleaseBesideAMisalignedPieceKeepsTheSpace();
+#ifndef __APPLE__
+        ReleasedReadTrapWakesTheRefusedRun();
+#endif
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();

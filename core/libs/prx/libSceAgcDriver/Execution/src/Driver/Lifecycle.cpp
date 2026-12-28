@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -242,6 +243,7 @@ void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    OpenXr::Shutdown();
     stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
@@ -592,6 +594,21 @@ void Driver::ResetReplayQueueState() {
     require(completed == accepted, "cannot reset replay queue state with submissions in flight");
     queues.clear();
     resetGraphics = false;
+}
+
+void Driver::SetPacketObserver(IPacketObserver* observer) {
+    packetObserver.store(observer, std::memory_order_release);
+}
+
+void Driver::FinishObservedWork(std::uint32_t queue) {
+    require(onWorkerThread(), "observed work is finished on the worker of its queue");
+    require(DrawPipeline::Depth() == 0, "observed work finishes on its queue's worker only with APS5_PIPELINED_DRAWS=0");
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        recordDeferredLabels(device.Load().get(), queue);
+    }
+    waitVulkanIdle();
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {

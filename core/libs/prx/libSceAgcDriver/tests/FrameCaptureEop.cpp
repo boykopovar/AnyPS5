@@ -56,8 +56,11 @@ struct DriverTestAccess {
     }
     static void Complete(std::uint64_t serial) {
         auto& driver = Driver::Get();
-        std::lock_guard lock(driver.mutex);
-        driver.markCompleted(serial);
+        {
+            std::lock_guard lock(driver.mutex);
+            driver.markCompleted(serial);
+        }
+        driver.changed.notify_all();
     }
 };
 
@@ -317,6 +320,65 @@ void testClockHeldWhileStoring() {
     }
 }
 
+std::int64_t clockRunWhile(const std::function<void()>& body) {
+    const auto before = sceKernelGetProcessTime();
+    body();
+    return static_cast<std::int64_t>(sceKernelGetProcessTime() - before);
+}
+
+void testClockHeldWhileRecorderWaits() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::chrono::milliseconds Wait(50);
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const std::filesystem::path directory(captureDirectory());
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    auto* const display = allocate();
+    AgcDriverWaitIdle_nid_postfix();
+    const auto pause = [&] { std::this_thread::sleep_for(Wait); };
+    std::int64_t startRan = -1;
+    AgcDriver::FrameRecorder::SetStartIdleWaitForTest([&] {
+        startRan = clockRunWhile(pause);
+        return true;
+    });
+    struct Restore {
+        AgcDriver::FrameRecorder& recorder;
+        ~Restore() {
+            AgcDriver::FrameRecorder::SetStartIdleWaitForTest({});
+            recorder.SetSettlementWaitObserverForTest({});
+        }
+    } restore{*recorder};
+    recorder->FrameBoundary();
+    check(std::filesystem::exists(directory / FrameCaptureWriter::MemoryName), "the capture did not start at the first frame boundary");
+    check(startRan == 0, "the title's clock ran " + std::to_string(startRan) + " us while the recorder waited for the driver to go idle before its snapshot");
+
+    block[0] = std::byte{1};
+    const auto settling = DriverTestAccess::Accept(1) + 1;
+    std::int64_t settleRan = -1;
+    recorder->SetSettlementWaitObserverForTest([&] {
+        if (settleRan < 0) settleRan = clockRunWhile(pause);
+        DriverTestAccess::Complete(settling);
+    });
+    recorder->Suspend([] {});
+    recorder->SetSettlementWaitObserverForTest({});
+    check(settleRan >= 0, "the recorder did not wait for submitted GPU work before storing a title write");
+    check(settleRan == 0, "the title's clock ran " + std::to_string(settleRan) + " us while the recorder waited for submitted GPU work before storing a title write");
+
+    recorder->PresentBuffer(AgcDriver::DisplayBuffer{reinterpret_cast<std::uintptr_t>(display), 0x8000000000000000ull, 64, 64, 1, 64});
+    const auto drawing = DriverTestAccess::Accept(1) + 1;
+    std::int64_t referenceRan = -1;
+    std::thread completer([&] {
+        std::this_thread::sleep_for(Wait * 4);
+        referenceRan = clockRunWhile(pause);
+        DriverTestAccess::Complete(drawing);
+    });
+    recorder->FrameBoundary();
+    completer.join();
+    check(std::filesystem::exists(directory / FrameCaptureWriter::HeaderName), "the capture did not finish at the second frame boundary");
+    check(referenceRan == 0, "the title's clock ran " + std::to_string(referenceRan) + " us while the recorder waited for the driver to go idle before storing the reference frames");
+}
+
 void testRewindTailFramesCount() {
     const auto directory = captureDirectory();
     std::filesystem::remove_all(directory);
@@ -400,6 +462,24 @@ void testSettledHoldsAdmissions() {
     submitter.join();
     AgcDriverWaitIdle_nid_postfix();
     check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
+}
+
+void testCompletedWorkStartsAtOnce() {
+    using namespace AgcDriver::DriverDetail;
+    auto& driver = Driver::Get();
+    auto* const block = allocate();
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0u};
+    AgcDriverWaitIdle_nid_postfix();
+    for (int round = 0; round < 20000; ++round) {
+        submitWords(nop, block);
+        check(driver.WaitSettledFor(std::chrono::seconds(5)), "the driver did not settle behind a NOP");
+        std::vector<ParkedSubmission> parked;
+        std::vector<std::uint64_t> finished;
+        std::string reason;
+        const bool resumable = driver.ParkedSubmissions(parked, finished, reason);
+        driver.ReleaseSettled();
+        check(resumable && parked.empty() && finished.empty(), "a capture could not start in round " + std::to_string(round) + " although every submission had completed: " + reason);
+    }
 }
 
 void testParkedResumesRefuseUnsavedState() {
@@ -1356,8 +1436,10 @@ void testSnapshotRefusesReleasedWait() {
     const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, low(done + 2), high(done + 2), 1u};
     auto* const queued = reinterpret_cast<std::uint32_t*>(block + 1024);
     submitWords(write, reinterpret_cast<std::byte*>(queued));
-    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] { queued[4] = 1u; }, [&] { queued[4] = 2u; });
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest([&] { queued[4] = 2u; });
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] { queued[4] = 1u; });
     const auto driftLog = boundaryLog(*recorder, "a frame boundary whose queued write changes during the snapshot");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({});
     AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
     release(held);
     AgcDriverWaitIdle_nid_postfix();
@@ -1581,8 +1663,8 @@ void testBusyStartHoldsTitleClock() {
     const Packet held{reinterpret_cast<std::uint32_t*>(block + 1024), static_cast<std::uint32_t>(nop.size()), 0, {}};
     std::optional<HeldCall> call(std::in_place, *recorder, held);
     check(call->Entered(), "the held call did not reach its acceptance");
-    bool ranWhileSettling = false;
-    AgcDriver::FrameRecorder::SetAdmissionWaitForTest([&] { ranWhileSettling = run(); });
+    bool stoodWhileSettling = false;
+    AgcDriver::FrameRecorder::SetAdmissionWaitForTest([&] { stoodWhileSettling = stand(); });
     const auto beforeTimeout = KernelGuestClockPausedNanos_nid_no_patch();
     const auto timedOutLog = boundaryLog(*recorder, "a frame boundary while a call was being accepted");
     const bool heldInTimeout = KernelGuestClockPausedNanos_nid_no_patch() != beforeTimeout;
@@ -1591,7 +1673,7 @@ void testBusyStartHoldsTitleClock() {
     call.reset();
     AgcDriverWaitIdle_nid_postfix();
     check(timedOutLog.find("a guest call was still being accepted") != std::string::npos, "the start was not refused for the call still being accepted:\n" + timedOutLog);
-    check(ranWhileSettling && !heldInTimeout, "the title's clocks stood while a busy start waited for the driver to settle");
+    check(stoodWhileSettling && heldInTimeout, "the title's clocks ran while a busy start waited for the driver to settle");
     check(run(), "the title's clocks do not all run after a start that timed out");
 
     bool stoodInSnapshot = false;
@@ -1787,6 +1869,11 @@ int main(int argc, char** argv) {
             std::puts("frame capture clock tests passed");
             return 0;
         }
+        if (argc > 1 && std::string(argv[1]) == "clock_waits") {
+            testClockHeldWhileRecorderWaits();
+            std::puts("frame capture clock wait tests passed");
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]) == "rewind") {
             testRewindTailFramesCount();
             std::puts("frame capture rewind tail tests passed");
@@ -1845,6 +1932,7 @@ int main(int argc, char** argv) {
         testEopFramesCountOnce();
         testFlipsCountPerThread();
         testSettledHoldsAdmissions();
+        testCompletedWorkStartsAtOnce();
         testParkedResumesRefuseUnsavedState();
         testQueuedCommandsReadAgain();
     } catch (const Inconclusive& unknown) {

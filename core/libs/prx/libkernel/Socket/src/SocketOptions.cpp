@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace GuestSockets {
 namespace {
@@ -387,6 +388,8 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
 #ifdef _WIN32
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
+#else
+        if (pending == 0) pending = std::exchange(state.keptError, 0);
 #endif
         number = pending == 0 ? 0 : GuestErrorFromHost(pending);
     } else if (option == GuestSendBuffer || option == GuestReceiveBuffer || option == GuestSendLowWater || option == GuestReceiveLowWater) {
