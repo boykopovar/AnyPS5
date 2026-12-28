@@ -72,6 +72,9 @@ bool NpPushInitialized_nid_no_patch();
 
 extern "C" {
 
+bool NpRequestTimeoutsForTests_nid_no_patch(int reqId, int32_t* resolveRetry, uint32_t* resolveTimeout, uint32_t* connTimeout,
+    uint32_t* sendTimeout, uint32_t* recvTimeout);
+
 int APS5_VABI sceNpAsmAbort(void);
 int APS5_VABI sceNpAsmClientAbortRequest(void);
 int APS5_VABI sceNpAsmClientClearNpTitleToken(void);

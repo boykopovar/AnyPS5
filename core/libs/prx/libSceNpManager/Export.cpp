@@ -175,9 +175,17 @@ NpReachabilityStateCallback reachabilityCallback = nullptr;
 void* reachabilityUserdata = nullptr;
 bool reachabilityPending = false;
 enum class RequestKind { Sync, Async };
+struct RequestTimeouts {
+    std::int32_t resolveRetry = 0;
+    std::uint32_t resolveTimeout = 0;
+    std::uint32_t connTimeout = 0;
+    std::uint32_t sendTimeout = 0;
+    std::uint32_t recvTimeout = 0;
+};
 std::mutex requestMutex;
 std::uint32_t liveRequestMask = 0;
 std::array<RequestKind, NP_MAX_LIVE_REQUESTS> liveRequestKinds{};
+std::array<RequestTimeouts, NP_MAX_LIVE_REQUESTS> liveRequestTimeouts{};
 
 int FindLiveRequestSlot(int reqId) {
     if (reqId < NP_FIRST_REQUEST_ID) return -1;
@@ -192,6 +200,7 @@ int AddRequest(RequestKind kind) {
     const int slot = std::countr_one(liveRequestMask);
     liveRequestMask |= (1u << slot);
     liveRequestKinds[static_cast<std::size_t>(slot)] = kind;
+    liveRequestTimeouts[static_cast<std::size_t>(slot)] = {};
     return NP_FIRST_REQUEST_ID + slot;
 }
 
@@ -1144,6 +1153,7 @@ int APS5_VABI sceNpDeleteRequest(int req_id) {
     const int slot = FindLiveRequestSlot(req_id);
     if (slot < 0) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
     liveRequestMask &= ~(1u << slot);
+    liveRequestTimeouts[static_cast<std::size_t>(slot)] = {};
     return 0;
 }
 
@@ -1400,7 +1410,25 @@ int APS5_VABI sceNpSetTimeout(int reqId, int32_t resolveRetry, uint32_t resolveT
         return SCE_NP_ERROR_INVALID_ARGUMENT;
     }
     std::lock_guard lock(requestMutex);
-    return FindLiveRequestSlot(reqId) >= 0 ? 0 : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    const int slot = FindLiveRequestSlot(reqId);
+    if (slot < 0) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    liveRequestTimeouts[static_cast<std::size_t>(slot)] = {resolveRetry, resolveTimeout, connTimeout, sendTimeout, recvTimeout};
+    return 0;
+}
+
+bool NpRequestTimeoutsForTests_nid_no_patch(int reqId, int32_t* resolveRetry, uint32_t* resolveTimeout,
+    uint32_t* connTimeout, uint32_t* sendTimeout, uint32_t* recvTimeout) {
+    if (!resolveRetry || !resolveTimeout || !connTimeout || !sendTimeout || !recvTimeout) return false;
+    std::lock_guard lock(requestMutex);
+    const int slot = FindLiveRequestSlot(reqId);
+    if (slot < 0) return false;
+    const RequestTimeouts& stored = liveRequestTimeouts[static_cast<std::size_t>(slot)];
+    *resolveRetry = stored.resolveRetry;
+    *resolveTimeout = stored.resolveTimeout;
+    *connTimeout = stored.connTimeout;
+    *sendTimeout = stored.sendTimeout;
+    *recvTimeout = stored.recvTimeout;
+    return true;
 }
 
 int APS5_VABI sceNpUnregisterStateCallback(void) {

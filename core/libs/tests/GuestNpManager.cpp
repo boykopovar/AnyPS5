@@ -337,29 +337,92 @@ void CheckRequestIds() {
     Require(sceNpDeleteRequest(0x20000001) == 0, "delete the last request");
 }
 
+struct RequestTimeoutSnapshot {
+    std::int32_t resolveRetry;
+    std::uint32_t resolveTimeout;
+    std::uint32_t connTimeout;
+    std::uint32_t sendTimeout;
+    std::uint32_t recvTimeout;
+};
+
+bool ReadRequestTimeouts(int reqId, RequestTimeoutSnapshot& snapshot) {
+    return NpRequestTimeoutsForTests_nid_no_patch(reqId, &snapshot.resolveRetry, &snapshot.resolveTimeout, &snapshot.connTimeout,
+        &snapshot.sendTimeout, &snapshot.recvTimeout);
+}
+
+bool SameRequestTimeouts(const RequestTimeoutSnapshot& left, const RequestTimeoutSnapshot& right) {
+    return left.resolveRetry == right.resolveRetry && left.resolveTimeout == right.resolveTimeout &&
+        left.connTimeout == right.connTimeout && left.sendTimeout == right.sendTimeout && left.recvTimeout == right.recvTimeout;
+}
+
 void CheckRequestTimeouts() {
-    Require(sceNpSetTimeout(0x7fffffff, 2, 0, 0, 0, 0) == RequestNotFound, "never created request");
-    Require(sceNpSetTimeout(0x7fffffff, 0, 0, 0, 0, 0) == InvalidArgument, "arguments checked before the request");
+    struct CallCase {
+        int reqId;
+        std::int32_t resolveRetry;
+        std::uint32_t resolveTimeout;
+        std::uint32_t connTimeout;
+        std::uint32_t sendTimeout;
+        std::uint32_t recvTimeout;
+        int expected;
+        const char* message;
+    };
+    const CallCase unknownCases[] = {
+        {0x7fffffff, 2, 0, 0, 0, 0, RequestNotFound, "never created request"},
+        {0x7fffffff, 0, 0, 0, 0, 0, InvalidArgument, "arguments checked before the request"},
+        {0, 2, 0, 0, 0, 0, InvalidArgument, "request id 0"},
+        {-1, 2, 0, 0, 0, 0, InvalidArgument, "negative request id"},
+    };
+    for (const CallCase& call : unknownCases) {
+        Require(sceNpSetTimeout(call.reqId, call.resolveRetry, call.resolveTimeout, call.connTimeout, call.sendTimeout,
+                    call.recvTimeout) == call.expected,
+            call.message);
+    }
     const int requestId = sceNpCreateRequest();
     Require(requestId > 0, "sceNpCreateRequest must return a positive request id");
-    Require(sceNpSetTimeout(requestId, 2, 1000000, 10000000, 10000000, 10000000) == 0, "minimum timeouts");
-    Require(sceNpSetTimeout(requestId, 0, 0, 0, 0, 30000000) == 0, "only the receive timeout");
-    Require(sceNpSetTimeout(requestId, 3, 0, 0, 0, 0) == 0, "only the resolve retries");
-    Require(sceNpSetTimeout(requestId, 0, 0, 0, 0, 0) == InvalidArgument, "every value left at its default");
-    Require(sceNpSetTimeout(0, 2, 0, 0, 0, 0) == InvalidArgument, "request id 0");
-    Require(sceNpSetTimeout(-1, 2, 0, 0, 0, 0) == InvalidArgument, "negative request id");
-    Require(sceNpSetTimeout(requestId, -1, 0, 0, 0, 30000000) == InvalidArgument, "negative resolve retries");
-    Require(sceNpSetTimeout(requestId, 0, 999999, 0, 0, 0) == InvalidArgument, "resolve timeout below 1 s");
-    Require(sceNpSetTimeout(requestId, 0, 0, 9999999, 0, 0) == InvalidArgument, "connect timeout below 10 s");
-    Require(sceNpSetTimeout(requestId, 0, 0, 0, 9999999, 0) == InvalidArgument, "send timeout below 10 s");
-    Require(sceNpSetTimeout(requestId, 0, 0, 0, 0, 1) == InvalidArgument, "receive timeout below 10 s");
+    RequestTimeoutSnapshot stored{};
+    Require(ReadRequestTimeouts(requestId, stored) && SameRequestTimeouts(stored, {}), "a new request starts with default timeouts");
+    const CallCase liveCases[] = {
+        {requestId, 2, 1000000, 10000000, 10000000, 10000000, 0, "minimum timeouts"},
+        {requestId, 0, 0, 0, 0, 30000000, 0, "only the receive timeout"},
+        {requestId, 3, 0, 0, 0, 0, 0, "only the resolve retries"},
+        {requestId, 0, 0, 0, 0, 0, InvalidArgument, "every value left at its default"},
+        {requestId, -1, 0, 0, 0, 30000000, InvalidArgument, "negative resolve retries"},
+        {requestId, 0, 999999, 0, 0, 0, InvalidArgument, "resolve timeout below 1 s"},
+        {requestId, 0, 0, 9999999, 0, 0, InvalidArgument, "connect timeout below 10 s"},
+        {requestId, 0, 0, 0, 9999999, 0, InvalidArgument, "send timeout below 10 s"},
+        {requestId, 0, 0, 0, 0, 1, InvalidArgument, "receive timeout below 10 s"},
+    };
+    RequestTimeoutSnapshot expected{};
+    for (const CallCase& call : liveCases) {
+        Require(sceNpSetTimeout(call.reqId, call.resolveRetry, call.resolveTimeout, call.connTimeout, call.sendTimeout,
+                    call.recvTimeout) == call.expected,
+            call.message);
+        if (call.expected == 0) {
+            expected = {call.resolveRetry, call.resolveTimeout, call.connTimeout, call.sendTimeout, call.recvTimeout};
+        }
+        Require(ReadRequestTimeouts(requestId, stored) && SameRequestTimeouts(stored, expected), call.message);
+    }
+    const int otherId = sceNpCreateRequest();
+    Require(otherId > 0 && otherId != requestId, "second request id");
+    Require(sceNpSetTimeout(otherId, 4, 2000000, 20000000, 0, 0) == 0, "second request timeouts");
+    Require(ReadRequestTimeouts(requestId, stored) && SameRequestTimeouts(stored, expected), "the first request keeps its timeouts");
+    Require(ReadRequestTimeouts(otherId, stored) && SameRequestTimeouts(stored, {4, 2000000, 20000000, 0, 0}),
+        "the second request stores its own timeouts");
     Require(sceNpDeleteRequest(requestId) == 0, "sceNpDeleteRequest failed");
+    Require(!ReadRequestTimeouts(requestId, stored), "deleted request timeouts are removed");
     Require(sceNpSetTimeout(requestId, 2, 0, 0, 0, 0) == RequestNotFound, "deleted request");
+    const int reusedId = sceNpCreateRequest();
+    Require(reusedId == requestId, "deleted request id is reused");
+    Require(ReadRequestTimeouts(reusedId, stored) && SameRequestTimeouts(stored, {}), "a reused request id starts with default timeouts");
+    Require(sceNpDeleteRequest(reusedId) == 0, "delete reused request");
+    Require(sceNpDeleteRequest(otherId) == 0, "delete second request");
     const NpCreateAsyncRequestParameter param = AsyncRequestParameter();
     const int asyncId = sceNpCreateAsyncRequest(&param);
     Require(asyncId > 0, "sceNpCreateAsyncRequest must return a positive request id");
     Require(sceNpSetTimeout(asyncId, 2, 0, 0, 0, 0) == 0, "async request");
+    Require(ReadRequestTimeouts(asyncId, stored) && SameRequestTimeouts(stored, {2, 0, 0, 0, 0}), "async request stores timeouts");
     Require(sceNpDeleteRequest(asyncId) == 0, "sceNpDeleteRequest failed on the async request");
+    Require(!ReadRequestTimeouts(asyncId, stored), "deleted async request timeouts are removed");
     Require(sceNpSetTimeout(asyncId, 2, 0, 0, 0, 0) == RequestNotFound, "deleted async request");
 }
 
