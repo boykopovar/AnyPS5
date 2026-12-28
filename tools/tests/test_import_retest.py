@@ -1,4 +1,5 @@
 import gzip
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +35,25 @@ class TrackerTests(unittest.TestCase):
         for malformed in ("|a|Function|||", "||a|Function||", "||b|Data||"):
             with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 2"):
                 tracker.tracker_rows("|valid|Data| |\n" + malformed)
+
+    def test_escaped_link_label_delimiter_stays_inside_the_data_cell(self):
+        rows = tracker.tracker_rows(
+            "| `symbol` | Data | [two\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |\n"
+            "|neighbor|Data||"
+        )
+        report = tracker.import_retest(rows, {}, "a" * 40, None)
+        serialized = json.loads(json.dumps(report))
+        self.assertEqual(serialized["counts"], {"manual-data": 2})
+        self.assertEqual(serialized["imports"][0]["links"], [7])
+        self.assertEqual(serialized["imports"][1]["line"], 2)
+        output = "\n".join(tracker.markdown(report))
+        self.assertIn("`symbol` | 1 | manual-data", output)
+        for malformed in (
+            "| symbol | Data | [two| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+            "| symbol | Data | [two\\\\| words](https://github.com/boykopovar/AnyPS5/pull/7) |",
+        ):
+            with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 1"):
+                tracker.tracker_rows(malformed)
 
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "

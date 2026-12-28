@@ -233,11 +233,6 @@ std::uint32_t SpannedWaveWorkgroupBytes(const RecompileRequest& request, const S
 
 bool BindlessLowering(const RecompileRequest& request) {
     if (!request.target.bindlessImages) return false;
-    if (GcnGuestShaders()) {
-        static std::atomic_flag logged;
-        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless GCN sampling uses conventional image tables until heap keys preserve GCN descriptors\n", stderr);
-        return false;
-    }
     if (request.shader.stage != ShaderStage::Fragment) return true;
     const auto& capabilities = request.target.supportedCapabilities;
     const auto supports = [&](std::uint32_t capability) { return std::ranges::find(capabilities, capability) != capabilities.end(); };
