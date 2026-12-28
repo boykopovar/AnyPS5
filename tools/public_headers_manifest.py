@@ -48,6 +48,8 @@ def main(argv=None):
 
 
 def write_output(text):
+    if sys.stdout is None:
+        return
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
