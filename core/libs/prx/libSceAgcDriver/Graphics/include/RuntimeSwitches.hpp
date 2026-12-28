@@ -36,6 +36,7 @@ enum class RuntimeSwitch : std::size_t {
     WideLibraryKeys,
     NoDispatchRelocation,
     NoMovedRecipes,
+    NoPipelineDispatch,
     NoFinisherPrepare,
     NoWideTableCopyHle,
     NoSampledLookupMemo,

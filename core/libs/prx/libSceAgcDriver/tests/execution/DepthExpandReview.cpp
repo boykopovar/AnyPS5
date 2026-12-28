@@ -171,11 +171,9 @@ struct Blocker {
 };
 
 void SubmitBehind(Blocker& blocker, std::vector<std::uint32_t>& words) {
-    std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    blocker.Enqueue();
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    blocker.Enqueue();
 }
 
 void ReleaseWhenQueued(Blocker& blocker, std::size_t items, const std::string& what) {
@@ -560,9 +558,7 @@ void TwoDestinations(TexelReader& reader) {
     RequireExpanded(reader, second, depth, "two write bases, second");
 }
 
-void SubmitQueued(TexelReader& reader, const std::vector<std::uint32_t>& draw, const std::vector<std::uint32_t>& expand, const std::string& what) {
-    auto words = reader.BufferLoad(Address(NewBlock(Block)), 64u);
-    words.insert(words.end(), draw.begin(), draw.end());
+void SubmitQueued(std::vector<std::uint32_t> words, const std::vector<std::uint32_t>& expand, const std::string& what) {
     words.insert(words.end(), expand.begin(), expand.end());
     Blocker blocker;
     SubmitBehind(blocker, words);
@@ -575,7 +571,7 @@ void ExpandBehindQueuedDraw(TexelReader& reader) {
     const auto surfaces = NewSurfaces();
     const auto written = NewPlane();
     Submit(Draw(surfaces, DepthDrawn(surfaces, Gradient)), "queued draw: first depth draw");
-    SubmitQueued(reader, Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), Draw(surfaces, Expand(written)), "queued draw");
+    SubmitQueued(Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), Draw(surfaces, Expand(written)), "queued draw");
     RequireExpanded(reader, written, RequireDepth(reader, surfaces.depth, SecondGradient, "queued draw: read base"), "queued draw");
 }
 
@@ -585,7 +581,7 @@ void RepeatedExpandBehindQueuedDraw(TexelReader& reader) {
     const auto written = NewPlane();
     Submit(Draw(surfaces, DepthDrawn(surfaces, Gradient)), "queued repeat: first depth draw");
     Submit(Draw(surfaces, Expand(written)), "queued repeat: first DB expand");
-    SubmitQueued(reader, Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), Draw(surfaces, Expand(written)), "queued repeat");
+    SubmitQueued(Draw(surfaces, DepthDrawn(surfaces, SecondGradient)), Draw(surfaces, Expand(written)), "queued repeat");
     RequireExpanded(reader, written, RequireDepth(reader, surfaces.depth, SecondGradient, "queued repeat: read base"), "queued repeat");
 }
 
@@ -593,7 +589,7 @@ void FirstDrawQueuedBeforeExpand(TexelReader& reader) {
     std::puts("an expand right after the queued depth draw that creates its read surface");
     const auto surfaces = NewSurfaces();
     const auto written = NewPlane();
-    SubmitQueued(reader, Draw(surfaces, DepthDrawn(surfaces, Gradient)), Draw(surfaces, Expand(written)), "queued first draw");
+    SubmitQueued(Draw(surfaces, DepthDrawn(surfaces, Gradient)), Draw(surfaces, Expand(written)), "queued first draw");
     RequireExpanded(reader, written, RequireDepth(reader, surfaces.depth, Gradient, "queued first draw: read base"), "queued first draw");
 }
 
