@@ -3,6 +3,8 @@ if(BUILD_TESTING)
             tests/PreparationInputs.cpp
             Execution/src/Driver/Shaders/ShaderDiagnostics.cpp
             ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestSerializer.cpp)
+    include(${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/RequestFields.cmake)
+    add_request_fields(agc_preparation_inputs_tests ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/src/RequestFields)
     target_include_directories(agc_preparation_inputs_tests PRIVATE
             ${LIBS_INCLUDE_DIR}
             $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
@@ -522,12 +524,14 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderDeviceProfile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Pm4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/NanSpeculationCounters.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ResultWarnings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubmissionCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FrameRecorder.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/VulkanDevice.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OpenXr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16FmaProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
@@ -1037,6 +1041,16 @@ if(BUILD_TESTING)
         target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
         target_link_options(libSceAgcDriver PRIVATE LINKER:--wrap=_Znwy LINKER:--exclude-symbols=__wrap__Znwy)
     endif()
+    add_library(agc_guest_memory_test_objects OBJECT
+            Execution/src/GuestMemory.cpp
+            Execution/src/ProfileOutput.cpp
+            Graphics/src/RuntimeSwitches.cpp
+            Execution/src/PerformanceTraceThread.cpp
+    )
+    target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
+    set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
     foreach(agcTestFragment IN LISTS agcTestFragments)

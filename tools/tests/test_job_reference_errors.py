@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,90 @@ class ResolveCliPathTests(unittest.TestCase):
             self.assertIn("symbolic link loop", str(error.exception))
 
 
+class CaseSelectionTests(unittest.TestCase):
+    def run_suite(self, *options, host=True):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            helper = root / "tests/job_manager_reference.prx"
+            helper.parent.mkdir()
+            helper.write_bytes(b"helper")
+            relinker = root / "relinker"
+            relinker.touch()
+            output = root / "output"
+            provider = ["--host"]
+            if not host:
+                module = root / "module"
+                module.write_bytes(fixtures.build_elf([]))
+                provider = ["--module", str(module)]
+            argv = [runner.__file__, *provider, "--build", str(root), "--relinker", str(relinker),
+                    "--output", str(output), *options]
+            launched = []
+
+            def process(command, **kwargs):
+                if command[0] == str(relinker):
+                    Path(command[-1]).touch()
+                if "env" in kwargs:
+                    launched.append(kwargs["env"]["ANYPS5_JOB_MANAGER_CASE"])
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            with mock.patch.object(sys, "platform", "linux"), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(runner.subprocess, "run", side_effect=process), \
+                    mock.patch.object(runner, "read_host_imports", return_value=[]), \
+                    mock.patch.object(runner, "stage_libraries"), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(runner.main(), 0)
+            summary = json.loads((output / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["case"] for item in summary["cases"]], launched)
+            return launched, summary["excluded_cases"]
+
+    def test_host_suite_covers_registered_cases(self):
+        guest = runner.ROOT / "core/libs/tests/GuestJobManager.cpp"
+        dispatched = re.findall(r'name == "([a-z0-9_]+)"', guest.read_text(encoding="utf-8"))
+        for options in ((), ("--suite", "all")):
+            with self.subTest(options=options):
+                launched, excluded = self.run_suite(*options)
+                self.assertCountEqual(launched, dispatched)
+                self.assertEqual(excluded, [])
+
+    def test_unrecognized_registration_is_not_an_empty_suite(self):
+        with mock.patch.object(Path, "read_text", return_value="foreach(testCase IN ITEMS memory)"):
+            with self.assertRaisesRegex(ValueError, "CPU JobManager cases"):
+                runner.host_cases()
+
+    def test_module_suite_does_not_require_host_registration(self):
+        with mock.patch.object(runner, "host_cases", side_effect=FileNotFoundError("missing registration")):
+            self.assertEqual(self.run_suite(host=False), (list(runner.CASES), []))
+            with self.assertRaises(SystemExit) as error:
+                self.run_suite()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_shared_host_selections_without_registration(self):
+        with mock.patch.object(runner, "host_cases", side_effect=FileNotFoundError("missing registration")):
+            for options, expected in ((("--suite", "parity"), list(runner.PARITY_CASES)), (("--cases", "memory"), ["memory"])):
+                with self.subTest(options=options):
+                    self.assertEqual(self.run_suite(*options), (expected, [case for case in runner.CASES if case not in expected]))
+            with self.assertRaises(SystemExit) as error:
+                self.run_suite("--suite", "all")
+            self.assertEqual(error.exception.code, 2)
+
+    def test_explicit_shutdown_case_selection(self):
+        launched, excluded = self.run_suite("--cases", "shutdown_queued")
+        self.assertEqual(launched, ["shutdown_queued"])
+        self.assertCountEqual(excluded, [name for name in runner.host_cases() if name != "shutdown_queued"])
+        with self.assertRaises(SystemExit) as error:
+            self.run_suite("--cases", "shutdown_queued", host=False)
+        self.assertEqual(error.exception.code, 2)
+
+    def test_provider_suites_keep_shared_coverage(self):
+        shared = "memory owned_state concurrent_wait validation dispatch ordering nested limits node_pool priority " \
+                 "shutdown worker_policy worker_wake worker_wait worker_count worker_spin"
+        self.assertEqual(self.run_suite(host=False), (shared.split(), []))
+        for host in (False, True):
+            launched, excluded = self.run_suite("--suite", "parity", host=host)
+            self.assertEqual(launched, [case for case in shared.split() if case not in ("node_pool", "worker_wait")])
+            self.assertCountEqual(excluded, [case for case in (runner.host_cases() if host else shared.split()) if case not in launched])
+
+
 class CaseLogTests(unittest.TestCase):
     def test_retry_preserves_the_first_case_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -36,7 +121,7 @@ class CaseLogTests(unittest.TestCase):
             helper.parent.mkdir()
             helper.write_bytes(b"helper")
             args = mock.Mock(build=root, module=None, host=True, relinker=root / "relinker",
-                             toolchain=None, cases=["memory", "memory"], timeout=1, suite=None)
+                             toolchain=None, available=runner.CASES, cases=["memory", "memory"], timeout=1, suite=None)
             runs = iter([(1, b"first failure"), (0, b"retry passed")])
 
             def process(command, **kwargs):
@@ -72,7 +157,7 @@ class RuntimeEnvironmentTests(unittest.TestCase):
                 output = root / "output"
                 output.mkdir()
                 args = mock.Mock(build=build, module=None, host=True, relinker=relinker, toolchain=None,
-                                 cases=["memory"], timeout=1, suite="all")
+                                 available=runner.CASES, cases=["memory"], timeout=1, suite="all")
                 calls = []
 
                 def process(command, **kwargs):

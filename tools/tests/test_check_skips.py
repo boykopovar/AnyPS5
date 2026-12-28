@@ -323,21 +323,19 @@ class CtestSkipPolicyTests(unittest.TestCase):
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
 
-    def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
+    def test_library_oracle_without_its_measurements_is_unexpected_in_both_jobs(self):
         offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
-        cases = (("library_oracle_libc", offline, 0), ("library_oracle_kernelx", offline.replace("libc", "kernelx"), 0), ("library_oracle", offline, 1), ("other", offline, 1),
-                 ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
         for job in ("linux", "windows"):
-            for name, reason, code in cases:
-                with self.subTest(job=job, name=name, reason=reason), tempfile.TemporaryDirectory() as directory:
+            for name in ("library_oracle_libc", "library_oracle_kernelx"):
+                with self.subTest(job=job, name=name), tempfile.TemporaryDirectory() as directory:
                     junit = Path(directory) / "ctest.xml"
                     suite = ET.Element("testsuite")
                     case = ET.SubElement(suite, "testcase", name=name, status="notrun")
                     ET.SubElement(case, "skipped", message="SKIP_RETURN_CODE=77")
-                    ET.SubElement(case, "system-out").text = reason + "\n"
+                    ET.SubElement(case, "system-out").text = offline.replace("libc", name.removeprefix("library_oracle_")) + "\n"
                     ET.ElementTree(suite).write(junit)
                     with contextlib.redirect_stdout(io.StringIO()):
-                        self.assertEqual(check_skips.main([str(junit), "--job", job]), code)
+                        self.assertEqual(check_skips.main([str(junit), "--job", job]), 1)
 
     def test_stated_reason_is_quoted_unchanged(self):
         reports = (
