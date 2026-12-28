@@ -36,12 +36,20 @@ constexpr std::size_t UnitTexels = Block / sizeof(float);
 constexpr std::size_t PlaneTexels = static_cast<std::size_t>(PlaneWidth) * PlaneHeight;
 constexpr std::size_t Overwritten = 1;
 constexpr float Vertex = 0.125f;
+constexpr std::size_t StencilBytes = 2 * Block;
+constexpr std::size_t StencilWords = 256u * PlaneHeight / 4u;
 alignas(256) std::array<std::byte, PlaneTexels * 4u> Colors{};
 
-float* MapView(std::int64_t physical) {
+float* MapView(std::int64_t physical, std::size_t bytes = PlaneBytes) {
     void* mapped = nullptr;
-    Require(sceKernelMapDirectMemory(&mapped, PlaneBytes, 0x33, 0, physical, Block) == 0, "cannot map the direct memory");
+    Require(sceKernelMapDirectMemory(&mapped, bytes, 0x33, 0, physical, Block) == 0, "cannot map the direct memory");
     return static_cast<float*>(mapped);
+}
+
+std::int64_t Allocate(std::size_t bytes) {
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, Block, 0, &physical) == 0, "cannot allocate the direct memory");
+    return physical;
 }
 
 std::size_t Held(const float* plane, std::size_t unit, float value) {
@@ -65,14 +73,50 @@ void Aliases(const float* surface, const float* other) {
     Require(DirectMemoryAliases_nid_postfix(base + Block, 2 * Block, nullptr, 0) == 1, "an alias query without room does not count");
 }
 
+void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    const auto depths = reinterpret_cast<std::uintptr_t>(MapView(Allocate(2 * PlaneBytes), 2 * PlaneBytes));
+    const auto physical = Allocate(StencilBytes);
+    auto* plane = MapView(physical, StencilBytes);
+    auto* other = MapView(physical, StencilBytes);
+    const auto base = reinterpret_cast<std::uintptr_t>(plane);
+    const Surface first{depths, base, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const Surface second{depths + PlaneBytes, base, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const auto write = [&](const Surface& surface, std::uint32_t reference) {
+        const VkStencilOpState replace{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, reference};
+        Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = replace}, PlaneExtent, Colors) == PlaneTexels, "the stencil draw did not cover the plane");
+    };
+    const auto bind = [&](const Surface& surface) { Require(Draw(device, shaders, surface, {.depthCompare = VK_COMPARE_OP_ALWAYS}, PlaneExtent, Colors) == PlaneTexels, "the draw without stencil did not cover the plane"); };
+    const auto writeThrough = [&] {
+        WriteThrough(device, other, 0, Vertex);
+        device.WaitIdle();
+    };
+    const auto store = [&] {
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(base, StencilBytes));
+        device.WaitIdle();
+    };
+
+    write(first, 5);
+    writeThrough();
+    bind(second);
+    store();
+    Require(Held(plane, 0, Vertex) == UnitTexels, "a stencil plane another surface took was stored over memory written before through another address: " + std::to_string(Held(plane, 0, Vertex)) + " of " + std::to_string(UnitTexels) + " words are left");
+
+    write(second, 3);
+    writeThrough();
+    write(first, 5);
+    bind(second);
+    store();
+    const auto kept = Held(plane, 0, std::bit_cast<float>(0x05050505u));
+    Require(kept >= StencilWords, "a stencil draw after a write through another address was not stored by the surface that took the plane: " + std::to_string(kept) + " of " + std::to_string(StencilWords) + " words");
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        std::int64_t physical = 0;
-        Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, PlaneBytes, Block, 0, &physical) == 0, "cannot allocate the direct memory");
+        const auto physical = Allocate(PlaneBytes);
         auto* plane = MapView(physical);
         auto* other = MapView(physical);
         Require(plane != other, "the second view has the first one's address");
@@ -110,6 +154,7 @@ int main() {
         static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(mirrored.depth, PlaneBytes));
         store();
         Require(Held(plane, Overwritten, 0.5f) == UnitTexels, "an older depth plane saved through another address kept a newer one from being stored");
+        StencilTakenOver(*device, shaders, swizzle);
         std::cout << "depth plane alias tests passed\n";
         return 0;
     } catch (const std::exception& error) {
