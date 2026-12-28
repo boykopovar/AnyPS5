@@ -145,11 +145,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::Vulkan
 constexpr VkExtent2D LeftExtent{384, 256};
 constexpr std::size_t LeftTexels = Units * UnitTexels;
 constexpr std::size_t LeftUnit = 2;
+constexpr std::size_t UnwatchedUnit = 4;
 constexpr std::size_t LeftStencilBytes = 2u * Block;
 constexpr float DrawnDepth = 0.5f;
 constexpr float LateGuestDepth = 0.75f;
 constexpr float ClearedDepth = 1.0f;
 constexpr float NewerDepth = 0.625f;
+constexpr float LastGuestDepth = 0.875f;
 constexpr std::uint32_t ExpandedHtile = 0xffffffffu;
 alignas(256) std::array<std::byte, LeftTexels * 4u> LeftColors{};
 
@@ -170,8 +172,8 @@ struct LeftPlane {
         Require(htileBytes <= Block, "the clear metadata of the plane left to the guest does not fit its allocation");
         std::fill_n(htile, htileBytes / sizeof(*htile), ExpandedHtile);
         Fill(plane, 0.25f);
-        if (partlyWatched) AgcDriver::GuestMemory::Unwatch(base + 4u * Block, Block);
-        Require(AgcDriver::GuestMemory::Watched(base, 4u * Block) && AgcDriver::GuestMemory::Watched(base, PlaneBytes) != partlyWatched, "the depth plane is not write-watched as the test needs it");
+        if (partlyWatched) AgcDriver::GuestMemory::Unwatch(base + UnwatchedUnit * Block, Block);
+        Require(AgcDriver::GuestMemory::Watched(base, UnwatchedUnit * Block) && AgcDriver::GuestMemory::Watched(base, PlaneBytes) != partlyWatched, "the depth plane is not write-watched as the test needs it");
         WritesDepth();
     }
 
@@ -237,6 +239,22 @@ struct LeftPlane {
         Require(shown == LeftTexels, "a depth store took " + std::to_string(LeftTexels - shown) + " texels of a newer clear");
     }
 
+    void KeepsGuestWriteBehindNewerDraw() const {
+        StoreGap::Around(base + UnwatchedUnit * Block, [this] {
+            FillUnit(plane, UnwatchedUnit, LateGuestDepth);
+            StoreGap::Address = surface.stencil;
+            StoreGap::Work = [this] {
+                Require(Holds(LateGuestDepth) == UnitTexels, "a depth store did not keep a guest write made before it");
+                DrawsNewer();
+                FillUnit(plane, UnwatchedUnit, LastGuestDepth);
+            };
+        }, [this] { Flushes(UnwatchedUnit, Units - UnwatchedUnit + LeftStencilBytes / Block); });
+        const auto shown = ShowsBeyond(0.8f);
+        Require(shown == UnitTexels, "a draw sees " + std::to_string(shown) + " texels of a guest write behind a newer draw");
+        Flushes();
+        Require(Holds(LastGuestDepth) == UnitTexels && Holds(NewerDepth) == LeftTexels - UnitTexels, "a depth store took a guest write behind a newer draw or the draw itself");
+    }
+
     void ShowsGuestWriteThroughBothSlices() {
         for (const std::uint32_t slice : {1u, 0u}) {
             surface.slice = slice;
@@ -263,6 +281,7 @@ struct LeftCase {
     void (*run)(LeftPlane&);
     bool stencil = false;
     bool whollyWatched = false;
+    bool partlyWatched = false;
 };
 
 constexpr LeftCase LeftCases[]{
@@ -344,6 +363,15 @@ constexpr LeftCase LeftCases[]{
         plane.StoresAround(plane.base + LeftUnit * Block, [&] { plane.DrawsNewer(); }, 1);
         plane.HoldsNewerDraw();
     }, false, true},
+    {"draw testing depth after the store", [](LeftPlane& plane) {
+        plane.StoresAround(plane.surface.stencil, [&] {
+            const auto drawn = plane.Draws({.depthWrite = true, .depthCompare = VK_COMPARE_OP_GREATER, .minDepth = NewerDepth, .maxDepth = NewerDepth});
+            Require(drawn == LeftTexels - UnitTexels, "a draw behind the store covered " + std::to_string(drawn) + " texels beside the guest's write");
+        });
+        plane.Flushes();
+        Require(plane.Holds(LateGuestDepth) == UnitTexels, "a depth store took the guest's write behind a newer draw");
+    }, true},
+    {"guest write behind a newer draw after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindNewerDraw(); }, true, false, true},
     {"newer draw after two stores", [](LeftPlane& plane) {
         plane.StoresAround(plane.surface.stencil, [&] {
             FillUnit(plane.plane, LeftUnit, 0.25f);
@@ -391,8 +419,8 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
     if (!AgcDriver::GuestMemory::WriteWatched()) return VulkanTestSkipped;
     const auto shaders = Compile(device);
     int failed = 0;
-    for (const auto& [name, run, stencil, whollyWatched] : LeftCases) {
-        if (partlyWatched && whollyWatched) continue;
+    for (const auto& [name, run, stencil, onlyWhollyWatched, onlyPartlyWatched] : LeftCases) {
+        if (partlyWatched ? onlyWhollyWatched : onlyPartlyWatched) continue;
         try {
             LeftPlane plane(device, shaders, partlyWatched, stencil);
             run(plane);
