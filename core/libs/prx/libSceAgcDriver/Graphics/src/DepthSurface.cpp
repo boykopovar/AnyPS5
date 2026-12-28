@@ -4311,6 +4311,16 @@ std::map<std::uint64_t, HtileFillState>& htileFillStates() {
 
 std::uint64_t htileFillSerial = 0u;
 
+struct HeldHtile {
+    std::size_t bytes = 0u;
+    std::uint64_t serial = 0u;
+};
+
+std::map<std::uint64_t, HeldHtile>& heldHtiles() {
+    static auto* held = new std::map<std::uint64_t, HeldHtile>();
+    return *held;
+}
+
 bool pendingHtileFill(std::uint64_t address) {
     const auto& states = htileFillStates();
     const auto found = states.find(address);
@@ -4319,7 +4329,7 @@ bool pendingHtileFill(std::uint64_t address) {
 
 void publishRegisteredHtileFills() {
     const auto& cleared = clearedHtiles();
-    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first); });
+    std::erase_if(htileFillStates(), [&](const auto& state) { return !cleared.contains(state.first) && !heldHtiles().contains(state.first); });
     registeredHtileFills.store(cleared.size(), std::memory_order_release);
 }
 
@@ -4347,30 +4357,35 @@ public:
     ClearedHtileUse(std::unique_lock<std::recursive_mutex>& lock, const DepthTarget& target) : lock(lock) {
         const auto found = findClearedHtile(target);
         if (found == clearedHtiles().end()) return;
-        const auto state = htileFillStates().find(found->first);
-        if (state != htileFillStates().end()) serial = state->second.serial;
-        record = clearedHtiles().extract(found);
+        const auto taken = htileFillStates()[found->first].serial;
+        heldHtiles()[found->first] = {found->second, taken};
+        address = found->first;
+        serial = taken;
+        clearedHtiles().erase(found);
     }
     ClearedHtileUse(const ClearedHtileUse&) = delete;
     ClearedHtileUse& operator=(const ClearedHtileUse&) = delete;
-    ~ClearedHtileUse() {
-        if (record.empty()) return;
+    ~ClearedHtileUse() { Release(true); }
+    bool Cleared() const { return address != 0u; }
+    void Consume() { Release(false); }
+
+private:
+    void Release(bool restore) {
+        if (address == 0u) return;
         if (!lock.owns_lock()) lock.lock();
-        const auto state = htileFillStates().find(record.key());
-        if (state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().insert(std::move(record));
-        publishRegisteredHtileFills();
-    }
-    bool Cleared() const { return !record.empty(); }
-    void Consume() {
-        if (record.empty()) return;
-        record = {};
+        const auto held = heldHtiles().find(address);
+        if (held != heldHtiles().end() && held->second.serial == serial) {
+            const auto state = htileFillStates().find(address);
+            if (restore && state != htileFillStates().end() && state->second.serial == serial) clearedHtiles().try_emplace(address, held->second.bytes);
+            heldHtiles().erase(held);
+        }
+        address = 0u;
         publishRegisteredHtileFills();
     }
 
-private:
     std::unique_lock<std::recursive_mutex>& lock;
-    std::map<std::uint64_t, std::size_t>::node_type record;
-    std::uint64_t serial = 0;
+    std::uint64_t address = 0u;
+    std::uint64_t serial = 0u;
 };
 
 std::vector<DepthSurface*> drawnDepths;
@@ -5996,6 +6011,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     forgetHtileReads(address, bytes);
     forgetReplacedCopies(address, end);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
+    std::erase_if(heldHtiles(), [&](const auto& held) { return held.first < end && address < held.first + held.second.bytes; });
     publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
@@ -7555,6 +7571,7 @@ void DropHtileFill(HtileFillNote& note) noexcept {
                 found->second = {note.previousSerial, note.previousPending};
             } else {
                 clearedHtiles().erase(note.address);
+                heldHtiles().erase(note.address);
             }
             publishRegisteredHtileFills();
         }
