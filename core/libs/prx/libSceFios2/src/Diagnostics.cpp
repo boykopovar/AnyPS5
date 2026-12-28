@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -23,7 +24,7 @@ struct Timestamp {
 };
 
 std::mutex g_timestampMutex;
-std::vector<Timestamp> g_timestamps;
+std::deque<Timestamp> g_timestamps;
 bool g_timestampOverflow = false;
 std::uint32_t g_dllOverlayCount = 0;
 
@@ -128,11 +129,11 @@ std::int64_t APS5_VABI sceFiosSaveTimeStamp(const char* tag, std::int32_t value)
     if (copyError != 0) return SCE_FIOS_ERROR_PATH_TOO_LONG;
     const auto thread = static_cast<std::uint64_t>(scePthreadGetthreadid());
     const std::lock_guard lock(g_timestampMutex);
-    if (g_timestamps.size() == 0x8000) {
-        g_timestamps.erase(g_timestamps.begin());
+    g_timestamps.push_back({std::move(copiedTag), value, sceFiosTimeGetCurrent(), thread});
+    if (g_timestamps.size() > 0x8000) {
+        g_timestamps.pop_front();
         g_timestampOverflow = true;
     }
-    g_timestamps.push_back({std::move(copiedTag), value, sceFiosTimeGetCurrent(), thread});
     return static_cast<std::int64_t>(thread);
 }
 
@@ -147,7 +148,7 @@ std::int64_t APS5_VABI sceFiosPrintTimeStamps() {
     bool overflow = false;
     {
         const std::lock_guard lock(g_timestampMutex);
-        timestamps = g_timestamps;
+        timestamps.assign(g_timestamps.begin(), g_timestamps.end());
         overflow = g_timestampOverflow;
         g_timestampOverflow = false;
     }
@@ -226,12 +227,12 @@ const char* APS5_VABI sceFiosDebugDumpDH(SceFiosDH handle, char* buffer, std::si
 }
 
 const char* APS5_VABI sceFiosDebugDumpOp(SceFiosOp op, char* buffer, std::size_t size) {
-    const auto path = Fios::OpPath(op);
     std::int32_t error = SCE_FIOS_ERROR_BAD_OP;
-    const bool exists = Fios::OpError(op, error);
+    std::string path;
+    const bool exists = Fios::OpErrorAndPath(op, error, path);
     std::array<char, 256> text{};
     if (!exists) std::snprintf(text.data(), text.size(), "Invalid op %d", op);
-    else std::snprintf(text.data(), text.size(), "Op %d error=0x%08x path=%s", op, static_cast<std::uint32_t>(error), path == nullptr ? "" : path);
+    else std::snprintf(text.data(), text.size(), "Op %d error=0x%08x path=%s", op, static_cast<std::uint32_t>(error), path.c_str());
     return CopyDump(text.data(), buffer, size);
 }
 

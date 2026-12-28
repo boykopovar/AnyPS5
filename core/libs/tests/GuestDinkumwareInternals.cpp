@@ -142,6 +142,16 @@ void TestDecimalFloat() {
     _mm_setcsr(0x1f80);
     Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("1e-34", nullptr, -6)) == 0x116c3, "_Stof applies the external decimal scale");
     Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"1e-34", nullptr, -6)) == 0x116c3, "_WStof applies the external decimal scale");
+    const char16_t* below = u"100000004.499!";
+    char16_t* end = nullptr;
+    *__error_nid_postfix() = 25;
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(below, &end, 0)) == 0x4cbebc20, "_WStof keeps a tail below half");
+    Require(end == below + 13 && *__error_nid_postfix() == 25, "_WStof consumes the entire tail and keeps errno");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"100000004.500", nullptr, 0)) == 0x4cbebc21, "_WStof rounds half up");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"-100000004.499", nullptr, 0)) == 0xccbebc20, "_WStof rounds a magnitude");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000449e-2", nullptr, 0)) == 0x4cbebc20, "_WStof keeps the first discarded integer digit");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000451", nullptr, -2)) == 0x4cbebc21, "_WStof rounds before scaling");
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("100000004.001", nullptr, 0)) == 0x4cbebc21, "_Stof still rounds a nonzero tail up");
     _mm_setcsr(saved);
 }
 
@@ -584,6 +594,38 @@ void TestScaledNan() {
     Require(std::fesetenv(&saved) == 0, "restore scaled NaN environment");
 }
 
+void TestRejectedSign() {
+    const auto signedBase = [](auto parse, const char* text) {
+        char* end = nullptr;
+        *__error_nid_postfix() = 19;
+        Require(parse(text, &end, 1) == 0 && end == text && *__error_nid_postfix() == 19, "signed conversion rejects the sign before the base");
+    };
+    const auto extended = [](auto parse, const char* text) {
+        for (const int base : {0, 10, 37}) {
+            char* end = nullptr;
+            int error = 77;
+            *__error_nid_postfix() = 19;
+            Require(parse(text, &end, base, &error) == 0 && end == text, "rejected sign leaves the end at the start");
+            Require(error == 77 && *__error_nid_postfix() == 19, "rejected sign preserves both errors");
+        }
+    };
+    for (const char* text : {"--7", "++7", " \t+-4", " -+3", "+ 1", "-\t9", "+\n1", "-\v2", "+\f3", "-\r4"}) {
+        signedBase(strtol_nid_postfix, text);
+        signedBase(strtoll_nid_postfix, text);
+        extended(_Stolx_nid_postfix, text);
+        extended(_Stollx_nid_postfix, text);
+    }
+    const char* lone = "-";
+    char* end = nullptr;
+    int error = 77;
+    *__error_nid_postfix() = 19;
+    Require(_Stollx_nid_postfix(lone, &end, 10, &error) == 0 && end == lone && error == 0, "a lone sign clears the error output");
+    Require(strtol_nid_postfix(lone, &end, -1) == 0 && end == lone && *__error_nid_postfix() == InvalidArgument, "a lone sign reaches the base check");
+    const char* repeated = "++1";
+    error = 77;
+    Require(_Stoulx_nid_postfix(repeated, &end, 10, &error) == 0 && end == repeated && error == 0, "unsigned parsing still clears the error");
+}
+
 void TestIntegerErrors() {
     char* end = nullptr;
     int error = 99;
@@ -658,6 +700,9 @@ void TestIntegerOutputsUnmapped() {
     auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
     char* end = nullptr;
     int error = 7;
+    Require(!throws([&] { _Stolx_nid_postfix("-+1", &end, 10, unmappedError); }), "a second sign skips the error output");
+    Require(!throws([&] { _Stollx_nid_postfix("- 1", &end, 1, unmappedError); }), "space after the sign skips the error output");
+    Require(throws([&] { _Stollx_nid_postfix("- 1", unmappedEnd, 1, &error); }) && error == 7, "a rejected sign still writes the end");
     Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }), "_Stollx with an unwritable error output throws");
     Require(throws([&] { _Stoullx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoullx with an unwritable error output throws");
     Require(throws([&] { _Stoulx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoulx with an unwritable error output throws");
@@ -765,14 +810,10 @@ void TestDoubleHelpers() {
         Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fabs(result - std::exp(x)) <= std::fabs(std::exp(x)) * 1e-13, "_Exp finite sweep");
     }
 
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = 1.0;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::denorm_min(), 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp subnormal result classification");
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = -740.0;
-    Require(_Exp_nid_postfix(&result, 1.0, 0) == Finite && std::fpclassify(result) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_Exp negative exponent subnormal result");
+    CheckExp(1.0, std::numeric_limits<double>::denorm_min(), 0, std::bit_cast<double>(std::uint64_t{2}),
+              Finite, 0, FE_UNDERFLOW | FE_INEXACT, "_Exp preserves the tiny product flags");
+    CheckExp(-740.0, 1.0, 0, std::bit_cast<double>(std::uint64_t{85}),
+              Finite, 0, FE_INEXACT, "_Exp keeps inexact when scaling to a nonzero subnormal");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     result = 1.0;
@@ -788,11 +829,8 @@ void TestDoubleHelpers() {
     std::feclearexcept(FE_ALL_EXCEPT);
     result = -710.0;
     Require(_Exp_nid_postfix(&result, 1e300, 0) == Finite && std::isfinite(result) && std::fabs(result - smallExpected) <= smallExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp small exponent stays finite");
-    const double multiplierExpected = std::exp(-0.5) * std::numeric_limits<double>::max();
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    result = -0.5;
-    Require(_Exp_nid_postfix(&result, std::numeric_limits<double>::max(), 0) == Finite && std::isfinite(result) && std::fabs(result - multiplierExpected) <= multiplierExpected * 1e-13 && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_Exp large multiplier stays finite");
+    CheckExp(-0.5, std::numeric_limits<double>::max(), 0, INFINITY,
+              Infinite, ERANGE, FE_OVERFLOW | FE_INEXACT, "_Exp multiplier overflows before scaling");
 
     const float ef = 0x1.5bf0a8p+1f;
     CheckFExp(1.0f, 1.0f, 0, ef, Finite, 0, 0, "_FExp e");
@@ -873,14 +911,10 @@ void TestDoubleHelpers() {
         Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fabs(resultf - std::exp(x)) <= std::fabs(std::exp(x)) * 1e-6f, "_FExp finite sweep");
     }
 
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = 1.0f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::denorm_min(), 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp subnormal result classification");
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = -100.0f;
-    Require(_FExp_nid_postfix(&resultf, 1.0f, 0) == Finite && std::fpclassify(resultf) == FP_SUBNORMAL && errno == 0 && std::fetestexcept(FloatingExceptions) == 0, "_FExp negative exponent subnormal result");
+    CheckFExp(1.0f, std::numeric_limits<float>::denorm_min(), 0, std::bit_cast<float>(std::uint32_t{2}),
+              Finite, 0, FE_UNDERFLOW | FE_INEXACT, "_FExp preserves the tiny product flags");
+    CheckFExp(-100.0f, 1.0f, 0, std::bit_cast<float>(std::uint32_t{27}),
+              Finite, 0, FE_INEXACT, "_FExp keeps inexact when scaling to a nonzero subnormal");
     errno = 0;
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = 1.0f;
@@ -896,11 +930,8 @@ void TestDoubleHelpers() {
     std::feclearexcept(FE_ALL_EXCEPT);
     resultf = -100.0f;
     Require(_FExp_nid_postfix(&resultf, 1e30f, 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - smallExpectedf) <= smallExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp small exponent stays finite");
-    const float multiplierExpectedf = static_cast<float>(std::exp(-0.5) * std::numeric_limits<float>::max());
-    errno = 0;
-    std::feclearexcept(FE_ALL_EXCEPT);
-    resultf = -0.5f;
-    Require(_FExp_nid_postfix(&resultf, std::numeric_limits<float>::max(), 0) == Finite && std::isfinite(resultf) && std::fabs(resultf - multiplierExpectedf) <= multiplierExpectedf * 1e-6f && errno == 0 && (std::fetestexcept(FloatingExceptions) & (FE_OVERFLOW | FE_UNDERFLOW)) == 0, "_FExp large multiplier stays finite");
+    CheckFExp(-0.5f, std::numeric_limits<float>::max(), 0, INFINITY,
+              Infinite, ERANGE, FE_OVERFLOW | FE_INEXACT, "_FExp multiplier overflows before scaling");
 }
 
 void TestDispatch() {
@@ -1128,6 +1159,7 @@ int main() {
     TestFloatErrors();
     TestScaledHexadecimal();
     TestScaledNan();
+    TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
     TestArithmetic();

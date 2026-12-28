@@ -562,19 +562,27 @@ void ReferencedRegistrationPreparation() {
     Require(unrelatedSettled && unrelatedOrder.load() == 1u, "a submission binding the queued program did not wait for its preparation");
 }
 
-std::chrono::milliseconds SubmitBehindSlowPreparation(std::vector<std::uint32_t>& commands, bool& preparationDone) {
-    std::atomic<bool> ran{false};
-    AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-        ran.store(true, std::memory_order_release);
+std::future<void> QueueSlowPreparation(std::promise<void>& release) {
+    auto finished = std::make_shared<std::promise<void>>();
+    auto result = finished->get_future();
+    AgcDriver::DriverDetail::SubmitRegistrationPreparation([gate = release.get_future().share(), finished] {
+        gate.wait_for(std::chrono::milliseconds(1500));
+        finished->set_value();
     });
+    return result;
+}
+
+std::chrono::milliseconds SubmitBehindSlowPreparation(std::vector<std::uint32_t>& commands, bool& preparationDone) {
+    std::promise<void> release;
+    auto finished = QueueSlowPreparation(release);
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     const auto began = std::chrono::steady_clock::now();
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "a submission behind a slow preparation failed");
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
-    preparationDone = ran.load(std::memory_order_acquire);
+    preparationDone = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    release.set_value();
     AgcDriverWaitIdle_nid_postfix();
-    while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    finished.wait();
     return waited;
 }
 
@@ -653,32 +661,28 @@ void UnprovenProgramsAtSubmit() {
     Require(AgcDriver::DriverDetail::ReferencedPrograms(joined({&shortRange, &unrelatedWrite, &pair}), {}).complete, "a pair after a conditional execution range holding another register was reported as not fully scanned");
     alignas(4) static std::array<std::uint32_t, 4> rewound{0xc0005900u, 0, 0xc0001000u, 0};
     {
-        std::atomic<bool> ran{false};
-        AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-            ran.store(true, std::memory_order_release);
-        });
+        std::promise<void> release;
+        auto finished = QueueSlowPreparation(release);
         Packet packet{rewound.data(), static_cast<std::uint32_t>(rewound.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "a submission ending in a REWIND failed");
-        const bool rewindWaited = ran.load(std::memory_order_acquire);
+        const bool rewindWaited = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        release.set_value();
         std::atomic_ref<std::uint32_t>(rewound[1]).store(0x80000000u, std::memory_order_release);
         AgcDriverWaitIdle_nid_postfix();
-        while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        finished.wait();
         Require(!rewindWaited, "a submission ending in a REWIND waited for queued preparations its pre-REWIND commands do not bind");
     }
     alignas(4) static std::array<std::uint32_t, 7> rewoundUnproven{0xc0017600u, 0x20cu, low, 0xc0005900u, 0, 0xc0001000u, 0};
     {
-        std::atomic<bool> ran{false};
-        AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-            ran.store(true, std::memory_order_release);
-        });
+        std::promise<void> release;
+        auto finished = QueueSlowPreparation(release);
         Packet packet{rewoundUnproven.data(), static_cast<std::uint32_t>(rewoundUnproven.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "a REWIND submission with a half-written program address failed");
-        const bool rewindWaited = ran.load(std::memory_order_acquire);
+        const bool rewindWaited = finished.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        release.set_value();
         std::atomic_ref<std::uint32_t>(rewoundUnproven[4]).store(0x80000000u, std::memory_order_release);
         AgcDriverWaitIdle_nid_postfix();
-        while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        finished.wait();
         Require(rewindWaited, "a REWIND submission with a half-written program address did not wait for the queued preparations");
     }
     commands = pair;
@@ -1933,6 +1937,15 @@ std::shared_ptr<const AgcDriver::DriverDetail::ShaderSnapshot> RegisteredSnapsho
     return snapshot;
 }
 
+std::size_t PendingPreparations() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        if (const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending()) return *pending;
+        Require(std::chrono::steady_clock::now() < deadline, "registration preparation backlog stayed unavailable");
+        std::this_thread::yield();
+    }
+}
+
 std::size_t ResolvingAbis(const AgcDriver::DriverDetail::ShaderSnapshot& snapshot) {
     std::lock_guard lock(snapshot.prepared->mutex);
     return snapshot.prepared->resolving;
@@ -2017,12 +2030,11 @@ void AbiBackgroundClose() {
         AgcDriverResolveShaderAbi_nid_postfix(&header.shader, queuedContext, {});
         Require(ResolvingAbis(*snapshot) == 1, "a resolved static ABI was not queued while every pool worker was busy");
         queued = ShaderRecompiler::FrontEndBuilds();
-        const auto pending = AgcDriver::DriverDetail::RegistrationPreparationsPending();
-        Require(pending.has_value(), "the pool counters were busy");
+        const auto pending = PendingPreparations();
         closing = std::async(std::launch::async, [] { AgcDriver::DriverDetail::CloseRegistrationPreparation(); });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (AgcDriver::DriverDetail::RegistrationPreparationsPending() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-        Require(AgcDriver::DriverDetail::RegistrationPreparationsPending() != pending, "closing the pool did not drop the queued ABI");
+        while (PendingPreparations() == pending && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        Require(PendingPreparations() != pending, "closing the pool did not drop the queued ABI");
     }
     closing.get();
     Require(ResolvingAbis(*snapshot) == 0, "a resolved ABI the pool dropped stayed pending");

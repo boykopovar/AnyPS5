@@ -3,6 +3,7 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -110,6 +111,44 @@ void Results() {
     Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
+void ClosePreservesConcurrentAnswer() {
+    ModalDialogSetPresenter_nid_postfix(true);
+    Require(sceMsgDialogInitialize() == 0, "initialize for concurrent close");
+    UserMessage yesNo{MsgDialog::ButtonTypeYesNo, 0, "Continue?"};
+    Param param(MsgDialog::ModeUserMsg, &yesNo);
+    constexpr int rounds = 512;
+    std::atomic<bool> confirm{false};
+    std::thread player([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (!confirm.load()) std::this_thread::yield();
+            ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+            confirm.store(false);
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        Require(sceMsgDialogOpen(&param) == 0, "open for concurrent close");
+        ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+        ModalDialogView view;
+        Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2 && view.buttons[1].selected, "NO was not focused");
+        confirm.store(true);
+        const int code = sceMsgDialogClose();
+        while (confirm.load()) std::this_thread::yield();
+        MsgDialogResult result{};
+        Require(sceMsgDialogGetResult(&result) == 0, "missing result after concurrent close");
+        std::size_t chosen = 0;
+        const auto state = Session(&chosen);
+        if (state == ModalDialogState::Answered) {
+            Require(chosen == 1 && result.button_id == MsgDialog::ButtonIdNo, "concurrent close discarded NO");
+            Require(code == ErrNotRunning, "close succeeded after the answer");
+        } else {
+            Require(state == ModalDialogState::Closed && code == 0 && result.button_id == MsgDialog::ButtonIdOk, "close lost to late input");
+        }
+    }
+    player.join();
+    Require(sceMsgDialogTerminate() == 0, "terminate after concurrent close");
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
@@ -252,6 +291,7 @@ void LogTextSanitization() {
 
 int main() {
     Results();
+    ClosePreservesConcurrentAnswer();
     Headless();
     Shown();
     NotPresented();
