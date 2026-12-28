@@ -1008,7 +1008,7 @@ std::size_t repeatedBlockBallots(const std::vector<std::uint32_t>& words) {
     std::set<std::array<std::uint32_t, 3>> seen;
     for (std::size_t offset = 5; offset < words.size(); offset += words[offset] >> spv::WordCountShift) {
         const auto opcode = words[offset] & spv::OpCodeMask;
-        if (opcode == spv::OpLabel || opcode == spv::OpFunctionCall) seen.clear();
+        if (opcode == spv::OpLabel || opcode == spv::OpFunctionCall || opcode == spv::OpDemoteToHelperInvocation) seen.clear();
         if (opcode == spv::OpGroupNonUniformBallot && !seen.insert({words[offset + 1], words[offset + 3], words[offset + 4]}).second) ++repeats;
     }
     return repeats;
@@ -1120,6 +1120,7 @@ OpStore %slot2 %second
     check(validator.Validate(demoted), "the helper-demotion ballot fixture is invalid");
     const auto acrossDemote = ShaderRecompiler::ValidateAndOptimizeSpirv(demoted, Vulkan11, Spirv13, false, false);
     check(validator.Validate(acrossDemote), "ballot reuse across helper demotion produced invalid SPIR-V");
+    check(repeatedBlockBallots(acrossDemote) == 0, "ballot reuse crossed a helper-demotion boundary");
     check(opcodeCount(acrossDemote, spv::OpGroupNonUniformBallot) == 2, "a ballot was shared across helper demotion");
 }
 
