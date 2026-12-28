@@ -188,8 +188,8 @@ void AgcDriver::Screenshot::Request() {
 }
 
 bool AgcDriver::Screenshot::Take() {
-    const bool manual = requested.exchange(false);
     const bool file = triggered();
+    const bool manual = requested.exchange(false);
     return manual || file;
 }
 
