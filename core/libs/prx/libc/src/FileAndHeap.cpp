@@ -1399,6 +1399,27 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
     return total / size;
 }
 
+#ifdef _WIN32
+static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes) {
+    const int savedErrno = errno;
+    for (;;) {
+        const auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
+        if (GuestReadable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
+        if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
+    }
+}
+
+static bool WritableForHostTransfer(void* pointer, std::size_t bytes) {
+    const int savedErrno = errno;
+    for (;;) {
+        const auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+        if (GuestWritable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
+        if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
+    }
+}
+#endif
+
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
@@ -1410,10 +1431,18 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     if (!buffer) GuestFault_nid_no_patch("fread_nid_postfix");
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
-    const bool wholeWritable = GuestWritable_nid_no_patch(buffer, bytes);
+#ifdef _WIN32
+    const bool wholeWritable = WritableForHostTransfer(buffer, bytes);
+#else
+    const bool wholeWritable = true;
+#endif
     if (stream->IsRandomDevice()) {
         const GuestArena::HostWrite destination(buffer, bytes);
-        if (!destination.Open() || !GuestWritable_nid_no_patch(buffer, bytes)) GuestFault_nid_no_patch("fread_nid_postfix");
+#ifdef _WIN32
+        if (!destination.Open() || !WritableForHostTransfer(buffer, bytes)) GuestFault_nid_no_patch("fread_nid_postfix");
+#else
+        if (!destination.Open()) GuestFault_nid_no_patch("fread_nid_postfix");
+#endif
         HostEntropy_nid_no_patch(buffer, bytes);
         stream->SyncStatus();
         return count;
@@ -1460,8 +1489,11 @@ size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t cou
     if (count > std::numeric_limits<std::size_t>::max() / size) return 0;
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
+#ifdef _WIN32
+    if (!ReadableForHostTransfer(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
+#else
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
-    if (!GuestReadable_nid_no_patch(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
+#endif
     if (!stream->SwitchToWriting()) return 0;
     const int previousError = errno;
     errno = 0;

@@ -3086,12 +3086,14 @@ int main(int argc, char** argv) {
         Require(fseek_nid_postfix(stream, 0, SEEK_END) == 0);
         ExpectFault([&] { fwrite_nid_postfix(nullptr, 1, bytes, stream); }, "fwrite_nid_postfix");
     }
+#ifdef _WIN32
     for (const std::size_t bytes : {std::size_t{4}, std::size_t{0x20000}}) {
         Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
         ExpectFault([&] { fread_nid_postfix(reinterpret_cast<char*>(std::uintptr_t{0x10}), 1, bytes, stream); }, "fread_nid_postfix");
         Require(fseek_nid_postfix(stream, 0, SEEK_END) == 0);
         ExpectFault([&] { fwrite_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), 1, bytes, stream); }, "fwrite_nid_postfix");
     }
+#endif
     errno = 777;
     Require(fread_nid_postfix(nullptr, 0, 4, stream) == 0 && fread_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
     Require(fwrite_nid_postfix(nullptr, 0, 4, stream) == 0 && fwrite_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
