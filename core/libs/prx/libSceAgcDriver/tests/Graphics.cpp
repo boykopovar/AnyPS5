@@ -11367,7 +11367,7 @@ private:
     std::byte* base = nullptr;
 };
 
-void comparedTableCommittedTests() {
+bool comparedTableCommittedTests() {
     constexpr std::size_t Count = 320;
     constexpr std::uint32_t Height = 512;
 #ifdef _WIN32
@@ -11376,7 +11376,7 @@ void comparedTableCommittedTests() {
     constexpr bool KeepsCommitted = false;
 #endif
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
     TableMemory untracked(Count * 2u * PartialTexture::Half);
     untracked.LeaveWatch();
     PartialTexture partial;
@@ -11404,6 +11404,7 @@ void comparedTableCommittedTests() {
     }
     Require(mock.live == 0, "the committed table leaked Vulkan objects");
     std::puts("compared table committed tests passed");
+    return true;
 }
 
 struct ModuleShape {
@@ -21496,8 +21497,9 @@ int main(int argc, char** argv) {
         }
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--compared-table-committed") {
-            comparedTableCommittedTests();
-            return 0;
+            if (comparedTableCommittedTests()) return 0;
+            std::puts("skipped, guest writes are not watched: compared table with committed textures not tested");
+            return 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
