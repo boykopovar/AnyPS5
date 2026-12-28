@@ -389,8 +389,16 @@ static void TestGuestPointers() {
     Require(Equals(straddling, "abcd"));
 
     char* const crossing = pages.base + pages.page * 2 - 2;
+    crossing[0] = 'Z';
+    crossing[1] = 'Y';
     Require(Faults([&] { curl_msprintf_nid_postfix(crossing, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
     Require(Faults([&] { curl_msnprintf_nid_postfix(crossing, 8, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+    Require(Faults([&] { UnboundedList(crossing, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+    Require(Faults([&] { BoundedList(crossing, 8, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
 
     char* const formatTail = pages.base + pages.page - 3;
     std::memcpy(formatTail, "%d", 3);

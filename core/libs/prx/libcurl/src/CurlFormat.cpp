@@ -42,6 +42,7 @@
 #include "prx/libc/include/WindowsFormatting.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -771,7 +772,10 @@ bool CopyFormat(const char* format, std::string& copied) {
 }
 
 void WriteGuest(char* buffer, const char* source, std::size_t bytes) {
-    if (!GuestCopyOut_nid_no_patch(buffer, source, bytes)) GuestFault_nid_no_patch(__func__);
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(buffer, bytes);
+    errno = savedErrno;
+    if (!writable || !GuestCopyOut_nid_no_patch(buffer, source, bytes)) GuestFault_nid_no_patch(__func__);
 }
 
 }
