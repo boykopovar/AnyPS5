@@ -24,6 +24,7 @@
 #include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceImeDialog/include/PadKeyboard.hpp"
 
 static_assert(sizeof(ImeEditText) == 64);
@@ -1018,7 +1019,12 @@ bool ImeCapturesPad_nid_postfix() {
 }
 
 void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
-    if (const ImeHostPadSink sink = g_padSink.load()) sink(pad);
+    if (const ImeHostPadSink sink = g_padSink.load()) {
+#ifdef libSceIme_EXPORTS
+        DisarmModalPad(pad);
+#endif
+        sink(pad);
+    }
 }
 
 void ImeSetHostPadSink_nid_no_patch(ImeHostPadSink sink) {

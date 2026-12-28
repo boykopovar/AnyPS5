@@ -1,5 +1,7 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "ControlFlow/RequestFields.hpp"
 #include "PipelineSpecialization.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <stdexcept>
@@ -106,120 +108,8 @@ std::string base64Decode(std::string_view text) {
     return result;
 }
 
-class Writer {
-public:
-    explicit Writer(std::string& buffer) : m_buffer(buffer) {}
-
-    void WriteU8(std::uint8_t value) { m_buffer.push_back(static_cast<char>(value)); }
-    void WriteBool(bool value) { WriteU8(value ? 1u : 0u); }
-
-    void WriteU32(std::uint32_t value) {
-        for (std::uint32_t i = 0; i < 4u; i++) {
-            WriteU8(static_cast<std::uint8_t>(value >> (i * 8u)));
-        }
-    }
-
-    void WriteI32(std::int32_t value) { WriteU32(static_cast<std::uint32_t>(value)); }
-
-    void WriteU64(std::uint64_t value) {
-        for (std::uint32_t i = 0; i < 8u; i++) {
-            WriteU8(static_cast<std::uint8_t>(value >> (i * 8u)));
-        }
-    }
-
-    void WriteBytes(std::span<const std::byte> bytes) {
-        WriteU64(bytes.size());
-        for (const std::byte b : bytes) {
-            WriteU8(static_cast<std::uint8_t>(b));
-        }
-    }
-
-    void WriteU32Span(std::span<const std::uint32_t> values) {
-        WriteU64(values.size());
-        for (const std::uint32_t value : values) {
-            WriteU32(value);
-        }
-    }
-
-    void WriteString(std::string_view text) {
-        WriteU64(text.size());
-        m_buffer.append(text);
-    }
-
-private:
-    std::string& m_buffer;
-};
-
-class Reader {
-public:
-    explicit Reader(std::string_view data) : m_data(data) {}
-
-    std::uint8_t ReadU8() {
-        Require(1u);
-        return static_cast<std::uint8_t>(m_data[m_offset++]);
-    }
-
-    bool ReadBool() { return ReadU8() != 0u; }
-
-    std::uint64_t Remaining() const { return m_data.size() - m_offset; }
-
-    std::uint32_t ReadU32() {
-        std::uint32_t value = 0u;
-        for (std::uint32_t i = 0; i < 4u; i++) {
-            value |= static_cast<std::uint32_t>(ReadU8()) << (i * 8u);
-        }
-        return value;
-    }
-
-    std::int32_t ReadI32() { return static_cast<std::int32_t>(ReadU32()); }
-
-    std::uint64_t ReadU64() {
-        std::uint64_t value = 0u;
-        for (std::uint32_t i = 0; i < 8u; i++) {
-            value |= static_cast<std::uint64_t>(ReadU8()) << (i * 8u);
-        }
-        return value;
-    }
-
-    std::vector<std::byte> ReadBytes() {
-        const auto count = ReadU64();
-        Require(count);
-        std::vector<std::byte> result(count);
-        for (std::uint64_t i = 0; i < count; i++) {
-            result[i] = static_cast<std::byte>(ReadU8());
-        }
-        return result;
-    }
-
-    std::vector<std::uint32_t> ReadU32Vector() {
-        const auto count = ReadU64();
-        Require(count, 4u);
-        std::vector<std::uint32_t> result;
-        result.reserve(count);
-        for (std::uint64_t i = 0; i < count; i++) {
-            result.push_back(ReadU32());
-        }
-        return result;
-    }
-
-    std::string ReadString() {
-        const auto count = ReadU64();
-        Require(count);
-        std::string result(m_data.substr(m_offset, count));
-        m_offset += count;
-        return result;
-    }
-
-    void Require(std::uint64_t count, std::uint64_t elementSize = 1u) const {
-        if (count > (m_data.size() - m_offset) / elementSize) {
-            throw std::runtime_error("RequestSerializer: truncated data");
-        }
-    }
-
-private:
-    std::string_view m_data;
-    std::uint64_t m_offset = 0u;
-};
+using Writer = RequestWriter;
+using Reader = RequestReader;
 
 ShaderStage readShaderStage(Reader& reader) {
     const auto value = reader.ReadU8();
@@ -929,6 +819,16 @@ GraphicsCompileContext readGraphicsCompileContext(Reader& reader, DeserializedGr
     return graphics;
 }
 
+void readGraphicsState(Reader& reader, DeserializedRequest& result, std::uint32_t mode) {
+    if (mode > RuntimeGraphicsFieldsStride) throw std::runtime_error("RequestSerializer: invalid run-time graphics fields mode");
+    result.runtimeGraphicsFields = mode;
+    result.runtimeDescriptorFields = reader.ReadBool();
+    if (reader.ReadBool()) {
+        if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: specialized image selectors without a graphics context");
+        result.request.graphics->specializedImageSelectors = true;
+    }
+}
+
 void readGraphicsFields(Reader& reader, DeserializedRequest& result) {
     auto& request = result.request;
     const auto gcnGuestShaders = reader.ReadU8();
@@ -948,13 +848,7 @@ void readGraphicsFields(Reader& reader, DeserializedRequest& result) {
     }
     const bool lifted = (fields & GraphicsFieldsLiftedOffsets) != 0u;
     fields &= ~GraphicsFieldsLiftedOffsets;
-    if (fields > RuntimeGraphicsFieldsStride) throw std::runtime_error("RequestSerializer: invalid run-time graphics fields mode");
-    result.runtimeGraphicsFields = fields;
-    result.runtimeDescriptorFields = reader.ReadBool();
-    if (reader.ReadBool()) {
-        if (!request.graphics.has_value()) throw std::runtime_error("RequestSerializer: specialized image selectors without a graphics context");
-        request.graphics->specializedImageSelectors = true;
-    }
+    readGraphicsState(reader, result, fields);
     if (lifted) {
         result.liftedOffsets = reader.ReadU32Vector();
         request.context.liftedOffsets = result.liftedOffsets;
@@ -963,10 +857,15 @@ void readGraphicsFields(Reader& reader, DeserializedRequest& result) {
 
 constexpr std::uint32_t GraphicsFieldsBaseVersion = 68u;
 
-std::string serializeNumbered(const RecompileRequest& request, bool graphicsFieldsBase = false) {
+bool anyFieldPresent(const RecompileRequest& request) {
+    return std::ranges::any_of(RequestFields(), [&](const RequestFieldEntry& entry) { return entry.field->present(request); });
+}
+
+std::string serializeNumbered(const RecompileRequest& request, bool graphicsFieldsBase = false, std::uint32_t mode = RuntimeGraphicsFieldsOff, bool selectors = false) {
+    const bool graphicsState = mode != RuntimeGraphicsFieldsOff || selectors;
     std::string buffer;
     Writer writer(buffer);
-    const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
+    const bool descriptorLimits = request.target.descriptorLimits.has_value() && (graphicsState || PipelineSpecialization::RuntimeDescriptorFields(true));
     writer.WriteU32(0x41505335u);
     const bool extended = !graphicsFieldsBase && !request.context.splitState.empty();
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
@@ -974,8 +873,11 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
     const bool sharedInt64Atomics = request.target.sharedInt64Atomics;
     const bool coupledDenorms = request.target.coupledF16F64Denorms;
     const bool lifted = !graphicsFieldsBase && !request.context.liftedOffsets.empty();
-    const bool numberedForm = extended || lifted || sharedInt64Atomics || coupledDenorms;
-    writer.WriteU32(lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
+    const auto fields = RequestFields();
+    const auto fieldCount = static_cast<std::uint32_t>(std::ranges::count_if(fields, [&](const RequestFieldEntry& entry) { return entry.field->present(request); }));
+    const bool listed = fieldCount != 0u;
+    const bool numberedForm = listed || extended || lifted || sharedInt64Atomics || coupledDenorms;
+    writer.WriteU32(listed ? FieldListRequestVersion : lifted ? LiftedOffsetsRequestVersion : extended ? 95u : coupledDenorms ? CoupledDenormsRequestVersion : sharedInt64Atomics ? SharedInt64AtomicsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : heapOptions ? (gcnOption ? 82u : 74u) : (gcnOption ? 69u : 68u));
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1055,8 +957,25 @@ std::string serializeNumbered(const RecompileRequest& request, bool graphicsFiel
         writer.WriteU64(limits.missingPlaceholderHeaps);
     }
     if (numberedForm) writer.WriteBool(sharedInt64Atomics);
-    if (extended || lifted || coupledDenorms) writer.WriteBool(coupledDenorms);
-    if (lifted) writer.WriteU32Span(request.context.liftedOffsets);
+    if (listed || extended || lifted || coupledDenorms) writer.WriteBool(coupledDenorms);
+    if (listed || lifted) writer.WriteU32Span(request.context.liftedOffsets);
+    if (listed) {
+        writer.WriteBool(graphicsState);
+        if (graphicsState) {
+            writer.WriteU32(mode);
+            writer.WriteBool(PipelineSpecialization::RuntimeDescriptorFields(true));
+            writer.WriteBool(selectors);
+        }
+        writer.WriteU32(fieldCount);
+        for (const auto& [id, field] : fields) {
+            if (!field->present(request)) continue;
+            std::string payload;
+            Writer fieldWriter(payload);
+            field->write(fieldWriter, request);
+            writer.WriteU32(id);
+            writer.WriteString(payload);
+        }
+    }
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return buffer;
 }
@@ -1106,6 +1025,7 @@ std::string serializeGraphicsFields(const RecompileRequest& request, std::uint32
 std::string RequestSerializer::Serialize(const RecompileRequest& request) const {
     const auto mode = !PipelineSpecialization::RuntimeGraphicsFields(false) ? RuntimeGraphicsFieldsOff : PipelineSpecialization::RuntimeGraphicsFormats(false) ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride;
     const bool selectors = request.graphics.has_value() && request.graphics->specializedImageSelectors;
+    if (anyFieldPresent(request)) return base64Encode(serializeNumbered(request, false, mode, selectors));
     return base64Encode(mode != RuntimeGraphicsFieldsOff || selectors ? serializeGraphicsFields(request, mode, selectors) : serializeNumbered(request));
 }
 
@@ -1125,7 +1045,8 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     const auto stored = reader.ReadU32();
     const bool graphicsFields = stored == GraphicsFieldsRequestVersion;
     const auto version = graphicsFields ? GraphicsFieldsBaseVersion : stored;
-    const bool numberedForm = version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion;
+    const bool listed = version == FieldListRequestVersion;
+    const bool numberedForm = listed || version == SharedInt64AtomicsRequestVersion || version == CoupledDenormsRequestVersion || version == 95u || version == LiftedOffsetsRequestVersion;
     if (version < 1u || (version > 69u && version != 74u && version != 82u && version != DescriptorLimitsRequestVersion && !numberedForm) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
@@ -1204,7 +1125,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     if (version >= 62u) result.request.target.spannedAnySubgroup = reader.ReadBool();
     if (version >= 64u) {
         result.splitState = reader.ReadU32Vector();
-        if (version != 95u && version != LiftedOffsetsRequestVersion && !graphicsFields && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
+        if (!listed && version != 95u && version != LiftedOffsetsRequestVersion && !graphicsFields && result.splitState.size() >= 4u) result.splitState.insert(result.splitState.begin() + 4, 2u, 0u);
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
@@ -1239,14 +1160,32 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.descriptorLimits = limits;
     }
     if (numberedForm) result.request.target.sharedInt64Atomics = reader.ReadBool();
-    if (version == 95u || version == LiftedOffsetsRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
+    if (listed || version == 95u || version == LiftedOffsetsRequestVersion) result.request.target.coupledF16F64Denorms = reader.ReadBool();
     if (version == CoupledDenormsRequestVersion) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written coupled denormals flag is clear");
         result.request.target.coupledF16F64Denorms = true;
     }
-    if (version == LiftedOffsetsRequestVersion) {
+    if (listed || version == LiftedOffsetsRequestVersion) {
         result.liftedOffsets = reader.ReadU32Vector();
         result.request.context.liftedOffsets = result.liftedOffsets;
+    }
+    if (listed) {
+        if (reader.ReadBool()) readGraphicsState(reader, result, reader.ReadU32());
+        const auto fields = RequestFields();
+        const auto count = reader.ReadU32();
+        if (count == 0u) throw std::runtime_error("RequestSerializer: a written field list is empty");
+        std::uint32_t previous = 0u;
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            const auto id = reader.ReadU32();
+            if (id <= previous) throw std::runtime_error("RequestSerializer: request field " + std::to_string(id) + " is repeated or out of order");
+            previous = id;
+            const auto known = std::ranges::find(fields, id, &RequestFieldEntry::id);
+            if (known == fields.end()) throw std::runtime_error("RequestSerializer: unknown request field " + std::to_string(id));
+            const auto payload = reader.ReadString();
+            Reader fieldReader(payload);
+            known->field->read(fieldReader, result);
+            if (fieldReader.Remaining() != 0u) throw std::runtime_error("RequestSerializer: request field " + std::to_string(id) + " has unread data");
+        }
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
@@ -1254,7 +1193,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.graphics->emulateBarycentrics = true;
     }
     if (version >= 21u && reader.Remaining() != 0u) throw std::runtime_error("RequestSerializer: unexpected trailing data");
-    if (!graphicsFields && result.request.target.bindlessImages && result.request.shader.stage != ShaderStage::Compute) result.runtimeGraphicsFields = RuntimeGraphicsFieldsOff;
+    if (!result.runtimeGraphicsFields.has_value() && result.request.target.bindlessImages && result.request.shader.stage != ShaderStage::Compute) result.runtimeGraphicsFields = RuntimeGraphicsFieldsOff;
     return result;
 }
 

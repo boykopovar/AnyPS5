@@ -73,13 +73,32 @@ std::int64_t SourceStart(const AVFormatContext& format) {
     return format.start_time == AV_NOPTS_VALUE ? 0 : format.start_time;
 }
 
-std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, AVRational timeBase) {
+std::int64_t FramePts(const AVFrame& frame) {
     auto timestamp = frame.best_effort_timestamp;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
+    return timestamp;
+}
+
+std::int64_t FrameMicros(const AVFormatContext& format, std::int64_t timestamp, AVRational timeBase) {
     if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
     const auto micros = av_rescale_q(timestamp, timeBase, AVRational{1, AV_TIME_BASE});
-    return ToMillis(av_sat_sub64(micros, SourceStart(format)), AVRational{1, AV_TIME_BASE});
+    return av_sat_sub64(micros, SourceStart(format));
+}
+
+int FirstAudioSample(const AVFrame& frame, AVRational timeBase, std::int64_t pts, std::int64_t origin, std::uint64_t targetMs) {
+    if (targetMs == 0) return 0;
+    using Wide = __int128;
+    Wide elapsed = static_cast<Wide>(targetMs) * 1000;
+    if (pts != AV_NOPTS_VALUE && timeBase.num > 0 && timeBase.den > 0) {
+        elapsed = (elapsed + origin) * timeBase.den - static_cast<Wide>(pts) * timeBase.num * AV_TIME_BASE;
+    } else {
+        timeBase.den = 1;
+    }
+    if (elapsed <= 0) return 0;
+    const Wide unitsPerSecond = static_cast<Wide>(AV_TIME_BASE) * timeBase.den;
+    if (elapsed > frame.nb_samples * unitsPerSecond / frame.sample_rate) return frame.nb_samples;
+    return static_cast<int>((elapsed * frame.sample_rate + unitsPerSecond - 1) / unitsPerSecond);
 }
 
 bool IsStreamSupported(const AVStream& stream) {
@@ -604,12 +623,14 @@ private:
         while (!frames.empty() && frames.front().epoch < stale) recycleFront(video);
         if (frames.empty()) return false;
         const auto& front = frames.front();
-        if (paused && presented && front.epoch <= clockEpoch) return false;
+        if (paused && video.current && video.current->epoch >= minEpoch && front.epoch <= clockEpoch) return false;
         if (front.epoch > clockEpoch) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            presentationClock.Rebase(static_cast<double>(front.info.timestamp));
+            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const bool pausedPreview = paused && front.epoch == minEpoch;
+            presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             clockEpoch = front.epoch;
         }
         if (synced || audioDriving) {
@@ -1119,7 +1140,7 @@ private:
 
     bool deliverVideo(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.activeStream;
-        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
+        const auto timestamp = ToMillis(FrameMicros(*format, FramePts(frame), format->streams[index]->time_base), AVRational{1, AV_TIME_BASE});
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
         bool seamless = false;
@@ -1205,7 +1226,6 @@ private:
 
     bool deliverAudio(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.activeStream;
-        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
             events.OnError();
@@ -1220,14 +1240,11 @@ private:
             skipBefore = decoder.skipBefore;
             seamless = decoder.seamless;
         }
-        int firstSample = 0;
-        if (skipBefore > timestamp) {
-            const auto elapsed = skipBefore - timestamp;
-            const auto rate = static_cast<std::uint64_t>(frame.sample_rate);
-            if (elapsed > static_cast<std::uint64_t>(frame.nb_samples) * 1000 / rate) return true;
-            firstSample = static_cast<int>((elapsed * rate + 999) / 1000);
-            if (firstSample >= frame.nb_samples) return true;
-        }
+        const auto timeBase = format->streams[index]->time_base;
+        const auto pts = FramePts(frame);
+        const auto firstSample = FirstAudioSample(frame, timeBase, pts, SourceStart(*format), skipBefore);
+        if (firstSample >= frame.nb_samples) return true;
+        const auto frameStart = FrameMicros(*format, pts, timeBase);
         if (!resampler || resamplerFormat != frame.format || resamplerRate != frame.sample_rate || av_channel_layout_compare(&resamplerLayout, &frame.ch_layout) != 0) {
             swr_free(&resampler);
             av_channel_layout_uninit(&resamplerLayout);
@@ -1255,7 +1272,8 @@ private:
             std::memcpy(buffer, sampleBuffer.data() + static_cast<std::size_t>(offset) * static_cast<std::size_t>(channels), size);
             Frame chunk{buffer, {}, epoch, seamless};
             chunk.info.p_data = buffer;
-            chunk.info.timestamp = timestamp + static_cast<std::uint64_t>(offset) * 1000 / static_cast<std::uint64_t>(frame.sample_rate);
+            const auto offsetMicros = av_rescale(offset, AV_TIME_BASE, frame.sample_rate);
+            chunk.info.timestamp = ToMillis(av_sat_add64(frameStart, offsetMicros), AVRational{1, AV_TIME_BASE});
             chunk.info.details.audio.channel_count = static_cast<std::uint16_t>(channels);
             chunk.info.details.audio.sample_rate = static_cast<std::uint32_t>(frame.sample_rate);
             chunk.info.details.audio.size = size;

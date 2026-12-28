@@ -418,6 +418,7 @@ def read_report(path):
     unsupported = [entry for entry in unsupported if isinstance(entry, dict)] if isinstance(unsupported, list) else unsupported
     return {"averageFps": run.get("averageFps"),
             "incomplete": run.get("incomplete") if type(run.get("incomplete")) is bool else None,
+            "longestFrameMs": run.get("longestFrameMs"),
             "frameMs": section(run, "frameMs") or None,
             "shaders": {name: shaders.get(name) for name in SHADER_COUNTS} if coverage.get("shaders") is True else None,
             "missing": functions if coverage.get("missing") is True and isinstance(functions, list) else None,
@@ -610,6 +611,8 @@ def compare_runs(summary, previous):
         entry = {"name": summary["titles"][title_id]["name"], "fps": pair(fps_of(before), fps_of(now)),
                  "averageFps": pair(report_field(before, "averageFps"), report_field(now, "averageFps")),
                  "reportIncomplete": pair(report_incomplete(before), report_incomplete(now)),
+                 "longestFrameMs": pair(report_field(before, "longestFrameMs"),
+                                        report_field(now, "longestFrameMs")),
                  "frameMs": {name: pair(before_frames.get(name), now_frames.get(name)) for name in FRAME_PERCENTILES},
                  "shaders": {name: pair(shader_count(before, name), shader_count(now, name)) for name in SHADER_COUNTS},
                  "missingFunctions": diff_entries(missing_functions(before), missing_functions(now), ("library", "name"), "calls"),
@@ -664,6 +667,7 @@ def render_compare(compared):
             ("FPS", title["fps"]),
             ("Average FPS (report)", title["averageFps"]),
             ("Native report incomplete", title["reportIncomplete"]),
+            ("Longest frame (ms)", title["longestFrameMs"]),
             *((f"Frame time {name} (ms)", title["frameMs"][name]) for name in FRAME_PERCENTILES),
             ("Shaders compiled", title["shaders"]["compiled"]),
             ("Shaders failed", title["shaders"]["failed"]),
@@ -823,10 +827,15 @@ def discover(directories, wanted=(), packages=None):
             localized = data.get("localizedParameters", {})
             if not isinstance(localized, dict):
                 raise ValueError(f"{param}: localizedParameters must be an object")
-            language = localized.get("defaultLanguage", "en-US")
+            language = localized.get("defaultLanguage", data.get("defaultLanguage", ""))
             if not isinstance(language, str):
                 raise ValueError(f"{param}: defaultLanguage must be a string")
-            details = localized.get(language, {})
+            if not language or language not in localized:
+                language = "en-US"
+            if language in localized:
+                details = localized[language]
+            else:
+                details = next((entry for entry in localized.values() if isinstance(entry, dict)), {})
             if not isinstance(details, dict):
                 raise ValueError(f"{param}: localized entry must be an object")
             version = data.get("contentVersion", "")
@@ -1563,9 +1572,17 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
     env.setdefault("SDL_AUDIODRIVER", "dummy")
     pad_file, queued = work / "pad-input.txt", None
     if pad:
+        recording = prepare_pad_recording(work, env)
+        target = recording[0].resolve()
+        conflict = target == pad_file.resolve()
+        if not conflict and target.name.casefold() == pad_file.name and target.parent.is_dir() and target.parent.samefile(work):
+            with tempfile.NamedTemporaryFile(dir=work, prefix="pad-") as probe:
+                path = Path(probe.name)
+                conflict = path.with_name(path.name.upper()).exists()
+        if conflict:
+            raise SystemExit(f"APS5_PAD_RECORD conflicts with the timeline command file {pad_file}")
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
-        recording = prepare_pad_recording(work, env)
     with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr, \
             running([str(executable)], work, env, stdout, stderr, owned=work) as session:
         started = time.monotonic()
