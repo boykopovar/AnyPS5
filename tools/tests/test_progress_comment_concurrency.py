@@ -34,6 +34,13 @@ def parse_mapping(text):
     return root
 
 
+def is_success_condition(value):
+    condition = value.strip()
+    if condition.startswith("${{") and condition.endswith("}}"):
+        condition = condition[3:-2].strip()
+    return condition == SUCCESS
+
+
 def problems(text):
     root = parse_mapping(text)
     found = []
@@ -46,7 +53,7 @@ def problems(text):
     for name in grouped:
         job = jobs[name]
         condition = job.children.get("if")
-        if condition is None or SUCCESS not in condition.value:
+        if condition is None or not is_success_condition(condition.value):
             found.append(f"job {name} sets concurrency without the success condition")
         concurrency = job.children["concurrency"].children
         group = concurrency.get("group")
