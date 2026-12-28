@@ -21,7 +21,9 @@ def checks(cache, *, for_seed=True):
         raise OSError("configure cache must be a regular file")
     found, doc = {}, []
     with cache.open(encoding="utf-8-sig") as source:
-        for raw in source:
+        for line_number, raw in enumerate(source, 1):
+            if "\0" in raw:
+                raise UnicodeError(f"{cache}:{line_number}: NUL byte in configure cache")
             line = raw.removesuffix("\n")
             if line.startswith("//"):
                 doc.append(line)
@@ -136,7 +138,7 @@ def main(argv=None):
     if args.stdout:
         try:
             results = checks(Path(args.cache))
-        except (OSError, UnicodeDecodeError) as error:
+        except (OSError, UnicodeError) as error:
             parser.error(f"{args.cache}: {error}")
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(newline="\n")
@@ -151,7 +153,7 @@ def main(argv=None):
         parser.error("seed output would overwrite the input cache")
     try:
         results = checks(cache)
-    except (OSError, UnicodeDecodeError) as error:
+    except (OSError, UnicodeError) as error:
         parser.error(f"{cache}: {error}")
     found = selected(results, args.include, args.exclude)
     try:

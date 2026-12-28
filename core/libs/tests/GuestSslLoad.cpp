@@ -152,6 +152,63 @@ void AtomicFailures() {
     Check(sceSslTerm_nid_postfix(tiny) == 0, "small-pool term failed");
 }
 
+void AtomicIdentityFailures() {
+    constexpr int InvalidValue = static_cast<int>(0x8095F007);
+    constexpr int NullDataPtr = static_cast<int>(0x80951771);
+    const int id = sceSslInit_nid_postfix(1024 * 1024);
+    auto ca = Data(RootPem);
+    auto* caPointer = &ca;
+    auto client = Data(ClientPem);
+    auto key = Data(ClientKey);
+    auto badCert = Data("not a certificate");
+    SceSsl::Data missing{};
+    SceSsl::Data unreadableKey{reinterpret_cast<std::uint8_t*>(0x10), 16};
+    SceSsl::Data oversizedKey{reinterpret_cast<std::uint8_t*>(const_cast<char*>(ClientKey)), 2 * 1024 * 1024};
+
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, nullptr) == 0, "baseline root certificate load failed");
+    const auto rootCertOnly = Stats(id).currentInuseSize;
+    Check(sceSslLoadCert(id, 0, nullptr, &client, nullptr) == 0, "initial client certificate load failed");
+    const auto certOnly = Stats(id).currentInuseSize;
+    Check(certOnly != rootCertOnly, "fixture certificates share pool size");
+    Check(sceSslLoadCert(id, 0, nullptr, nullptr, &key) == 0, "initial client key load failed");
+    const auto before = Stats(id).currentInuseSize;
+    Check(before > certOnly && rootCertOnly != before, "client key or fixture size check failed");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, &badCert, nullptr); });
+    Check(Stats(id).currentInuseSize == before, "malformed certificate replaced previous identity");
+
+    errno = 71;
+    Check(sceSslLoadCert(id, 0, nullptr, nullptr, &unreadableKey) == InvalidValue, "unreadable key error mismatch");
+    Check(errno == 71, "errno modified by unreadable key");
+    Check(Stats(id).currentInuseSize == before, "unreadable key cleared previous key");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, nullptr, &oversizedKey); });
+    Check(Stats(id).currentInuseSize == before, "oversized key cleared previous key");
+
+    errno = 71;
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, &unreadableKey) == InvalidValue, "cert with unreadable key error mismatch");
+    Check(errno == 71, "errno modified by cert with unreadable key");
+    Check(Stats(id).currentInuseSize == before, "cert with unreadable key replaced previous identity");
+
+    Check(sceSslLoadCert(id, 0, nullptr, &ca, &missing) == NullDataPtr, "cert with null key error mismatch");
+    Check(Stats(id).currentInuseSize == before, "cert with null key replaced previous identity");
+
+    Throws([&] { sceSslLoadCert(id, 0, nullptr, &ca, &oversizedKey); });
+    Check(Stats(id).currentInuseSize == before, "cert with oversized key replaced previous identity");
+
+    SceSsl::CaList empty{};
+    Check(sceSslLoadCert(id, 1, &caPointer, &missing, nullptr) == NullDataPtr, "CA with null cert error mismatch");
+    Check(Stats(id).currentInuseSize == before, "CA with null cert modified pool usage");
+    Check(sceSslGetCaList(id, &empty) == NotFound && !empty.certs && !empty.num, "CA committed despite null cert failure");
+
+    Check(sceSslLoadCert(id, 1, &caPointer, &ca, &unreadableKey) == InvalidValue, "CA with unreadable key error mismatch");
+    Check(Stats(id).currentInuseSize == before, "CA with unreadable key modified pool usage");
+    Check(sceSslGetCaList(id, &empty) == NotFound && !empty.certs && !empty.num, "CA committed despite unreadable key failure");
+
+    Check(sceSslUnloadCert(id) == 0 && Stats(id).currentInuseSize == 0, "atomic identity unload failed");
+    Check(sceSslTerm_nid_postfix(id) == 0, "atomic identity term failed");
+}
+
 void ClientIdentity() {
     const int id = sceSslInit_nid_postfix(1024 * 1024);
     auto client = Data(ClientPem);
@@ -366,6 +423,7 @@ int main() {
     try {
         Lifecycle();
         AtomicFailures();
+        AtomicIdentityFailures();
         ClientIdentity();
         ConnectionLifetime();
         CertificateReaders();
