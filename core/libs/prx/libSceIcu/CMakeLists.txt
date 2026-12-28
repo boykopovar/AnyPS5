@@ -12,6 +12,7 @@ target_sources(libSceIcu PRIVATE List.cpp)
 target_sources(libSceIcu PRIVATE ArraySearch.cpp)
 target_sources(libSceIcu PRIVATE ArraySort.cpp)
 target_sources(libSceIcu PRIVATE AsciiStrings.cpp)
+target_sources(libSceIcu PRIVATE UnicodeStringIndex.cpp)
 target_sources(libSceIcu PRIVATE CompareIter.cpp)
 target_sources(libSceIcu PRIVATE CharacterIteratorObject.cpp)
 target_sources(libSceIcu PRIVATE Space.cpp)
@@ -25,7 +26,7 @@ target_sources(libSceIcu PRIVATE LocaleByteSink.cpp LocaleTagSink.cpp)
 target_sources(libSceIcu PRIVATE LocaleInstance.cpp LocaleAliases.cpp)
 target_sources(libSceIcu PRIVATE LocaleBuilder.cpp LocaleKeywordNames.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
-target_sources(libSceIcu PRIVATE ResourceData.cpp)
+target_sources(libSceIcu PRIVATE ResourceData.cpp ResourceFallback.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_resource_data_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceData.cpp)
@@ -36,6 +37,21 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_resource_data PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_resource_data PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_resource_fallback_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceFallback.cpp)
+    target_include_directories(guest_icu_resource_fallback_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_resource_fallback_tests PRIVATE libSceIcu libc libkernel icu_common)
+    configure_windows_unwind(guest_icu_resource_fallback_tests)
+    add_test(NAME guest_icu_resource_fallback COMMAND guest_icu_resource_fallback_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/collate/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_resource_fallback PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_resource_fallback PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -151,7 +167,7 @@ endif()
 target_sources(libSceIcu PRIVATE Properties.cpp CaseMapping.cpp CaseProperties.cpp)
 target_sources(libSceIcu PRIVATE Bidi.cpp CharsetDetection.cpp Normalization.cpp CodePoints.cpp Converter.cpp)
 target_link_libraries(libSceIcu PRIVATE icu_common icu_i18n)
-target_sources(libSceIcu PRIVATE UTextAccess.cpp TextProviders.cpp)
+target_sources(libSceIcu PRIVATE UTextAccess.cpp TextProviders.cpp UTextUtf8.cpp)
 target_sources(libSceIcu PRIVATE ConverterCcsid.cpp)
 target_sources(libSceIcu PRIVATE Availability.cpp StringHash.cpp InvariantChars.cpp)
 target_sources(libSceIcu PRIVATE CollatorAvailability.cpp)
@@ -1205,6 +1221,7 @@ if(BUILD_TESTING)
         tests/Collator.cpp
         tests/DataMemoryClose.cpp
         tests/DateFormat.cpp
+        tests/DateFormatBehavior.cpp
         tests/DateIntervalFormat.cpp
         tests/DateTimePatternGenerator.cpp
         tests/FieldPositionIterator.cpp
@@ -1224,7 +1241,7 @@ if(BUILD_TESTING)
     list(TRANSFORM ICU_RECOVERED_TESTS PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)
     add_test_executable(guest_icu_recovered_signatures_tests ${ICU_RECOVERED_TESTS})
     target_include_directories(guest_icu_recovered_signatures_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_recovered_signatures_tests PRIVATE libSceIcu icu_common)
+    target_link_libraries(guest_icu_recovered_signatures_tests PRIVATE libSceIcu icu_i18n)
     configure_windows_unwind(guest_icu_recovered_signatures_tests)
     add_test(NAME guest_icu_recovered_signatures COMMAND guest_icu_recovered_signatures_tests)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)

@@ -34,7 +34,6 @@ namespace {
 constexpr std::size_t PageBytes = 0x1000;
 constexpr char16_t Sentinel = 0x5a5a;
 constexpr std::int32_t IllegalArgument = 1;
-constexpr std::int32_t InvalidFormat = 3;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::int32_t UsingDefault = -127;
@@ -238,9 +237,7 @@ void CheckBundledData() {
     for (const char* locale : {"en_US", "fr_FR", "de_DE", "ja_JP", "ar_EG", "th_TH", "zh_Hant_TW", "root", "", "xx_XX",
                                "en_US@hours=h23", "en_US@calendar=buddhist", "ja_JP@calendar=japanese",
                                "ja_JP_TRADITIONAL", static_cast<const char*>(nullptr)}) {
-        std::int32_t status = 0;
-        Require(udatpg_open_nid_postfix(locale, &status) == nullptr);
-        Require(status == InvalidFormat);
+        udatpg_close_nid_postfix(Open(locale));
     }
 }
 
@@ -395,6 +392,13 @@ void CheckQueries() {
     RequireFault([&] { udatpg_open_nid_postfix("en", reinterpret_cast<std::int32_t*>(std::uintptr_t{4})); }, Faults);
 }
 
+void CheckUnregisteredLocale() {
+    auto* generator = Open("fr_FR");
+    RequireText(Best(generator, u"yMMMd"), u"d MMM y");
+    RequireText(Name(generator, YearField, Wide), u"ann\u00e9e");
+    udatpg_close_nid_postfix(generator);
+}
+
 void CheckDefaultLocale() {
     std::int32_t status = 0;
     uloc_setDefault_nid_postfix("ja_JP", &status);
@@ -446,11 +450,13 @@ int main(int argc, char** argv) {
     CheckLongInput();
     if (argc == 1) {
         CheckBundledData();
+        CheckLocales();
         return 0;
     }
     Require(argc == 3);
     RegisterData(argv[1], argv[2]);
     CheckLocales();
+    CheckUnregisteredLocale();
     CheckQueries();
     CheckStatuses();
     CheckThreads();

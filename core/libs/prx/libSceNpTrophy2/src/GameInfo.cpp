@@ -59,6 +59,10 @@ int APS5_VABI sceNpTrophy2GetGameInfo(int context, int handle, NpTrophy2GameDeta
             localData.progress_percentage = counts.Percentage();
         }
     }
+    if ((details != nullptr && !GuestWritable_nid_no_patch(details, sizeof(*details))) ||
+        (data != nullptr && !GuestWritable_nid_no_patch(data, sizeof(*data)))) {
+        APS5_INVALID_ARG_EX;
+    }
     if (details != nullptr && !GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails))) {
         APS5_INVALID_ARG_EX;
     }
