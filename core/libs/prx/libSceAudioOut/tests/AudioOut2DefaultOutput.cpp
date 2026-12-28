@@ -2,6 +2,7 @@
 #include "SDL.h"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
+#include "prx/libScePad/include/HostVolumeControl.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 constexpr const char* outputs[] = {"Main speakers", "USB headset"};
@@ -30,6 +32,7 @@ bool allowUnnamedOpen = false;
 int defaultInfoQueries = 0;
 std::chrono::milliseconds failDelay{0};
 std::chrono::steady_clock::time_point lastOpen{};
+SDL_AudioSpec outputSpec{};
 std::chrono::steady_clock::time_point lastFailedOpen{};
 
 void Require(bool value, const char* message) {
@@ -254,6 +257,43 @@ void CheckRequestedOutputRetriesItsFirstOpen() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a busy requested output was not destroyed");
 }
 
+void CheckMuteBeforeReopen() {
+    SetRequestedOutput("");
+    defaultName = outputs[0];
+    HostVolumeConfigure_nid_no_patch("100", nullptr);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 16;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the playback context was not created");
+    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+    const auto first = device;
+    const auto samples = static_cast<std::size_t>(outputSpec.samples) * outputSpec.channels;
+    Require(samples != 0 && outputSpec.format == AUDIO_F32SYS, "expected a float output buffer");
+    {
+        std::lock_guard lock(state.lock);
+        state.output.assign(2 * samples, 0.25f);
+        state.priming = false;
+    }
+    const auto checkPlayback = [&](float expected, const char* message) {
+        Require(outputSpec.callback && outputSpec.userdata == &state, "the output callback was not installed");
+        std::vector<float> buffer(samples, -1.0f);
+        outputSpec.callback(outputSpec.userdata, reinterpret_cast<Uint8*>(buffer.data()), static_cast<int>(buffer.size() * sizeof(float)));
+        for (float sample : buffer) Require(sample == expected, message);
+    };
+    checkPlayback(0.25f, "the original output did not play the queued samples");
+    Require(HostVolumeApply_nid_no_patch(HostVolumeCommand::ToggleMute, nullptr), "mute failed");
+    unplugged = true;
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && device != first, "the stopped output was not replaced");
+    {
+        std::lock_guard lock(state.lock);
+        Require(state.output.size() >= samples && state.output.front() == 0.25f, "the replacement lost the queued samples");
+    }
+    checkPlayback(0.0f, "the first callback on the replacement output played audio after mute");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the playback context was not destroyed");
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+}
+
 void CheckLongQueueFillsToItsDepth(bool advanced) {
     SetRequestedOutput("");
     defaultName = outputs[0];
@@ -322,6 +362,7 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
     ++opened;
     device = static_cast<SDL_AudioDeviceID>(10 + opened);
     unplugged = false;
+    outputSpec = *desired;
     *obtained = *desired;
     lastOpen = std::chrono::steady_clock::now();
     return device;
@@ -387,6 +428,7 @@ int main() {
         CheckRequestedOutput("USB headset", "USB headset", "USB headset");
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
         CheckRequestedOutputRetriesItsFirstOpen();
+        CheckMuteBeforeReopen();
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
         std::puts("AudioOut2 default output tests passed");

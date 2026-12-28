@@ -282,7 +282,7 @@ void convertedDccClearTests() {
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
         Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0xc0) == DccKeys::Clear1111, "converted texture format " + std::to_string(format) + " must keep its 0000 and 1111 DCC clear codes");
     }
-    for (const std::uint32_t format : {31u, 35u, 38u, 42u, 45u, 49u}) {
+    for (const std::uint32_t format : {31u, 32u, 33u, 35u, 38u, 39u, 40u, 42u, 45u, 46u, 47u, 49u}) {
         reject([&] { read(format, 0x40); }, "DCC clear code 0001 of converted texture format " + std::to_string(format));
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
         reject([&] { read(format, 0xc0); }, "DCC clear code 1111 of converted texture format " + std::to_string(format));
@@ -1000,6 +1000,7 @@ void singleComponentDccClearTests() {
     };
     const std::array formats{
         Format{VK_FORMAT_R8_UNORM, 1u, 0xffu},
+        Format{VK_FORMAT_R8_SNORM, 1u, 0x7fu},
         Format{VK_FORMAT_R8_SINT, 1u, 0x7fu},
         Format{VK_FORMAT_R16_SNORM, 2u, 0x7fffu},
         Format{VK_FORMAT_R16_SINT, 2u, 0x7fffu},
@@ -1028,6 +1029,10 @@ void singleComponentDccClearTests() {
                 Require(texels[i] == byte, "a single-channel DCC clear filled the wrong channel value");
             }
         }
+    }
+    for (const auto& [keys, texel] : {std::pair{DccKeys::Clear0000, 0u}, std::pair{DccKeys::Clear0001, 0x7f000000u}, std::pair{DccKeys::Clear1110, 0x007f7f7fu}, std::pair{DccKeys::Clear1111, 0x7f7f7f7fu}}) {
+        std::array<std::uint32_t, 2> bgra{};
+        Require(FillDccClear(VK_FORMAT_B8G8R8A8_SNORM, keys, true, std::as_writable_bytes(std::span(bgra))) && bgra == std::array{texel, texel}, "a BGRA8 snorm DCC clear filled the wrong texels");
     }
     std::array legacyTexels{0u, 0u};
     const bool previousProfile = ShaderRecompiler::GcnGuestShaders();
@@ -1166,6 +1171,12 @@ void RunTextureFormatTests() {
     Require(IsConvertedTextureFormat(131) && !IsRepackedTextureFormat(131), "format 131 must be converted in the shader and have no repacked copy");
     Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrTextureNumericClass::Uint, "format 131 must be read as unsigned integer words");
     Require(ShaderRecompiler::RemapTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt && ShaderRecompiler::RemapStorageTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt, "format 131 must remap to a 32-bit unsigned integer format");
+    for (const auto format : {32u, 33u, 39u, 40u, 46u, 47u}) {
+        Require(ResolveTextureFormat(format) == VK_FORMAT_R32_UINT && BytesPerElement(format) == 4u && !IsBlockCompressed(format), "packed scaled format " + std::to_string(format) + " must be held in a four-byte R32_UINT image");
+        Require(IsConvertedTextureFormat(format) && !IsRepackedTextureFormat(format), "packed scaled format " + std::to_string(format) + " must be converted in the shader and have no repacked copy");
+        Require(ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(format)) == ShaderRecompiler::IrTextureNumericClass::Float, "packed scaled format " + std::to_string(format) + " must be read as floating-point words");
+        Require(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)) == ShaderRecompiler::IrBufferFormat::Format32UInt, "packed scaled format " + std::to_string(format) + " must remap to a 32-bit unsigned integer format");
+    }
     for (std::uint32_t format = 0; format < 512u; ++format) {
         const auto remapped = static_cast<std::uint32_t>(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)));
         if (remapped == format) continue;

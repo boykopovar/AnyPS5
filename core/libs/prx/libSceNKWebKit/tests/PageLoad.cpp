@@ -691,6 +691,9 @@ void TestDocumentsThatStop() {
         {"<p style='a\\62'>", "the style text \\"},
         {"<p style='background: image-set(x)'>", "the style text image-set("},
         {"<style>@import 'x';</style>", "the style text @import"},
+        {"<style type=''>@import 'x';</style>", "the style text @import"},
+        {"<style type='Text&#15;css'>@import 'x';</style>", "the style text @import"},
+        {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
         {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
     };
@@ -725,6 +728,7 @@ void TestDocumentsThatNeedNothing() {
         "<video><track default src=x><track kind=Captions default src=x><track kind=forced default src=x><track kind=subtitles default src=x></video>",
         "<video><track kind=metadata src=x><track kind=metadata default src=' '><p><track kind=metadata default src=x></p></video><track kind=metadata default src=x>",
         "<object></object><embed><video></video><audio><p></audio><body background=''>",
+        "<svg><style type='Text/css'>@import 'x';</style><style type='text&#15;css'>@import 'x';</style></svg>",
         "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
@@ -753,7 +757,11 @@ void TestNeedsThatDifferByVersion() {
         {"<div><template shadowrootmode=Open><img src=x></template></div>", webKit616, "the attribute shadowrootmode"},
         {"<p><template id=a shadowrootmode=closed></template></p>", webKit616, "the attribute shadowrootmode"},
         {"<div shadowrootmode=open><template shadowrootmode=x></template><template title=open></template></div>", none, nullptr},
+        {"<head><template shadowrootmode=open><img src=x></template></head><table><template shadowrootmode=open></template></table>", none, nullptr},
+        {"<a-b><template shadowrootmode=open></template></a-b>", webKit616, "the attribute shadowrootmode"},
         {"<link rel=ModulePreload href=x>", webKit616, "the element link"},
+        {"<link rel=modulepreload as=IMAGE href=x>", webKit616, "the element link"},
+        {"<link rel=modulepreload as=font href=x><link rel=modulepreload as=image href=x><link rel=modulepreload as=style href=x><link rel=modulepreload as=track href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
         {"<video src></video>", webKit613, "the element video"},
         {"<audio src=' '></audio>", webKit613, "the element audio"},
@@ -778,6 +786,18 @@ void TestNeedsThatDifferByVersion() {
             scene.Turn();
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
         }
+    }
+    const ProgramOf program(webKit616);
+    for (const std::string host : {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"}) {
+        Scene scene(host.c_str());
+        const auto html = "<" + host + "><template shadowrootmode=open></template>";
+        ExpectEvents(Stopped([&] { scene.Load(html.c_str()); }), "WKPageLoadHTMLString: a document with the attribute shadowrootmode not implemented", __LINE__);
+    }
+    for (const std::string parent : {"a", "address", "b", "button", "figure", "form", "li", "td", "template", "ul"}) {
+        Scene scene(parent.c_str());
+        scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
     }
 }
 
@@ -957,7 +977,7 @@ void TestData() {
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'a\xef\xbf\xbd'");
     }
-    for (const auto& [type, isMarkup] : {std::pair{"Text/HTML", true}, std::pair{"TEXT/Plain", false}}) {
+    for (const auto& [type, isMarkup] : {std::pair{"Text/HTML", true}, std::pair{"TEXT/Plain", false}, std::pair{"text\017html", true}, std::pair{"text\017Plain", false}}) {
         Scene scene("MIME type in other letters");
         LoadBytes(scene, "<title>x</title>", type, "utf-8");
         scene.Turn();
@@ -984,6 +1004,7 @@ void TestDeclaredEncodings() {
         {"<meta charset=shift_jis>", "shift_jis"},
         {"<meta charset=' EUC-JP '>", "EUC-JP"},
         {"<META HTTP-EQUIV=Content-Type CONTENT='text/html; charset=Big5'>", "Big5"},
+        {"<meta http-equiv='content&#13;Type' content='charset=gbk'>", "gbk"},
         {"<meta content='charset; charset = \"koi8-r\"' http-equiv=content-type>", "koi8-r"},
         {"<meta http-equiv=content-type content=x content='charset=gbk'>", "gbk"},
         {"<body>" + longText.substr(7) + "<meta charset=gbk>", "gbk"},
