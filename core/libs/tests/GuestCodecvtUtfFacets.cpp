@@ -236,12 +236,12 @@ void CheckLibcInternalForwarders() {
     Facet* utf16 = NewFacet(_ZTVSt7codecvtIDsc9_MbstatetE_nid_postfix, 0x10ffff, 0);
     Facet* utf32 = NewFacet(_ZTVSt7codecvtIDic9_MbstatetE_nid_postfix, 0xffffffff, 0);
     releasedCount = 0;
-    libSceLibcInternalInventory_092_nid_no_patch(utf16);
-    libSceLibcInternalInventory_090_nid_no_patch(utf32);
+    _ZNSt7codecvtIDsc9_MbstatetED0Ev_nid_no_patch(utf16);
+    _ZNSt7codecvtIDic9_MbstatetED0Ev_nid_no_patch(utf32);
     Require(releasedCount == 2 && released[0] == utf16 && released[1] == utf32);
     releasedCount = 0;
-    RequireThrows<std::invalid_argument>([] { libSceLibcInternalInventory_092_nid_no_patch(nullptr); });
-    RequireThrows<std::invalid_argument>([] { libSceLibcInternalInventory_090_nid_no_patch(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNSt7codecvtIDsc9_MbstatetED0Ev_nid_no_patch(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNSt7codecvtIDic9_MbstatetED0Ev_nid_no_patch(nullptr); });
     Require(releasedCount == 0);
 }
 

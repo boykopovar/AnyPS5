@@ -75,6 +75,17 @@ struct Port {
     bool defaultOpenDeferred = false;
     std::optional<std::uint64_t> recoveredMuteState = std::nullopt;
     std::optional<std::string> timedOutDefaultInput = std::nullopt;
+    bool followsDefaultInput = false;
+};
+
+struct PortBusyGuard {
+    Port& port;
+    std::unique_lock<std::mutex>& lock;
+
+    ~PortBusyGuard() {
+        if (!lock.owns_lock()) lock.lock();
+        port.busy = false;
+    }
 };
 
 bool isOpen(const Port& port) { return port.used && !port.opening; }
@@ -139,9 +150,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
     const bool named = selection.kind == audioin::detail::CaptureDeviceMatchKind::Found;
     if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, 0, std::move(timedOutDefaultInput)};
     if (named) {
-        const char* name = SDL_GetAudioDeviceName(selection.index, 1);
-        if (!name) return {};
-        selectedName = name;
+        selectedName = requestedName;
     } else {
         selectedName = defaultInputName();
         if (timedOutDefaultInput && (selectedName.empty() || selectedName == *timedOutDefaultInput))
@@ -178,7 +187,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
 }
 
 void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
-    if (port.defaultInput.empty() && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
+    if (!port.followsDefaultInput && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
     const auto now = Clock::now();
     const bool guardRecovery = port.device == 0 || port.recoveredMuteState.has_value();
     const auto muteState = guardRecovery ? HostAudioInMuteState_nid_no_patch() : 0;
@@ -316,7 +325,7 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
     const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
     g_ports[slot] = {true, false, len, frameBytes, opened.device, grain, {}, g_mode, false, freq, format,
-        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput)};
+        std::move(opened.defaultInput), Clock::now() + DEFAULT_INPUT_CHECK, opened.device == 0, std::nullopt, std::move(opened.timedOutDefaultInput), !explicitDevice};
     return static_cast<int>(HANDLE_BASE + slot);
 }
 
@@ -375,6 +384,7 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
     const std::size_t bytes = static_cast<std::size_t>(port->samples) * port->frameBytes;
     if (bytes > MAX_CAPTURE_BYTES) throw std::logic_error("AudioIn capture block exceeds supported format");
     port->busy = true;
+    [[maybe_unused]] PortBusyGuard busyGuard{*port, lock};
     followDefaultInput(*port, lock);
     const SDL_AudioDeviceID device = port->device;
     const auto now = Clock::now();
@@ -401,7 +411,6 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
     std::memset(block.data() + captured, 0, bytes - captured);
     const bool copied = GuestCopyOut_nid_no_patch(dest, block.data(), bytes);
     lock.lock();
-    port->busy = false;
     if (!copied) return AUDIO_IN_ERROR_INVALID_POINTER;
     return samples;
 }

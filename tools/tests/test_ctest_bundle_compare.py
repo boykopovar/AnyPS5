@@ -542,6 +542,22 @@ class ObservationTests(BundleFixture, unittest.TestCase):
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertFalse(report["summary"]["observed_execution_complete"])
 
+    def test_build_directory_changes_and_missing_values_are_reported(self):
+        baseline = self.bundle()
+        candidate = self.bundle(changes=lambda value: value["test"].update(build_directory="other-build"))
+        report = self.compare(baseline, candidate)
+        self.assertEqual(report["context"]["differences"], [
+            {"field": "test.build_directory", "baseline": "synthetic-build", "candidate": "other-build"}])
+        self.assertTrue(report["summary"]["paired_observations_complete"])
+        self.assertFalse(report["summary"]["observed_execution_complete"])
+
+        self.change(baseline, lambda value: value["test"].pop("build_directory"))
+        self.change(candidate, lambda value: value["test"].update(build_directory=None))
+        report = self.compare(baseline, candidate)
+        self.assertIn({"field": "test.build_directory", "baseline": None, "candidate": None},
+                      report["context"]["unknowns"])
+        self.assertFalse(report["summary"]["observed_execution_complete"])
+
     def test_matching_observed_cohort_does_not_prove_expected_plan_coverage(self):
         report = self.compare(*self.paired_bundles())
         self.assertTrue(report["summary"]["paired_observations_complete"])
@@ -708,6 +724,28 @@ class CliTests(BundleFixture, unittest.TestCase):
                                     '  "z-failure": passed -> failed', '  "existing-00": failed -> failed'])
         self.assertIn("passed -> missing: 1", text)
         self.assertEqual(len(report["cases"]), 54)
+
+    def test_text_preserves_step_failure_with_unchanged_passing_cases(self):
+        baseline, candidate = self.paired_bundles()
+        self.change(candidate, lambda value: value["test"].update(step_outcome="failure"))
+        code, out, err = self.cli(baseline, candidate)
+        self.assertEqual(code, 0, err)
+        left, right = out.split("candidate:", 1)
+        self.assertIn("step outcome: success; exit code: unknown", left)
+        self.assertIn("step outcome: failure; exit code: unknown", right)
+        self.assertIn("passed -> passed: 1", out)
+        self.assertIn("Paired retained observations: complete", out)
+
+        self.change(baseline, lambda value: value["test"].update(step_outcome=None, exit_code=0))
+        self.change(candidate, lambda value: value["test"].update(exit_code=8))
+        report = self.compare(baseline, candidate)
+        report["gaps"] *= 21
+        original = copy.deepcopy(report)
+        text = subject.render_ctest_bundle_comparison(report)
+        self.assertEqual(report, original)
+        self.assertIn("Evidence gaps (showing 20 of", text)
+        self.assertIn("step outcome: unknown; exit code: 0", text)
+        self.assertIn("step outcome: failure; exit code: 8", text)
 
     def test_json_report_generation_zero_is_not_a_test_pass(self):
         baseline, candidate = self.paired_bundles([failure()])

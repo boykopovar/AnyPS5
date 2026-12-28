@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedOptional.hpp"
 
 #include <array>
 #include <cstdio>
@@ -27,6 +28,15 @@ static bool FaultsAsNotImplemented(Function function, const char* name) {
         static_cast<void>(function());
     } catch (const std::runtime_error& error) {
         return std::string(error.what()) == std::string(name) + " not implemented";
+    }
+    return false;
+}
+
+static bool RejectsNullResult(const WebCore::AffineTransform* transform) {
+    try {
+        static_cast<void>(_ZNK7WebCore15AffineTransform7inverseEv(nullptr, transform));
+    } catch (const std::invalid_argument&) {
+        return true;
     }
     return false;
 }
@@ -74,9 +84,13 @@ int main() {
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore15AffineTransformC2Edddddd(unreadable, 2, 0, 0, 2, 1, 1); return 0; },
         "_ZN7WebCore15AffineTransformC1Edddddd"));
 
-    Require(FaultsAsNotImplemented([&] { return _ZNK7WebCore15AffineTransform7inverseEv(unreadable); }, "_ZNK7WebCore15AffineTransform7inverseEv"));
-    const WebCore::OptionalAffineTransform inverse = _ZNK7WebCore15AffineTransform7inverseEv(readOnly);
-    Require(inverse.m_engaged && inverse.m_value.m_transform == WebCore::AffineTransform{}.m_transform);
+    unsigned char result[56];
+    Require(FaultsAsNotImplemented([&] { return _ZNK7WebCore15AffineTransform7inverseEv(result, unreadable); }, "_ZNK7WebCore15AffineTransform7inverseEv"));
+    ReturnedOptional::ForEachProgram([&](NKWebKit::WebKitVersion version) {
+        const auto inverse = ReturnedOptional::Read<WebCore::AffineTransform>(version, _ZNK7WebCore15AffineTransform7inverseEv, readOnly);
+        Require(inverse && inverse->m_transform == WebCore::AffineTransform{}.m_transform);
+        Require(RejectsNullResult(readOnly));
+    });
 
     WebCore::AffineTransform target{};
     _ZN7WebCore15AffineTransformC1Edddddd(&target, 2, 0, 0, 2, 10, 20);
