@@ -748,10 +748,11 @@ class AbRotationTests(unittest.TestCase):
 
     def test_unmarked_log_diagnostic_names_the_run(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cold run.log"
+            path = Path(directory) / "cold run-\u00e9.log"
             path.write_text("[present] ordinary run", encoding="utf-8")
             for flags in ([], ["--json"]):
                 result = subprocess.run([sys.executable, ab_split.__file__, path, *flags],
+                                        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                                         capture_output=True, encoding="utf-8", timeout=10)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")

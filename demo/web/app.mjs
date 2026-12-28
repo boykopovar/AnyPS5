@@ -476,9 +476,37 @@ function renderResult() {
   $("result-note").hidden = mode === "disk";
 }
 
+function droppedInput(item) {
+  const entry = item.webkitGetAsEntry?.();
+  if (entry?.isDirectory) return { name: entry.name, folder: entry };
+  const file = item.getAsFile();
+  return { name: file.name, file };
+}
+
+async function readFolder(folder, active) {
+  const files = [];
+  const folders = [folder];
+  while (folders.length) {
+    const reader = folders.pop().createReader();
+    let entries;
+    do {
+      entries = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!active()) return null;
+      folders.push(...entries.filter(entry => entry.isDirectory));
+      files.push(...await Promise.all(entries.filter(entry => entry.isFile).map(async entry => ({
+        path: entry.fullPath.slice(1),
+        file: await new Promise((resolve, reject) => entry.file(resolve, reject))
+      }))));
+      if (!active()) return null;
+    } while (entries.length);
+  }
+  return files;
+}
+
 async function selectInputs(inputs) {
   if (working || !supported || !inputs.length) return;
-  if (inputs.some(input => !input.files && !input.name.toLowerCase().endsWith(".zip")) || (inputs.length > 1 && inputs.some(input => input.files))) {
+  const isFolder = input => Boolean(input.files || input.folder);
+  if (inputs.some(input => !isFolder(input) && !input.name.toLowerCase().endsWith(".zip")) || (inputs.length > 1 && inputs.some(isFolder))) {
     await fail(() => translate(locale, "batchZipOnly"), { input: inputs.map(item => item.name).filter(Boolean).join(", ") });
     return;
   }
@@ -505,8 +533,9 @@ async function selectInputs(inputs) {
   $("progress").removeAttribute("value");
   lock(true);
   update();
+  let currentWorker;
   try {
-    const currentWorker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+    currentWorker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
     worker = currentWorker;
     currentWorker.onmessage = event => onMessage(event, currentWorker);
     currentWorker.onerror = event => {
@@ -515,9 +544,16 @@ async function selectInputs(inputs) {
     currentWorker.onmessageerror = () => {
       if (currentWorker === worker) return fail(() => translate(locale, "workerStopped"));
     };
+    if (inputs[0].folder) {
+      const { name, folder } = inputs[0];
+      const files = await readFolder(folder, () => currentWorker === worker);
+      if (!files) return;
+      inputs = [{ name, files }];
+    }
     currentWorker.postMessage({ type: "inspect", inputs, locale });
     loadReleaseInfo();
   } catch (error) {
+    if (currentWorker && currentWorker !== worker) return;
     await fail(error.message);
   }
 }
@@ -572,7 +608,7 @@ $("drop").ondrop = event => {
   event.preventDefault();
   $("drop").classList.remove("dragging");
   if (working) return;
-  selectInputs([...event.dataTransfer.files].map(file => ({ name: file.name, file })));
+  selectInputs([...event.dataTransfer.items].filter(item => item.kind === "file").map(droppedInput));
 };
 for (const id of ["save", "acknowledge"]) $(id).addEventListener("change", update);
 $("target").addEventListener("change", () => {

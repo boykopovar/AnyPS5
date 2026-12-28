@@ -4,6 +4,7 @@
 #include FT_SYNTHESIS_H
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 #include FT_GASP_H
 #include FT_CID_H
@@ -110,7 +111,10 @@ FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_
 bool ReadFontFile(const char* path, std::vector<unsigned char>& bytes) {
     std::filesystem::path hostPath;
     if (ResolvePathError_nid_no_patch(path, hostPath) != 0) return false;
-    std::ifstream file(hostPath, std::ios::binary);
+    std::error_code error;
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
+    if (error) return false;
+    std::ifstream file(nativePath, std::ios::binary);
     if (!file) return false;
     bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     return !file.bad();

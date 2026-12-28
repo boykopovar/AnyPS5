@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedObject.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -75,8 +77,12 @@ std::u16string Wide(const char* data) {
 StringBuilder NewBuilder(bool crashOnOverflow = true) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = crashOnOverflow;
-    builder.is8Bit = true;
     return builder;
+}
+
+bool IsNarrow(const StringBuilder& builder) {
+    const auto* impl = builder.buffer ? builder.buffer : builder.string.impl;
+    return !impl || (impl->hashAndFlags & 4);
 }
 
 void Free(StringBuilder& builder) {
@@ -94,7 +100,7 @@ TextStream NewStream(bool multiLine = true, unsigned flags = 0) {
 
 std::u16string Release(TextStream& stream) {
     auto result = _ZN3WTF10TextStream7releaseEv(&stream);
-    Check(!stream.text.buffer && !stream.text.string.impl && !stream.text.length && stream.text.is8Bit && !stream.text.characters8);
+    Check(!stream.text.buffer && !stream.text.string.impl && !stream.text.length);
     return Units(result);
 }
 
@@ -108,52 +114,59 @@ void TestAppendCharacters() {
     Check(!builder.buffer && !builder.length);
     Throws([&] { _ZN3WTF13StringBuilder16appendCharactersEPKhj(&builder, nullptr, 1); });
     Append8(builder, "abc");
-    Check(builder.buffer && builder.buffer->length == 16 && builder.length == 3 && builder.is8Bit);
-    Check(builder.characters8 == builder.buffer->data && Contents(builder) == u"abc");
+    Check(builder.buffer && builder.buffer->length == 16 && builder.length == 3 && IsNarrow(builder));
+    Check(Contents(builder) == u"abc");
     Append8(builder, "defghijklmnop");
     Check(builder.buffer->length == 16 && builder.length == 16);
     Append8(builder, "q");
     Check(builder.buffer->length == 32 && Contents(builder) == u"abcdefghijklmnopq");
     const char16_t latin = u'\xe9';
     _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&builder, &latin, 1);
-    Check(builder.is8Bit && builder.length == 18);
+    Check(IsNarrow(builder) && builder.length == 18);
     const char16_t wide[] = u"\x263a!";
     _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&builder, wide, 2);
-    Check(!builder.is8Bit && !(builder.buffer->hashAndFlags & 4) && builder.buffer->length == 64 && builder.length == 20);
-    Check(builder.characters16 == builder.buffer->data && Contents(builder) == u"abcdefghijklmnopq\xe9\x263a!");
+    Check(!IsNarrow(builder) && builder.buffer->length == 64 && builder.length == 20);
+    Check(Contents(builder) == u"abcdefghijklmnopq\xe9\x263a!");
     Append8(builder, "\xff");
     Check(Contents(builder) == u"abcdefghijklmnopq\xe9\x263a!\xff");
     Free(builder);
 
     auto widened = NewBuilder();
     _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&widened, wide, 1);
-    Check(!widened.is8Bit && widened.buffer->length == 16 && Contents(widened) == u"\x263a");
+    Check(!IsNarrow(widened) && widened.buffer->length == 16 && Contents(widened) == u"\x263a");
     Free(widened);
 }
 
 void TestOverflow() {
+    constexpr unsigned overflowedLength = 0xFFFFFFFF;
+    StringImpl huge{4, 0x7FFFFFF0, "", 4};
     auto recording = NewBuilder(false);
-    recording.length = 0x7FFFFFF0;
+    recording.buffer = &huge;
+    recording.length = huge.length;
     Append8(recording, "0123456789abcdefg");
-    Check(recording.overflowed && !recording.buffer && recording.length == 0x7FFFFFF0);
+    Check(recording.length == overflowedLength && recording.buffer == &huge && huge.refCount == 4);
     Append8(recording, "a");
-    _ZN3WTF13StringBuilder15reserveCapacityEj(&recording, 4);
-    Check(recording.overflowed && !recording.buffer);
+    const char16_t unit = u'x';
+    _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&recording, &unit, 1);
+    _ZN3WTF13StringBuilder15reserveCapacityEj(&recording, 0x7FFFFFFF);
+    _ZN3WTF13StringBuilder11shrinkToFitEv(&recording);
+    Check(recording.length == overflowedLength && recording.buffer == &huge && huge.refCount == 4);
+    Throws([&] { _ZNK3WTF13StringBuilder11reifyStringEv(&recording); });
     TextStream stream = NewStream();
     stream.text.shouldCrashOnOverflow = false;
-    stream.text.overflowed = true;
+    stream.text.length = 0x80000000;
     Throws([&] { _ZN3WTF10TextStream7releaseEv(&stream); });
 
     auto crashing = NewBuilder();
-    crashing.length = 0x7FFFFFF0;
+    crashing.buffer = &huge;
+    crashing.length = huge.length;
     Throws([&] { Append8(crashing, "0123456789abcdefg"); });
-    Check(crashing.overflowed);
 
     auto wrapping = NewBuilder(false);
-    wrapping.length = 0x7FFFFFFF;
-    const char16_t unit = u'x';
-    Throws([&] { _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&wrapping, &unit, 0xFFFFFFFF); });
-    Check(!wrapping.overflowed);
+    wrapping.buffer = &huge;
+    wrapping.length = huge.length;
+    _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&wrapping, &unit, 0xFFFFFFFF);
+    Check(wrapping.length == overflowedLength && huge.refCount == 4);
 }
 
 void TestReserveCapacity() {
@@ -161,7 +174,7 @@ void TestReserveCapacity() {
     _ZN3WTF13StringBuilder15reserveCapacityEj(&builder, 0);
     Check(!builder.buffer);
     _ZN3WTF13StringBuilder15reserveCapacityEj(&builder, 5);
-    Check(builder.buffer && builder.buffer->length == 5 && builder.length == 0 && builder.characters8 == builder.buffer->data);
+    Check(builder.buffer && builder.buffer->length == 5 && builder.length == 0);
     Append8(builder, "hello");
     auto* first = builder.buffer;
     _ZN3WTF13StringBuilder15reserveCapacityEj(&builder, 3);
@@ -173,7 +186,7 @@ void TestReserveCapacity() {
     auto text = Make16(u"\x3b1\x3b2");
     TextStream stream = NewStream();
     _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, text);
-    Check(stream.text.string.impl == text.impl && text.impl->refCount == 4 && !stream.text.is8Bit && stream.text.length == 2);
+    Check(stream.text.string.impl == text.impl && text.impl->refCount == 4 && !IsNarrow(stream.text) && stream.text.length == 2);
     _ZN3WTF13StringBuilder15reserveCapacityEj(&stream.text, 10);
     Check(!stream.text.string.impl && stream.text.buffer->length == 10 && !(stream.text.buffer->hashAndFlags & 4));
     Check(Contents(stream.text) == u"\x3b1\x3b2" && text.impl->refCount == 2);
@@ -222,7 +235,7 @@ void TestReifyAndShrink() {
     Append8(shrink, "abc");
     _ZN3WTF13StringBuilder11shrinkToFitEv(&shrink);
     Check(!shrink.buffer && shrink.string.impl && shrink.string.impl->length == 3 && shrink.string.impl->refCount == 2);
-    Check(shrink.characters8 == shrink.string.impl->data && Units(shrink.string) == u"abc");
+    Check(Units(shrink.string) == u"abc");
     _ZN3WTF13StringBuilder11shrinkToFitEv(&shrink);
     Check(shrink.string.impl->length == 3);
 
@@ -243,7 +256,7 @@ void TestQuotedJSON() {
     auto builder = NewBuilder();
     auto text = Make8("a\"b\\\n\x01\x7f\xe9/");
     _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&builder, text);
-    Check(builder.is8Bit && builder.buffer->length == 64);
+    Check(IsNarrow(builder) && builder.buffer->length == 64);
     Check(Contents(builder) == Wide("\"a\\\"b\\\\\\n\\u0001\x7f\xe9/\""));
     Free(builder);
 
@@ -257,7 +270,7 @@ void TestQuotedJSON() {
     Append8(wide, "x");
     auto surrogates = Make16(u"\x263a\xd83d\xde00\xd800-\xdc00\xdbff");
     _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&wide, surrogates);
-    Check(!wide.is8Bit && wide.buffer->length == 64);
+    Check(!IsNarrow(wide) && wide.buffer->length == 64);
     Check(Contents(wide) == u"x\"\x263a\xd83d\xde00\\ud800-\\udc00\\udbff\"");
     Free(wide);
 
@@ -275,12 +288,15 @@ void TestQuotedJSON() {
     Check(Contents(stream.text) == u"abc\"q\"" && stream.text.buffer->length == 16);
     Check(Release(stream) == u"abc\"q\"");
     _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, ascii);
-    Throws([&] { _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&stream.text, surrogates); });
+    _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&stream.text, surrogates);
+    Check(Release(stream) == u"abc\"\x263a\xd83d\xde00\\ud800-\\udc00\\udbff\"");
 
+    StringImpl huge{4, 0x7FFFFFF0, "", 4};
     auto recording = NewBuilder(false);
-    recording.length = 0x7FFFFFF0;
+    recording.buffer = &huge;
+    recording.length = huge.length;
     _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&recording, quoted);
-    Check(recording.overflowed && !recording.buffer);
+    Check(recording.length == 0xFFFFFFFF && recording.buffer == &huge && huge.refCount == 4);
 }
 
 std::u16string Float(float value) {
@@ -354,7 +370,7 @@ void TestTextStreamValues() {
 
     auto empty = NewStream();
     _ZN3WTF10TextStreamlsEd(&empty, 1e21);
-    Check(empty.text.buffer && empty.text.buffer->length == 16 && !empty.text.length);
+    Check(!empty.text.buffer && !empty.text.length);
     Check(Release(empty).empty());
 
     auto integers = NewStream(true, 2);
@@ -394,7 +410,7 @@ void TestTextStreamStrings() {
     _ZN3WTF10TextStreamlsEc(&stream, '<');
     _ZN3WTF10TextStreamlsERKNS_6StringE(&stream, wide);
     _ZN3WTF10TextStreamlsEc(&stream, '>');
-    Check(!stream.text.is8Bit && Release(stream) == u"<\x3a9>");
+    Check(!IsNarrow(stream.text) && Release(stream) == u"<\x3a9>");
 
     URL url{};
     auto address = Make8("https://example.com/");
@@ -566,24 +582,36 @@ void TestFoldCase() {
     Throws([] { _ZNK3WTF6String8foldCaseEv(nullptr); });
 }
 
-void TestNormalizedNFC() {
+template<typename Result>
+void TestNormalizedView(std::uint32_t sdkVersion) {
     using NKWebKit::WtfAbi::StringView;
+    ProgramSdkVersion::Set(sdkVersion);
+    const auto normalize = [](StringView view) { return ReturnedObject<Result>(_ZN3WTF13normalizedNFCENS_10StringViewE, view); };
     auto latin = Make8("e\xE9");
-    StringView latinView{latin.impl->data, latin.impl->length, true};
-    auto latinResult = _ZN3WTF13normalizedNFCENS_10StringViewE(latinView);
-    Check(!latinResult.underlyingString.impl && latinResult.view.data == latin.impl->data && latinResult.view.length == 2 && latinResult.view.is8Bit);
+    auto latinResult = normalize(StringView{latin.impl->data, latin.impl->length, true});
+    Check(!latinResult->underlyingString.impl && latinResult->view.data == latin.impl->data && latinResult->view.length == 2 && latinResult->view.is8Bit);
     auto composed = Make16(u"\x00E9t\x00E9");
-    StringView composedView{composed.impl->data, composed.impl->length, false};
-    auto composedResult = _ZN3WTF13normalizedNFCENS_10StringViewE(composedView);
-    Check(!composedResult.underlyingString.impl && composedResult.view.data == composed.impl->data && !composedResult.view.is8Bit);
+    auto composedResult = normalize(StringView{composed.impl->data, composed.impl->length, false});
+    Check(!composedResult->underlyingString.impl && composedResult->view.data == composed.impl->data && composedResult->view.length == 3 && !composedResult->view.is8Bit);
     auto decomposed = Make16(u"e\x0301x\x212B");
-    StringView decomposedView{decomposed.impl->data, decomposed.impl->length, false};
-    auto decomposedResult = _ZN3WTF13normalizedNFCENS_10StringViewE(decomposedView);
-    Check(Units(decomposedResult.underlyingString) == u"\x00E9x\x00C5" && !Is8(decomposedResult.underlyingString));
-    Check(decomposedResult.view.data == decomposedResult.underlyingString.impl->data && decomposedResult.view.length == 3 && !decomposedResult.view.is8Bit);
-    auto emptyResult = _ZN3WTF13normalizedNFCENS_10StringViewE(StringView{nullptr, 0, false});
-    Check(!emptyResult.underlyingString.impl && emptyResult.view.length == 0);
-    Throws([] { _ZN3WTF13normalizedNFCENS_10StringViewE(StringView{nullptr, 1, false}); });
+    auto decomposedResult = normalize(StringView{decomposed.impl->data, decomposed.impl->length, false});
+    Check(Units(decomposedResult->underlyingString) == u"\x00E9x\x00C5" && !Is8(decomposedResult->underlyingString));
+    Check(decomposedResult->underlyingString.impl->refCount == 2);
+    Check(decomposedResult->view.data == decomposedResult->underlyingString.impl->data && decomposedResult->view.length == 3 && !decomposedResult->view.is8Bit);
+    auto emptyResult = normalize(StringView{nullptr, 0, false});
+    Check(!emptyResult->underlyingString.impl && emptyResult->view.length == 0);
+    Throws([&] { normalize(StringView{nullptr, 1, false}); });
+    Throws([] { _ZN3WTF13normalizedNFCENS_10StringViewE(nullptr, StringView{nullptr, 0, false}); });
+}
+
+void TestNormalizedNFC() {
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05000000u, 0x05ffffffu, 0x06000000u, 0x08600000u, 0x08ffffffu})
+        TestNormalizedView<NKWebKit::WtfAbi::StringViewWithUnderlyingString>(sdkVersion);
+    for (const std::uint32_t sdkVersion : {0x09000000u, 0x13400000u})
+        TestNormalizedView<NKWebKit::WtfAbi::StringViewWithUnderlyingString616>(sdkVersion);
+    TestNormalizedView<NKWebKit::WtfAbi::StringViewWithUnderlyingString>(0);
+    auto latin = Make8("e\xE9");
+    auto composed = Make16(u"\x00E9t\x00E9");
     String null;
     Check(!_ZN3WTF13normalizedNFCERKNS_6StringE(&null).impl);
     unsigned references = composed.impl->refCount;
@@ -599,6 +627,7 @@ void TestNormalizedNFC() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
     TestAppendCharacters();
     TestOverflow();
     TestReserveCapacity();

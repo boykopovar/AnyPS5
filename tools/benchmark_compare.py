@@ -1,4 +1,5 @@
 import argparse
+import bisect
 import errno
 import gzip
 import hashlib
@@ -180,7 +181,7 @@ def benchmark_metrics(intervals):
     fps = count / elapsed if count and elapsed > 0 else None
     if fps is not None and not math.isfinite(fps):
         raise ValueError("selected wall span yields a non-finite FPS")
-    saturated = frames.count(UINT32_MAX)
+    saturated = count - bisect.bisect_left(frames, UINT32_MAX)
     quantiles = {}
     for name, percent in (("p50", 50), ("p90", 90), ("p99", 99), ("max", 100)):
         value = frames[min(count - 1, count * percent // 100)] if count else None
@@ -192,7 +193,7 @@ def benchmark_metrics(intervals):
         "mean_frame_ms": sum(frames) / count / 1000 if count and not saturated else None,
         "frame_ms": quantiles,
         "gpu_busy_ms_per_frame": math.fsum(interval["gpu_busy_ms"] for interval in intervals) / count if count else None,
-        "zero_frames": frames.count(0),
+        "zero_frames": bisect.bisect_right(frames, 0),
         "saturated_frames": saturated,
     }
 
@@ -397,7 +398,10 @@ def compare_benchmark_runs(path, require_matching_context=False):
             total_frames += sum(len(interval["frame_us"]) for interval in loaded["data"]["intervals"])
             if total_frames > MAX_TOTAL_FRAMES:
                 raise ValueError(f"series exceeds {MAX_TOTAL_FRAMES} supplied frames")
-            summary = summarize_benchmark(loaded, attempt.get("intervals"))
+            try:
+                summary = summarize_benchmark(loaded, attempt.get("intervals"))
+            except ValueError as error:
+                raise ValueError(f"{attempt['id']}: {error}") from error
             summary["source"]["path"] = attempt["capture"]
             row["summary"] = summary
             warnings.extend(f"{row['id']}: {warning}" for warning in summary["warnings"])

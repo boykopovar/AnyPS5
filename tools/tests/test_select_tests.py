@@ -1275,6 +1275,26 @@ class CTestIndexFileTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_reordered_selected_tests_cannot_retry_the_wrong_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            failed = f'add_test(failed "{runner}" -c "raise SystemExit(1)")\n'
+            passed = f'add_test(passed "{runner}" --version)\n'
+            registrations = root / "CTestTestfile.cmake"
+            registrations.write_text(failed + passed, encoding="utf-8")
+            (root / "select.tests").write_text('{"2": "passed", "1": "failed"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory]
+            history = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+
+            registrations.write_text(passed + failed, encoding="utf-8")
+            result = subprocess.run([*command, "--rerun-failed"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("Run select again", result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
     def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
