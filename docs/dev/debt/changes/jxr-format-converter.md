@@ -18,9 +18,7 @@
 
 - [PKFormatConverter_Initialize](../../../core/libs/prx/libSceJxr/src/GlueHelpers.cpp) is not measured on a PS5; it follows pinned jxrlib [JXRGluePFC.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGluePFC.c#L2190-L2202): it calls the decoder's guest `GetPixelFormat`, initializes the target/callback, then stores the decoder on success. Its APS5 callback prototype and 96-byte converter record are inferred from pinned [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L495-L563) and [JXRGlue.h](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.h#L586-L607). Closes when: console ABI/layout are verified by attributable measurement or disassembly.
 
-## change remaining additional stubs
-
-- The 6 remaining additional stubs in [Export.cpp](../../../core/libs/prx/libSceJxr/Export.cpp) are present in the pinned firmware 13.60 `libSceJxr` export inventory. Their parameter lists, return types and behavior are unverified. Parameterless `int` declarations are import-resolution placeholders, not verified ABI prototypes; every entry throws through `NotImplemented_nid_no_patch`. The `_nid_postfix` aliases keep the guest bindings distinct from private native helpers. No runtime functionality is implemented.
+## remove remaining additional stubs
 
 ## change [allocateTileInfo]
 

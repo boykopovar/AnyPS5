@@ -148,6 +148,7 @@ enum class ColorExportPacking : std::uint8_t {
     UintMask10_10_10_2,
     Sint,
     Unorm4_4_4_4Truncated,
+    Unorm10_11_11Truncated,
     UnormTruncated8,
     UnormTruncated16,
     UnormTruncated10_10_10_2,
@@ -192,6 +193,31 @@ inline constexpr std::uint32_t Own = 0u;
 inline constexpr std::uint32_t Component0 = 1u;
 inline constexpr std::uint32_t Zero = 2u;
 inline constexpr std::uint32_t One = 3u;
+
+}
+
+namespace Packed4444Blend {
+
+inline constexpr std::uint32_t Enabled = 1u << 30u;
+inline constexpr std::uint32_t EquationMask = 0x7ffu;
+inline constexpr std::uint32_t AlphaShift = 11u;
+inline constexpr std::uint32_t MappingShift = 22u;
+
+constexpr std::uint32_t EncodeEquation(std::uint32_t source, std::uint32_t destination, std::uint32_t operation) {
+    return source | (destination << 4u) | (operation << 8u);
+}
+
+constexpr std::uint32_t Encode(std::uint32_t mapping, std::uint32_t color, std::uint32_t alpha) {
+    return Enabled | (mapping << MappingShift) | (alpha << AlphaShift) | color;
+}
+
+constexpr bool SupportsFactor(std::uint32_t factor) {
+    return factor <= 9u || factor == 14u;
+}
+
+constexpr bool ValidEquation(std::uint32_t equation) {
+    return SupportsFactor(equation & 0xfu) && SupportsFactor((equation >> 4u) & 0xfu) && (equation >> 8u) <= 4u;
+}
 
 }
 
@@ -279,6 +305,11 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 32> sampleLocations{};
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
+
+    [[nodiscard]] std::optional<std::uint8_t> RuntimeQuadPixelMask() const {
+        if (quadPixelMask == 0xfu || quadSampleMask != std::array<std::uint16_t, 4>{0xffffu, 0xffffu, 0xffffu, 0xffffu}) return std::nullopt;
+        return quadPixelMask;
+    }
 };
 
 struct ShaderVertexBufferResource {
@@ -336,6 +367,7 @@ struct GuestContext {
     std::optional<ShaderFloatMode> floatMode;
     std::span<const std::uint32_t> linkedCallFallbacks;
     std::span<const std::uint32_t> splitState;
+    std::span<const std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;
 };
@@ -454,6 +486,7 @@ struct SpirvTarget {
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool float16HostNans = false;
+    bool float16FusedFma = false;
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
     bool spannedUnreachableStays = false;
@@ -462,6 +495,7 @@ struct SpirvTarget {
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool laneReadShuffle = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
@@ -585,6 +619,7 @@ struct GraphicsCompileContext {
     GraphicsDrawParameters draw;
     std::optional<MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    bool specializedImageSelectors = false;
 };
 
 struct RecompileRequest {
@@ -1117,6 +1152,7 @@ struct CompiledShaderArtifact {
     std::uint32_t runtimeImageCount = 0;
     std::vector<std::uint32_t> runtimeImageResources;
     bool registrationModule = false;
+    bool observesVertexIndex = false;
     std::uint32_t bdaAbiVersion = 0;
     std::uint32_t windowLaneGuards = 0;
     std::uint32_t descriptorFaults = 0;
@@ -1149,6 +1185,7 @@ struct CompiledShaderArtifact {
     std::uint32_t stencilReferenceDword = 0xffffffffu;
     bool bindlessHeap = false;
     std::uint64_t variantId = 0;
+    std::vector<std::uint32_t> liftedOffsetValues;
 };
 
 struct ImageTableRecordLayout {
