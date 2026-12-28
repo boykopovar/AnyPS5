@@ -594,6 +594,38 @@ void TestScaledNan() {
     Require(std::fesetenv(&saved) == 0, "restore scaled NaN environment");
 }
 
+void TestRejectedSign() {
+    const auto signedBase = [](auto parse, const char* text) {
+        char* end = nullptr;
+        *__error_nid_postfix() = 19;
+        Require(parse(text, &end, 1) == 0 && end == text && *__error_nid_postfix() == 19, "signed conversion rejects the sign before the base");
+    };
+    const auto extended = [](auto parse, const char* text) {
+        for (const int base : {0, 10, 37}) {
+            char* end = nullptr;
+            int error = 77;
+            *__error_nid_postfix() = 19;
+            Require(parse(text, &end, base, &error) == 0 && end == text, "rejected sign leaves the end at the start");
+            Require(error == 77 && *__error_nid_postfix() == 19, "rejected sign preserves both errors");
+        }
+    };
+    for (const char* text : {"--7", "++7", " \t+-4", " -+3", "+ 1", "-\t9", "+\n1", "-\v2", "+\f3", "-\r4"}) {
+        signedBase(strtol_nid_postfix, text);
+        signedBase(strtoll_nid_postfix, text);
+        extended(_Stolx_nid_postfix, text);
+        extended(_Stollx_nid_postfix, text);
+    }
+    const char* lone = "-";
+    char* end = nullptr;
+    int error = 77;
+    *__error_nid_postfix() = 19;
+    Require(_Stollx_nid_postfix(lone, &end, 10, &error) == 0 && end == lone && error == 0, "a lone sign clears the error output");
+    Require(strtol_nid_postfix(lone, &end, -1) == 0 && end == lone && *__error_nid_postfix() == InvalidArgument, "a lone sign reaches the base check");
+    const char* repeated = "++1";
+    error = 77;
+    Require(_Stoulx_nid_postfix(repeated, &end, 10, &error) == 0 && end == repeated && error == 0, "unsigned parsing still clears the error");
+}
+
 void TestIntegerErrors() {
     char* end = nullptr;
     int error = 99;
@@ -668,6 +700,9 @@ void TestIntegerOutputsUnmapped() {
     auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
     char* end = nullptr;
     int error = 7;
+    Require(!throws([&] { _Stolx_nid_postfix("-+1", &end, 10, unmappedError); }), "a second sign skips the error output");
+    Require(!throws([&] { _Stollx_nid_postfix("- 1", &end, 1, unmappedError); }), "space after the sign skips the error output");
+    Require(throws([&] { _Stollx_nid_postfix("- 1", unmappedEnd, 1, &error); }) && error == 7, "a rejected sign still writes the end");
     Require(throws([&] { _Stollx_nid_postfix("12", &end, 10, unmappedError); }), "_Stollx with an unwritable error output throws");
     Require(throws([&] { _Stoullx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoullx with an unwritable error output throws");
     Require(throws([&] { _Stoulx_nid_postfix("12", &end, 10, unmappedError); }), "_Stoulx with an unwritable error output throws");
@@ -1124,6 +1159,7 @@ int main() {
     TestFloatErrors();
     TestScaledHexadecimal();
     TestScaledNan();
+    TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
     TestArithmetic();
