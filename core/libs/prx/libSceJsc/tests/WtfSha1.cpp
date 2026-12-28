@@ -697,6 +697,12 @@ int main() {
         Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(unmappedString, &validDecoder); }), __LINE__);
         Check(ThrowsInvalidArgument([&] { (void)_ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(&validString, unmappedDecoder); }), __LINE__);
 
+        PersistenceEncoder oversizedEncoder{};
+        oversizedEncoder.buffer = oversizedEncoder.inlineBuffer;
+        oversizedEncoder.capacity = 2 * sizeof(oversizedEncoder.inlineBuffer);
+        oversizedEncoder.size = sizeof(oversizedEncoder) + 64;
+        Check(ThrowsInvalidArgument([&] { _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(&oversizedEncoder, &validDigest); }), __LINE__);
+
         auto badBufDecoder = validDecoder;
         badBufDecoder.bufferPosition = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x10});
         badBufDecoder.bufferEnd = badBufDecoder.bufferPosition + 32;
