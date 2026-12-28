@@ -33,6 +33,7 @@ WRITE_PAUSE = 1.0
 COMMENT = (f"{MARKER}\nThis pull request is labeled `perf`, so it needs the summary line of a capture on `main` and one with the change, "
            "from the same title, scene and machine, as the Performance report form asks. "
            "Please paste both `aps5-summary.jsonl` lines, attach the two traces and add the output of `tools/trace_digest.py`.")
+TRANSIENT_HTTP_STATUS = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:status(?:\s+code)?\s+)?(?:500|502|503|504)\b|\bstatus(?:\s+code)?\s*[:= ]\s*(?:500|502|503|504)\b|\breturned error:\s*(?:500|502|503|504)\b", re.I)
 
 
 def gh(*args, attempts=3, delay=0.5):
@@ -43,10 +44,11 @@ def gh(*args, attempts=3, delay=0.5):
             raise ValueError("GitHub CLI 'gh' is required on PATH") from error
         if result.returncode == 0:
             return result.stdout
-        transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond",
-                                                          "An existing connection was forcibly closed by the remote host",
-                                                          "An established connection was aborted"))
+        transient = bool(TRANSIENT_HTTP_STATUS.search(result.stderr)) or any(phrase in result.stderr for phrase in (
+            "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
+            "A connection attempt failed because the connected party did not properly respond",
+            "An existing connection was forcibly closed by the remote host",
+            "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
@@ -257,7 +259,19 @@ def pull(data):
 def commented(repo, number):
     out = gh("api", "--paginate", f"repos/{repo}/issues/{number}/comments",
              "--jq", f'[.[] | select(.body | contains("{MARKER}"))] | length')
-    return sum(int(count) for count in out.split())
+    counts = out.split()
+    if not counts:
+        raise ValueError("marker-count response is empty")
+    total = 0
+    for count in counts:
+        try:
+            value = int(count)
+        except ValueError as error:
+            raise ValueError(f"invalid marker count: {count!r}") from error
+        if value < 0:
+            raise ValueError(f"marker count must be nonnegative: {count!r}")
+        total += value
+    return total
 
 
 def process(repo, pr, dry_run, comment=True):
@@ -322,6 +336,10 @@ def main(argv=None):
         parser.error("--pr must be positive")
     if args.pr is not None and args.base is not None:
         parser.error("--base is only used with --all")
+    if args.base is not None:
+        args.base = args.base.strip()
+        if not args.base:
+            parser.error("--base must not be empty")
     if args.json and not args.dry_run:
         parser.error("--json requires --dry-run")
     try:
@@ -339,10 +357,11 @@ def main(argv=None):
     for pr in prs:
         try:
             add, remove, post = process(repo, pr, args.dry_run, comment=args.pr is not None)
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, ValueError) as error:
             failed.append(pr["number"])
-            plans.append({"number": pr["number"], "error": (error.stderr or str(error)).strip()})
-            print(f"cannot label #{pr['number']}: {(error.stderr or '').strip()}", file=sys.stderr)
+            detail = (error.stderr or str(error)).strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+            plans.append({"number": pr["number"], "error": detail})
+            print(f"cannot label #{pr['number']}: {detail}", file=sys.stderr)
             continue
         plans.append({"number": pr["number"], "add": sorted(add), "remove": sorted(remove),
                       "comment_marker": MARKER if post else None})

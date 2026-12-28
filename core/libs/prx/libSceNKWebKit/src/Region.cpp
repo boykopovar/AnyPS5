@@ -417,6 +417,11 @@ static bool IsReadableGuestBytes(const void* pointer, std::size_t size) {
     return GuestReadable_nid_no_patch(pointer, size);
 }
 
+static bool IsWritableGuestBytes(void* pointer, std::size_t size) {
+    const GuestArena::HostWrite writeGuard(pointer, size);
+    return writeGuard.Open() && GuestWritable_nid_no_patch(pointer, size);
+}
+
 static bool LoadRegion(RegionFields& fields, const Region* region) {
     if (!IsReadableGuestBytes(region, sizeof(fields)))
         return false;
@@ -677,10 +682,14 @@ static Region& CopyAssignRegion(Region* self, const Region* other, const char* f
 }
 
 static NKWebKit::WtfAbi::TextStream& DumpRegionToStream(NKWebKit::WtfAbi::TextStream* stream, const Region* region, const char* function) {
-    if (!IsReadableGuestBytes(stream, sizeof(NKWebKit::WtfAbi::TextStream)))
+    if (!IsReadableGuestBytes(stream, sizeof(NKWebKit::WtfAbi::TextStream)) ||
+        !IsWritableGuestBytes(stream, sizeof(NKWebKit::WtfAbi::TextStream)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    const GuestArena::HostWrite streamWrite(stream, sizeof(NKWebKit::WtfAbi::TextStream));
-    if (!streamWrite.Open() || !GuestWritable_nid_no_patch(stream, sizeof(NKWebKit::WtfAbi::TextStream)))
+    const std::size_t streamSize = NKWebKit::WtfAbi::StreamSize(*stream);
+    if (!IsReadableGuestBytes(stream, streamSize))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const GuestArena::HostWrite streamWrite(stream, streamSize);
+    if (!streamWrite.Open() || !GuestWritable_nid_no_patch(stream, streamSize))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 
     WTF::Vector<IntRect, 1> rects;
@@ -688,7 +697,7 @@ static NKWebKit::WtfAbi::TextStream& DumpRegionToStream(NKWebKit::WtfAbi::TextSt
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 
     int indent = 0;
-    unsigned char* const indentPtr = reinterpret_cast<unsigned char*>(stream) + offsetof(NKWebKit::WtfAbi::TextStream, indent);
+    unsigned char* const indentPtr = reinterpret_cast<unsigned char*>(&NKWebKit::WtfAbi::Indent(*stream));
     if (!GuestCopyIn_nid_no_patch(&indent, indentPtr, sizeof(indent)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 

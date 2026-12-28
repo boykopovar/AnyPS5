@@ -307,7 +307,10 @@ void testPs4Buffers() {
     ps5.pitch_in_pixel = 64;
     ps5.pixel_format = 0x8000000000000000ull;
     check(expectFailure([&] { sceVideoOutRegisterBuffers2(handle, 3, 5, &second, 1, &ps5, 0, nullptr); }).find("64 KiB alignment") != std::string::npos, "a PS5 buffer was accepted at 4 KiB alignment");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "flip rate 3 was refused before PS4 buffers were registered");
     check(sceVideoOutRegisterBuffers(handle, 0, pair, 2, &attribute) == 0, "the first PS4 set index is not 0");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "registering PS4 buffers changed the range of the flip rate");
+    check(sceVideoOutSetFlipRate(handle, 0) == 0, "flip rate 0 was refused after PS4 buffers were registered");
     void* const third[1] = {storage.data() + 49152};
     auto neighbour = attribute;
     neighbour.width = 48;
@@ -949,8 +952,8 @@ void testControls() {
     check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 was not refused");
     check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 was not refused");
     sceVideoOutClose(handle);
-    expectFailure([&] { sceVideoOutVrrPegToFixedRate(handle, 0, 0); });
-    expectFailure([&] { sceVideoOutVrrUnpegFromFixedRate(handle); });
+    check(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on a closed handle was not refused");
+    check(sceVideoOutVrrUnpegFromFixedRate(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on a closed handle was not refused");
     check(sceVideoOutSetWindowModeMargins(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "window mode margins on a closed handle were not refused");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "closed port retained pending events");
     check(sceKernelDeleteEqueue(queue) == 0, "event queue deletion failed");
@@ -1135,6 +1138,8 @@ void testOverlay() {
 }
 
 void testUnavailable() {
+    check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 needs a display");
+    check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 needs a display");
     const auto message = expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); });
     check(expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); }) == message, "a second open lost the presentation failure");
     std::printf("presentation unavailable: %s\n", message.c_str());
@@ -1870,6 +1875,8 @@ void testFlipMaster() {
     check(waitFor(mainCfg, 1, 20), "the first master flip did not complete");
     check(waitFor(overlayCfg, 1, 11), "the newest overlay slave flip did not complete with the master flip");
     check(waitFor(subCfg, 1, 30), "the sub slave flip did not complete with the master flip");
+    check(status(overlayCfg).processTime == status(mainCfg).processTime, "an overlay slave flip that was ready before the master flip's vblank carries another time than the master flip");
+    check(status(subCfg).processTime == status(mainCfg).processTime, "a sub slave flip that was ready before the master flip's vblank carries another time than the master flip");
 
     check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 12) == 0, "a later overlay slave flip was not accepted");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));

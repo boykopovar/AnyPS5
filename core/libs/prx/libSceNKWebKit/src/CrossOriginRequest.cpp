@@ -121,6 +121,8 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginRequestExports.hpp"
 #include "prx/libSceNKWebKit/include/HttpHeaderMapExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceRequestExports.hpp"
@@ -144,6 +146,7 @@ namespace {
 using NKWebKit::HttpAbi::CommonHeader;
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::HttpAbi::ProgramHeaderName;
 using NKWebKit::HttpAbi::UncommonHeader;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
@@ -170,7 +173,7 @@ struct RawHeaderMap {
 };
 
 struct RawCommonHeader {
-    HTTPHeaderName key{};
+    ProgramHeaderName key{};
     StringImpl* value{nullptr};
 };
 
@@ -473,7 +476,7 @@ bool IsSafeHeader(HTTPHeaderName name, const String& value) {
             || EqualIgnoringCase(mime, u"multipart/form-data") || EqualIgnoringCase(mime, u"text/plain");
     }
     case HTTPHeaderName::Range:
-        return IsSafeRange(text);
+        return NKWebKit::HttpAbi::IsCrossOriginSafeRange(text);
     default:
         return false;
     }
@@ -528,15 +531,15 @@ bool IsSimpleRequestImpl(const String* method, const HTTPHeaderMap* headers, con
         if (!GuestCopyIn_nid_no_patch(commonEntries.data(), rawHeaders.common.buffer, totalBytes))
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         for (const auto& header : commonEntries) {
-            const auto index = static_cast<int>(header.key);
-            if (index < 0 || static_cast<std::size_t>(index) >= NKWebKit::HttpAbi::headerNames.size())
+            const auto name = header.key.Name();
+            if (!name)
                 throw std::invalid_argument("invalid HTTPHeaderName");
             if (header.value) {
                 const StringImpl valueHeader = ReadGuestStringImpl(header.value, function);
                 if (valueHeader.length > 128) return false;
             }
             const String copiedValue = CopyGuestString(header.value, function);
-            if (!IsSafeHeader(header.key, copiedValue)) return false;
+            if (!IsSafeHeader(*name, copiedValue)) return false;
         }
     }
     if (rawHeaders.uncommon.size && !rawHeaders.uncommon.buffer)
@@ -606,6 +609,10 @@ void UpdateRequestImpl(ResourceRequestBase* request, SecurityOrigin* securityOri
 }
 
 }  // namespace
+
+bool NKWebKit::HttpAbi::IsCrossOriginSafeRange(std::u16string_view value) {
+    return ProgramWebKitVersion() == WebKitVersion::V616 && IsSafeRange(value);
+}
 
 extern "C" bool APS5_VABI _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(
     const String& method, const HTTPHeaderMap& headers) {

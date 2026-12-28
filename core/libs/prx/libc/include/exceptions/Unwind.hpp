@@ -469,7 +469,13 @@ inline bool Instructions(const Byte* p, const Byte* end, const Frame& frame, Wor
             break;
         }
         case 10: if (depth == 16) return false; saved[depth++] = state; break;
-        case 11: if (!depth) return false; state = saved[--depth]; break;
+        case 11: {
+            if (!depth) return false;
+            const auto argumentsSize = state.argumentsSize;
+            state = saved[--depth];
+            state.argumentsSize = argumentsSize;
+            break;
+        }
         case 12: case 18: {
             Word reg {};
             if (!TryUleb(p, end, reg)) return false;

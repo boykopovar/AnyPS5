@@ -219,7 +219,7 @@ double HighPart(double x) {
 }
 
 [[gnu::noinline, gnu::cold]] double NegativeIntegerEdom(double x) {
-    errno = EDOM;
+    _Feraise_nid_postfix(0x01);
     volatile double zero = 0.0;
     return (x - x) / zero;
 }

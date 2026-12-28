@@ -209,6 +209,26 @@ static void CheckRenderedClipping(FontHandle font) {
     Require(outside.metrics.width > 0.0f && outside.metrics.Horizontal.advance > 0.0f);
 }
 
+static void CheckOffSurfacePositions(FontHandle font) {
+    const float positions[] = {-3e9f, 3e9f, -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+    for (const float value : positions) {
+        for (const auto& [x, y] : {std::pair{value, 100.0f}, std::pair{10.0f, value}}) {
+            const RenderedGlyph rendered = RenderGlyph(font, x, y, false);
+            Require(rendered.output.UpdateRect.w == 0 || rendered.output.UpdateRect.h == 0);
+            Require(std::all_of(rendered.pixels.begin(), rendered.pixels.end(), [](std::uint8_t pixel) { return pixel == 0; }));
+        }
+    }
+    const float bearing = RenderGlyph(font, 0.0f, 100.0f, false).output.ImageMetrics.bearingX;
+    for (const auto& [height, y] : {std::pair{(1 << 30) + 128, 1.5e9f}, std::pair{std::numeric_limits<int>::max(), 3e9f}}) {
+        RenderedGlyph below;
+        FontRenderSurface tall{};
+        sceFontRenderSurfaceInit(&tall, below.pixels.data(), 128, 1, 128, height);
+        Require(sceFontRenderCharGlyphImageHorizontal(font, 'A', &tall, 0.0f, y, &below.metrics, &below.output) == SCE_FONT_OK);
+        Require(below.output.UpdateRect.h == 0);
+    }
+    Require(std::abs(RenderGlyph(font, 3e9f, 100.0f, false).output.ImageMetrics.bearingX - bearing) <= 512.0f);
+}
+
 static void CheckRenderedSlant(FontHandle font) {
     Require(sceFontSetupRenderScalePixel(font, 40.0f, 40.0f) == SCE_FONT_OK);
     Require(sceFontSetupRenderEffectSlant(font, 0.0f) == SCE_FONT_OK);
@@ -369,6 +389,7 @@ int main() {
     Require(sceFontSetupRenderScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
     CheckRenderedClipping(font);
     CheckRenderedSlant(font);
+    CheckOffSurfacePositions(font);
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontCloseFont(font) == SCE_FONT_OK);

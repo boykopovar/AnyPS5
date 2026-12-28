@@ -30,10 +30,47 @@ def read_input(path):
         raise ValueError(f"{path}: {error}") from error
 
 
+def without_html_comments(text):
+    visible = []
+    position = 0
+    while True:
+        start = text.find("<!--", position)
+        if start == -1:
+            visible.append(text[position:])
+            return "".join(visible)
+        end = text.find("-->", start + 4)
+        if end == -1:
+            line = text.count("\n", 0, start) + 1
+            raise ValueError(f"unterminated HTML comment at line {line}")
+        visible.append(text[position:start])
+        comment = text[start:end + 3]
+        visible.append(" " + "\n" * comment.count("\n") + " ")
+        position = end + 3
+
+
 def tracker_rows(text):
     rows = {}
-    for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+    for line, raw in enumerate(without_html_comments(text).splitlines(), 1):
+        row = raw.strip()
+        cells = []
+        separators = []
+        start = 0
+        backslashes = 0
+        for index, character in enumerate(row):
+            if character == "\\":
+                backslashes += 1
+                continue
+            if character == "|" and backslashes % 2 == 0:
+                cells.append(row[start:index])
+                separators.append(index)
+                start = index + 1
+            backslashes = 0
+        cells.append(row[start:])
+        if separators and separators[0] == 0:
+            cells.pop(0)
+        if separators and separators[-1] == len(row) - 1:
+            cells.pop()
+        cells = [cell.strip() for cell in cells]
         if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
             raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):
@@ -86,12 +123,28 @@ def import_retest(rows, pulls, revision, observed):
             classification = next(iter(libraries.values()))
         imports.append(dict(symbol=name, source=classification, libraries=libraries, **row))
     linked = sorted({number for row in imports for number in row["links"]})
+    prerequisite_numbers = sorted({dependency for number in linked
+                                   for dependency in pulls.get(number, {}).get("depends", [])})
+    prerequisites = {}
+    for number in prerequisite_numbers:
+        pull = pulls.get(number, dict(state="unknown"))
+        prerequisites[number] = dict(state=pull["state"])
+        if pull["state"] == "OPEN":
+            prerequisites[number]["mergeable"] = pull["mergeable"]
     return dict(version=1, revision=revision, observed=observed,
                 revision_differs=observed != revision if observed else None,
                 counts=dict(Counter(row["source"] for row in imports)), imports=imports,
                 pulls={n: pulls.get(n, dict(state="unknown")) for n in linked},
+                prerequisites=prerequisites,
                 limitations="Source estimates only. A stub can be a conditional gap. Review linked patches and data manually. "
                             "Missing links do not exclude ongoing work. Rerun startup to verify.")
+
+
+def pull_state_label(pull):
+    label = pull["state"]
+    if label == "OPEN":
+        label += " " + pull["mergeable"]
+    return label
 
 
 def markdown(report):
@@ -104,10 +157,9 @@ def markdown(report):
         links = []
         for n in row["links"]:
             pr = report["pulls"][n]
-            dep = ", ".join(f"#{d}" for d in pr.get("depends", []))
-            label = pr["state"]
-            if label == "OPEN":
-                label += " " + pr["mergeable"]
+            dep = ", ".join(f"#{d} {pull_state_label(report['prerequisites'][d])}"
+                             for d in pr.get("depends", []))
+            label = pull_state_label(pr)
             links.append(f"#{n} {label}" + (f" depends on {dep}" if dep else ""))
         yield f"| `{row['symbol']}` | {row['line']} | {row['source']} | {', '.join(links) or 'unlinked'} |"
 
