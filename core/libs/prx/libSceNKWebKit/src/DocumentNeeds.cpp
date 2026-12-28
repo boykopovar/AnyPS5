@@ -1,10 +1,12 @@
 #include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
 
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <unordered_set>
 
 namespace NKWebKit {
@@ -50,9 +52,28 @@ bool LoadsAddress(std::u16string_view style) {
     return false;
 }
 
+bool IsAnimationValue(std::u16string_view svgAttribute) {
+    return std::ranges::find(kAnimationValues, svgAttribute) != std::end(kAnimationValues);
+}
+
 bool TakesStyleAddress(std::u16string_view svgAttribute) {
-    const auto isAttribute = [svgAttribute](std::u16string_view name) { return name == svgAttribute; };
-    return std::ranges::any_of(kSvgAttributesWithAddress, isAttribute) || std::ranges::any_of(kAnimationValues, isAttribute);
+    return std::ranges::find(kSvgAttributesWithAddress, svgAttribute) != std::end(kSvgAttributesWithAddress) || IsAnimationValue(svgAttribute);
+}
+
+bool MayNameCursor(std::u16string_view svgAttribute) {
+    return svgAttribute == u"cursor" || IsAnimationValue(svgAttribute);
+}
+
+bool LoadsFragmentAsImage() {
+    return ProgramWebKitVersion() == WebKitVersion::V610;
+}
+
+void CheckStyleText(std::u16string_view style, const std::string& caller, bool isFragmentLoaded) {
+    const auto lowered = Lowered(style);
+    const auto stop = [&](std::u16string_view word) { NotImplemented_nid_no_patch((caller + " with the style text " + EncodeUtf8(word)).c_str()); };
+    for (const auto word : {u"\\"sv, u"@import"sv, u"image-set("sv})
+        if (lowered.find(word) != kNotFound) stop(word);
+    if (isFragmentLoaded ? lowered.find(u"url(") != kNotFound : LoadsAddress(lowered)) stop(u"url(");
 }
 
 bool NamesAnotherDocument(std::u16string_view address) {
@@ -108,7 +129,7 @@ private:
             const auto value = Dom::UnitsOf(attribute.value);
             if (settings.isScriptingEnabled && name.starts_with(u"on")) stop(u"the attribute " + name);
             if (name == u"style") CheckStyle(value, caller + ": a document");
-            else if (isSvg && TakesStyleAddress(name) && LoadsAddress(Lowered(value))) stop(u"the style text url(");
+            else if (isSvg && TakesStyleAddress(name)) CheckStyleText(value, caller + ": a document", MayNameCursor(name) && LoadsFragmentAsImage());
             else if (isSvg && name == u"attributeName" && namesAddress(element, value) && setsAddressToLoad(element)) stopAt(element);
         }
     }
@@ -128,6 +149,9 @@ private:
         case ElementName::HTML_video:
             if (has(element, NodeName::srcAttr) || has(element, NodeName::posterAttr) || hasChild(element, ElementName::HTML_source)) stopAt(element);
             return;
+        case ElementName::HTML_track:
+            if (loadsWithoutMedia(element)) stopAt(element);
+            return;
         case ElementName::HTML_embed:
             if (has(element, NodeName::srcAttr) || has(element, NodeName::typeAttr)) stopAt(element);
             return;
@@ -146,6 +170,9 @@ private:
             return;
         case ElementName::HTML_html:
             if (has(element, NodeName::manifestAttr)) stop(u"the attribute manifest");
+            return;
+        case ElementName::HTML_template_:
+            if (makesShadowRoot(element)) stop(u"the attribute shadowrootmode");
             return;
         case ElementName::HTML_body:
         case ElementName::HTML_table:
@@ -197,6 +224,23 @@ private:
         return element.parentNode && Dom::HasElementName(*element.parentNode, ElementName::HTML_picture);
     }
 
+    static bool loadsWithoutMedia(const Element& track) {
+        const auto* kind = Dom::AttributeValue(track, NodeName::kindAttr);
+        if (!kind || !Dom::AttributeValue(track, NodeName::defaultAttr) || !has(track, NodeName::srcAttr)) return false;
+        const auto name = Lowered(Dom::UnitsOf(kind));
+        if (name == u"captions" || name == u"forced" || name == u"subtitles") return false;
+        const auto* parent = track.parentNode;
+        return parent && (Dom::HasElementName(*parent, ElementName::HTML_audio) || Dom::HasElementName(*parent, ElementName::HTML_video));
+    }
+
+    static bool makesShadowRoot(const Element& element) {
+        if (ProgramWebKitVersion() != WebKitVersion::V616) return false;
+        return std::ranges::any_of(Dom::AttributesOf(element), [](const auto& attribute) {
+            const auto mode = Lowered(Dom::UnitsOf(attribute.value));
+            return Dom::UnitsOf(attribute.name->m_localName) == u"shadowrootmode" && (mode == u"open" || mode == u"closed");
+        });
+    }
+
     static const WtfAbi::StringImpl* addressOf(const Element& element) {
         const auto* address = Dom::AttributeValue(element, NodeName::hrefAttr);
         return address ? address : Dom::AttributeValue(element, NodeName::XLink_hrefAttr);
@@ -242,7 +286,8 @@ private:
         const bool hasAddress = has(element, NodeName::hrefAttr);
         const bool isPreload = relation == u"preload" && (hasAddress || has(element, NodeName::imagesrcsetAttr));
         const bool isPrefetch = relation == u"prefetch" && hasAddress;
-        if (isPreload || isPrefetch || (hasAddress && isStyleSheet(element, relation))) stopAt(element);
+        const bool isModulePreload = relation == u"modulepreload" && hasAddress && ProgramWebKitVersion() == WebKitVersion::V616;
+        if (isPreload || isPrefetch || isModulePreload || (hasAddress && isStyleSheet(element, relation))) stopAt(element);
     }
 
     static bool isStyleSheet(const Element& link, std::u16string relation) {
@@ -278,11 +323,7 @@ private:
 }  // namespace
 
 void CheckStyle(std::u16string_view style, const std::string& caller) {
-    const auto lowered = Lowered(style);
-    const auto stop = [&](std::u16string_view word) { NotImplemented_nid_no_patch((caller + " with the style text " + EncodeUtf8(word)).c_str()); };
-    for (const auto word : {u"\\"sv, u"@import"sv, u"image-set("sv})
-        if (lowered.find(word) != kNotFound) stop(word);
-    if (LoadsAddress(lowered)) stop(u"url(");
+    CheckStyleText(style, caller, LoadsFragmentAsImage() || Lowered(style).find(u"@font-face") != kNotFound);
 }
 
 void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller) {
