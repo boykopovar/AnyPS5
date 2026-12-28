@@ -13,6 +13,8 @@ public:
         return total;
     }
 
+    bool Pending() const { return seen != total; }
+
     std::uint32_t Collect(std::uint64_t value) {
         const auto current = static_cast<std::uint32_t>(value);
         const std::uint32_t finished = current - seen;

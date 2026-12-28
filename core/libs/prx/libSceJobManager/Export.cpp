@@ -189,6 +189,7 @@ public:
     void Advance();
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
+    bool HasPendingCompletion() const { return progress.Pending(); }
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
     void CancelWaits();
 
@@ -606,17 +607,19 @@ void Sequence::FlushCompute(bool syncPoint) {
     if (commandWords - commandUsed < reservedWords) throw std::runtime_error("libSceJobManager: a compute completion did not fit its command buffer");
     auto* const words = commandBegin + commandUsed;
     CommandBuffer buffer{words, words + 8, words, words + 8, nullptr, nullptr, 0};
+    auto next = progress;
     {
         const GuestArena::HostWrite destination(words, 32);
-        if (sceAgcCbReleaseMem(&buffer, 0x2f, 0x200, 1, 3, label, 1, progress.Publish(pendingCompute), 0, 0, 2, 0) == nullptr) {
+        if (sceAgcCbReleaseMem(&buffer, 0x2f, 0x200, 1, 3, label, 1, next.Publish(pendingCompute), 0, 0, 2, 0) == nullptr) {
             throw std::runtime_error("libSceJobManager: a compute completion could not be encoded");
         }
     }
-    pendingCompute = 0;
     const Packet packet{words, static_cast<std::uint32_t>(buffer.cursor_up - words), 0, {}};
+    if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("libSceJobManager: sceAgcDriverSubmitAcb failed for a completion");
+    progress = next;
+    pendingCompute = 0;
     commandUsed += reservedWords;
     reclaimSyncTail = syncPoint;
-    if (sceAgcDriverSubmitAcb(queue, &packet) != 0) throw std::runtime_error("libSceJobManager: sceAgcDriverSubmitAcb failed for a completion");
 }
 
 void Sequence::RetireCompute() {
@@ -812,6 +815,7 @@ void* APS5_VABI ComputeHandlerEntry(void* argument) {
         if (sceKernelGetEventFilter(&event) == UserEventFilter && sceKernelGetEventId(&event) == 0) return nullptr;
         const std::lock_guard guard(manager.lock);
         for (SequenceSlot& slot : manager.computeSequences) slot.value.CollectCompute();
+        if (!manager.running) manager.quiesced.notify_all();
     }
 }
 
@@ -1001,6 +1005,13 @@ void StopManager(Manager& manager) {
         manager.workers[--manager.activeWorkers].thread = nullptr;
     }
     if (manager.computeHandler != nullptr) {
+        {
+            std::unique_lock guard(manager.lock);
+            manager.quiesced.wait(guard, [&manager] {
+                return std::none_of(manager.computeSequences.begin(), manager.computeSequences.end(),
+                    [](const SequenceSlot& slot) { return slot.value.HasPendingCompletion(); });
+            });
+        }
         if (sceKernelAddUserEventEdge(manager.computeEvents, 0) != 0 || sceKernelTriggerUserEvent(manager.computeEvents, 0, nullptr) != 0) {
             throw std::runtime_error("sce::Job::JobManager::shutdown: the compute handler could not be signalled");
         }

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <immintrin.h>
 #include <mutex>
 #include <thread>
@@ -261,11 +262,14 @@ void ConcurrentCase() {
     reader.Done();
 }
 
-enum class GpuBarrier { ComputeOnly, Mixed, CpuAfter, Shutdown, ShutdownBeforeCpu, SubmitAfterStop };
+enum class GpuBarrier { ComputeOnly, Mixed, CpuAfter, Shutdown, ShutdownBeforeCpu, SubmitAfterStop, SubmitWithoutWait };
 
 struct ComputeWait {
     ISequence* sequence;
     const void* lateShader;
+    std::uint32_t& gate;
+    bool skipWait;
+    bool gateAtReturn = false;
     std::atomic<bool> submit{false};
     std::atomic<bool> submitted{false};
     std::atomic<bool> entered{false};
@@ -279,8 +283,10 @@ void APS5_VABI WaitForCompute(void* argument, std::uint32_t) {
         Await(wait.submit);
         Require(wait.sequence->DispatchCompute(wait.lateShader, nullptr, 1, 1, 1, nullptr) == 0);
         wait.submitted.store(true);
+        if (wait.skipWait) return;
     }
     Require(wait.sequence->Wait() == 0);
+    wait.gateAtReturn = std::atomic_ref<std::uint32_t>(wait.gate).load() == 1;
     wait.returned.store(true);
 }
 
@@ -290,25 +296,31 @@ void ShutdownWithComputeWait(Fixture& fixture, ISequence* sequence, std::uint32_
     if (mode == GpuBarrier::Shutdown) Require(sequence->SyncPoint() == 0);
     ISequence* consumer = fixture.Create(nullptr);
     ISequence* marker = fixture.Create(nullptr);
-    ComputeWait wait{sequence, mode == GpuBarrier::SubmitAfterStop ? shader : nullptr};
+    const bool skipWait = mode == GpuBarrier::SubmitWithoutWait;
+    ComputeWait wait{sequence, mode == GpuBarrier::SubmitAfterStop || skipWait ? shader : nullptr, gate, skipWait};
     Require(consumer->Dispatch(WaitForCompute, &wait, 1, nullptr) == 0);
     Await(wait.entered);
     Context canceled;
     Require(marker->Dispatch(Job, &canceled, 1, nullptr) == 0);
-    std::atomic<bool> stopped{false};
+    std::promise<bool> stopped;
+    auto gateAtStop = stopped.get_future();
     std::thread shutdown([&] {
         fixture.Stop();
-        stopped.store(true);
+        stopped.set_value(std::atomic_ref<std::uint32_t>(gate).load() == 1);
     });
     Require(marker->Wait() == 0);
     if (wait.lateShader != nullptr) {
         wait.submit.store(true);
         Await(wait.submitted);
     }
-    Require(!stopped.load() && !wait.returned.load() && !canceled.entered.load());
+    const auto delay = std::chrono::milliseconds(skipWait ? 100 : 0);
+    const bool pending = gateAtStop.wait_for(delay) == std::future_status::timeout;
+    Require(!wait.returned.load() && !canceled.entered.load());
     std::atomic_ref<std::uint32_t>(gate).store(1);
     shutdown.join();
-    Require(wait.returned.load() && !canceled.entered.load() && !skipped.entered.load());
+    Require(pending && gateAtStop.get());
+    Require(skipWait || (wait.returned.load() && wait.gateAtReturn));
+    Require(!canceled.entered.load() && !skipped.entered.load());
 }
 
 void GpuBarrierCase(GpuBarrier mode) {
@@ -339,7 +351,7 @@ void GpuBarrierCase(GpuBarrier mode) {
         Await(context.entered);
     }
     Require(sequence->DispatchCompute(shader.data(), nullptr, 1, 1, 1, nullptr) == 0);
-    if (mode == GpuBarrier::SubmitAfterStop) {
+    if (mode == GpuBarrier::SubmitAfterStop || mode == GpuBarrier::SubmitWithoutWait) {
         ShutdownWithComputeWait(fixture, sequence, gate, mode, shader.data());
         return;
     }
@@ -440,6 +452,7 @@ int main(int argc, char** argv) {
         GpuBarrierCase(GpuBarrier::Shutdown);
         GpuBarrierCase(GpuBarrier::ShutdownBeforeCpu);
         GpuBarrierCase(GpuBarrier::SubmitAfterStop);
+        GpuBarrierCase(GpuBarrier::SubmitWithoutWait);
         AgcDriverShutdown_nid_postfix();
         std::puts("job manager GPU profiler tests passed");
         return 0;
