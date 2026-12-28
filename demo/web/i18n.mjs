@@ -201,6 +201,7 @@ export const messages = {
         "folderAlreadyExists": "The folder {name} already exists. Choose another destination or rename the existing folder.",
         "createOutputFolderFailed": "Could not create output folder {name}: {message}",
         "transactionInactive": "Output directory transaction is no longer active",
+        "archiveCloseFailed": "Could not close the app archive: {message}",
         "discardFileFailed": "Could not discard the output file: {message}",
         "discardFolderFailed": "Could not remove incomplete output folder {name}/: {message}",
 
@@ -426,6 +427,7 @@ export const messages = {
         "folderAlreadyExists": "La carpeta {name} ya existe. Elige otro destino o cambia el nombre de la carpeta existente.",
         "createOutputFolderFailed": "No se pudo crear la carpeta de salida {name}: {message}",
         "transactionInactive": "La transacción del directorio de salida ya no está activa",
+        "archiveCloseFailed": "No se pudo cerrar el archivo de la aplicación: {message}",
         "discardFileFailed": "No se pudo descartar el archivo de salida: {message}",
         "discardFolderFailed": "No se pudo eliminar la carpeta de salida incompleta {name}/: {message}",
 
@@ -651,6 +653,7 @@ export const messages = {
         "folderAlreadyExists": "Der Ordner {name} existiert bereits. Wähle ein anderes Ziel oder benenne den vorhandenen Ordner um.",
         "createOutputFolderFailed": "Ausgabeordner {name} konnte nicht erstellt werden: {message}",
         "transactionInactive": "Die Ausgabeordner-Transaktion ist nicht mehr aktiv",
+        "archiveCloseFailed": "Das App-Archiv konnte nicht geschlossen werden: {message}",
         "discardFileFailed": "Die Ausgabedatei konnte nicht verworfen werden: {message}",
         "discardFolderFailed": "Der unvollständige Ausgabeordner {name}/ konnte nicht entfernt werden: {message}",
 
@@ -876,6 +879,7 @@ export const messages = {
         "folderAlreadyExists": "المجلد {name} موجود بالفعل. اختر وجهة أخرى أو أعد تسمية المجلد الموجود.",
         "createOutputFolderFailed": "تعذّر إنشاء مجلد الإخراج {name}: {message}",
         "transactionInactive": "لم تعد عملية إنشاء مجلد الإخراج نشطة",
+        "archiveCloseFailed": "تعذر إغلاق أرشيف التطبيق: {message}",
         "discardFileFailed": "تعذر حذف ملف الإخراج غير المكتمل: {message}",
         "discardFolderFailed": "تعذر حذف مجلد الإخراج غير المكتمل {name}/: {message}",
 
@@ -1101,6 +1105,7 @@ export const messages = {
         "folderAlreadyExists": "Le dossier {name} existe déjà. Choisissez une autre destination ou renommez le dossier existant.",
         "createOutputFolderFailed": "Impossible de créer le dossier de sortie {name} : {message}",
         "transactionInactive": "Le dossier de sortie n’est plus disponible en écriture",
+        "archiveCloseFailed": "Impossible de fermer l’archive de l’application : {message}",
         "discardFileFailed": "Impossible de supprimer le fichier de sortie : {message}",
         "discardFolderFailed": "Impossible de supprimer le dossier de sortie incomplet {name}/ : {message}",
 
@@ -1326,6 +1331,7 @@ export const messages = {
         "folderAlreadyExists": "A pasta {name} já existe. Escolha outro destino ou renomeie a pasta existente.",
         "createOutputFolderFailed": "Não foi possível criar a pasta de saída {name}: {message}",
         "transactionInactive": "A transação do diretório de saída não está mais ativa",
+        "archiveCloseFailed": "Não foi possível fechar o arquivo do aplicativo: {message}",
         "discardFileFailed": "Não foi possível descartar o arquivo de saída: {message}",
         "discardFolderFailed": "Não foi possível remover a pasta de saída incompleta {name}/: {message}",
 
@@ -1546,6 +1552,7 @@ export const messages = {
         "folderAlreadyExists": "Папка {name} уже существует. Выберите другое место или переименуйте существующую папку.",
         "createOutputFolderFailed": "Не удалось создать папку результата {name}: {message}",
         "transactionInactive": "Транзакция папки результата больше не активна",
+        "archiveCloseFailed": "Не удалось закрыть архив приложения: {message}",
         "discardFileFailed": "Не удалось удалить файл результата: {message}",
         "discardFolderFailed": "Не удалось удалить незавершённую папку результата {name}/: {message}",
         "reportPhase": "Этап: {phase}",
@@ -1764,6 +1771,7 @@ export const messages = {
         "folderAlreadyExists": "{name} klasörü zaten mevcut. Başka bir hedef seçin veya mevcut klasörü yeniden adlandırın.",
         "createOutputFolderFailed": "{name} çıktı klasörü oluşturulamadı: {message}",
         "transactionInactive": "Çıktı dizini işlemi artık etkin değil",
+        "archiveCloseFailed": "Uygulama arşivi kapatılamadı: {message}",
         "discardFileFailed": "Çıktı dosyası silinemedi: {message}",
         "discardFolderFailed": "Tamamlanmamış {name}/ çıktı klasörü kaldırılamadı: {message}",
         "reportPhase": "Aşama: {phase}",

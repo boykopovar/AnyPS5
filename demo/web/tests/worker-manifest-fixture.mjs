@@ -173,6 +173,66 @@ for (const patchText of [undefined, "", "private patch text must not enter the r
   assert.equal(conversion.progress.some(item => item.type === "complete"), false);
   assert.equal(archiveOptions.length, 0);
 }
+{
+  let closes = 0;
+  const inspection = await load(valid("linux"), { Archive: class {
+    async inspect() { throw new Error("bad input"); }
+    async close() { closes++; throw new Error("close failed"); }
+  } });
+  await inspection.self.onmessage({ data: { type: "inspect", locale: "en", inputs: [{ name: "broken.zip" }] } });
+  const errors = inspection.progress.filter(item => item.type === "error");
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].message, translate("en", "errorPrefixed", {
+    name: "broken.zip",
+    message: `bad input\n${translate("en", "archiveCloseFailed", { message: "close failed" })}`
+  }));
+  assert.equal(closes, 1);
+}
+for (const primaryError of ["conversion failed", null]) {
+  let closes = 0;
+  const archiveOptions = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() {
+        if (primaryError) throw new Error(primaryError);
+        return { outputName: "app.elf" };
+      }
+      async close() { closes++; throw new Error("close failed"); }
+    },
+    native: { Convert() { return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "broken.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory" } });
+  const errors = conversion.progress.filter(item => item.type === "error");
+  assert.equal(errors.length, 1);
+  const message = primaryError
+    ? `${primaryError}\n${translate("en", "archiveCloseFailed", { message: "close failed" })}`
+    : translate("en", "archiveCloseFailed", { message: "close failed" });
+  assert.equal(errors[0].message, translate("en", "errorPrefixed", { name: "broken.zip", message }));
+  assert.equal(conversion.progress.some(item => item.type === "complete"), false);
+  assert.equal(closes, 1);
+  assert.equal(archiveOptions.length, 0);
+}
+{
+  let closes = 0;
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() { closes++; }
+    },
+    native: { Convert() { return { ok: true }; } }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "app.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory" } });
+  assert.equal(conversion.progress.filter(item => item.type === "complete").length, 1);
+  assert.equal(conversion.progress.some(item => item.type === "error"), false);
+  assert.equal(closes, 1);
+}
 const batchFolders = [];
 const batchResult = await load(valid("linux"), {
   Archive: class {
