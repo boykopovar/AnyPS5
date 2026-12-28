@@ -288,9 +288,11 @@ void StencilAcrossTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFas
     write(secondDepth, 90u, 12u);
     require(firstDepth, 90u, 12u, "back in the first tiling");
     const auto words = SampledWords(address, extent);
-    Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) != nullptr, what + ": the depth surface was not sampled");
+    const auto sampled = AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{});
+    Require(sampled != nullptr, what + ": the depth surface was not sampled");
     write(secondDepth, 55u, 143u);
     require(firstDepth, 55u, 143u, "back in the first tiling on the reused surface");
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words, AgcDriver::Graphics::DecodeTextureResource(words), VkComponentMapping{}) == sampled, what + ": the sampled surface of the first tiling was not reused");
 }
 
 void TileModeSwitchWithOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode first, TextureTileMode second) {
