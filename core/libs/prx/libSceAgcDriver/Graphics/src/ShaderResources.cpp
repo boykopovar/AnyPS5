@@ -6198,7 +6198,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         proved.epoch = 0;
         return false;
     }
-    synchronizeGuestBuffers(moved);
+    synchronizeGuestBuffers(moved, true);
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -10069,7 +10069,7 @@ void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout l
     if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
 }
 
-void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved) const {
+void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved, bool revalidating) const {
     for (const auto written : {true, false}) {
         for (std::size_t index = 0; index < allocations.size(); ++index) {
             const auto& item = allocations[index];
@@ -10082,7 +10082,7 @@ void ShaderResources::synchronizeGuestBuffers(std::span<const MovedBuffer> moved
                 RequireNoMultisampleColorTarget(address, bytes, "a shader buffer write");
             }
             else {
-                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, DepthReadCause::Access);
+                RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, revalidating ? DepthReadCause::CachedRead : DepthReadCause::Access);
                 PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
                 RequireNoMultisampleColorTarget(address, bytes, "a shader buffer read");
             }
