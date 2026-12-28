@@ -528,6 +528,34 @@ std::optional<std::size_t> CallNesting(const std::vector<std::uint32_t>& spirv, 
     return deepest;
 }
 
+std::optional<std::size_t> EntryCallNesting(const std::vector<std::uint32_t>& spirv, const char* callee) {
+    std::uint32_t entry = 0;
+    std::uint32_t calleeId = 0;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        if (opcode == spv::OpEntryPoint) entry = spirv[at + 2u];
+        if (opcode == spv::OpName && std::strcmp(reinterpret_cast<const char*>(&spirv[at + 2u]), callee) == 0) calleeId = spirv[at + 1u];
+    }
+    if (entry == 0u || calleeId == 0u) return std::nullopt;
+    std::optional<std::size_t> deepest;
+    std::vector<std::uint32_t> merges;
+    bool inside = false;
+    for (std::size_t at = 5; at < spirv.size() && (spirv[at] >> 16u) != 0u; at += spirv[at] >> 16u) {
+        const auto opcode = spirv[at] & 0xffffu;
+        if (opcode == spv::OpFunction) {
+            inside = spirv[at + 2u] == entry;
+            merges.clear();
+        }
+        if (!inside) continue;
+        if (opcode == spv::OpSelectionMerge || opcode == spv::OpLoopMerge) merges.push_back(spirv[at + 1u]);
+        if (opcode == spv::OpLabel) {
+            while (!merges.empty() && merges.back() == spirv[at + 1u]) merges.pop_back();
+        }
+        if (opcode == spv::OpFunctionCall && spirv[at + 3u] == calleeId) deepest = std::max(deepest.value_or(0u), merges.size());
+    }
+    return deepest;
+}
+
 bool ReturnsBeforeCall(const std::vector<std::uint32_t>& spirv, const char* caller, const char* callee) {
     std::uint32_t callerId = 0;
     std::uint32_t calleeId = 0;
@@ -799,4 +827,32 @@ void RunBdaContractTests() {
     anchoredHalf.storage16 = true;
     const auto anchoredHalfUsage = narrowUsage(MakeBdaAnchoredReadTestShader(anchoredHalf, true));
     AgcDriver::Graphics::Require(anchoredHalfUsage.capability && anchoredHalfUsage.extension && anchoredHalfUsage.types != 0u && anchoredHalfUsage.loads != 0u, "an anchored 16-bit BDA read on a 16-bit storage target did not use a halfword load");
+    const auto oddHalfRead = MakeBdaTestShader(0x7fff12340001ULL, 16, 0, true);
+    const auto oddHalfProbe = EntryCallNesting(oddHalfRead, "probe_bda_pointer");
+    AgcDriver::Graphics::Require(oddHalfProbe.has_value() && *oddHalfProbe >= 1u, "an odd 16-bit BDA read probes the address before checking its parity");
+    const auto bindlessHalfRead = MakeBdaTestShader(0x7fff12340000ULL, 16, 0, true, true);
+    const auto halfUsage = narrowUsage(bindlessHalfRead);
+    AgcDriver::Graphics::Require(halfUsage.loads != 0u, "a bindless 16-bit BDA read on a 16-bit storage target did not use a halfword load");
+    std::uint32_t headerVariable = 0u;
+    std::unordered_set<std::uint32_t> halfTypes;
+    std::unordered_set<std::uint32_t> halfPointers;
+    std::unordered_set<std::uint32_t> selects;
+    std::unordered_set<std::uint32_t> headerAccess;
+    std::uint32_t headerLoads = 0u;
+    std::uint32_t selectedHalfAddresses = 0u;
+    for (std::size_t at = 5u; at < bindlessHalfRead.size();) {
+        const auto count = bindlessHalfRead[at] >> 16u;
+        AgcDriver::Graphics::Require(count != 0u && at + count <= bindlessHalfRead.size(), "malformed shader while scanning bindless halfword reads");
+        const auto words = std::span(bindlessHalfRead).subspan(at, count);
+        const auto op = static_cast<spv::Op>(words[0] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[2] == spv::DecorationBinding && words[3] == BindlessImageAbi::HeaderBinding) headerVariable = words[1];
+        if (op == spv::OpTypeInt && count == 4u && words[2] == 16u) halfTypes.insert(words[1]);
+        if (op == spv::OpTypePointer && count == 4u && words[2] == spv::StorageClassPhysicalStorageBuffer && halfTypes.contains(words[3])) halfPointers.insert(words[1]);
+        if (op == spv::OpSelect && count == 6u && headerVariable != 0u) selects.insert(words[2]);
+        if (op == spv::OpAccessChain && count >= 4u && headerVariable != 0u && words[3] == headerVariable) headerAccess.insert(words[2]);
+        if (op == spv::OpLoad && count >= 4u && headerAccess.contains(words[3])) ++headerLoads;
+        if (op == spv::OpConvertUToPtr && count >= 4u && halfPointers.contains(words[1]) && selects.contains(words[3])) ++selectedHalfAddresses;
+        at += count;
+    }
+    AgcDriver::Graphics::Require(headerLoads >= 2u && selectedHalfAddresses != 0u, "a bindless 16-bit BDA read did not load through the header fallback address");
 }

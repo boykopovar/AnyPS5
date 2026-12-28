@@ -229,10 +229,13 @@ std::uint32_t EmitBdaBytes(SpirvEmitterState& state, std::uint32_t address, std:
 
 std::uint32_t EmitBdaHalfword(SpirvEmitterState& state, std::uint32_t address, std::uint32_t instruction, std::uint32_t accessMask) {
     if (!BdaStorage16Available(state) || state.bdaProbeFunction == 0u) return EmitBdaBytes(state, address, 2u, instruction, accessMask);
-    const auto physical = EmitBdaProbePhysical(state, state.bdaProbeFunction, address, 2u, instruction);
+    const auto aligned = Unary(state, spv::OpLogicalNot, TypeBool(state), BdaAddressHalfwordUnaligned(state, address));
+    const auto physical = EmitValueOrDefaultIfCondition(state, aligned, TypeScalarU64(state), BdaConstant(state, 0u), [&] {
+        return EmitBdaProbePhysical(state, state.bdaProbeFunction, address, 2u, instruction);
+    });
     const auto usable = BdaPhysicalHalfwordAligned(state, physical);
     return EmitValueIfElse(state, usable, TypeU32(state), [&] {
-        return EmitBdaHalfwordLoad(state, physical, accessMask);
+        return EmitBdaHalfwordLoad(state, BdaReadAddress(state, physical, usable), accessMask);
     }, [&] {
         return EmitBdaBytes(state, address, 2u, instruction, accessMask);
     });
@@ -743,7 +746,6 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
     const bool nativeHalf = bits == 16u && BdaStorage16Available(state);
     auto direct = BdaAnchorHolds(state, anchor, low, static_cast<std::int32_t>(static_cast<std::uint32_t>(immediate) + first * 4u), bytes, translated);
     if (bits == 32u) direct = Binary(state, spv::OpLogicalAnd, boolean, direct, Unary(state, spv::OpLogicalNot, boolean, BdaAddressUnaligned(state, translated)));
-    else if (nativeHalf) direct = Binary(state, spv::OpLogicalAnd, boolean, direct, Unary(state, spv::OpLogicalNot, boolean, BdaAddressHalfwordUnaligned(state, translated)));
     const auto directLabel = state.module.AllocateId();
     const auto lookupLabel = state.module.AllocateId();
     const auto merge = state.module.AllocateId();
@@ -762,21 +764,29 @@ std::array<std::uint32_t, 4> EmitAnchoredBdaRead(SpirvEmitterState& state, const
             if (coherent) state.module.AddFunction(spv::OpAtomicLoad, u32, directValues[dword], pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
             else state.module.AddFunction(spv::OpLoad, u32, directValues[dword], pointer, BdaAccessMask(false), 4u);
         }
-    } else if (nativeHalf) {
-        directValues[0] = EmitBdaHalfwordLoad(state, translated, BdaAccessMask(coherent));
     } else {
-        const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
-        const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
-        auto value = ConstantU32(state, 0u);
-        for (std::uint32_t byte = 0; byte < bytes; ++byte) {
-            const auto element = byte == 0u ? translated : Binary(state, spv::OpIAdd, u64, translated, BdaConstant(state, byte));
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, element);
-            const auto loaded = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, byteType, loaded, pointer, BdaAccessMask(coherent || bits == 16u), 1u);
-            value = Binary(state, spv::OpBitwiseOr, u32, value, Binary(state, spv::OpShiftLeftLogical, u32, Unary(state, spv::OpUConvert, u32, loaded), ConstantU32(state, byte * 8u)));
+        const auto byteLoads = [&] {
+            const auto byteType = state.module.Type(spv::OpTypeInt, 8u, 0u);
+            const auto bytePointer = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, byteType);
+            auto value = ConstantU32(state, 0u);
+            for (std::uint32_t byte = 0; byte < bytes; ++byte) {
+                const auto element = byte == 0u ? translated : Binary(state, spv::OpIAdd, u64, translated, BdaConstant(state, byte));
+                const auto pointer = state.module.AllocateId();
+                state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, element);
+                const auto loaded = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, byteType, loaded, pointer, BdaAccessMask(coherent || bits == 16u), 1u);
+                value = Binary(state, spv::OpBitwiseOr, u32, value, Binary(state, spv::OpShiftLeftLogical, u32, Unary(state, spv::OpUConvert, u32, loaded), ConstantU32(state, byte * 8u)));
+            }
+            return value;
+        };
+        if (nativeHalf) {
+            const auto aligned = Unary(state, spv::OpLogicalNot, boolean, BdaAddressHalfwordUnaligned(state, translated));
+            directValues[0] = EmitValueIfElse(state, aligned, u32, [&] {
+                return EmitBdaHalfwordLoad(state, translated, BdaAccessMask(coherent));
+            }, byteLoads);
+        } else {
+            directValues[0] = byteLoads();
         }
-        directValues[0] = value;
     }
     const auto directExit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
@@ -851,15 +861,15 @@ void EmitBdaStoreValue(SpirvEmitterState& state, const IrValue& inst, std::uint3
     if (nativeHalf) {
         const auto unaligned = BdaAddressUnaligned(state, address);
         const auto twoAligned = BdaAddressTwoAligned(state, address);
-        const auto physical = EmitValueOrDefaultIfCondition(state, unaligned, TypeScalarU64(state), BdaConstant(state, 0u), [&] {
-            return EmitBdaProbePhysical(state, state.bdaWriteProbeFunction, address, 4u, instruction);
-        });
-        const auto usableTwo = Binary(state, spv::OpLogicalAnd, TypeBool(state), twoAligned, BdaPhysicalHalfwordAligned(state, physical));
         const auto odd = Binary(state, spv::OpLogicalAnd, TypeBool(state), unaligned, Unary(state, spv::OpLogicalNot, TypeBool(state), twoAligned));
-        const auto usableOdd = Binary(state, spv::OpLogicalAnd, TypeBool(state), odd, BdaPhysicalOdd(state, physical));
-        EmitIfCondition(state, usableTwo, [&] { EmitBdaDwordAsHalfwords(state, physical, value, accessMask); });
-        EmitIfCondition(state, usableOdd, [&] { EmitBdaDwordAsByteHalfwordByte(state, physical, value, accessMask); });
-        const auto handled = Binary(state, spv::OpLogicalOr, TypeBool(state), usableTwo, usableOdd);
+        const auto handled = EmitValueOrDefaultIfCondition(state, unaligned, TypeBool(state), ConstantBool(state, false), [&] {
+            const auto physical = EmitBdaProbePhysical(state, state.bdaWriteProbeFunction, address, 4u, instruction);
+            const auto usableTwo = Binary(state, spv::OpLogicalAnd, TypeBool(state), twoAligned, BdaPhysicalHalfwordAligned(state, physical));
+            const auto usableOdd = Binary(state, spv::OpLogicalAnd, TypeBool(state), odd, BdaPhysicalOdd(state, physical));
+            EmitIfCondition(state, usableTwo, [&] { EmitBdaDwordAsHalfwords(state, physical, value, accessMask); });
+            EmitIfCondition(state, usableOdd, [&] { EmitBdaDwordAsByteHalfwordByte(state, physical, value, accessMask); });
+            return Binary(state, spv::OpLogicalOr, TypeBool(state), usableTwo, usableOdd);
+        });
         const auto fallback = Binary(state, spv::OpLogicalAnd, TypeBool(state), unaligned, Unary(state, spv::OpLogicalNot, TypeBool(state), handled));
         EmitIfCondition(state, fallback, storeBytes);
         EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] {

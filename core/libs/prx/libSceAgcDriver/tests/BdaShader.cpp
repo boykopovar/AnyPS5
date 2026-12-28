@@ -1,4 +1,5 @@
 #include "BdaShader.hpp"
+#include "BindlessImageAbi.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
@@ -12,7 +13,7 @@
 namespace {
 
 template<typename TEmit>
-std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool stops, const TEmit& emit, std::uint32_t extracted = 0, bool writes = false, bool storage16 = false) {
+std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool stops, const TEmit& emit, std::uint32_t extracted = 0, bool writes = false, bool storage16 = false, bool bindless = false) {
     using namespace ShaderRecompiler;
     IrProgram program;
     program.Resources().stage = IrShaderStage::Compute;
@@ -40,6 +41,7 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
     state.bdaPagetableVariable = define(0);
     state.faultBufferVariable = define(1);
     const auto output = define(2);
+    if (bindless) state.bindlessHeaderVariable = define(ShaderRecompiler::BindlessImageAbi::HeaderBinding);
     std::vector<std::uint32_t> interfaceVariables;
     if (!stops) {
         interfaceVariables.push_back(state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassInput, TypeU32(state)), spv::StorageClassInput));
@@ -79,12 +81,12 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
 
 }
 
-std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset, bool storage16) {
+std::vector<std::uint32_t> MakeBdaTestShader(std::uint64_t address, std::uint32_t bits, std::int64_t offset, bool storage16, bool bindless) {
     using namespace ShaderRecompiler;
     return MakeShader(address, false, true, [&](SpirvValueEmitContext& ctx, const IrValue& instruction, std::uint32_t base) {
         if (offset != 0) base = AddBdaAddress(ctx, instruction, base, BdaConstant(ctx.state, offset < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(offset) : static_cast<std::uint64_t>(offset)), offset < 0);
         return std::vector<std::uint32_t>{EmitBdaRead(ctx, instruction, base, bits)};
-    }, 0u, false, storage16);
+    }, 0u, false, storage16, bindless);
 }
 
 std::vector<std::uint32_t> MakeBdaSpanReadTestShader(std::uint64_t address, std::uint32_t offset, std::uint32_t extracted, bool coherent, bool stops) {

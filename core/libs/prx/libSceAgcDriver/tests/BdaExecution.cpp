@@ -450,14 +450,19 @@ static void RunBdaAnchorTests(const Context& context, bool storage16) {
     }
     const auto check = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low) { return run(stopping->anchored, read, anchor, {low}); };
     auto direct = std::make_unique<Pipeline>(context, MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true}, true), std::array<Buffer*, 3>{&table, &fault, &output});
+    std::unique_ptr<Pipeline> direct16;
+    if (storage16) direct16 = std::make_unique<Pipeline>(context, MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true, true}, true), std::array<Buffer*, 3>{&table, &fault, &output});
     const auto dword = [](Buffer& buffer, std::size_t offset) {
         std::uint32_t value = 0;
         std::memcpy(&value, buffer.Bytes().data() + offset, sizeof(value));
         return value;
     };
-    const auto loads = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
-        const auto outcome = run(*direct, read, anchor, {low});
+    const auto checkLoads = [&](Pipeline& pipeline, std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
+        const auto outcome = run(pipeline, read, anchor, {low});
         Require(outcome.fault.state == Abi::FaultState::Empty && std::equal(values.begin(), values.end(), outcome.values.begin()), "a read the anchor holds did not load directly at anchor " + Hex(anchor) + " + " + std::to_string(low) + ", read " + std::to_string(read));
+    };
+    const auto loads = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
+        checkLoads(*direct, read, anchor, low, values);
     };
     const auto misses = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low) {
         const auto outcome = run(*direct, read, anchor, {low});
@@ -469,6 +474,10 @@ static void RunBdaAnchorTests(const Context& context, bool storage16) {
     loads(0, guest + 0x200, 0xd, {0xceu});
     loads(0, guest + 3, 1, {static_cast<std::uint32_t>(second.Bytes()[1])});
     loads(1, guest, 1, {static_cast<std::uint32_t>(first.Bytes()[1]) | static_cast<std::uint32_t>(first.Bytes()[2]) << 8u});
+    if (direct16) {
+        checkLoads(*direct16, 1, guest + 0x100, 0, {static_cast<std::uint32_t>(words.Bytes()[0]) | static_cast<std::uint32_t>(words.Bytes()[1]) << 8u});
+        checkLoads(*direct16, 1, guest + 0x100, 1, {static_cast<std::uint32_t>(words.Bytes()[1]) | static_cast<std::uint32_t>(words.Bytes()[2]) << 8u});
+    }
     loads(2, guest + 0x400, 0x2fc, {dword(large, 0x2fc)});
     loads(2, guest + 0x700, 0x1fc, {dword(overlap, 0x1fc)});
     loads(2, limit - 0x10, 0xc, {dword(top, 0xc)});
