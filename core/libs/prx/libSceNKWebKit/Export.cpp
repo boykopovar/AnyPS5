@@ -311,10 +311,6 @@ int APS5_VABI _ZN7WebCore15VisiblePositionC2ERKNS_8PositionENS_9EAffinityE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12willValidateEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore9FrameView37setScrollingPerformanceLoggingEnabledEb() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -23573,19 +23569,7 @@ int APS5_VABI _ZNK7WebCore15HTMLAreaElement12imageElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore15HTMLFormElement12autocompleteEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore15HTMLFormElement6actionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore15HTMLFormElement6lengthEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore15HTMLFormElement6methodEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -23743,10 +23727,6 @@ int APS5_VABI _ZNK7WebCore16HTMLInputElement5valueEv() {
 }
 
 int APS5_VABI _ZNK7WebCore16HTMLLabelElement4formEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore16HTMLLabelElement7controlEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -24127,10 +24107,6 @@ int APS5_VABI _ZNK7WebCore19HTMLOptGroupElement18ownerSelectElementEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore19HTMLTextAreaElement12defaultValueEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore19HTMLTextAreaElement5valueEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -24304,22 +24280,6 @@ int APS5_VABI _ZNK7WebCore22EmptyFrameLoaderClient9userAgentERKN3WTF3URLE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formActionEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formMethodEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement11formEnctypeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autocompleteEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autofillDataEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -24420,10 +24380,6 @@ int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement21lastChangeWasUserEditEv(
 }
 
 int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement23visiblePositionForIndexEi() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK7WebCore26HTMLTextFormControlElement26isInnerTextElementEditableEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
