@@ -826,6 +826,7 @@ void TestInsecureFormActions() {
         {"<form action=http://127.0.0.1/></form>", https, Insecure},
         {"<form action=https://a.test/></form>", "blob:https://example.test/1", Secure},
         {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
+        {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
         {"<form action=http://a.test/></form>", "file:///a", Secure},
         {"<form action=http://a.test/></form>", nullptr, Secure},
         {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
@@ -1703,6 +1704,37 @@ void TestInsecureContentOfAPage() {
             Scene scene(document);
             LoadBytes(scene, document, "text/html", nullptr);
             ExpectEvents(EventsOfParsing(scene), events, __LINE__);
+        }
+    }
+    {
+        const ProgramOf program(0x08600000);
+        const auto load = [](Scene& scene, const char* html, const char* address) {
+            scene.Load(html, address);
+            scene.Turn();
+            return scene.TakeEvents();
+        };
+        const std::string end = "\nparsed\n. wProg dProg wLoad dLoad\nfinish\n. wTitle dTitle";
+        Scene terminated("a new process after an insecure page");
+        load(terminated, insecure, "https://example.test/1");
+        WKPageTerminate(terminated.page);
+        RequireEvents(terminated, "\nterminated\n. wTitle wAct wProg dProg dAct dTitle");
+        ExpectEvents(load(terminated, "<title>x</title>", "https://example.test/2"), kLoadCall + ("\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet" + end), __LINE__);
+
+        Scene cancelled("a load that is cancelled on an insecure page");
+        load(cancelled, insecure, "https://example.test/1");
+        cancelled.ListenToNavigation(true);
+        cancelled.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/2"), kNextLoadCall + std::string("\npolicy\nstart\n. wNet dNet wNet dNet wLoad wAct dAct dLoad\nfail 'WebKitErrorDomain' 302 'Load request cancelled' 'H/2'\n. wProg dProg"), __LINE__);
+        cancelled.ListenToNavigation();
+        ExpectEvents(load(cancelled, "<title>x</title>", "https://example.test/3"), kNextLoadCall + ("\nstart\n. wNet dNet wTitle wSec wCert dCert dSec dTitle\ncommit\n. wNet dNet" + end), __LINE__);
+    }
+    {
+        const ProgramOf program(0x05500000);
+        for (const auto* titles : {"<title></title>", "<title></title><title>x</title>"}) {
+            Scene scene("insecure content after an empty title that loses its place");
+            scene.Load((std::string("<table><tr><td>") + titles + "<form action=http://a.test/></form></td></tr><title>y</title></table>").c_str());
+            ExpectEvents(EventsOfParsing(scene), "\n. wSec dSec wTitle dTitle wNet dNet", __LINE__);
+            Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'y'");
         }
     }
     {
