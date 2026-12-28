@@ -4148,25 +4148,32 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     const bool unknownWrites = ((addressBased || resources.UsesAddressTable()) && !readOnlyBda) || resources.HasCopiedWrites();
     GuestRangeList passWrites = resources.GpuWrites();
     GuestRangeList passWriteOnly{};
+    GuestRangeList wholeElsewhere{};
     thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* hazardWritesSlot = nullptr;
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* wholeWriteOnlySlot = nullptr;
     if (const auto& writeOnly = resources.WriteOnlyRanges(); !writeOnly.empty() && !unknownMemory && WriteOnlyPasses()) {
-        const auto listed = [&](const std::pair<std::uint64_t, std::uint64_t>& range, bool aligned) {
-            return std::any_of(writeOnly.begin(), writeOnly.end(), [&](const auto& only) {
-                if (!aligned) return only == range;
-                const auto begin = only.first & ~std::uint64_t{3};
-                const auto end = begin == only.first ? only.second : (only.second + 3) & ~std::uint64_t{3};
-                return range.first == begin && range.second == end;
-            });
-        };
+        auto& wholeWriteOnly = ShaderRecompiler::ThreadOwned(wholeWriteOnlySlot);
+        wholeWriteOnly.clear();
+        for (const auto& [begin, end] : writeOnly) wholeWriteOnly.emplace_back(begin & ~std::uint64_t{3}, (end + 3) & ~std::uint64_t{3});
+        const auto listed = [](const auto& ranges, const auto& range) { return std::find(ranges.begin(), ranges.end(), range) != ranges.end(); };
         const auto ownReads = passReads.begin() + static_cast<std::ptrdiff_t>(deviceReads);
-        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(range, true); }), ownReads);
+        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(wholeWriteOnly, range); }), ownReads);
         auto& hazardWrites = ShaderRecompiler::ThreadOwned(hazardWritesSlot);
         hazardWrites.clear();
         for (const auto& range : resources.GpuWrites()) {
-            if (!listed(range, false)) hazardWrites.push_back(range);
+            if (!listed(writeOnly, range)) hazardWrites.push_back(range);
         }
         passWrites = hazardWrites;
-        passWriteOnly = writeOnly;
+        passWriteOnly = wholeWriteOnly;
+        wholeElsewhere = writeOnly;
+    }
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* wholeDwordWritesSlot = nullptr;
+    auto& wholeDwordWrites = ShaderRecompiler::ThreadOwned(wholeDwordWritesSlot);
+    wholeDwordWrites.clear();
+    resources.PartialDwordStores(wholeDwordWrites, wholeElsewhere);
+    if (!wholeDwordWrites.empty()) {
+        wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
+        passWrites = wholeDwordWrites;
     }
     const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
@@ -4205,7 +4212,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         for (const auto& target : record.targets) {
             if (target != nullptr) images.emplace_back(target->Image(), true);
         }
-        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources.GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
+        auto writes = resources.GpuWrites();
+        resources.PartialDwordStores(writes);
+        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources.HoldsLease()});
     }
     std::unique_ptr<DeviceBuffer> scratch;
     std::shared_ptr<Buffer> argumentSnapshot;
@@ -6003,7 +6012,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         for (const auto& binding : targets) {
             if (binding.resident != nullptr) images.emplace_back(binding.resident->Image(), true);
         }
-        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, resources->GpuWrites(), images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources->HoldsLease()});
+        auto writes = resources->GpuWrites();
+        resources->PartialDwordStores(writes);
+        recorder->NoteAccess(CommandClass::Draw, Recorder::Access{reads, writes, images, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | inputs.shaderStages, resources->HoldsLease()});
     }
     std::unique_ptr<DeviceBuffer> scratch;
     std::shared_ptr<Buffer> argumentSnapshot;
