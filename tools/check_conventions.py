@@ -128,6 +128,13 @@ _NON_NEWLINE = re.compile(r"[^\n]+")
 
 
 
+def grep(*args):
+    result = subprocess.run(["git", "grep", "--no-color", *args], capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode not in (0, 1):
+        result.check_returncode()
+    return result.stdout
+
+
 def git(*args, text=True):
     try:
         result = subprocess.run(
@@ -464,10 +471,10 @@ class Check:
     def unknown_nids(self, unknowns, symbols):
         if not unknowns and not symbols:
             return
-        result = subprocess.run(["git", "grep", "--no-color", "-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx"], capture_output=True, encoding="utf-8", errors="replace")
+        output = grep("-InE", "--full-name", NID_SOURCES, self.head, "--", ":(top)core/libs/prx")
         tree_unknowns, tree_symbols = defaultdict(list), defaultdict(list)
         need_symbols = bool(unknowns)
-        for line in result.stdout.split("\n"):
+        for line in output.split("\n"):
             if not line:
                 continue
             if not need_symbols and "unknown" not in line.lower():
@@ -739,11 +746,8 @@ class Check:
 
     def environment_source_paths(self, ref, tokens, extensions=CPP):
         patterns = [arg for token in tokens for arg in ("-e", token)]
-        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                capture_output=True, encoding="utf-8", errors="replace")
-        if result.returncode not in (0, 1):
-            result.check_returncode()
-        paths = {entry.partition(":")[2] for entry in result.stdout.split("\0") if entry}
+        output = grep("--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+        paths = {entry.partition(":")[2] for entry in output.split("\0") if entry}
         return {path for path in paths if PurePosixPath(path).suffix in extensions}
 
     def switch_literals(self, paths, load):
@@ -822,10 +826,8 @@ class Check:
         verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
-            result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
-                                     self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests"],
-                                    capture_output=True, encoding="utf-8", errors="replace")
-            for line in result.stdout.split("\n"):
+            output = grep("-nF", "--full-name", *patterns, self.head, "--", ":(top)core", ":(top)tools", ":(top,exclude)tools/tests")
+            for line in output.split("\n"):
                 reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
                              if reader != "SwitchOn" and match.group("name") not in verify_in_source)
         missing = verify_in_source - reads

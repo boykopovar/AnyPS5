@@ -209,7 +209,7 @@ inline constexpr Command DatabaseCommands[] = {
     {"enable"},
     {"disable"},
     {"getDatabaseTableNames", {Text("databaseId")}, {List("tableNames")}},
-    Async({"executeSQL", {Text("databaseId"), Text("query")}}),
+    Async(Command{"executeSQL", {Text("databaseId"), Text("query")}}),
 };
 
 inline constexpr Command DebuggerCommands[] = {
@@ -288,7 +288,7 @@ inline constexpr Command NetworkCommands[] = {
     {"setExtraHTTPHeaders", {Object("headers")}},
     {"getResponseBody", {Text("requestId")}, {Text("body"), Boolean("base64Encoded")}},
     {"setResourceCachingDisabled", {Boolean("disabled")}},
-    Async({"loadResource", {Text("frameId"), Text("url")}}),
+    Async(Command{"loadResource", {Text("frameId"), Text("url")}}),
     {"getSerializedCertificate", {Text("requestId")}, {Text("serializedCertificate")}},
     {"resolveWebSocket", {Text("requestId"), Optional(Text("objectGroup"))}, {Object("object")}},
     {"setInterceptionEnabled", {Boolean("enabled")}},
@@ -367,8 +367,8 @@ inline constexpr Command RuntimeCommands[] = {
       Optional(Boolean("doNotPauseOnExceptionsAndMuteConsole")), Optional(Integer("contextId")), Optional(Boolean("returnByValue")),
       Optional(Boolean("generatePreview")), Optional(Boolean("saveResult")), Optional(Boolean("emulateUserGesture"))},
      {Object("result"), Optional(Boolean("wasThrown")), Optional(Integer("savedResultIndex"))}},
-    Async({"awaitPromise",
-           {Text("promiseObjectId"), Optional(Boolean("returnByValue")), Optional(Boolean("generatePreview")), Optional(Boolean("saveResult"))}}),
+    Async(Command{"awaitPromise",
+                  {Text("promiseObjectId"), Optional(Boolean("returnByValue")), Optional(Boolean("generatePreview")), Optional(Boolean("saveResult"))}}),
     {"callFunctionOn",
      {Text("objectId"), Text("functionDeclaration"), Optional(List("arguments")), Optional(Boolean("doNotPauseOnExceptionsAndMuteConsole")),
       Optional(Boolean("returnByValue")), Optional(Boolean("generatePreview")), Optional(Boolean("emulateUserGesture"))},

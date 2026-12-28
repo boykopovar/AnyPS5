@@ -44,6 +44,7 @@ static bool RepeatBlockData(Ngs2Block& block) {
     if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
     block.numRepeated++;
     block.dataCursor = 0;
+    block.pcmCursor = 0;
     return true;
 }
 
@@ -845,8 +846,14 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
         }
         voice.peakMeterHistory[channel][voice.peakMeterCursor] = value;
     }
-    voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     voice.peakMeterCount = std::min<std::uint32_t>(voice.peakMeterCount + 1, blocks);
+    std::uint32_t frames = 0;
+    if (voice.peakMeterMode == 2) {
+        voice.peakMeterFrames.resize(blocks);
+        voice.peakMeterFrames[voice.peakMeterCursor] = grain;
+        for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) frames += voice.peakMeterFrames[block];
+    }
+    voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     float height = 0.0f;
     const bool customMastering = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING;
     if (customMastering) voice.masteringChannelPeaks.resize(voice.channels);
@@ -858,7 +865,7 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
             }
         } else {
             for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) channelPeak += voice.peakMeterHistory[channel][block];
-            channelPeak = std::sqrt(channelPeak / static_cast<float>(voice.peakMeterCount * grain));
+            channelPeak = std::sqrt(channelPeak / static_cast<float>(frames));
         }
         if (customMastering) voice.masteringChannelPeaks[channel] = channelPeak;
         height = std::max(height, channelPeak);
