@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { apply, current, locales, messages, set, translate } from "../i18n.mjs";
+import { apply, current, locales, messages, pluralCount, set, translate } from "../i18n.mjs";
 
 function placeholders(text) {
   return [...text.matchAll(/\{(\w+)\}/gu)].map(match => match[1]).sort();
@@ -54,6 +54,24 @@ test("placeholders match the English source for every key and locale", () => {
   }
 });
 
+test("file and module counts use each locale's plural forms", () => {
+  for (const { code } of locales) {
+    const rules = new Intl.PluralRules(code);
+    const counts = new Set([0, 1, 2, 3, 5, 11, 21, 100]);
+    for (const count of counts) {
+      const category = rules.select(count);
+      for (const noun of ["file", "module"]) {
+        const key = `${noun}Count_${category}`;
+        assert.ok(messages[code][key], `${code} is missing ${key}`);
+        assert.equal(pluralCount(code, noun, count), messages[code][key].replace("{count}", String(count)));
+      }
+    }
+  }
+  assert.equal(pluralCount("en", "file", 1), "1 file");
+  assert.equal(pluralCount("de", "file", 1), "1 Datei");
+  assert.equal(pluralCount("xx", "file", 2), "2 files");
+});
+
 test("index.html has no visible text literal without data-i18n or data-i18n-attr", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const body = html.slice(html.indexOf("<body>"));
@@ -82,6 +100,30 @@ test("translate returns German, falls back to English for unknown keys and unkno
 test("translate substitutes placeholders", () => {
   assert.equal(translate("en", "unsafeZipPath", { name: "evil.txt" }), "Unsafe ZIP path: evil.txt");
   assert.equal(translate("de", "unsafeZipPath", { name: "evil.txt" }), messages.de.unsafeZipPath.replace("{name}", "evil.txt"));
+});
+
+test("startup follows the first supported browser language unless a saved locale exists", t => {
+  const storage = { value: null, getItem() { return this.value; }, setItem(_key, value) { this.value = value; } };
+  const browser = { languages: ["pt-BR", "de-DE"], language: "en-US" };
+  const fakeDocument = stubDocument([new FakeElement({ i18n: "heroTitle" })]);
+  stubGlobal("navigator", browser, t);
+  stubGlobal("localStorage", storage, t);
+  stubGlobal("document", fakeDocument, t);
+
+  assert.equal(current(), "pt-BR");
+  browser.languages = ["de-DE"];
+  assert.equal(current(), "de");
+  browser.languages = ["unsupported-ZZ", "ar-EG"];
+  apply(current());
+  assert.equal(current(), "ar");
+  assert.equal(fakeDocument.documentElement.dir, "rtl");
+
+  storage.value = "es";
+  assert.equal(current(), "es");
+  storage.value = "unsupported";
+  browser.languages = [];
+  browser.language = "fr-CA";
+  assert.equal(current(), "fr");
 });
 
 test("apply sets lang, dir, text content and attributes for a locale", t => {

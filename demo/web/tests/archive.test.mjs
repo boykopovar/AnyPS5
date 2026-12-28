@@ -348,8 +348,26 @@ for (const [entries, error] of [
   await archive.close();
 }
 const missing = new Archive(await zip([["any-name", executable]]));
-assert.equal((await missing.inspect(() => {})).warnings.length, 2);
+assert.equal((await missing.inspect(() => {})).warnings.length, 3);
 await missing.close();
+for (const [label, metadataEntries, missingMetadata] of [
+  ["neither file", [], true],
+  ["param.json", [["title/sce_sys/param.json", originalReceipt]], false],
+  ["param.sfo", [["title/sce_sys/param.sfo", originalReceipt]], false],
+  ["both files", [["title/sce_sys/param.json", originalReceipt], ["title/sce_sys/param.sfo", originalReceipt]], false],
+  ["directory", [["title/sce_sys/param.json/", null, { directory: true }]], true],
+  ["nested file", [["title/sce_sys/nested/param.json", originalReceipt]], true]
+]) {
+  const archive = new Archive(await zip([
+    ["title/eboot.bin", executable],
+    ["title/sce_module/library.prx", module],
+    ...metadataEntries
+  ]));
+  const summary = await archive.inspect(() => {});
+  assert.equal(summary.warnings.some(warning => warning.key === "warnMetadataMissing"), missingMetadata, label);
+  assert(summary.warnings.some(warning => warning.key === "warnIconMissing"), label);
+  await archive.close();
+}
 const selfModule = new Archive(await zip([["program.dat", executable],["sce_module/library.prx", new Uint8Array([84, 20, 245, 238])]]));
 const selfModuleSummary = await selfModule.inspect(() => {});
 assert.equal(selfModuleSummary.warnings.length, 2);
@@ -508,6 +526,25 @@ delete globalThis.self;
 console.log("Rate-limited release checks use the verified site manifest; other release-check failures remain errors");
 console.log("Windows folder output rejected before conversion or file writes");
 console.log("Multiple ZIP inputs stream into separate app roots; invalid inputs name the failing archive");
+
+const sizedLibraries = await zip([["libs/system.prx", new Uint8Array([1, 2, 3])]]);
+for (const expected of [2, 4]) {
+  let writes = 0;
+  await assert.rejects(packageArchive({ files: [] }, { executable: new Uint8Array([7]), modules: [] }, "program.elf",
+    sizedLibraries, { async file() { writes++; return new WritableStream(); } }, () => {}, true,
+    { expandedLibraryBytes: expected }), /expanded library size/u);
+  assert.equal(writes, 0);
+}
+for (const prefix of [undefined, "01-first/"]) {
+  const written = [];
+  await packageArchive({ files: [] }, { executable: new Uint8Array([7]), modules: [] }, "program.elf",
+    sizedLibraries, {
+      async directory(name) { written.push(name); },
+      async file(name) { written.push(name); return new WritableStream(); }
+    }, () => {}, true, { ...(prefix ? { prefix } : {}), expandedLibraryBytes: 3 });
+  assert(written.includes(`${prefix ?? ""}program.elf`));
+  assert(written.includes(`${prefix ?? ""}libs/system.prx`));
+}
 
 for (const compression of [12, 14]) {
   const stored = await zip([["libs/system.prx", new Uint8Array([1, 2, 3]), { level: 0 }]]);

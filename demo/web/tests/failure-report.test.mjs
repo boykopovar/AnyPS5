@@ -27,9 +27,24 @@ test("keeps only the last 150 log lines", () => {
   assert.equal(lines.at(-1), "line 200");
 });
 
+test("reports omitted log lines separately from the retained tail", () => {
+  const log = Array.from({ length: 152 }, (_, index) => `line ${index + 1}`);
+  const report = failureReport({ message: "failed", log, omittedLogLines: 2 });
+  assert.match(report, /Conversion log \(last 150 lines\):\nline 3/u);
+  assert.match(report, /line 152\n\n2 earlier log lines were omitted\./u);
+  assert.doesNotMatch(report, /(?:^|\n)line 2(?:\n|$)/u);
+});
+
 test("prints a bare message when there is no context or log", () => {
   assert.equal(failureReport({ message: "cancelled" }), "cancelled");
   assert.equal(failureReport({ message: "cancelled", log: [] }), "cancelled");
+});
+
+test("reports output mode and Intel conversion only when the settings are known", () => {
+  const report = failureReport({ message: "failed", mode: "memory", toIntel: true });
+  assert.match(report, /Output mode: memory\nIntel CPU conversion: true/u);
+  assert.match(failureReport({ message: "failed", mode: "disk", toIntel: false, locale: "de" }), /Ausgabemodus: disk\nIntel-CPU-Konvertierung: false/u);
+  assert.equal(failureReport({ message: "failed", mode: undefined, toIntel: undefined }), "failed");
 });
 
 test("includes a valid 40-character release revision and ignores malformed revisions", () => {
@@ -44,4 +59,9 @@ test("includes a valid 40-character release revision and ignores malformed revis
     const ignored = failureReport({ message: "failed", release: { tag: "v0.1.6", revision } });
     assert.match(ignored, /^failed\n\nLibraries: v0\.1\.6$/u);
   }
+});
+
+test("distinguishes preview metadata from a verified downloaded release", () => {
+  assert.match(failureReport({ message: "failed", release: { tag: "v1-preview" }, releaseVerified: false }), /Advertised libraries: v1-preview/u);
+  assert.match(failureReport({ message: "failed", release: { tag: "v1.2.3" }, releaseVerified: true }), /Libraries: v1\.2\.3/u);
 });
