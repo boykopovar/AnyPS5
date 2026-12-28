@@ -8,19 +8,21 @@
 // https://github.com/llvm/llvm-project/blob/6009708b4367171ccdbf4b5905cb6a803753fe18/libcxx/src/filesystem/operations.cpp
 
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/FilesystemForwards.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/LibcxxFilesystem.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string>
 
 namespace {
 
+using LibcxxFilesystem::Attributes;
 using LibcxxFilesystem::ErrorReporter;
+using LibcxxFilesystem::FileType;
+using LibcxxFilesystem::Inspect;
+using LibcxxFilesystem::Kernel;
 using LibcxxFilesystem::ReadPath;
 
 constexpr int NoSuchFile = 2;
@@ -35,19 +37,6 @@ constexpr std::uint32_t PermissionMask = 07777;
 constexpr std::uint32_t UnknownPermissions = 0xffff;
 constexpr std::uint64_t UnknownSize = UINT64_MAX;
 
-enum class FileType : signed char {
-    NotFound = -1,
-    None = 0,
-    Regular = 1,
-    Directory = 2,
-    Symlink = 3,
-    Block = 4,
-    Character = 5,
-    Fifo = 6,
-    Socket = 7,
-    Unknown = 8,
-};
-
 struct FileStatus {
     FileType type;
     std::uint32_t permissions;
@@ -55,42 +44,6 @@ struct FileStatus {
 
 static_assert(sizeof(FileStatus) == 8);
 static_assert(offsetof(FileStatus, permissions) == 4);
-
-struct Attributes {
-    FileStat stat {};
-    FileType type = FileType::None;
-    int error = 0;
-};
-
-const FilesystemForwards_nid_no_patch& Kernel() {
-    const auto* forwards = RegisteredFilesystemForwards_nid_no_patch();
-    if (forwards == nullptr) throw std::runtime_error("libc++ filesystem: libkernel filesystem calls are not registered");
-    return *forwards;
-}
-
-FileType TypeOfMode(std::uint16_t mode) {
-    switch (mode & 0170000) {
-        case 0010000: return FileType::Fifo;
-        case 0020000: return FileType::Character;
-        case 0040000: return FileType::Directory;
-        case 0060000: return FileType::Block;
-        case 0100000: return FileType::Regular;
-        case 0120000: return FileType::Symlink;
-        case 0140000: return FileType::Socket;
-        default: return FileType::Unknown;
-    }
-}
-
-Attributes Inspect(const std::string& path) {
-    Attributes attributes;
-    if (Kernel().posixStat(path.c_str(), &attributes.stat) == 0) {
-        attributes.type = TypeOfMode(attributes.stat.st_mode);
-        return attributes;
-    }
-    attributes.error = *__error_nid_postfix();
-    if (attributes.error == NoSuchFile || attributes.error == NotDirectory) attributes.type = FileType::NotFound;
-    return attributes;
-}
 
 bool Present(const Attributes& attributes) {
     return attributes.type != FileType::None && attributes.type != FileType::NotFound;

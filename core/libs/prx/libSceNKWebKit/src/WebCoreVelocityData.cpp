@@ -159,6 +159,9 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_12
     NKWebKit::WtfAbi::TextStream& ts, const WebCore::VelocityData& velocityData) {
     RequireReadableGuestBytes(&ts, sizeof(TextStream), __func__);
     RequireWritableGuestBytes(&ts, sizeof(TextStream), __func__);
+    const std::size_t streamSize = NKWebKit::WtfAbi::StreamSize(ts);
+    RequireReadableGuestBytes(&ts, streamSize, __func__);
+    RequireWritableGuestBytes(&ts, streamSize, __func__);
     const WebCore::VelocityData data = ReadGuestValue(&velocityData, __func__);
     DumpProperty(ts, "timestamp", data.lastUpdateTime.m_value);
     if (data.horizontalVelocity) {

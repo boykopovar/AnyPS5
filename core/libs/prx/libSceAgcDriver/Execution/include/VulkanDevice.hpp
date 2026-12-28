@@ -68,9 +68,11 @@ struct DeviceQueuePlan {
     std::uint32_t sparseIndex = 0;
     bool present = false;
     std::uint32_t presentIndex = 0;
+    bool headset = false;
+    std::uint32_t headsetIndex = 0;
 };
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents);
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool headset = false);
 
 enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 
@@ -179,7 +181,9 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    void EndHeadsetSession();
     void PrepareForReplacement();
+    void CloseHandoverRequests();
     void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
@@ -493,6 +497,7 @@ public:
         std::uint64_t queued, builtAhead, takenOver;
     };
     static GraphicsLibraryVisits GraphicsLibraryVisitCounts();
+    bool RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
     std::shared_ptr<Graphics::Pipeline> PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
 
 public:

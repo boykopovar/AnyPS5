@@ -1539,14 +1539,64 @@ void CheckUnwatchKeepsRewatchProofOfOtherPages() {
     Require(OnlyRewatchedSince(kept, 4096, TrackerGeneration() - 1), "a page rewatched after its whole block left the watch does not read as only rewatched");
 }
 
+void CheckUnwatchedStoreIsToldFromWatchedStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    CollectWrites(import, Block);
+    auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    Rewatch(PageSpan(import, 4096));
+    Require(!OnlyRewatchedSince(import, 4096, since), "a page stored to outside the watch reads as only rewatched");
+    Require(StoredOnlyUnwatchedSince(import, 4096, since), "a page stored to outside the watch does not read as stored only there");
+    since = TrackerGeneration();
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x33;
+    BumpCollectEpoch();
+    Require(CollectWrites(import, Block) != 0, "a store to a watched page was not collected");
+    Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a store to a watched page reads as stored only outside the watch");
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x44;
+    Rewatch(PageSpan(import, 4096));
+    Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a store outside the watch hides an earlier one to the watched page");
+}
+
+void CheckRewatchKeepsStoreToWatchedPageBeside() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    CollectWrites(import, Block);
+    const auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x11;
+    *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x22;
+    Rewatch(PageSpan(import, 8192));
+    Require(!StoredOnlyUnwatchedSince(import, 8192, since), "a store to a watched page reads as stored only outside the watch once a page beside it is watched again in the same range");
+}
+
+void CheckRewatchKeepsDriverStore() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    for (const bool unwatchedFirst : {false, true}) {
+        CollectWrites(import, Block);
+        const auto since = TrackerGeneration();
+        if (unwatchedFirst) UnwatchImport(import + 8192, 4096);
+        MarkWritten(import, 4096);
+        if (!unwatchedFirst) UnwatchImport(import + 8192, 4096);
+        Rewatch(PageSpan(import + 8192, 4096));
+        Require(!OnlyRewatchedSince(import, 4096, since), "a page the driver stored to reads as only rewatched once another page of its block is watched again");
+        Require(!StoredOnlyUnwatchedSince(import, 4096, since), "a page the driver stored to reads as stored only outside the watch once another page of its block is watched again");
+    }
+}
+
 void CheckRewatchImportPages() {
+    CheckRewatchKeepsStoreToWatchedPageBeside();
+    CheckRewatchKeepsDriverStore();
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
     CheckRewatchUnalignedImport();
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckUnwatchedStoreIsToldFromWatchedStore}) {
         try {
             check();
         } catch (const std::exception& error) {

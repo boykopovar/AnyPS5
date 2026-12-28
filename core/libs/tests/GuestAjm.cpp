@@ -2860,6 +2860,10 @@ void TestAt9InitializeFromRiff(std::uint32_t context) {
     joined.insert(joined.end(), next.begin(), next.end());
     const auto both = run(instance, joined.data(), joined.size());
     Require((both.result & 0x7) == 0 && static_cast<std::size_t>(both.inputConsumed) == joined.size() && both.outputWritten == (700 + 1024) * 2 && both.totalDecodedSamples == 1024);
+    joined = file;
+    joined.insert(joined.end(), file.begin(), file.end() - 1024);
+    const auto headerOnly = run(instance, joined.data(), joined.size());
+    Require(headerOnly.result == 0x8 && static_cast<std::size_t>(headerOnly.inputConsumed) == joined.size() && headerOnly.outputWritten == 700 * 2);
     auto smaller = At9File(0, 0);
     smaller[66] = 0x0F;
     smaller.resize(smaller.size() - 512);
@@ -3018,6 +3022,50 @@ int StartBuffer(std::uint32_t context, const void* batch, std::size_t size) {
     const int started = sceAjmBatchStartBuffer(context, static_cast<const std::uint8_t*>(batch), static_cast<std::uint32_t>(size), 0, &error, &id);
     if (started == 0) Require(sceAjmBatchWait(context, id, 0, &error) == 0);
     return started;
+}
+
+void TestAt9GaplessRunStatus(std::uint32_t context) {
+    constexpr std::uint64_t runMultipleFrames = 1ull << 12;
+    constexpr std::uint64_t sidebandStream = 1ull << 47;
+    std::array<std::uint8_t, 384> stream{};
+    for (std::size_t offset = 0; offset < stream.size(); offset += 96) {
+        stream[offset] = offset == 0 ? 0 : 0x80;
+        stream[offset + 1] = 0x01;
+        stream[offset + 2] = 0x45;
+        stream[offset + 4] = 0x22;
+        stream[offset + 5] = 0x11;
+        stream[offset + 6] = 0xA0;
+        stream[offset + 51] = 0x20;
+    }
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 1, 0, &instance) == 0);
+    const At9Control start{{1100, 0, 0}, {0xFE, 0x74, 0x0B, 0xF0}, 0};
+    std::int32_t result[2] = {-1, -1};
+    RunControl(context, instance, CONTROL_START, &start, sizeof(start), result);
+    Require(result[0] == 0);
+    const auto partial = RunAt9Job(context, instance, runMultipleFrames, stream.data(), stream.size() - 1, 8192);
+    Require(partial.stream.result == 0x8 && partial.stream.inputConsumed == 0 && partial.stream.outputWritten == 0 && partial.frames == 0);
+    const auto run = [&](std::int32_t written, std::uint64_t total) {
+        const auto decoded = RunAt9Job(context, instance, runMultipleFrames, stream.data(), stream.size(), 8192);
+        Require(decoded.stream.inputConsumed == 384 && decoded.frames == 4);
+        Require(decoded.stream.outputWritten == written && decoded.stream.totalDecodedSamples == total);
+        Require(decoded.stream.result == 0 && decoded.stream.internalResult == 0);
+    };
+    run(4096, 1024);
+    run(304, 1100);
+    run(0, 1100);
+
+    std::array<std::uint8_t, 128> batch{};
+    std::array<std::int16_t, 8192> pcm{};
+    At9Run legacy{};
+    result[0] = -1;
+    void* at = sceAjmBatchJobControlBufferRa(batch.data(), instance, 1 | CONTROL_START, &start, sizeof(start), result, sizeof(result), &context);
+    Require(at == batch.data() + 64);
+    at = sceAjmBatchJobRunBufferRa(at, instance, 1 | sidebandStream | runMultipleFrames, stream.data(), stream.size(), pcm.data(), sizeof(pcm), &legacy, sizeof(legacy), nullptr);
+    Require(at == batch.data() + batch.size());
+    Require(StartBuffer(context, batch.data(), batch.size()) == 0 && result[0] == 0);
+    Require(legacy.stream.result == 0x8 && legacy.stream.inputConsumed == 384 && legacy.stream.outputWritten == 4096 && legacy.frames == 4);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
 std::uint32_t BatchWord(const std::vector<std::uint8_t>& batch, std::size_t offset) {
@@ -3883,6 +3931,44 @@ AjmBatchInfo PcmJobs(std::vector<std::uint8_t>& batch, std::uint32_t instance, c
     return info;
 }
 
+void TestOpusPendingOutput(std::uint32_t context) {
+    const std::size_t packetBytes = 2 + (OPUS_STEREO[0] | (std::size_t{OPUS_STEREO[1]} << 8u));
+    const auto* next = OPUS_STEREO + packetBytes;
+    const auto reference = CreateOpus(context);
+    std::array<std::int16_t, 960 * 2> expected{};
+    DecodeSideband whole{};
+    RunDecode(context, reference, OPUS_STEREO, packetBytes + 1, expected.data(), sizeof(expected), whole);
+    Require(whole.result == 0 && static_cast<std::size_t>(whole.inputConsumed) == packetBytes && whole.outputWritten == sizeof(expected));
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
+
+    const auto instance = CreateOpus(context);
+    std::array<std::int16_t, 960 * 2> pcm{};
+    pcm.fill(12345);
+    constexpr std::size_t halfBytes = sizeof(pcm) / 2;
+    DecodeSideband first{};
+    RunDecode(context, instance, OPUS_STEREO, packetBytes + 1, pcm.data(), halfBytes, first);
+    Require(first.result == 0 && first.inputConsumed == whole.inputConsumed && first.outputWritten == halfBytes);
+    Require(first.totalDecodedSamples == 960);
+
+    auto* tail = pcm.data() + pcm.size() / 2;
+    DecodeSideband empty{};
+    RunDecode(context, instance, next, 0, tail, sizeof(*tail), empty);
+    Require(empty.result == 0x8 && empty.inputConsumed == 0 && empty.outputWritten == 0);
+    DecodeSideband blocked{};
+    RunDecode(context, instance, next, sizeof(OPUS_STEREO) - packetBytes, tail, sizeof(*tail), blocked);
+    Require(blocked.result == 0x10 && blocked.inputConsumed == 0 && blocked.outputWritten == 0);
+    Require(blocked.totalDecodedSamples == 960 && *tail == 12345);
+
+    DecodeSideband drain{};
+    RunDecode(context, instance, next, 1, tail, halfBytes, drain);
+    Require(drain.result == 0 && drain.inputConsumed == 0 && drain.outputWritten == halfBytes);
+    Require(drain.totalDecodedSamples == 960 && pcm == expected);
+    DecodeSideband partial{};
+    RunDecode(context, instance, next, 1, pcm.data(), sizeof(pcm), partial);
+    Require(partial.result == 0x8 && partial.inputConsumed == 0 && partial.outputWritten == 0);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestOpusRefusedDrainKeepsPending(std::uint32_t context) {
     const std::uint32_t instance = CreateOpus(context);
     std::vector<std::int16_t> small(512 * 2);
@@ -4255,6 +4341,7 @@ int main(int argc, char** argv) {
     TestResampleParametersEx(context);
     TestBuildersWithoutBuffers(context);
     TestResampleAt9(context);
+    TestAt9GaplessRunStatus(context);
     TestAt9GaplessSegments(context);
     TestAt9GaplessFitsTrimmedOutput(context);
     TestAt9GaplessResetRestartsTotal(context);
@@ -4264,6 +4351,7 @@ int main(int argc, char** argv) {
     TestAt9FlagRules(context);
     TestPcmResample(context);
     TestPcmRefusedOutputKeepsInstance(context);
+    TestOpusPendingOutput(context);
     TestOpusRefusedDrainKeepsPending(context);
     TestOpusRefusedLaterBufferKeepsUnwritten(context);
     TestConsoleBufferJobs(context);
