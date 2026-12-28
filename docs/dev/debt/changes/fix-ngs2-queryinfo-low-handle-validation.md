@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 voice validation]
+
+- [NGS2 voice validation](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) returns `0x804A8203` for an invalid voice in Control, RunCommands, GetState, GetStateFlags, GetPortInfo and QueryInfo, following the type-4 handle error in [prosper's PS5 module analysis](https://github.com/mattias800/prosper/blob/d61eb2c0ad2de879ef74df9c4aa050c512804a18/prosper/src/hle/audio/hle_audio.cpp#L4478). Control checks a null parameter list first (`0x804A8360`); GetState resolves the voice before output checks and rejects sizes below 8 before null output. Exact rack-specific state sizes, argument precedence and command layouts are retained; arbitrary-sized state copies and full console behavior are unverified. Native QueryInfo faults with `GuestFault_nid_no_patch` for a non-voice handle below `0x10000`; handles at or above that address and the PS4 build keep the error. Except for that measured fault, these values follow module analysis, not new console execution.

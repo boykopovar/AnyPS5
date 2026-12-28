@@ -187,9 +187,13 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
     if (!surface || !metrics || !result) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (direction == 2) NotImplemented_nid_no_patch("sceFontGlyphRenderImageVertical");
     const FontHandle owner = generated->owner;
-    auto* font = TryGetState(owner) ? GetNativeFont(owner) : nullptr;
+    auto* font = TryGetGlyphOwner(*generated) ? GetNativeFont(owner) : nullptr;
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    if (!TryGetGlyphOwner(*generated)) {
+        ReleaseFontLock(font, fontLock);
+        return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    }
     StyleStateBlock glyphStyle{};
     glyphStyle.scale_w = generated->glyph.scale_x;
     glyphStyle.scale_h = generated->glyph.base_scale;
@@ -586,7 +590,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     if (!pGlyph || !Font::CopyOutGuest(pGlyph, FontGlyph{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!fontHandle) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     if (code == 0) return SCE_FONT_ERROR_NO_SUPPORT_CODE;
-    if (!TryGetState(fontHandle)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
+    std::uint64_t ownerGeneration = 0;
+    if (!TryGetState(fontHandle, &ownerGeneration)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     FontGenerateGlyphDetail request{};
     if (detail && !Font::CopyInGuest(request, detail)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const std::uint8_t glyphForm = request.glyph_form;
@@ -604,6 +609,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     float scaleH = 0.0f;
     const int rc = GetCharGlyphMetrics(fontHandle, code, &metrics, false, &scaleW, &scaleH);
     if (rc != SCE_FONT_OK) return rc;
+    std::uint64_t metricsGeneration = 0;
+    if (!TryGetState(fontHandle, &metricsGeneration) || metricsGeneration != ownerGeneration) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     auto* generated = new (std::nothrow) GeneratedGlyph();
     if (!generated) return SCE_FONT_ERROR_ALLOCATION_FAILED;
     generated->codepoint = code;
@@ -621,6 +628,7 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     generated->glyph.base_scale = scaleH;
     generated->glyph.memory = glyphMemory;
     generated->owner = fontHandle;
+    generated->ownerGeneration = ownerGeneration;
     generated->outline.outline_flags = generated->glyph.flags;
     TrackGeneratedGlyph(&generated->glyph);
     if (!Font::CopyOutGuest(pGlyph, static_cast<FontGlyph>(&generated->glyph))) {

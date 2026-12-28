@@ -433,6 +433,27 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls, [("pr", "edit", "5", "-R", "o/r", "--remove-label", "review queue")])
         self.assertIn("changed #5: -review queue", out)
 
+    def test_inconsistent_open_and_closed_snapshots_abort_before_any_write(self):
+        calls = []
+        code, out, err = self.run_main(["--issue", "3"], [node(number=7)], calls, closed=[7])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("snapshots disagree for #7; retry the queue update", err)
+        self.assertEqual(calls, [])
+
+    def test_retry_after_a_conflicting_snapshot_works_with_stable_data(self):
+        calls = []
+        first = self.run_main([], [node(number=7)], calls, closed=[7])
+        second = self.run_main([], [node(number=7)], calls, closed=[])
+        self.assertEqual(first[0], 2)
+        self.assertEqual(second[0], 0)
+        self.assertEqual(calls, [("pr", "edit", "7", "-R", "o/r", "--add-label", "review queue")])
+
+    def test_duplicate_closed_numbers_schedule_one_label_removal(self):
+        calls = []
+        self.run_main([], [], calls, closed=[5, 5])
+        self.assertEqual(calls, [("pr", "edit", "5", "-R", "o/r", "--remove-label", "review queue")])
+
     def test_explain_prints_the_blockers_and_writes_nothing(self):
         calls = []
         _, out, _ = self.run_main(["--explain", "7"], [node(number=7, draft=True)], calls)
@@ -610,6 +631,14 @@ class MainTests(unittest.TestCase):
         self.assertEqual(closed, list(range(1, 102)))
         self.assertEqual(len(seen), 2)
         self.assertIn("after=c1", seen[1])
+
+    def test_closed_label_numbers_are_deduplicated(self):
+        page = {"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"number": 5}, {"number": 5}, {"number": 3}],
+        }}}}
+        with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)):
+            self.assertEqual(pr_ready.closed_with_label("o/r"), [5, 3])
 
     def test_closed_label_page_without_next_cursor_fails_closed(self):
         page = {"data": {"repository": {"pullRequests": {

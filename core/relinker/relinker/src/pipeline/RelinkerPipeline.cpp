@@ -1,6 +1,7 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
-#include <relinker/analysis/PathconfImport.hpp>
+#include <relinker/analysis/ReferencedTail.hpp>
+#include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -34,15 +36,15 @@ constexpr std::uint64_t RelocationWidth(const std::uint32_t type) {
     return type == R_X86_64_PC32 || type == R_X86_64_32 ? 4 : 8;
 }
 
-const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
+const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, const SdkSyscallRoute& route, const VirtualAddress rip) {
     const NidReference* candidate = nullptr;
     for (const auto& ref : nidRefs) {
-        if (ref.Addend != 0 || !IsPathconfImportLibrary(ref.Library) || !IsPathconfImportSymbolType(ref.SymbolType) || !IsPathconfImportName(ref.Nid))
+        if (ref.Addend != 0 || !IsSdkSyscallRouteLibrary(ref.Library) || !IsSdkSyscallRouteSymbolType(ref.SymbolType) || !IsSdkSyscallRouteName(route, ref.Nid) || !IsSdkSyscallRouteReachable(ref.RelocationAddress, rip))
             continue;
-        const unsigned rank = PathconfRelocationRank(ref.RelocationTypeValue);
+        const unsigned rank = SdkSyscallRouteRelocationRank(ref.RelocationTypeValue);
         if (rank == 0)
             continue;
-        if (!candidate || rank > PathconfRelocationRank(candidate->RelocationTypeValue))
+        if (!candidate || rank > SdkSyscallRouteRelocationRank(candidate->RelocationTypeValue))
             candidate = &ref;
     }
     return candidate;
@@ -799,6 +801,7 @@ RelinkResult RelinkerPipeline::Relink() {
     }
 
     std::vector<RelinkPatch> syscallPatches;
+    std::vector<NidReference> routedImports;
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
         auto& scanSegment = scanSegments[index];
@@ -823,13 +826,23 @@ RelinkResult RelinkerPipeline::Relink() {
         }
 
         for (const auto& routed : segmentRoutedStubs) {
-            if (routed.SyscallNumber == 191) {
-                const auto* pathconfRef = FindPathconfImport(nidRefs);
-                if (pathconfRef != nullptr) {
-                    const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+            if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
+                const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+                std::optional<VirtualAddress> routeTarget;
+                if (const auto* imported = FindRouteImport(nidRefs, *route, stubVAddr + 6))
+                    routeTarget = imported->RelocationAddress;
+                else if (const auto* added = FindRouteImport(routedImports, *route, stubVAddr + 6))
+                    routeTarget = added->RelocationAddress;
+                else if (const auto slot = FindSdkSyscallRouteSlot(programHeaders, stubVAddr + 6)) {
+                    auto& load = programHeaders[slot->Header];
+                    load.MemorySize = slot->Address + 8 - load.MappedAddress;
+                    routedImports.push_back({std::string(route->Nid), SdkSyscallRouteNeededLibrary(neededLibraries), R_X86_64_GLOB_DAT, 0, slot->Address, 0, false, true, STT_FUNC});
+                    routeTarget = slot->Address;
+                }
+                if (routeTarget) {
                     if (routed.StubOffset + routed.StubLength > segment.size())
                         throw RelinkerException("Syscall route patch exceeds executable segment", stubVAddr);
-                    const VirtualAddress targetAddr = pathconfRef->RelocationAddress;
+                    const VirtualAddress targetAddr = *routeTarget;
                     const VirtualAddress ripAfterDisp = stubVAddr + 6;
                     const std::int64_t disp = static_cast<std::int64_t>(targetAddr) - static_cast<std::int64_t>(ripAfterDisp);
                     if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
@@ -849,7 +862,7 @@ RelinkResult RelinkerPipeline::Relink() {
                         std::copy(patchBytes.begin(), patchBytes.end(), textSection.begin() + static_cast<std::ptrdiff_t>(routed.StubOffset));
                     syscallPatches.push_back({segmentFileOffset + routed.StubOffset, std::move(patchBytes)});
                     std::ostringstream message;
-                    message << "Routing SDK syscall stub 191 at code offset 0x" << std::hex << stubVAddr << '\n';
+                    message << "Routing SDK syscall stub " << route->Number << " at code offset 0x" << std::hex << stubVAddr << '\n';
                     progress.Message(message.str());
                 } else if (syscallScanner->TrapsSdkStubs()) {
                     const std::size_t opcodeOffset = routed.StubOffset + 10u;
@@ -866,12 +879,32 @@ RelinkResult RelinkerPipeline::Relink() {
                     message << "Trapping SDK syscall instruction at code offset 0x" << std::hex << segmentVAddr + opcodeOffset << '\n';
                     progress.Message(message.str());
                 } else {
-                    throw RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import; --trap-sdk-syscall-stubs replaces the stub's syscall with UD2", segmentVAddr + routed.StubOffset);
+                    throw RelinkerException(SdkSyscallRouteFailure(*route), stubVAddr);
                 }
             }
         }
     }
 
+    auto referencedTail = ScanReferencedTail(*syscallScanner, progress, raw, programHeaders, {}, [&](const SdkSyscallRoute& route, const VirtualAddress rip) -> std::optional<VirtualAddress> {
+        const auto* import = FindRouteImport(nidRefs, route, rip);
+        if (import == nullptr) import = FindRouteImport(routedImports, route, rip);
+        if (import == nullptr) return std::nullopt;
+        return import->RelocationAddress;
+    });
+    for (const auto& patch : referencedTail.Patches) {
+        if (textSection.empty()) break;
+        const auto textOffset = std::get<2>(executableSegments.front());
+        if (patch.Offset < textOffset || patch.Offset - textOffset > textSection.size() || patch.Bytes.size() > textSection.size() - (patch.Offset - textOffset)) continue;
+        std::copy(patch.Bytes.begin(), patch.Bytes.end(), textSection.begin() + static_cast<std::ptrdiff_t>(patch.Offset - textOffset));
+    }
+    syscallPatches.insert(syscallPatches.end(), std::make_move_iterator(referencedTail.Patches.begin()), std::make_move_iterator(referencedTail.Patches.end()));
+    const auto keepTailRoute = [&](std::vector<NidReference> filtered, const std::vector<NidReference>& candidates) {
+        const auto& slots = referencedTail.RouteSlots;
+        for (const auto& candidate : candidates)
+            if (std::find(slots.begin(), slots.end(), candidate.RelocationAddress) != slots.end() && std::none_of(filtered.begin(), filtered.end(), [&](const auto& kept) { return kept.RelocationTableOffset == candidate.RelocationTableOffset; }))
+                filtered.push_back(candidate);
+        return filtered;
+    };
 
     std::vector<std::pair<ByteCount, std::string>> exportedSymbols;
     std::vector<VirtualAddress> exportedFunctions;
@@ -960,7 +993,7 @@ RelinkResult RelinkerPipeline::Relink() {
     if (unusedFilterLevel == 2) {
         if (executableSegments.size() > 1)
             throw RelinkerException("Strict NID filtering does not support multiple executable segments");
-        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers);
+        nidRefs = keepTailRoute(unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers), nidRefs);
         if (nidRefs.size() > originalNidCount) throw RelinkerException("Strict NID filter increased the reference count");
         { std::ostringstream message; message << "Strict filtering total: " << originalNidCount << " -> " << nidRefs.size() << "; filtered=" << originalNidCount - nidRefs.size() << "\n"; progress.Message(message.str()); }
     } else if (unusedFilterLevel == 1) {
@@ -979,7 +1012,7 @@ RelinkResult RelinkerPipeline::Relink() {
             { std::ostringstream message; message << "CFG/GOT filtering skipped: multiple executable segments are not modeled; "
                       << nonPltCount << " -> " << nonPltCount << "; filtered=0\n"; progress.Message(message.str()); }
         } else {
-            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers);
+            nonPltRefs = keepTailRoute(unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers), nonPltRefs);
             if (nonPltRefs.size() > nonPltCount) throw RelinkerException("Unused NID filter increased the reference count");
             { std::ostringstream message; message << "CFG/GOT filtering: " << nonPltCount << " -> " << nonPltRefs.size() << "; filtered=" << nonPltCount - nonPltRefs.size() << "\n"; progress.Message(message.str()); }
         }
@@ -1020,6 +1053,8 @@ RelinkResult RelinkerPipeline::Relink() {
             pltCount = remainingPltCount;
         }
     }
+    nidRefs.insert(nidRefs.end(), routedImports.begin(), routedImports.end());
+    dynamicRefs.insert(dynamicRefs.end(), routedImports.begin(), routedImports.end());
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
     if (preserveExecutablePreinit && inputType == ET_DYN
         && (elfHeader.OsAbi == ELFOSABI_NONE || elfHeader.OsAbi == ELFOSABI_GNU)
@@ -1211,6 +1246,7 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
 
+    dynSection.TailEntries = std::move(referencedTail.Continuations);
     patches.insert(patches.end(), std::make_move_iterator(syscallPatches.begin()), std::make_move_iterator(syscallPatches.end()));
     progress.Report({Domain::ProgressStage::Imports, {}, 1, 1});
     return RelinkResult{std::move(entries), std::move(programHeaders), std::move(dynSection), gotVAddr, std::move(patches)};

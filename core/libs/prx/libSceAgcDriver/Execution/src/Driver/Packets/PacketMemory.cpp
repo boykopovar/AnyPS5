@@ -87,7 +87,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
             const auto localDevice = device.Load();
             recordDeferredLabels(localDevice.get(), submission.queue);
-            bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+            bool workOpen = Graphics::Recorder::HasOpenWork();
             int reason = localDevice != nullptr ? 0 : 1;
             if (label.has_value()) {
                 const auto bytes = label->Bytes();
@@ -389,6 +389,7 @@ bool Driver::enqueueSampleDumpPacket(std::span<const std::uint32_t> packet, std:
 bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint32_t queue) {
     constexpr std::size_t gpuStoreLimit = 65536;
     if (copy.bytes > gpuStoreLimit || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy.source), copy.bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy.destination), copy.bytes, true)) return false;
+    static_cast<void>(Graphics::FlushDepthPlanes(copy.source, copy.bytes));
     const auto end = copy.source + copy.bytes;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, end}}};
     const auto& queued = deferredLabels().labels;
@@ -413,6 +414,7 @@ std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
     const auto queued = DrawPipeline::Queue0().StoredBytes(copy.source, copy.bytes, bytes);
     if (queued == DrawPipeline::QueuedWrite::Stored) return bytes;
     if (queued == DrawPipeline::QueuedWrite::Unknown) return {};
+    static_cast<void>(Graphics::FlushDepthPlanes(copy.source, copy.bytes));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, copy.source + copy.bytes}}};
     if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return {};
     if (!Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes)) {
@@ -620,7 +622,7 @@ void Driver::commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
-    bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+    bool workOpen = Graphics::Recorder::HasOpenWork();
     int reason = localDevice != nullptr ? 0 : 1;
     if (!bytes.empty()) {
         const auto stamp = ++eventSerial;
@@ -661,11 +663,15 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     if (localDevice == nullptr) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     const auto pending = Graphics::Recorder::PendingLabelSince();
-    const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
-    const bool due = pending.has_value() && age >= labelIdleDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
+    const auto age = pending.has_value() ? now - *pending : std::chrono::steady_clock::duration::zero();
+    const bool due = pendingLabelDue(now, labelIdleDeadline()) && (pendingLabelDue(now, labelFlushBusyDeadline()) || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-    if (!due && !capped) return;
+    if (!due && !capped) {
+        submitIfGpuIdle(*localDevice, true);
+        return;
+    }
     static const bool holdWhileQueued = std::getenv("APS5_LABEL_HOLD_WHILE_QUEUED") != nullptr;
     if (holdWhileQueued && !capped && age < labelFlushBusyDeadline() && DrawPipeline::DueCheckQueuedBehindCommit()) return;
     const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
