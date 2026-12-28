@@ -137,11 +137,6 @@ void TestRejectedArguments() {
     Require(sceAmprCommandBufferSetMarker(&recorder.buffer, nullptr) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, nullptr, &color) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, "frame", nullptr) == invalidArgument);
-    Require(sceAmprCommandBufferPushMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferPushMarkerWithColor(nullptr, "frame", color) == invalidArgument);
-    Require(sceAmprCommandBufferSetMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferSetMarkerWithColor(nullptr, "frame", &color) == invalidArgument);
-    Require(sceAmprCommandBufferPopMarker(nullptr) == invalidArgument);
     Require(recorder.Offset() == 0 && recorder.Commands() == 0);
 
     const auto rejected = static_cast<std::uint64_t>(static_cast<std::uint32_t>(invalidArgument));
@@ -632,10 +627,8 @@ void TestNopObjectFaults() {
         Require(faults([&] { sceAmprCommandBufferNop(object, 2); }));
         Require(faults([&] { sceAmprCommandBufferNopWithData(object, 2, words.data()); }));
         Require(faults([&] { sceAmprCommandBufferConstructNop(object, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr); }));
-        if (object == nullptr) return;
         for (const auto& record : recorders) Require(faults([&] { record(object); }));
     };
-    for (const auto& record : recorders) Require(record(nullptr) == invalidArgument);
     requireFaults(nullptr);
     requireFaults(reinterpret_cast<Apr::CommandBufferObject*>(0x10));
 
@@ -1065,7 +1058,6 @@ void TestVersionedCounters() {
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 128, size4, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, 8, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, size4, 0, 5, 0) == invalidArgument);
-    Require(sceAmprCommandBufferWriteCounter_04_00(nullptr, 0, size4, 0, store, 0) == invalidArgument);
     Require(empty.Offset() == 0 && empty.Commands() == 0);
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(200, size1Offset3, 0, 6, 1, 0, 1) == sizeof(Apr::WaitCommand));
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(0, 8, 0, 0, 0, 0, 0) == rejected);
