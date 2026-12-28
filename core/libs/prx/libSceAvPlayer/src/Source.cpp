@@ -365,6 +365,7 @@ public:
             demuxEpoch = 1;
             minEpoch = 1;
             clockEpoch = 0;
+            deferredLoopError = false;
             loopEpochs.clear();
             loopWarning.reset();
             audioDriving = false;
@@ -446,8 +447,8 @@ public:
             if (enabled && (reposition || finishedLocked())) return;
             looping = enabled;
             if (enabled && demuxState == DemuxState::End) demuxState = DemuxState::Loop;
-            if (enabled && started && demuxState == DemuxState::DeferredError) {
-                demuxState = DemuxState::Error;
+            if (enabled && started && deferredLoopError) {
+                deferredLoopError = false;
                 events.OnError();
             }
         }
@@ -503,6 +504,11 @@ public:
         return audio.stream >= 0 && audio.ended;
     }
 
+    bool HasDeferredLoopErrorForTest() override {
+        std::lock_guard lock(mutex);
+        return deferredLoopError;
+    }
+
     int QueuedAudioForTest() override {
         std::lock_guard lock(mutex);
         return static_cast<int>(audio.frames.size());
@@ -556,10 +562,10 @@ public:
     }
 
 private:
-    enum class DemuxState { Reading, Loop, End, DeferredError, Error };
+    enum class DemuxState { Reading, Loop, End, Error };
 
     bool demuxEnded() const {
-        return demuxState == DemuxState::End || demuxState == DemuxState::DeferredError || demuxState == DemuxState::Error;
+        return demuxState == DemuxState::End || demuxState == DemuxState::Error;
     }
 
     bool cancelledLoop(std::uint64_t epoch) const {
@@ -1009,6 +1015,7 @@ private:
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
                     looping = requestedLooping;
+                    deferredLoopError = false;
                     loopEpochs.clear();
                     loopWarning.reset();
                     for (auto* decoder : {&video, &audio}) {
@@ -1047,11 +1054,8 @@ private:
                 const bool cancelled = awaitingPacket ? !looping : cancelledLoop(demuxEpoch);
                 if (failed && cancelled && format->pb) format->pb->error = 0;
                 if (failed && (!awaitingPacket || !endQueued)) {
-                    if (cancelled) {
-                        finish(DemuxState::DeferredError);
-                        continue;
-                    }
-                    events.OnError();
+                    if (cancelled) deferredLoopError = true;
+                    else events.OnError();
                 }
                 if (!failed && looping && !awaitingPacket) demuxState = DemuxState::Loop;
                 else finish(failed || awaitingPacket ? DemuxState::Error : DemuxState::End);
@@ -1089,7 +1093,9 @@ private:
 
     void decoderError(std::uint64_t epoch) {
         std::lock_guard lock(mutex);
-        if (epoch >= minEpoch && !cancelledLoop(epoch)) events.OnError();
+        if (epoch < minEpoch) return;
+        if (cancelledLoop(epoch)) deferredLoopError = true;
+        else events.OnError();
     }
 
     void decodeLoop(Decoder& decoder) {
@@ -1385,6 +1391,7 @@ private:
     bool paused = false;
     DemuxState demuxState = DemuxState::Reading;
     bool demuxBusy = false;
+    bool deferredLoopError = false;
     bool requestedLooping = false;
     bool looping = false;
     std::atomic<std::uint32_t> syncMode = SyncModeDefault;

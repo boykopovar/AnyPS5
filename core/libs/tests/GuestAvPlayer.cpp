@@ -2957,10 +2957,12 @@ void TestBufferedAudioEof() {
             std::uint64_t last = 0;
             Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &last), "missing original frame before read failure");
             test.movie.holdRead = false;
-            Check(WaitFor([&] { return test.movie.failedReads != 0; }), "prefetched read did not fail");
+            Check(WaitFor([&] { return AvPlayer::AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(player); }), "prefetched read error was not deferred");
+            Check(test.movie.failedReads == 1, "expected a single failed read");
             Check(sceAvPlayerIsActive(player), "cancelled read stopped the current pass");
             Check(sceAvPlayerSetLooping(player, true) == 0, "failed pass was not re-enabled");
             Check(WaitFor([&] { return !sceAvPlayerIsActive(player); }), "re-enabled loop lost the read error");
+            Check(!AvPlayer::AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(player), "read error remained pending");
             std::uint64_t queued = 0;
             Check(AvPlayer::NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(player, &queued) && queued == last, "original audio drained on error");
             Check(sceAvPlayerPause(player) == OperationFailed && !test.events.Seen(EventStop), "read error became natural EOF");

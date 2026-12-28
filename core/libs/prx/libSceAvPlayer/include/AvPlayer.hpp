@@ -98,6 +98,7 @@ public:
     virtual void SetHoldAudioEofForTest(bool hold) = 0;
     virtual bool AudioEofHeldForTest() = 0;
     virtual bool AudioEndedForTest() = 0;
+    virtual bool HasDeferredLoopErrorForTest() = 0;
     virtual int QueuedAudioForTest() = 0;
     virtual bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp) = 0;
 };
@@ -116,6 +117,7 @@ std::int32_t GetAvPlayerTrickSpeedForTest_nid_no_patch(AvPlayerInternal* h);
 void HoldAvPlayerAudioEofForTest_nid_no_patch(AvPlayerInternal* h, bool hold);
 bool AvPlayerAudioEofHeldForTest_nid_no_patch(AvPlayerInternal* h);
 bool AvPlayerAudioEndedForTest_nid_no_patch(AvPlayerInternal* h);
+bool AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(AvPlayerInternal* h);
 int QueuedAvPlayerAudioForTest_nid_no_patch(AvPlayerInternal* h);
 bool NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(AvPlayerInternal* h, std::uint64_t* timestamp);
 
@@ -155,6 +157,7 @@ public:
     void SetHoldAudioEofForTest(bool hold);
     bool AudioEofHeldForTest();
     bool AudioEndedForTest();
+    bool HasDeferredLoopErrorForTest();
     int QueuedAudioForTest();
     bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp);
 

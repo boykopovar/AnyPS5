@@ -477,6 +477,11 @@ bool Player::AudioEndedForTest() {
     return source && source->AudioEndedForTest();
 }
 
+bool Player::HasDeferredLoopErrorForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->HasDeferredLoopErrorForTest();
+}
+
 int Player::QueuedAudioForTest() {
     std::lock_guard lock(mutex);
     return source ? source->QueuedAudioForTest() : 0;
