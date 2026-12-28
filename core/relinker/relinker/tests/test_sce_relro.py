@@ -96,6 +96,16 @@ def main():
                 if target == "windows" and os.name == "nt":
                     run = subprocess.run([str(output)], capture_output=True, timeout=20)
                     assert run.returncode == 42, (name, run.returncode, run.stderr)
+                    write_image = fixture(extra)
+                    write_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", 0x1010 - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+                    eager_res, eager_out = relink(relinker, work, f"{name}-windows-write", write_image, ["--windows"])
+                    assert eager_res.returncode == 0, (name, eager_res.stdout, eager_res.stderr)
+                    eager_run = subprocess.run([str(eager_out)], capture_output=True, timeout=20)
+                    assert eager_run.returncode == 0xC0000005 and b"cannot protect RELRO pages" not in eager_run.stderr, (name, eager_run.returncode, eager_run.stderr)
+                    lazy_res, lazy_out = relink(relinker, work, f"{name}-windows-lazy-write", write_image, ["--windows", "--lazy-binding"])
+                    assert lazy_res.returncode == 0, (name, lazy_res.stdout, lazy_res.stderr)
+                    lazy_run = subprocess.run([str(lazy_out)], capture_output=True, timeout=20)
+                    assert lazy_run.returncode == 42, (name, lazy_run.returncode, lazy_run.stderr)
             for lifecycle in (False, True):
                 for level in (0, 1, 2):
                     case = f"{name}-filter-{level}-{'lifecycle' if lifecycle else 'relocations'}"
@@ -104,6 +114,18 @@ def main():
                     assert result.returncode == 0, (case, result.stdout, result.stderr)
                     registry = json.loads(output.with_suffix(".registry.json").read_text())
                     assert [entry["nid"] for entry in registry] == (["foo"] if lifecycle else []), (case, registry)
+        if os.name == "nt":
+            for case_name, relro_start, relro_size, write_addr in (
+                ("partial-page-windows-write", 0x1000, 0x800, 0x1010),
+                ("unaligned-partial-page-windows-write", 0x1200, 0xe00, 0x1210),
+            ):
+                partial_relro = [(PT_LOAD, 6, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000), (PT_SCE_RELRO, 4, relro_start, relro_start, relro_size, relro_size, 0x1000)]
+                partial_image = fixture(partial_relro)
+                partial_image[0x210:0x21d] = b"\xc6\x05" + struct.pack("<i", write_addr - 0x217) + b"\x01\xb8\x2a\x00\x00\x00\xc3"
+                partial_res, partial_out = relink(relinker, work, case_name, partial_image, ["--windows"])
+                assert partial_res.returncode == 0, (case_name, partial_res.stdout, partial_res.stderr)
+                partial_run = subprocess.run([str(partial_out)], capture_output=True, timeout=20)
+                assert partial_run.returncode == 42, (case_name, partial_run.returncode, partial_run.stderr)
         for name, load in (("tail", (PT_LOAD, 6, 0x1000, 0x1000, 0x800, 0x800, 0x1000)),
                            ("head", (PT_LOAD, 6, 0x1800, 0x1800, 0x800, 0x800, 0x1000))):
             for options in ([], ["--windows"]):

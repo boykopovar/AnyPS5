@@ -1,6 +1,16 @@
 #include "prx/libcurl/src/CurlHost.hpp"
 #include "prx/libcurl/libcurl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
@@ -295,6 +305,116 @@ static void TestUnreadArguments() {
     Require(Equals(buffer, "  5 3"));
 }
 
+template <typename TFunction>
+static bool Faults(TFunction function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
+struct GuardedPages {
+    char* base = nullptr;
+    std::size_t page = 0;
+};
+
+static GuardedPages MapGuardedPages(std::size_t pages) {
+    GuardedPages mapped;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    mapped.page = info.dwPageSize;
+    mapped.base = static_cast<char*>(VirtualAlloc(nullptr, mapped.page * pages, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    if (mapped.base == nullptr || VirtualProtect(mapped.base + mapped.page * (pages - 1), mapped.page, PAGE_NOACCESS, &previous) == 0) {
+        std::abort();
+    }
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    mapped.page = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 0;
+    void* memory = mapped.page != 0 ? mmap(nullptr, mapped.page * pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+    mapped.base = static_cast<char*>(memory);
+    if (memory == MAP_FAILED || mprotect(mapped.base + mapped.page * (pages - 1), mapped.page, PROT_NONE) != 0) {
+        std::abort();
+    }
+#endif
+    return mapped;
+}
+
+static void UnmapGuardedPages(const GuardedPages& mapped, std::size_t pages) {
+#ifdef _WIN32
+    Require(VirtualFree(mapped.base, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(mapped.base, mapped.page * pages) == 0);
+#endif
+}
+
+static void MakeReadOnly(void* address, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(address, bytes, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(address, bytes, PROT_READ) == 0);
+#endif
+}
+
+static void TestGuestPointers() {
+    char buffer[64];
+    Require(curl_msprintf_nid_postfix(buffer, "%d-%s", 7, "x") == 3);
+    Require(Equals(buffer, "7-x"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%s", "ok") == 2);
+    Require(Equals(buffer, "ok"));
+    Require(curl_msnprintf_nid_postfix(nullptr, 0, "abc") == 0);
+
+    auto* unmapped = reinterpret_cast<char*>(0x10);
+    const auto* unmappedFormat = reinterpret_cast<const char*>(0x10);
+    Require(Faults([&] { curl_msprintf_nid_postfix(unmapped, "x"); }));
+    Require(Faults([&] { UnboundedList(unmapped, "x"); }));
+    Require(Faults([&] { curl_msnprintf_nid_postfix(unmapped, 4, "x"); }));
+    Require(Faults([&] { BoundedList(unmapped, 4, "x"); }));
+    Require(Faults([&] { curl_msprintf_nid_postfix(nullptr, "x"); }));
+    Require(Faults([&] { curl_msnprintf_nid_postfix(nullptr, 4, "x"); }));
+    Require(Faults([&] { curl_msprintf_nid_postfix(buffer, unmappedFormat); }));
+    Require(Faults([&] { curl_msnprintf_nid_postfix(buffer, sizeof(buffer), unmappedFormat); }));
+    Require(Faults([&] { curl_msprintf_nid_postfix(buffer, nullptr); }));
+    Require(Faults([&] { curl_msnprintf_nid_postfix(buffer, sizeof(buffer), nullptr); }));
+
+    const GuardedPages pages = MapGuardedPages(3);
+    char* const straddling = pages.base + pages.page - 2;
+    Require(curl_msprintf_nid_postfix(straddling, "abcd") == 4);
+    Require(Equals(straddling, "abcd"));
+    Require(curl_msnprintf_nid_postfix(straddling, 8, "abcd") == 4);
+    Require(Equals(straddling, "abcd"));
+
+    char* const crossing = pages.base + pages.page * 2 - 2;
+    crossing[0] = 'Z';
+    crossing[1] = 'Y';
+    Require(Faults([&] { curl_msprintf_nid_postfix(crossing, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+    Require(Faults([&] { curl_msnprintf_nid_postfix(crossing, 8, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+    Require(Faults([&] { UnboundedList(crossing, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+    Require(Faults([&] { BoundedList(crossing, 8, "abcd"); }));
+    Require(crossing[0] == 'Z' && crossing[1] == 'Y');
+
+    char* const formatTail = pages.base + pages.page - 3;
+    std::memcpy(formatTail, "%d", 3);
+    Require(curl_msprintf_nid_postfix(buffer, formatTail, 9) == 1);
+    Require(Equals(buffer, "9"));
+    char* const unterminated = pages.base + pages.page * 2 - 2;
+    unterminated[0] = 'x';
+    unterminated[1] = 'y';
+    Require(Faults([&] { curl_msprintf_nid_postfix(buffer, unterminated); }));
+
+    MakeReadOnly(pages.base, pages.page);
+    Require(Faults([&] { curl_msprintf_nid_postfix(pages.base, "x"); }));
+    Require(Faults([&] { curl_msnprintf_nid_postfix(pages.base, 4, "x"); }));
+    UnmapGuardedPages(pages, 3);
+}
+
 static void TestNonFinite() {
     const double infinity = std::numeric_limits<double>::infinity();
     const double notNumber = std::numeric_limits<double>::quiet_NaN();
@@ -322,6 +442,7 @@ int main() {
     TestGuestAllocators();
     TestCurlQuirks();
     TestNonFinite();
+    TestGuestPointers();
     TestUnreadArguments();
     return 0;
 }

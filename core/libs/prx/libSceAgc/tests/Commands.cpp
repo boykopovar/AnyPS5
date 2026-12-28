@@ -314,6 +314,31 @@ void testMeasuredMultiDraws() {
     check(refused.words == before && refused.buffer.cursor_up == refused.words.data(), "refused indirect multi draw modified the buffer");
 }
 
+void testMultiDrawStartIndex() {
+    struct Case {
+        std::uint64_t modifier;
+        std::uint32_t vertexAndStart;
+        std::uint32_t instance;
+        std::uint32_t control;
+    };
+    const auto* count = reinterpret_cast<const volatile void*>(std::uintptr_t{0x200014800u});
+    const auto packet = [&](std::uint32_t opcode, std::uint32_t tag, const Case& item, std::uint32_t initiator) {
+        return std::array<std::uint32_t, 16>{0xc0017904u, 0x342u, tag, 0xc0080000u | (opcode << 8u), 0x100u, item.vertexAndStart, item.instance, item.control, 7u, 0x14800u, 2u, 0x10u, initiator, 0xc0017904u, 0x342u, 0xc6000000u};
+    };
+    for (const auto& item : std::array<Case, 6>{{{0, 0x280u, 0x280u, 0x280u}, {1, 0x8cu, 0x280u, 0x280u}, {2, 0x008c0280u, 0x280u, 0x10000280u}, {3, 0x008c008cu, 0x280u, 0x10000280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x38u, 0xc6000005u, item, 0);
+        const auto* built = sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indexed indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
+    for (const auto& item : std::array<Case, 4>{{{2, 0x280u, 0x280u, 0x280u}, {3, 0x8cu, 0x280u, 0x280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x2cu, 0xc6000008u, item, 2);
+        const auto* built = sceAgcDcbDrawIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
+}
+
 void testOddCountSelectors() {
     alignas(4) std::uint32_t count = 0;
     for (const std::uint32_t selector : {0x22222222u, 2u, 0x80000000u, 1u, 3u, 5u, 7u, 0x11111111u, 0x22222223u, 0x80000001u}) {
@@ -377,6 +402,34 @@ void testWaitConsoleArguments() {
         const std::array<std::uint32_t, 16> expected{0xc0027904u, 0x342u, 0xc8020000u, 5u, 0xc0079300u, 0x152u, 0u, 0u, 0u, 0u, 1u, 0u, 0xffffu, 0xc0017904u, 0x342u, 0xc8000000u};
         check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "DCB wait does not match the console's packet");
         check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "DCB wait cursor advance mismatch");
+    }
+    struct ConsoleWait { std::uint8_t size; std::uint8_t compareFunction; std::uintptr_t address; std::uint32_t pollCycles; std::uint32_t control; std::uint32_t addressLow; std::uint32_t poll; };
+    constexpr std::uint64_t reference = 0xa1a2a3a4a5a6a7a8ull;
+    constexpr std::uint64_t mask = 0xb1b2b3b4b5b6b7b8ull;
+    const std::array<ConsoleWait, 6> consoleWaits{{
+        {0, 3, 0x112233445564u, 0x100000u, 0x02000013u, 0x33445564u, 0xffffu},
+        {0, 3, 0x112233445564u, ~0u, 0x02000013u, 0x33445564u, 0xffffu},
+        {1, 3, 0x112233445560u, ~0u, 0x02000013u, 0x33445560u, 0xffffu},
+        {0, 7, 0x112233445564u, 0x1230u, 0x02000017u, 0x33445564u, 0x123u},
+        {1, 7, 0x112233445560u, 0x1230u, 0x02000017u, 0x33445560u, 0x123u},
+        {0, 3, 0x11223344556fu, 0x1230u, 0x02000013u, 0x3344556cu, 0x123u},
+    }};
+    for (const bool compute : {false, true}) {
+        const auto tagFlags = compute ? 0u : 4u;
+        for (const auto& item : consoleWaits) {
+            Storage storage;
+            const auto* wait = compute ? sceAgcAcbWaitRegMem(&storage.buffer, item.size, item.compareFunction, 1, pointer(item.address), reference, mask, item.pollCycles) : sceAgcDcbWaitRegMem(&storage.buffer, item.size, item.compareFunction, 0, 1, pointer(item.address), reference, mask, item.pollCycles);
+            const auto tagLow = static_cast<std::uint32_t>(item.address);
+            const std::vector<std::uint32_t> expected = item.size == 0
+                ? std::vector<std::uint32_t>{0xc0027900u | tagFlags, 0x342u, 0xc8011122u, tagLow, 0xc0053c00u, item.control, item.addressLow, 0x1122u, 0xa5a6a7a8u, 0xb5b6b7b8u, item.poll, 0xc0017900u | tagFlags, 0x342u, 0xc8000000u}
+                : std::vector<std::uint32_t>{0xc0027900u | tagFlags, 0x342u, 0xc8021122u, tagLow, 0xc0079300u, item.control, item.addressLow, 0x1122u, 0xa5a6a7a8u, 0xa1a2a3a4u, 0xb5b6b7b8u, 0xb1b2b3b4u, item.poll, 0xc0017900u | tagFlags, 0x342u, 0xc8000000u};
+            check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "wait arguments were not encoded as the console does");
+            check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "console wait cursor advance mismatch");
+        }
+        expectFailure([&] {
+            Storage storage;
+            compute ? sceAgcAcbWaitRegMem(&storage.buffer, 0, 8, 1, pointer(0x1000u), 0, 0, 0) : sceAgcDcbWaitRegMem(&storage.buffer, 0, 8, 0, 1, pointer(0x1000u), 0, 0, 0);
+        });
     }
     const auto rejects = [](const auto& build, const char* message) {
         Storage storage;
@@ -547,6 +600,20 @@ void testMarkerSpans() {
     expectFailure([] { sceAgcAcbPushMarker(nullptr, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 0); });
     expectFailure([] { sceAgcDcbSetMarkerSpan(nullptr, "frame", 5, 0); });
     expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, nullptr, 4, 0); });
+
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    const auto dcbBefore = dcb.words;
+    const auto acbBefore = acb.words;
+    expectFailure([&] { sceAgcDcbPushMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbSetMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcDcbSetMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbPushMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbSetMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbPushMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbSetMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    check(dcb.words == dcbBefore && dcb.buffer.cursor_up == dcb.words.data() + 12, "an unreadable DCB marker text changed the command buffer");
+    check(acb.words == acbBefore && acb.buffer.cursor_up == acb.words.data() + 12, "an unreadable ACB marker text changed the command buffer");
 }
 
 void testEndOfPipeAddressPatch() {
@@ -1868,6 +1935,7 @@ int main(int argc, char** argv) {
         testClearState();
         testIndexedIndirectDraws();
     testMeasuredMultiDraws();
+    testMultiDrawStartIndex();
     testOddCountSelectors();
         testTagHeaders();
         testWaitConsoleArguments();
