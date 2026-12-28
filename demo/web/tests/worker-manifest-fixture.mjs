@@ -22,9 +22,17 @@ async function load(release, options = {}) {
       if (url.startsWith("https:")) return options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
       if (options.noBody) return new Response(null, { status: 204 });
       const contents = options.contents ?? bytes;
+      if (options.readerChunks) {
+        let index = 0;
+        return { ok: true, body: { getReader() { return {
+          async read() { return index < options.readerChunks.length ? { value: options.readerChunks[index++], done: false } : { done: true }; },
+          async cancel() { options.readerStats.cancelled = true; },
+          releaseLock() { options.readerStats.released = true; }
+        }; } } };
+      }
       return { ok: true, body: options.streamFailure
         ? new ReadableStream({ pull() { throw options.streamFailure; }, cancel() { cancelled = true; } })
-        : new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
+        : new ReadableStream({ start(controller) { for (const chunk of options.chunks ?? [contents]) controller.enqueue(chunk); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
     } });
   const module = new vm.SourceTextModule(readFileSync(new URL("../worker.mjs", import.meta.url), "utf8"), {
     context
@@ -320,6 +328,23 @@ await assert.rejects(denied.api.downloadLibraries("linux"), /Cannot verify the l
 assert.deepEqual(denied.requests, ["./release.json", "https://api.github.com/repos/boykopovar/AnyPS5/releases/latest"]);
 const corrupt = await load(valid("linux"), { contents: new Uint8Array([3, 2, 1]) });
 await assert.rejects(corrupt.api.downloadLibraries("linux"), /checksum mismatch/);
+const readerStats = { cancelled: false, released: false };
+const unevenChunks = await load(valid("linux"), { readerChunks: [new Uint8Array([1]), new Uint8Array([2, 3]), new Uint8Array()], readerStats });
+const unevenDownload = await unevenChunks.api.downloadLibraries("linux");
+assert.deepEqual(new Uint8Array(await unevenDownload.file.arrayBuffer()), bytes);
+assert.equal(readerStats.cancelled, false);
+assert.equal(readerStats.released, true);
+assert.equal(unevenChunks.progress.some(event => event.completed === 3 && event.total === 3), true);
+for (const [chunks, expectedError] of [
+  [[new Uint8Array([1, 2, 3, 4])], /download is incomplete/],
+  [[new Uint8Array([1, 2])], /download is incomplete/]
+]) {
+  const stats = { cancelled: false, released: false };
+  const failedDownload = await load(valid("linux"), { readerChunks: chunks, readerStats: stats });
+  await assert.rejects(failedDownload.api.downloadLibraries("linux"), expectedError);
+  assert.equal(stats.cancelled, true);
+  assert.equal(stats.released, true);
+}
 const oversized = await load(valid("linux"), { contents: new Uint8Array([1, 2, 3, 4]), keepOpen: true });
 await assert.rejects(oversized.api.downloadLibraries("linux"), /download is incomplete/);
 assert.equal(oversized.cancelled(), true);
