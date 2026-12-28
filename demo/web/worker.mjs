@@ -79,7 +79,7 @@ export async function downloadLibraries(target, locale = "en") {
   if (!download.ok) throw new Error(translate(locale, "cannotDownloadLibraries", { status: download.status }));
   if (!download.body) throw new Error(translate(locale, "incompleteDownload"));
   const reader = download.body.getReader();
-  const chunks = [];
+  const bytes = new Uint8Array(asset.size);
   let size = 0;
   try {
     for (;;) {
@@ -88,10 +88,10 @@ export async function downloadLibraries(target, locale = "en") {
       catch (error) { throw networkFailure(locale, error); }
       const { value, done } = next;
       if (done) break;
+      if (value.byteLength > asset.size - size) throw new Error(translate(locale, "incompleteDownload"));
+      bytes.set(value, size);
       size += value.byteLength;
-      if (size > asset.size) throw new Error(translate(locale, "incompleteDownload"));
       report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries", completed: size, total: asset.size });
-      chunks.push(value);
     }
     if (size !== asset.size) throw new Error(translate(locale, "incompleteDownload"));
   } catch (error) {
@@ -100,9 +100,6 @@ export async function downloadLibraries(target, locale = "en") {
   } finally {
     reader.releaseLock();
   }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(byte => byte.toString(16).padStart(2, "0")).join("");
   if (digest !== asset.sha256) throw new Error(translate(locale, "checksumMismatch"));
   const revision = typeof release.revision === "string" && release.revision.length === 40
