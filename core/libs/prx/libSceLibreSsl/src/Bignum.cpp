@@ -355,9 +355,9 @@ void APS5_VABI BN_CTX_end_nid_postfix(BignumContext* ctx) {
     if (!ctx->marks.empty()) ctx->marks.pop_back();
 }
 
-Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+Bignum* LibreSslBinToBignum_nid_no_patch(const unsigned char* s, int len, Bignum* ret) {
     if (len < 0) return nullptr;
-    if (len > 0 && !s) throw std::invalid_argument(std::string(__func__) + ": null input");
+    if (len > 0 && !s) throw std::invalid_argument("BN_bin2bn_nid_postfix: null input");
     Bignum* target = ret ? ret : NewBignum();
     if (!target) return nullptr;
     if (len == 0) {
@@ -366,7 +366,7 @@ Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum*
     }
     const bool stored = FillBignum(target, ret == nullptr, [&] {
         std::vector<unsigned char> bytes(static_cast<std::size_t>(len));
-        CopyGuestInPreservingErrno(bytes.data(), s, bytes.size(), __func__);
+        CopyGuestInPreservingErrno(bytes.data(), s, bytes.size(), "BN_bin2bn_nid_postfix");
         Mag m((static_cast<std::size_t>(len) + 7) / 8, 0);
         for (int i = 0; i < len; i++) {
             const std::size_t bit = static_cast<std::size_t>(len - 1 - i);
@@ -380,6 +380,10 @@ Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum*
         return nullptr;
     }
     return target;
+}
+
+Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+    return LibreSslBinToBignum_nid_no_patch(s, len, ret);
 }
 
 int APS5_VABI BN_num_bits_nid_postfix(const Bignum* a) {

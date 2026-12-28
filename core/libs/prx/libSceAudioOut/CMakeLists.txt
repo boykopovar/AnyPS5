@@ -8,6 +8,7 @@ add_library(libSceAudioOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2PadMix.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Port.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2SpeakerArray.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Spatial.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2User.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Mastering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2System.cpp
@@ -307,6 +308,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
+    add_test_executable(audio_out2_object_ports_tests tests/AudioOut2ObjectPorts.cpp)
+    target_include_directories(audio_out2_object_ports_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(audio_out2_object_ports_tests PRIVATE libSceAudioOut libc)
+    configure_windows_unwind(audio_out2_object_ports_tests)
+    add_test(NAME audio_out2_object_ports COMMAND audio_out2_object_ports_tests)
+    set_tests_properties(audio_out2_object_ports PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(audio_out2_object_ports PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+
     add_test_executable(audio_out2_ambisonics_encode_tests tests/AudioOut2AmbisonicsEncode.cpp)
     target_include_directories(audio_out2_ambisonics_encode_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(audio_out2_ambisonics_encode_tests PRIVATE libSceAudioOut libc)
@@ -356,7 +368,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
-    add_test_executable(audio_out2_default_output_tests tests/AudioOut2DefaultOutput.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
+    add_test_executable(audio_out2_default_output_tests tests/AudioOut2DefaultOutput.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2Spatial.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
     target_compile_definitions(audio_out2_default_output_tests PRIVATE SDL_MAIN_HANDLED)
     target_include_directories(audio_out2_default_output_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(audio_out2_default_output_tests PRIVATE libc libkernel libScePad)
