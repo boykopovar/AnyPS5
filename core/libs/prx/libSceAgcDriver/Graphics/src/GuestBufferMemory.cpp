@@ -2005,11 +2005,17 @@ bool writableProtection(std::uint32_t protection) {
     return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_WRITECOPY;
 }
 
+bool committedPages(std::uint64_t address, MEMORY_BASIC_INFORMATION& info) {
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
+    if (info.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
+    return info.State == MEM_COMMIT;
+}
+
 ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = false) {
     ImportPages pages;
     for (std::uint64_t cursor = base; cursor < base + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        if (!committedPages(cursor, info) || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
             pages.committed = false;
             return pages;
         }
@@ -2899,7 +2905,7 @@ std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::u
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
+        if (!committedPages(cursor, info)) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
         if (!kinds.empty() && kinds.back().shared == shared) {
@@ -7919,7 +7925,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
     space = std::move(current);
     StoreDepthExpandWrites(context);
     completeSpaceWrites();
-    for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+    for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
         StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
@@ -9131,9 +9137,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
     for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
-    for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+    for (const auto& [begin, end] : writes) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "written buffer range");
     if (addressable) {
-        for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+        for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -9312,7 +9318,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // do not read texture memory through pointers); APS5_BDA_FLUSH=1 flushes for them too.
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
-                StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "imported buffer region");
+                StorageTexture::FlushPendingForGpuAccess(region.begin, static_cast<std::size_t>(bytes), "imported buffer region");
             } else {
                 heapsBegin = std::min(heapsBegin, region.begin);
                 heapsEnd = std::max(heapsEnd, region.end);
@@ -10344,7 +10350,9 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
-    std::vector<Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    auto& runAccesses = HostThreadLocal<std::vector<Recorder::RunAccess>, RunAccessesStorage>();
+    runAccesses.clear();
     const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
@@ -10498,9 +10506,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     // The copied bytes are visible to the shaders bound to the buffers, which may also store into
     // them. Every stage: dispatches and draws share this path, and draws run mesh, task and
     // tessellation shaders too (the batch's own barriers around dispatches are as wide).
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    constexpr VkAccessFlags stagedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stagedAccess);
     Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
-    recorder->MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    recorder->MarkCovered(stagedAccess);
     recorder->EndGpuTiming(timing, copiedBytes);
 }
 
@@ -10961,7 +10970,7 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
 }
 
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
-    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), addressStores ? Recorder::RunAccessWritten : 0u});
     const auto add = [&](std::uint64_t begin, std::uint64_t end, std::uint64_t flags) {
         out.push_back({begin, end, flags});
         const auto topology = guestTopology(begin, end);
@@ -10979,10 +10988,15 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {
+    std::uint64_t recordOrder = 0;
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
         if (found == nullptr || !found->gpuCopy || found->direct != nullptr) continue;
-        const auto generation = GuestMemory::MarkWritten(begin, static_cast<std::size_t>(end - begin));
+        if (recordOrder == 0) recordOrder = NextRecordOrder();
+        directWritesOrder = recordOrder;
+        std::uint64_t order = 0;
+        const auto generation = GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order);
+        directWritesGeneration = std::max(directWritesGeneration, order);
         if (found->resident) residentStagedWrite(found->begin, found->end, found->buffer, generation);
     }
 }

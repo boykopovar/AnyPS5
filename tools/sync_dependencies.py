@@ -165,7 +165,8 @@ def linked_operations(rows):
             if gap < 0:
                 raise ValueError("wait precedes producer completion")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]

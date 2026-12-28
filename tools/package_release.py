@@ -262,14 +262,16 @@ def package(platform, build, output, version):
         manifest = build / "core/libs/release-implibs.txt"
         imports = {}
         directory = (build / "core/libs/libs/implib").resolve()
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            name, separator, value = line.partition("=")
-            if not separator or not value or name in imports:
-                raise RuntimeError(f"Invalid import library manifest: {manifest}")
-            path = Path(value)
-            if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
-                raise RuntimeError(f"Invalid import library path: {value}")
-            imports[name] = path
+        with manifest.open(encoding="utf-8") as records:
+            for record in records:
+                line = record.removesuffix("\n")
+                name, separator, value = line.partition("=")
+                if not separator or not value or name in imports:
+                    raise RuntimeError(f"Invalid import library manifest: {manifest}")
+                path = Path(value)
+                if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
+                    raise RuntimeError(f"Invalid import library path: {value}")
+                imports[name] = path
         if set(imports) != {Path(name).stem for name in expected} or len({path.name for path in imports.values()}) != len(imports):
             raise RuntimeError("Import library manifest does not match release libraries")
         unpatched.extend((imports[name], "libs/implib/" + imports[name].name) for name in sorted(imports))

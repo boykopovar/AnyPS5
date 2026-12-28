@@ -542,6 +542,22 @@ class ObservationTests(BundleFixture, unittest.TestCase):
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertFalse(report["summary"]["observed_execution_complete"])
 
+    def test_build_directory_changes_and_missing_values_are_reported(self):
+        baseline = self.bundle()
+        candidate = self.bundle(changes=lambda value: value["test"].update(build_directory="other-build"))
+        report = self.compare(baseline, candidate)
+        self.assertEqual(report["context"]["differences"], [
+            {"field": "test.build_directory", "baseline": "synthetic-build", "candidate": "other-build"}])
+        self.assertTrue(report["summary"]["paired_observations_complete"])
+        self.assertFalse(report["summary"]["observed_execution_complete"])
+
+        self.change(baseline, lambda value: value["test"].pop("build_directory"))
+        self.change(candidate, lambda value: value["test"].update(build_directory=None))
+        report = self.compare(baseline, candidate)
+        self.assertIn({"field": "test.build_directory", "baseline": None, "candidate": None},
+                      report["context"]["unknowns"])
+        self.assertFalse(report["summary"]["observed_execution_complete"])
+
     def test_matching_observed_cohort_does_not_prove_expected_plan_coverage(self):
         report = self.compare(*self.paired_bundles())
         self.assertTrue(report["summary"]["paired_observations_complete"])

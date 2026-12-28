@@ -49,6 +49,15 @@ def lines(repo, *args):
     return [line for line in git(repo, *args).stdout.splitlines() if line]
 
 
+def log_records(repo, *args):
+    fields = git(repo, *args).stdout.split("\0")
+    if fields and not fields[-1]:
+        fields.pop()
+    if len(fields) % 3:
+        raise RuntimeError(f"{repo}: malformed NUL-delimited git log output")
+    return [tuple(fields[index:index + 3]) for index in range(0, len(fields), 3)]
+
+
 def names(repo, *args):
     return [name for name in git(repo, *args).stdout.split("\0") if name]
 
@@ -119,13 +128,13 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h%x00%s", f"{mergebase}..{base}", "--")
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "-z", "--first-parent", "--no-renames",
+           "--format=%H%x00%h%x00%s", f"{mergebase}..{base}", "--")
     touched = set()
     for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
-        touched.update(lines(repo, *log, *chunk))
-    for line in lines(repo, *log):
-        commit, separator, subject = line.partition("\0")
-        if not separator or line not in touched:
+        touched.update(revision for revision, _, _ in log_records(repo, *log, *chunk))
+    for revision, commit, subject in log_records(repo, *log):
+        if revision not in touched:
             continue
         match = MERGE_PULL_REQUEST.match(subject) or SQUASH_PULL_REQUEST.search(subject)
         if match:
