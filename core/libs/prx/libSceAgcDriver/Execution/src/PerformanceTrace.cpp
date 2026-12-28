@@ -566,12 +566,11 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowOpen = false;
     #ifdef _WIN32
         const auto windowSubmitWaits = SubmitWaits();
-    #endif
-        buffering.store(false, std::memory_order_relaxed);
-    #ifdef _WIN32
         const auto windowAllocations = AllocationTotals();
         const auto windowTransfers = TransferredBytes();
     #endif
+        buffering.store(false, std::memory_order_relaxed);
+        if (windowClosedForTest != nullptr) windowClosedForTest();
         recording.store(state.interval.has_value(), std::memory_order_relaxed);
 
         std::vector<TraceThread::Snapshot> snapshots;
