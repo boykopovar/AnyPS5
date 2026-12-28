@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "StoreGap.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -449,6 +450,7 @@ constexpr std::size_t LateGuestBytes = 256;
 constexpr std::uint8_t DrawnStencil = 0x18;
 constexpr std::uint8_t LateGuestStencil = 0x01;
 constexpr std::uint8_t ClearedStencil = 0x7f;
+constexpr std::uint8_t NewerStencil = 0x2b;
 constexpr std::uint32_t ExpandedHtile = 0xffffffffu;
 alignas(256) std::array<std::byte, LeftTexels * 4u> LeftColors{};
 std::function<void()> duringLeftStore;
@@ -525,6 +527,30 @@ struct LeftPlane {
 
     void StoresBesideGuestWrite() const {
         StoresBesideGuestWrite([this] { FlushesStencil(); });
+    }
+
+    void StoresAround(const LeftPlane& gap, const std::function<void()>& work) const {
+        const auto begin = std::min(stencilBase, gap.stencilBase);
+        const auto bytes = std::max(stencilBase, gap.stencilBase) + LeftStencilBytes - begin;
+        duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
+        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(RunDuringLeftStore);
+        StoreGap::Around(gap.stencilBase, work, [&] { Flushes(begin, bytes); });
+        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
+    }
+
+    void KeepsNewerDraw(const LeftPlane& gap) const {
+        StoresAround(gap, [this] { Require(Draws(Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)) == LeftTexels, "the newer draw did not cover the plane"); });
+        FlushesStencil();
+        Require(Holds(NewerStencil) == LeftStencilBytes, "a stencil store took " + std::to_string(LeftStencilBytes - Holds(NewerStencil)) + " bytes of a newer draw");
+    }
+
+    void KeepsNewerClear(const LeftPlane& gap) const {
+        StoresAround(gap, [this] {
+            Clears();
+            Require(Shows(ClearedStencil) == LeftTexels, "a draw does not see the newer clear");
+        });
+        HoldsClear();
     }
 
     void KeepsGuestWrite(std::uint8_t value) const {
@@ -637,6 +663,10 @@ constexpr LeftCase LeftCases[]{
         Require(plane.Holds(ClearedStencil) == LeftStencilBytes, "a retire did not store the stencil clear");
         Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
     }},
+    {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane); }},
+    {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(LeftPlane(plane.device, plane.shaders, false)); }},
+    {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }},
+    {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(LeftPlane(plane.device, plane.shaders, false)); }},
     {"clear during the store", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
         plane.HoldsClear();
@@ -718,6 +748,7 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             ++failed;
         }
         AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StoreGap::Reset();
         duringLeftStore = nullptr;
     }
     Require(failed == 0, "a stencil plane lost a guest write or a clear after a store that left a guest write alone");

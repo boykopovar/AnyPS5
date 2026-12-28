@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "StoreGap.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -148,6 +149,7 @@ constexpr std::size_t LeftStencilBytes = 2u * Block;
 constexpr float DrawnDepth = 0.5f;
 constexpr float LateGuestDepth = 0.75f;
 constexpr float ClearedDepth = 1.0f;
+constexpr float NewerDepth = 0.625f;
 constexpr std::uint32_t ExpandedHtile = 0xffffffffu;
 alignas(256) std::array<std::byte, LeftTexels * 4u> LeftColors{};
 
@@ -206,6 +208,35 @@ struct LeftPlane {
         Require(Holds(0.25f) == LeftTexels - UnitTexels, "a depth store of one unit stored other units");
     }
 
+    void StoresAround(std::uint64_t gap, const std::function<void()>& work, std::size_t units = Units - LeftUnit + LeftStencilBytes / Block) const {
+        guestWrittenUnit = plane + LeftUnit * UnitTexels;
+        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(GuestWritesUnitDuringStore);
+        StoreGap::Around(gap, work, [&] { Flushes(LeftUnit, units); });
+        AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        Require(guestWrittenUnit == nullptr, "the depth store made no round trip through the CPU");
+    }
+
+    void DrawsNewer() const { Require(Draws({.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = NewerDepth, .maxDepth = NewerDepth}) == LeftTexels, "the newer draw did not cover the plane"); }
+
+    void HoldsNewerDraw() const {
+        Flushes();
+        Require(Holds(NewerDepth) == LeftTexels, "a depth store took " + std::to_string(LeftTexels - Holds(NewerDepth)) + " texels of a newer draw");
+    }
+
+    void KeepsNewerDraw(std::uint64_t gap) const {
+        StoresAround(gap, [this] { DrawsNewer(); });
+        HoldsNewerDraw();
+    }
+
+    void KeepsNewerClear(std::uint64_t gap) const {
+        StoresAround(gap, [this] {
+            FillsHtile(0u);
+            Require(ShowsBeyond(0.9f) == LeftTexels, "a draw does not see the newer clear");
+        });
+        const auto shown = ShowsBeyond(0.9f);
+        Require(shown == LeftTexels, "a depth store took " + std::to_string(LeftTexels - shown) + " texels of a newer clear");
+    }
+
     void ShowsGuestWriteThroughBothSlices() {
         for (const std::uint32_t slice : {1u, 0u}) {
             surface.slice = slice;
@@ -231,6 +262,7 @@ struct LeftCase {
     const char* name;
     void (*run)(LeftPlane&);
     bool stencil = false;
+    bool whollyWatched = false;
 };
 
 constexpr LeftCase LeftCases[]{
@@ -306,6 +338,28 @@ constexpr LeftCase LeftCases[]{
         plane.Flushes();
         plane.HoldsClear();
     }},
+    {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane.base + LeftUnit * Block); }, true, true},
+    {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane.surface.stencil); }, true},
+    {"newer draw before the store of one unit", [](LeftPlane& plane) {
+        plane.StoresAround(plane.base + LeftUnit * Block, [&] { plane.DrawsNewer(); }, 1);
+        plane.HoldsNewerDraw();
+    }, false, true},
+    {"newer draw after two stores", [](LeftPlane& plane) {
+        plane.StoresAround(plane.surface.stencil, [&] {
+            FillUnit(plane.plane, LeftUnit, 0.25f);
+            plane.WritesDepth();
+            guestWrittenUnit = plane.plane + LeftUnit * UnitTexels;
+            plane.Flushes(LeftUnit, 1);
+            plane.DrawsNewer();
+        });
+        plane.HoldsNewerDraw();
+    }, true},
+    {"reading draw before the store", [](LeftPlane& plane) {
+        plane.StoresAround(plane.base + LeftUnit * Block, [&] { Require(plane.ShowsBeyond(0.6f) == 0u, "a draw before the store sees a later guest write"); });
+        Require(plane.ShowsBeyond(0.6f) == UnitTexels, "a draw does not see the guest's write");
+    }, true, true},
+    {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane.base + LeftUnit * Block); }, true, true},
+    {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane.surface.stencil); }, true},
     {"clear and retire", [](LeftPlane& plane) {
         plane.StoresBesideGuestWrite();
         plane.FillsHtile(0u);
@@ -337,7 +391,8 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
     if (!AgcDriver::GuestMemory::WriteWatched()) return VulkanTestSkipped;
     const auto shaders = Compile(device);
     int failed = 0;
-    for (const auto& [name, run, stencil] : LeftCases) {
+    for (const auto& [name, run, stencil, whollyWatched] : LeftCases) {
+        if (partlyWatched && whollyWatched) continue;
         try {
             LeftPlane plane(device, shaders, partlyWatched, stencil);
             run(plane);
@@ -347,6 +402,7 @@ int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatch
             ++failed;
         }
         AgcDriver::Graphics::StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StoreGap::Reset();
         guestWrittenUnit = nullptr;
     }
     Require(failed == 0, "a depth plane lost a guest write or a clear after a store that left a guest write alone");
