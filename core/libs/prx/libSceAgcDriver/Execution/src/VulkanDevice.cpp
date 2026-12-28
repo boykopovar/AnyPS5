@@ -6477,7 +6477,7 @@ void VulkanDevice::DepthExpandPass(const Graphics::DepthExpandPass& pass) {
     Graphics::RunDepthExpandPass(graphicsContext(), pass);
 }
 
-bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool rectList) {
+bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool rectList, VkProvokingVertexModeEXT provokingVertexMode) {
     PerformanceTimer timing("Vulkan.GraphicsPipelinePrebuild");
     const auto context = graphicsContext();
     if (!context.graphicsPipelineLibrary || context.descriptorCache == nullptr) return false;
@@ -6485,6 +6485,7 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
     state.stages = stages;
     state.rectList = rectList;
     state.topology = rectList ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.provokingVertexMode = provokingVertexMode;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     state.color.format = VK_FORMAT_R8G8B8A8_UNORM;
     state.color.exportIndex = 0;
@@ -6517,16 +6518,20 @@ bool VulkanDevice::PrebuildGraphicsLibraries(const Graphics::ShaderStages& stage
 }
 
 namespace {
-std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders) {
-    std::uint64_t key = 0xcbf29ce484222325ull;
-    for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->PipelineVariantId() : 0ull)) * 0x100000001b3ull;
+std::uint64_t GraphicsLibrariesKey(std::span<const Graphics::CompiledShader> shaders, VkProvokingVertexModeEXT provokingVertexMode) {
+    std::uint64_t key = 0xcbf29ce484222325ull ^ provokingVertexMode;
+    for (const auto& shader : shaders) {
+        auto variant = shader.program != nullptr ? shader.program->PipelineVariantId() : 0ull;
+        if (variant == 0 && shader.program != nullptr) variant = shader.program->Identity().low;
+        key = (key ^ variant) * 0x100000001b3ull;
+    }
     return key;
 }
 }
 
-bool VulkanDevice::QueueGraphicsLibrariesAhead(std::span<const Graphics::CompiledShader> shaders) {
+bool VulkanDevice::QueueGraphicsLibrariesAhead(std::span<const Graphics::CompiledShader> shaders, VkProvokingVertexModeEXT provokingVertexMode) {
     if (!state->graphicsPipelineLibrary || Graphics::DefersPipelineBuild(shaders)) return false;
-    const auto key = GraphicsLibrariesKey(shaders);
+    const auto key = GraphicsLibrariesKey(shaders, provokingVertexMode);
     {
         std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
         if (state->prebuiltGraphicsKeys.count(key) != 0 || state->prebuildingGraphicsKeys.count(key) != 0 || !state->queuedGraphicsKeys.insert(key).second) return false;
@@ -6544,9 +6549,9 @@ bool VulkanDevice::PrebuildGraphicsLibrariesAhead(const Graphics::ShaderStages& 
     return admission.Admitted() && PrebuildGraphicsLibraries(stages, shaders);
 }
 
-bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued, bool rectList) {
+bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued, bool rectList, VkProvokingVertexModeEXT provokingVertexMode) {
     if (Graphics::DefersPipelineBuild(shaders)) return false;
-    const auto key = GraphicsLibrariesKey(shaders);
+    const auto key = GraphicsLibrariesKey(shaders, provokingVertexMode);
     {
         std::unique_lock keyLock(state->prebuiltGraphicsKeysMutex);
         if (queued) {
@@ -6573,7 +6578,7 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     };
     bool built = false;
     try {
-        built = PrebuildGraphicsLibraries(stages, shaders, rectList);
+        built = PrebuildGraphicsLibraries(stages, shaders, rectList, provokingVertexMode);
     } catch (const std::exception& error) {
         APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
     } catch (...) {
