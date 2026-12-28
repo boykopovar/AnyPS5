@@ -3150,8 +3150,9 @@ std::optional<std::size_t> RegistrationPreparationsPending() {
     return RegistrationPreparePool::Pending();
 }
 
-std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decoded, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared) {
-    ShaderPreparationTransaction transaction;
+namespace {
+
+void RequireLinkedStages(const DrawDecode& decoded) {
     require(decoded.programs.size() == decoded.roles.size(), "graphics ABI program roles are incomplete");
     for (const auto& program : decoded.programs) require(program.snapshot != nullptr, "graphics ABI has no registered shader snapshot");
     std::vector<ShaderRecompiler::ProgramRole> expected;
@@ -3165,14 +3166,61 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
     }
     if (!decoded.roles.empty() && decoded.roles.back() == ShaderRecompiler::ProgramRole::Fragment) expected.push_back(ShaderRecompiler::ProgramRole::Fragment);
     require(expected == decoded.roles, "graphics ABI linked programs do not match the stage routing");
+    for (const auto& program : decoded.programs) {
+        require(program.snapshot != nullptr && program.codeOffset < program.snapshot->code.size(), "graphics ABI has an invalid registered entry point");
+        const auto code = std::span(program.snapshot->code).subspan(program.codeOffset);
+        require(program.binary.code.data() == code.data() && program.binary.code.size() == code.size() && program.binary.codeAddress == program.snapshot->codeAddress + program.codeOffset * sizeof(std::uint32_t), "graphics ABI entry point differs from its snapshot");
+    }
+}
+
+std::shared_ptr<const ShaderRecompiler::SourceHandle> FindPreparedStage(const std::vector<PreparedShaders::Entry>& entries, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, std::span<const std::uint64_t> key) {
+    const auto found = std::ranges::find_if(entries, [&](const auto& entry) { return entry.codeOffset == codeOffset && ShaderRecompiler::MatchesPreparedShader(request, *entry.handle, key); });
+    return found != entries.end() ? found->handle : nullptr;
+}
+
+void AppendPreparedStage(std::vector<PreparedShaders::Entry>& entries, PreparedShaders::Entry entry) {
+    const auto duplicate = std::ranges::any_of(entries, [&](const auto& existing) { return existing.codeOffset == entry.codeOffset && existing.handle->artifact == entry.handle->artifact; });
+    if (!duplicate) entries.push_back(std::move(entry));
+}
+
+class TransactionStages {
+public:
+    void Defer(const ShaderSnapshot& snapshot, const char* reason) {
+        DeferPipelineStage(transaction.Edit(snapshot), snapshot, reason);
+    }
+
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> Find(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, std::span<const std::uint64_t> key) const {
+        return FindPreparedStage(transaction.Read(snapshot).entries, codeOffset, request, key);
+    }
+
+    void Commit() {
+        transaction.Commit();
+    }
+
+private:
+    ShaderPreparationTransaction transaction;
+};
+
+class BackgroundStages {
+public:
+    void Defer(const ShaderSnapshot& snapshot, const char* reason) {
+        std::lock_guard lock(snapshot.prepared->mutex);
+        DeferPipelineStage(*snapshot.prepared, snapshot, reason);
+    }
+
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> Find(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, std::span<const std::uint64_t> key) const {
+        std::lock_guard lock(snapshot.prepared->mutex);
+        return FindPreparedStage(snapshot.prepared->entries, codeOffset, request, key);
+    }
+};
+
+template<typename TStages>
+std::vector<PreparedGraphicsStage> PrepareLinkedStages(const DrawDecode& decoded, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared, TStages& stages) {
     std::vector<ShaderRecompiler::LinkedProgram> linked;
     std::vector<ShaderRecompiler::MemoryRegion> memory;
     AppendProgramMemory(memory, decoded.programs);
     for (std::size_t index = 0; index < decoded.programs.size(); ++index) {
         const auto& program = decoded.programs[index];
-        require(program.snapshot != nullptr && program.codeOffset < program.snapshot->code.size(), "graphics ABI has an invalid registered entry point");
-        const auto code = std::span(program.snapshot->code).subspan(program.codeOffset);
-        require(program.binary.code.data() == code.data() && program.binary.code.size() == code.size() && program.binary.codeAddress == program.snapshot->codeAddress + program.codeOffset * sizeof(std::uint32_t), "graphics ABI entry point differs from its snapshot");
         linked.push_back({decoded.roles[index], program.binary, program.userDataBase, program.firstUserSgpr, program.userData});
     }
     std::vector<PreparedGraphicsStage> prepared;
@@ -3197,7 +3245,7 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
             if (!fragment) vertex = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, nullptr, true, 8u - program.firstUserSgpr);
         } catch (const std::exception& error) {
             if (!deferUnprepared) throw;
-            DeferPipelineStage(transaction.Edit(*program.snapshot), *program.snapshot, error.what());
+            stages.Defer(*program.snapshot, error.what());
             prepared.push_back({program.snapshot, {program.codeOffset, nullptr}, program.binary.stage, offset, nullptr});
             continue;
         }
@@ -3210,20 +3258,14 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
         ShaderRecompiler::RecompileRequest request{program.binary, {wave, program.firstUserSgpr, program.userData, {}, fragment ? std::optional(decoded.pixel) : std::nullopt, vertex, memory, RegisteredFloatMode(*program.snapshot)}, target, {0, 0, offset, room}, ShaderRecompiler::GraphicsCompileContext{program.firstUserSgpr, linked, Graphics::StageMeshConfiguration(decoded.state.stages, program.binary.stage), decoded.state.stages.tessellation, {}}};
         std::vector<std::uint64_t> key;
         ShaderRecompiler::BuildPreparedShaderKey(request, key);
-        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-        for (const auto& entry : transaction.Read(*program.snapshot).entries) {
-            if (entry.codeOffset == program.codeOffset && ShaderRecompiler::MatchesPreparedShader(request, *entry.handle, key)) {
-                handle = entry.handle;
-                break;
-            }
-        }
+        auto handle = stages.Find(*program.snapshot, program.codeOffset, request, key);
         if (handle == nullptr) {
             PerformanceTimer timing("Shader.PrepareArtifact");
             try {
                 handle = PrepareShaderWithDiagnostics(request);
             } catch (const std::exception& error) {
                 if (!deferUnprepared) throw;
-                DeferPipelineStage(transaction.Edit(*program.snapshot), *program.snapshot, error.what());
+                stages.Defer(*program.snapshot, error.what());
                 prepared.push_back({program.snapshot, {program.codeOffset, nullptr}, program.binary.stage, offset, nullptr});
                 continue;
             }
@@ -3241,7 +3283,53 @@ std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decod
         prepared.push_back({program.snapshot, {program.codeOffset, handle}, program.binary.stage, offset, std::move(registration)});
         pushOffset += bytes;
     }
-    transaction.Commit();
+    return prepared;
+}
+
+void PrebuildLinkedStages(const std::shared_ptr<VulkanDevice>& device, const DrawDecode& decoded, const std::vector<PreparedGraphicsStage>& prepared) {
+    if (decoded.state.stages.path != Graphics::ShaderPath::Vertex) return;
+    for (const auto& stage : prepared) {
+        if (stage.registration != nullptr) PrebuildStageLibrary(device, decoded.state.stages, stage.stage, stage.registration, stage.pushOffset, stage.snapshot->codeAddress + stage.entry.codeOffset * sizeof(std::uint32_t));
+    }
+}
+
+bool BackgroundStagePreparation() {
+    static const bool enabled = std::getenv("APS5_NO_BACKGROUND_STAGE_PREPARE") == nullptr;
+    return enabled && AsyncRegistrationPrepare() && !LazyShaderPreparation();
+}
+
+struct LinkedStages {
+    std::shared_ptr<VulkanDevice> device;
+    DrawDecode decoded;
+    std::vector<std::unique_ptr<ResolvingAbi>> resolving;
+};
+
+void PrepareLinkedStagesInBackground(LinkedStages& linked) {
+    PerformanceContext timingContext(FrameTiming::Preparation());
+    BackgroundStages stages;
+    std::vector<PreparedGraphicsStage> prepared;
+    try {
+        prepared = PrepareLinkedStages(linked.decoded, linked.device->Target(), true, stages);
+    } catch (const std::exception& error) {
+        for (const auto& program : linked.decoded.programs) stages.Defer(*program.snapshot, error.what());
+        return;
+    }
+    PrebuildLinkedStages(linked.device, linked.decoded, prepared);
+    for (auto& stage : prepared) {
+        if (stage.entry.handle == nullptr) continue;
+        ShaderRecompiler::ReleaseUndrawnResourcePlan(*stage.entry.handle);
+        std::lock_guard lock(stage.snapshot->prepared->mutex);
+        AppendPreparedStage(stage.snapshot->prepared->entries, std::move(stage.entry));
+    }
+}
+
+}
+
+std::vector<PreparedGraphicsStage> PrepareGraphicsStages(const DrawDecode& decoded, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared) {
+    TransactionStages stages;
+    RequireLinkedStages(decoded);
+    auto prepared = PrepareLinkedStages(decoded, target, deferUnprepared, stages);
+    stages.Commit();
     return prepared;
 }
 
@@ -3334,18 +3422,39 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         transaction.Commit();
         return;
     }
-    auto prepared = PrepareGraphicsStages(decoded, localDevice->Target(), true);
-    if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
-        for (const auto& stage : prepared) {
-            if (stage.registration != nullptr) PrebuildStageLibrary(localDevice, decoded.state.stages, stage.stage, stage.registration, stage.pushOffset, stage.snapshot->codeAddress + stage.entry.codeOffset * sizeof(std::uint32_t));
+    const auto recordAbi = [&](std::vector<std::weak_ptr<const ShaderSnapshot>> resolved) {
+        auto& graphicsAbis = transaction.Edit(*owner).graphicsAbis;
+        std::erase_if(graphicsAbis, [](const auto& entry) { return entry.registry.expired(); });
+        graphicsAbis.push_back({key, registry, std::move(resolved)});
+        transaction.Commit();
+    };
+    const auto rectangleRequested = [&] {
+        if (decoded.state.stages.path != Graphics::ShaderPath::Vertex) return false;
+        if (primitiveType != state.userConfig.end() && (primitiveType->second == 7u || primitiveType->second == 17u)) return true;
+        return std::ranges::any_of(decoded.programs, [&](const auto& program) { return !DeferFailedRegistration(*program.snapshot) && transaction.Read(*program.snapshot).rectangleRequested; });
+    };
+    if (BackgroundStagePreparation() && !rectangleRequested()) {
+        RequireLinkedStages(decoded);
+        auto linked = std::make_shared<LinkedStages>();
+        std::vector<std::weak_ptr<const ShaderSnapshot>> resolved;
+        for (std::size_t index = 0; index < decoded.programs.size(); ++index) {
+            const auto& snapshot = decoded.programs[index].snapshot;
+            static_cast<void>(DeferFailedRegistration(*snapshot));
+            linked->resolving.push_back(std::make_unique<ResolvingAbi>(snapshot));
+            if (decoded.roles[index] != ShaderRecompiler::ProgramRole::GeometryBack) resolved.push_back(snapshot);
         }
+        linked->device = localDevice;
+        linked->decoded = std::move(decoded);
+        recordAbi(std::move(resolved));
+        RegistrationPreparePool::Instance().SubmitBackground([linked = std::move(linked)] { PrepareLinkedStagesInBackground(*linked); });
+        return;
     }
+    auto prepared = PrepareGraphicsStages(decoded, localDevice->Target(), true);
+    PrebuildLinkedStages(localDevice, decoded, prepared);
     for (auto& stage : prepared) {
         if (stage.entry.handle == nullptr) continue;
         ShaderRecompiler::ReleaseUndrawnResourcePlan(*stage.entry.handle);
-        const auto& entries = transaction.Read(*stage.snapshot).entries;
-        const auto duplicate = std::ranges::any_of(entries, [&](const auto& existing) { return existing.codeOffset == stage.entry.codeOffset && existing.handle->artifact == stage.entry.handle->artifact; });
-        if (!duplicate) transaction.Edit(*stage.snapshot).entries.push_back(std::move(stage.entry));
+        AppendPreparedStage(transaction.Edit(*stage.snapshot).entries, std::move(stage.entry));
     }
     if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
         for (const auto& stage : prepared) {
@@ -3353,12 +3462,9 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
             ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true, true);
         }
     }
-    PreparedShaderState::GraphicsAbi abi{key, registry, {}};
-    for (const auto& stage : prepared) abi.stages.push_back(stage.snapshot);
-    auto& graphicsAbis = transaction.Edit(*owner).graphicsAbis;
-    std::erase_if(graphicsAbis, [](const auto& entry) { return entry.registry.expired(); });
-    graphicsAbis.push_back(std::move(abi));
-    transaction.Commit();
+    std::vector<std::weak_ptr<const ShaderSnapshot>> resolved;
+    for (const auto& stage : prepared) resolved.push_back(stage.snapshot);
+    recordAbi(std::move(resolved));
 }
 
 std::size_t Driver::PreparedEntries(const Shader* shader) {
