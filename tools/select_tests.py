@@ -739,11 +739,11 @@ def main(argv=None):
                 try:
                     listing = ctest_listing(command, "-I", index_file)
                     names = [test["name"] for test in listing["tests"]]
-                    if collections.Counter(names) != collections.Counter(selection.values()):
+                    expected = [selection[index] for index in sorted(selection, key=int)]
+                    if names != expected:
                         parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
                     if registry_args:
                         registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
-                        expected = [selection[index] for index in sorted(selection, key=int)]
                         if [test["name"] for test in registry["tests"]] != expected:
                             parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
                     if rerun_failed:
