@@ -1251,6 +1251,14 @@ std::optional<std::set<std::uint32_t>> Values(const IrProgram& program, const Ir
     const auto child = [&](const IrValue* next, std::optional<unsigned> part = {}) { return Values(program, next, visiting, depth + 1u, part, active); };
     if (component) {
         if (value->Opcode() == IrOpcode::CompositeConstructU32x4 && *component < value->ArgumentCount()) return finish(child(value->Argument(*component)));
+        if (value->Opcode() == IrOpcode::Select && value->ArgumentCount() == 3u) {
+            if (active != nullptr && (Implies(active, value->Argument(0)) || GuardImplies(program, active, value->Argument(0)))) return finish(child(value->Argument(1), component));
+            auto left = child(value->Argument(1), component);
+            auto right = child(value->Argument(2), component);
+            if (!left || !right) return finish(std::nullopt);
+            left->insert(right->begin(), right->end());
+            return finish(std::move(left));
+        }
         return finish(std::nullopt);
     }
     if (value->HasImmediate() && value->Type() == IrType::U32) return finish(std::set<std::uint32_t>{value->ImmediateU32()});
