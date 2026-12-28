@@ -1531,12 +1531,18 @@ static std::size_t BufferedInputBytes(std::FILE* native) {
     return count;
 }
 
-static bool EndOfStreamNow(FileStream* stream, std::FILE* native, bool textMode) {
+enum class StreamEndState { More, End, Unknown };
+
+static StreamEndState EndOfStreamState(FileStream* stream, std::FILE* native, bool textMode) {
     const int savedErrno = errno;
-    bool atEnd = false;
+    StreamEndState result = StreamEndState::Unknown;
     if (textMode) {
         const auto available = TextModeDeliverable(native, 1);
-        atEnd = available && *available == 0;
+        if (available) {
+            result = *available == 0 ? StreamEndState::End : StreamEndState::More;
+        } else if (errno == 0) {
+            errno = EIO;
+        }
     } else {
         const auto fileSize = RegularFileSize(native);
         const auto position = stream->TellSeekable();
@@ -1544,11 +1550,13 @@ static bool EndOfStreamNow(FileStream* stream, std::FILE* native, bool textMode)
             const auto buffered = BufferedInputBytes(native);
             const auto bufferedEnd = position + static_cast<std::int64_t>(buffered);
             const auto fromDisk = *fileSize > bufferedEnd ? *fileSize - bufferedEnd : std::int64_t{0};
-            atEnd = buffered + static_cast<std::size_t>(fromDisk) == 0;
+            result = buffered + static_cast<std::size_t>(fromDisk) == 0 ? StreamEndState::End : StreamEndState::More;
+        } else {
+            errno = EIO;
         }
     }
-    errno = savedErrno;
-    return atEnd;
+    if (result != StreamEndState::Unknown) errno = savedErrno;
+    return result;
 }
 
 static void MarkEndOfFile(std::FILE* native) {
@@ -1591,6 +1599,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     std::size_t deliverable = bytes;
 #ifdef _WIN32
     bool textModeStream = false;
+    int postReadError = 0;
     if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
         errno = previousError;
         GuestFault_nid_no_patch("fread_nid_postfix");
@@ -1666,11 +1675,22 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
 #ifdef _WIN32
         if (fallbackLimit < bytes && readBytes == fallbackLimit) {
             const int afterReadError = errno;
-            if (EndOfStreamNow(stream, handle, textModeStream)) MarkEndOfFile(handle);
+            const auto endState = EndOfStreamState(stream, handle, textModeStream);
+            if (endState == StreamEndState::End) MarkEndOfFile(handle);
+            else if (endState == StreamEndState::Unknown) postReadError = errno != 0 ? errno : EIO;
             errno = afterReadError;
         }
 #endif
     }
+#ifdef _WIN32
+    if (postReadError != 0) {
+        stream->SetError();
+        stream->SyncStatus();
+        errno = postReadError;
+        stream->KeepDirectoryReadError(result < count);
+        return result;
+    }
+#endif
     const int nativeError = errno;
     stream->SyncStatus();
     if (nativeError != 0) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
