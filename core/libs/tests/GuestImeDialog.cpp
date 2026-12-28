@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -300,6 +301,56 @@ int main() {
     Require(std::u16string(buffer) == u"Old");
     Require(!ImeCapturesPad_nid_postfix());
     Close();
+
+    ModalDialogSetPresenter_nid_postfix(true);
+    for (const auto button : {PadCircle, PadCross}) {
+        ModalDialogRequest request;
+        request.buttons = {u"Yes", u"No"};
+        request.cancel = 1;
+        Require(ModalDialogOpen_nid_postfix(request));
+        ModalDialogView modal;
+        Require(ModalDialogReadView_nid_postfix(modal));
+        ModalDialogPublishPad_nid_postfix({0, 128, 128, 0});
+
+        Open(param);
+        Require(ImeCapturesPad_nid_postfix());
+        Pad(0);
+        Pad(button);
+        if (button == PadCross) Require(sceImeDialogAbort() == 0);
+        Require(EndStatus() == (button == PadCircle ? EndStatusUserCanceled : EndStatusAborted));
+        Require(!ImeCapturesPad_nid_postfix());
+        Close();
+
+        std::size_t chosen = ModalDialogNoButton;
+        for (int i = 0; i < 2; ++i) {
+            ModalDialogPublishPad_nid_postfix({button, 128, 128, 0});
+            Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Showing);
+        }
+        ModalDialogPublishPad_nid_postfix({0, 128, 128, 0});
+        ModalDialogPublishPad_nid_postfix({button, 128, 128, 0});
+        Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered);
+        Require(chosen == (button == PadCircle ? 1u : 0u));
+        ModalDialogReset_nid_postfix();
+    }
+    for (const auto right : {ImeHostPad{PadRight, 128, 128, 0}, ImeHostPad{0, 240, 128, 0}}) {
+        ModalDialogRequest request;
+        request.buttons = {u"One", u"Two", u"Three"};
+        Require(ModalDialogOpen_nid_postfix(request));
+        ModalDialogView modal;
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        Open(param);
+        ImePublishPad_nid_postfix(right);
+        Require(sceImeDialogAbort() == 0);
+        Close();
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[1].selected);
+        ModalDialogPublishPad_nid_postfix({});
+        ModalDialogPublishPad_nid_postfix(right);
+        Require(ModalDialogReadView_nid_postfix(modal) && modal.buttons[2].selected);
+        ModalDialogReset_nid_postfix();
+    }
+    ModalDialogSetPresenter_nid_postfix(false);
 
     Open(param);
     Pad(0);

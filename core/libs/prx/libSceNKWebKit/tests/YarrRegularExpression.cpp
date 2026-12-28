@@ -23,6 +23,7 @@ using Jsc::WtfAbi::StringImpl;
 using Jsc::YarrAbi::RegularExpression;
 using Jsc::YarrAbi::RegularExpressionPrivate;
 using Jsc::YarrAbi::StringReference;
+using NKWebKit::WtfAbi::String;
 
 namespace {
 
@@ -32,6 +33,7 @@ const auto Destroy = &_ZN3JSC4Yarr17RegularExpressionD1Ev;
 const auto DestroyBase = &_ZN3JSC4Yarr17RegularExpressionD2Ev;
 const auto Assign = &_ZN3JSC4Yarr17RegularExpressionaSERKS1_;
 const auto MatchedLength = &_ZNK3JSC4Yarr17RegularExpression13matchedLengthEv;
+const auto Replace = &_ZN3JSC4Yarr7replaceERN3WTF6StringERKNS0_17RegularExpressionERKS2_;
 
 std::set<void*> live;
 
@@ -82,6 +84,19 @@ int MatchIn(const RegularExpression& expression, const std::string& text) {
     StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), 4};
     const StringReference reference{&impl};
     return Match(&expression, &reference, 0, nullptr);
+}
+
+String Latin1(const std::string& text) {
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+void ReplaceIn(String& string, const RegularExpression& expression, const std::string& replacement) {
+    const String text = Latin1(replacement);
+    Replace(reinterpret_cast<StringReference*>(&string), &expression, reinterpret_cast<const StringReference*>(&text));
+}
+
+bool IsOnlyReference(const String& string, const std::string& text) {
+    return string.impl->refCount == 2 && string.impl->length == text.size() && !std::memcmp(string.impl->data, text.data(), text.size());
 }
 
 template<typename TCall>
@@ -196,6 +211,30 @@ void TestMatchedLength() {
     Require(ThrowsInvalid([&] { MatchedLength(&empty); }));
 }
 
+void TestReplaceReleasesTheOldString() {
+    RegularExpression space = Make(" ");
+    RegularExpression dash = Make("-");
+    const String base = Latin1("one two three four five six seven eight");
+    String text = _ZNK3WTF6String20substringSharingImplEjj(&base, 4, 35);
+    Require(base.impl->refCount == 4);
+    ReplaceIn(text, space, "-");
+    Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+    Require(IsOnlyReference(base, "one two three four five six seven eight"));
+
+    const String shared = text;
+    ReplaceIn(text, dash, " ");
+    Require(IsOnlyReference(shared, "two-three-four-five-six-seven-eight"));
+    for (int round = 0; round < 1000; ++round) {
+        ReplaceIn(text, space, "-");
+        Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+        ReplaceIn(text, dash, " ");
+        Require(IsOnlyReference(text, "two three four five six seven eight"));
+    }
+    Destroy(&space);
+    Destroy(&dash);
+    Require(live.empty());
+}
+
 void TestGuestPointers() {
     RegularExpression expression = Make("a+");
     RegularExpressionPrivate* const d = expression.d;
@@ -266,6 +305,7 @@ int main() {
     TestAssignment();
     TestGuestPointers();
     TestMatchedLength();
+    TestReplaceReleasesTheOldString();
     Require(live.empty());
     return 0;
 }

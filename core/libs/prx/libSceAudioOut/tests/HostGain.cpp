@@ -263,6 +263,51 @@ void f32DoesNotClamp() {
     require(samples[0] == 1.5f && samples[1] == 2.25f, "float samples above one are left for the device to clip");
 }
 
+void mixedFormatsFollowReversalsAndZeroFrameBoundaries() {
+    HostGainRamp ramp(4);
+    std::int16_t firstDown[]{16384, -16384};
+    ramp.Apply(firstDown, 1, 2, 0);
+    require(ramp.Current() == 49152, "the first frame moves down by one step");
+
+    float zeroFrame[]{0.25f, -0.25f};
+    ramp.Apply(zeroFrame, 0, 2, HostGainRamp::Unity);
+    require(ramp.Current() == 49152, "a zero-frame target change does not advance the ramp");
+
+    float secondDown[]{0.25f, -0.25f};
+    ramp.Apply(secondDown, 1, 2, 0);
+    require(ramp.Current() == 32768, "the second frame reaches half gain");
+    std::int16_t firstUp[]{16384, -16384};
+    ramp.Apply(firstUp, 1, 2, HostGainRamp::Unity);
+    require(ramp.Current() == 49152, "reversing direction advances from the current gain");
+    float secondUp[]{0.25f, -0.25f};
+    ramp.Apply(secondUp, 1, 2, HostGainRamp::Unity);
+    require(ramp.Current() == HostGainRamp::Unity, "the reversed ramp lands exactly at unity");
+    require(ramp.Bypass(HostGainRamp::Unity), "unity bypass returns after the reversal");
+
+    require(firstDown[0] == 12288 && firstDown[1] == -12288, "S16 samples use the first down-ramp gain and rounding");
+    require(secondDown[0] == 0.125f && secondDown[1] == -0.125f, "float samples use the second down-ramp gain");
+    require(firstUp[0] == 12288 && firstUp[1] == -12288, "S16 samples use the first up-ramp gain and rounding");
+    require(secondUp[0] == 0.25f && secondUp[1] == -0.25f, "float samples use the final unity gain");
+}
+
+void splitGainReversalsPreserveBoundaryBehavior() {
+    HostGainRamp split(4);
+    std::int16_t down[]{16384, -16384, 16384, -16384};
+    split.Apply(down, 2, 2, 0);
+    float up[]{0.25f, -0.25f, 0.25f, -0.25f};
+    split.Apply(up, 2, 2, HostGainRamp::Unity);
+    require(split.Current() == HostGainRamp::Unity, "split blocks preserve the same reversal sequence");
+    require(down[0] == 12288 && down[2] == 8192, "split S16 frames use the expected gains");
+    require(up[0] == 0.1875f && up[2] == 0.25f, "split float frames use the expected gains");
+
+    HostGainRamp shortDistance(4);
+    shortDistance.Apply(static_cast<std::int16_t*>(nullptr), 0, 0, HostGainRamp::Unity - 1);
+    require(shortDistance.Current() == HostGainRamp::Unity, "a zero-frame short-distance target does not advance");
+    std::int16_t oneFrame[]{16384};
+    shortDistance.Apply(oneFrame, 1, 1, HostGainRamp::Unity - 1);
+    require(shortDistance.Current() == HostGainRamp::Unity - 1, "a target less than one step away lands exactly");
+}
+
 void filterPassesTheTitleBufferAtUnity() {
     std::vector<std::int16_t> title = constantS16(64, 2, 4321);
     std::vector<std::uint8_t> scratch;
@@ -319,6 +364,8 @@ int main() try {
     f32RampContinuesAcrossBuffers();
     f32MuteSilencesNonfiniteSamples();
     f32DoesNotClamp();
+    mixedFormatsFollowReversalsAndZeroFrameBoundaries();
+    splitGainReversalsPreserveBoundaryBehavior();
     filterPassesTheTitleBufferAtUnity();
     filterLeavesTheTitleBufferUntouched();
     filterWorksInPlaceOnTheScratchBuffer();
