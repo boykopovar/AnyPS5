@@ -166,6 +166,15 @@ static void ClearDirectory(const std::filesystem::path& directory) {
     RecordWrittenPath_nid_no_patch(directory);
 }
 
+static void RejectHostFailure(const std::filesystem::path& path, const std::error_code& error) {
+#ifdef _WIN32
+    const bool failed = error == std::errc::io_error;
+#else
+    const bool failed = error == std::errc::io_error || error == std::errc::permission_denied;
+#endif
+    if (failed) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", path, error);
+}
+
 static std::uint64_t UsedKb(const std::filesystem::path& root) {
     std::uint64_t used = 0;
     std::vector<std::filesystem::path> pending{root};
@@ -174,18 +183,18 @@ static std::uint64_t UsedKb(const std::filesystem::path& root) {
         pending.pop_back();
         std::error_code error;
         for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
-            std::error_code vanished;
-            const auto status = entry->symlink_status(vanished);
+            std::error_code entryError;
+            const auto status = entry->symlink_status(entryError);
             if (std::filesystem::is_directory(status)) {
                 pending.push_back(entry->path());
                 continue;
             }
-            if (!entry->is_regular_file(vanished)) continue;
-            const auto size = entry->file_size(vanished);
-            if (!vanished) used += (size + 1023u) / 1024u;
+            std::uintmax_t size = 0;
+            if (!entryError && entry->is_regular_file(entryError)) size = entry->file_size(entryError);
+            if (entryError) RejectHostFailure(entry->path(), entryError);
+            else used += (size + 1023u) / 1024u;
         }
-        std::error_code missing;
-        if (error && std::filesystem::exists(directory, missing)) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", directory, error);
+        RejectHostFailure(directory, error);
     }
     return used;
 }

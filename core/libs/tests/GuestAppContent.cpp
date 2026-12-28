@@ -31,6 +31,7 @@ static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const 
     std::filesystem::create_directories(directory / "kept");
     { std::ofstream file(directory / "kept" / "data.bin"); file << std::string(64 * 1024, 'k'); }
     std::atomic<bool> stop = false;
+    std::atomic<unsigned> rounds = 0;
     std::thread writer([&] {
         while (!stop) {
             for (int index = 0; index < 8; ++index) {
@@ -43,10 +44,13 @@ static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const 
                 std::filesystem::remove(folder / "chunk.tmp", error);
                 std::filesystem::remove(folder, error);
             }
+            ++rounds;
         }
     });
+    while (rounds == 0) std::this_thread::yield();
+    const unsigned firstRound = rounds;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (unsigned queries = 0; queries < 20 || rounds < firstRound + 10 || std::chrono::steady_clock::now() < deadline; ++queries) {
         std::size_t available = 0;
         Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0);
         Require(available <= 2048 - 64 && available >= 2048 - 64 - 16);
