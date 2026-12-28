@@ -144,6 +144,11 @@ void AFailedChangeRecordsNothingAndIsNotKeptLater() {
     Require(mapping.Protection(0) == EveryRight, "a failed change recorded the new protection for a part whose host rights it kept");
     mapping.Protect(2 * Block, Block, EveryoneReads);
     Require(!HostWritable(mapping.Address(2 * Block)), "a change back to the recorded protection after a failed change left the host's write right on the pages");
+    const auto repaired = mapping.Range(2 * Block);
+    mapping.Protect(2 * Block, Block, EveryoneReads);
+    Require(mapping.Range(2 * Block) == repaired, "a change without any difference after a repaired one replaced the range");
+    mapping.Protect(3 * Block, Block, EveryoneReads);
+    Require(!HostWritable(mapping.Address(3 * Block)), "a change back to the recorded protection next to one made after a failed change left the host's write right on the pages");
 }
 #endif
 
