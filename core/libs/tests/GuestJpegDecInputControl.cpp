@@ -315,8 +315,8 @@ void CheckRefillThresholdBoundaries() {
     for (const Case& item : cases) {
         std::vector<std::uint8_t> jpeg = base;
         const std::size_t scanEnd = FirstScanEnd(jpeg);
-        if (item.scanTarget > scanEnd) jpeg = WithCommentPayload(jpeg, item.scanTarget - scanEnd);
-        Require(FirstScanEnd(jpeg) >= item.scanTarget);
+        if (item.scanTarget > scanEnd + 4) jpeg = WithCommentPayload(jpeg, item.scanTarget - scanEnd - 4);
+        Require(FirstScanEnd(jpeg) == item.scanTarget);
         RequireRefillBoundary(jpeg, 227, 149, item.chunkSize);
     }
 }
