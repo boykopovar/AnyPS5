@@ -212,13 +212,18 @@ test("concurrent cleanup observes the same rejection and can retry", { timeout: 
   const error = new Error("busy");
   fail(error);
   assert.deepEqual(await results, [{ status: "rejected", reason: error }, { status: "rejected", reason: error }]);
+  assert.throws(() => transaction.commit(), /no longer active/u);
+  await transaction.discard();
+  assert.equal(calls, 2);
   await transaction.discard();
   assert.equal(calls, 2);
 });
 
-test("synchronous removal failure restores an active transaction", async () => {
-  const transaction = new OutputDirectoryTransaction({ removeEntry() { throw new Error("busy"); } }, "partial", {});
+test("synchronous removal failure leaves the transaction uncommittable and retryable", async () => {
+  let attempts = 0;
+  const transaction = new OutputDirectoryTransaction({ removeEntry() { if (++attempts === 1) throw new Error("busy"); } }, "partial", {});
   await assert.rejects(transaction.discard(), /busy/u);
-  transaction.commit();
+  assert.throws(() => transaction.commit(), /no longer active/u);
   await transaction.discard();
+  assert.equal(attempts, 2);
 });

@@ -38,7 +38,7 @@ export class OutputDirectoryTransaction {
 
   discard() {
     if (this.#state === "discarding") return this.#discard;
-    if (this.#state !== "open") return Promise.resolve();
+    if (this.#state !== "open" && this.#state !== "cleanup-failed") return Promise.resolve();
     this.#state = "discarding";
     this.#discard = Promise.resolve().then(() => this.parent.removeEntry(this.name, { recursive: true })).then(
       () => { this.#state = "discarded"; },
@@ -47,7 +47,7 @@ export class OutputDirectoryTransaction {
           this.#state = "discarded";
           return;
         }
-        this.#state = "open";
+        this.#state = "cleanup-failed";
         throw error;
       }
     );
