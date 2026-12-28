@@ -1020,7 +1020,16 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #endif
 
 #ifdef _WIN32
-int wait_for_connect(NativeSocket native, int microseconds) {
+constexpr int CONNECT_ENDED = -2;
+
+bool connect_ended(int s, const Sock& socket) {
+    std::lock_guard lock(g_mutex);
+    const auto current = g_socks.find(s);
+    return current == g_socks.end() || current->second.native != socket.native || (current->second.aborted && !socket.aborted);
+}
+
+int wait_for_connect(int s, const Sock& socket, int microseconds) {
+    const NativeSocket native = socket.native->value;
     constexpr std::int64_t slice = 10000;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
     for (;;) {
@@ -1035,6 +1044,7 @@ int wait_for_connect(NativeSocket native, int microseconds) {
         const timeval limit{0, static_cast<long>(wait)};
         const int ready = ::select(0, nullptr, &writable, &failed, &limit);
         if (ready != 0 || wait == 0) return ready;
+        if (connect_ended(s, socket)) return CONNECT_ENDED;
         KernelReapRaisedDeliveries_nid_no_patch();
     }
 }
@@ -2371,7 +2381,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     WSASetLastError(connectError);
     if (connectError == WSAEWOULDBLOCK) {
         if (socket.native->nonblock) return fail(NET_EINPROGRESS);
-        const int ready = wait_for_connect(socket.native->value, connectTimeout);
+        const int ready = wait_for_connect(s, socket, connectTimeout);
+        if (ready == CONNECT_ENDED) return fail(NET_ECONNABORTED);
         if (ready < 0) return fail(native_error());
         if (ready == 0) {
             socket.native->connectExpired = true;
