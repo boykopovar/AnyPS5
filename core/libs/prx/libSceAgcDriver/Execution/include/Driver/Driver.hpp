@@ -387,6 +387,7 @@ private:
     static ShaderMemory::PendingWrite prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups, std::span<const std::uint32_t> liftedOffsets);
     static std::uint64_t mixDispatchKey(std::uint64_t key, std::uint64_t value);
+    static std::vector<std::uint32_t> dispatchLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
         std::uint64_t arguments = 0;

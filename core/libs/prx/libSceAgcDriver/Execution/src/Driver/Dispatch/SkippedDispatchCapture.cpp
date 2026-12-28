@@ -375,6 +375,8 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
                 return;
             }
         }
+        const auto liftPlan = dispatchLiftPlan(shader, codeOffset, address);
+        request.context.liftedOffsets = liftPlan;
         std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
         auto invocation = InvocationFor(snapshot, codeOffset, request, true, &linking);
         auto ticket = Admit(code.size() * sizeof(std::uint32_t) + snapshot.header.size() + userData.size() * sizeof(std::uint32_t), gate);

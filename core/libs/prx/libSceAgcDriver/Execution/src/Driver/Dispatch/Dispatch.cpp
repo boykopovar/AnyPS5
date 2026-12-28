@@ -525,6 +525,10 @@ void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std
 
 }
 
+std::vector<std::uint32_t> Driver::dispatchLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
+    return offsetLiftPlan(snapshot, codeOffset, address);
+}
+
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
     const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
@@ -698,7 +702,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         }
     }
-    const auto liftPlan = offsetLiftPlan(registeredShader, codeOffset, address);
+    const auto liftPlan = dispatchLiftPlan(registeredShader, codeOffset, address);
     request.context.liftedOffsets = liftPlan;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::atomic<double> captureMs{0}, keyMs{0}, recompileMs{0}, deviceMs{0};
