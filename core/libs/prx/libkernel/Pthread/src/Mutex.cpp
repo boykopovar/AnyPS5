@@ -56,16 +56,16 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize, const char* func
     error = 0;
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
-    PthreadMutex probed = nullptr;
-    const int savedErrno = errno;
-    const bool readable = MutexOperations::ProbeSlot(mutex, &probed);
-    errno = savedErrno;
-    if (!readable)
-        GuestFault_nid_no_patch(funcName);
-    if (isInitializedMutex(probed))
-        return probed;
-    if (probed == destroyedMutex())
-        return nullptr;
+    {
+        const int savedErrno = errno;
+        const bool readable = MutexOperations::ProbeSlot(mutex);
+        errno = savedErrno;
+        if (!readable)
+            GuestFault_nid_no_patch(funcName);
+    }
+    std::atomic_ref<PthreadMutex> slot(*mutex);
+    if (const auto loaded = slot.load(std::memory_order_acquire); isInitializedMutex(loaded))
+        return loaded;
     if (!initialize)
         throw std::runtime_error("Mutex is not initialized");
     if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) {
@@ -73,7 +73,6 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize, const char* func
         return nullptr;
     }
     std::lock_guard lock(InitializationMutex());
-    std::atomic_ref<PthreadMutex> slot(*mutex);
     auto current = slot.load(std::memory_order_acquire);
     for (;;) {
         if (current == destroyedMutex())

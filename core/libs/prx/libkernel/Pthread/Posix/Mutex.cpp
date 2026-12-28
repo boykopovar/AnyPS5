@@ -62,16 +62,14 @@ bool _slotUsable(PthreadMutex* mutex, const char* funcName) {
 
 bool _initializeStatic(PthreadMutex* mutex, const char* funcName) {
     if (!mutex) GuestFault_nid_no_patch(funcName);
-    PthreadMutex current = nullptr;
     {
         ErrnoGuard errnoGuard;
-        if (!MutexOperations::ProbeSlot(mutex, &current)) GuestFault_nid_no_patch(funcName);
+        if (!MutexOperations::ProbeSlot(mutex)) GuestFault_nid_no_patch(funcName);
     }
+    std::atomic_ref<PthreadMutex> slot(*mutex);
+    PthreadMutex current = slot.load(std::memory_order_acquire);
     if (!_isStaticInitializer(current)) return true;
     if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return false;
-    std::atomic_ref<PthreadMutex> slot(*mutex);
-    current = slot.load(std::memory_order_acquire);
-    if (!_isStaticInitializer(current)) return true;
     auto* created = new PthreadMutexPrivate();
     created->SetType(reinterpret_cast<std::uintptr_t>(current) == POSIX_ADAPTIVE_MUTEX_INITIALIZER ? MutexType::Adaptive : MutexType::ErrorCheck);
     if (!slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
