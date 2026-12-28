@@ -37,7 +37,13 @@ bool denyAllocation = false;
 void* tracked = nullptr;
 bool released = false;
 
-void* APS5_VABI Allocate(const void*, std::size_t size) { return denyAllocation ? nullptr : std::malloc(size); }
+bool trackCopy = false;
+
+void* APS5_VABI Allocate(const void*, std::size_t size) {
+    auto* memory = denyAllocation ? nullptr : std::malloc(size);
+    if (trackCopy) tracked = memory;
+    return memory;
+}
 void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) { return std::realloc(memory, size); }
 void APS5_VABI Release(const void*, void* memory) {
     if (memory && memory == tracked) {
@@ -59,6 +65,101 @@ void InstallEmptyFunctions(UText* text) {
     alignas(16) static std::uint8_t functions[96]{};
     const void* pointer = functions;
     std::memcpy(reinterpret_cast<std::uint8_t*>(text) + 56, &pointer, sizeof(pointer));
+}
+
+void APS5_VABI RefuseClose(UText*) {
+    throw std::runtime_error("close refused");
+}
+
+void CheckFailedUtf8Clone() {
+    std::string bytes(256, 'x');
+    std::int32_t status = 0;
+    alignas(16) std::uint8_t input[StructSize], output[StructSize];
+    auto* source = utext_openUTF8_nid_postfix(Prepare(input), bytes.data(), bytes.size(), &status);
+    auto* destination = utext_openUChars_nid_postfix(Prepare(output), u"abc", 3, &status);
+    Require(source && destination && !status, "UTF-8 failed clone fixture");
+    const auto* original = destination->pFuncs;
+    auto functions = *original;
+    functions.close = RefuseClose;
+    destination->pFuncs = &functions;
+    released = false;
+    trackCopy = true;
+    bool threw = false;
+    try {
+        utext_clone_nid_postfix(destination, source, 1, 0, &status);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    trackCopy = false;
+    destination->pFuncs = original;
+    Require(threw && released, "failed UTF-8 setup did not release its copy");
+    Require(utext_next32_nid_postfix(source) == 'x' && utext_next32_nid_postfix(destination) == 'a', "failed UTF-8 setup replaced a cursor");
+    utext_close(source);
+    utext_close(destination);
+}
+
+void CheckUtf8OwnerLifetime() {
+    std::string bytes(256, 'x');
+    bytes[199] = 'Q';
+    std::int32_t status = -128;
+    alignas(16) std::uint8_t input[StructSize], output[StructSize];
+    auto* source = utext_openUTF8_nid_postfix(Prepare(input), bytes.data(), bytes.size(), &status);
+    auto* owner = utext_clone_nid_postfix(Prepare(output), source, 1, 0, &status);
+    Require(owner && status == -128, "deep UTF-8 copy lost a warning");
+    tracked = const_cast<void*>(owner->context);
+    released = false;
+    denyAllocation = true;
+    const auto* failed = utext_clone_nid_postfix(owner, source, 1, 0, &status);
+    denyAllocation = false;
+    Require(!failed && status == 7 && !released && owner->context == tracked, "failed deep UTF-8 clone replaced its destination");
+    status = 0;
+    auto* view = utext_clone_nid_postfix(nullptr, owner, 0, 0, &status);
+    Require(view && !status, "shallow UTF-8 view");
+    utext_close(owner);
+    Require(!released && utext_char32At_nid_postfix(view, 199) == 'Q', "closing a UTF-8 owner invalidated its view");
+    utext_close(view);
+    Require(released, "closing the last UTF-8 view kept its storage");
+    owner = utext_clone_nid_postfix(Prepare(output), source, 1, 0, &status);
+    Require(owner && !status, "deep UTF-8 copy for reopen");
+    const auto* original = static_cast<const char*>(owner->context);
+    tracked = const_cast<char*>(original);
+    released = false;
+    Require(utext_openUTF8_nid_postfix(owner, original + 64, -1, &status) == owner && !status, "reopen UTF-8 suffix");
+    Require(!released && utext_char32At_nid_postfix(owner, 135) == 'Q', "reopening a UTF-8 suffix released its storage");
+    Require(utext_nativeLength_nid_postfix(owner) == 192, "length of reopened UTF-8 suffix");
+    Require(!utext_openUTF8_nid_postfix(owner, original + 255, 3, &status) && status == IllegalArgument && !released, "oversize UTF-8 suffix");
+    status = 0;
+    Require(utext_openUTF8_nid_postfix(owner, original + 256, -1, &status) == owner && !status, "reopen at UTF-8 terminator");
+    Require(!released && utext_next32_nid_postfix(owner) == -1, "empty UTF-8 suffix");
+    utext_close(owner);
+    Require(released, "reopened UTF-8 suffix leaked its storage");
+    utext_close(source);
+}
+
+void CheckUtf8Owner() {
+    std::string bytes(256, 'a');
+    bytes[179] = 'Z';
+    std::int32_t status = 0;
+    alignas(16) std::uint8_t storage[StructSize];
+    auto* input = utext_openUTF8_nid_postfix(Prepare(storage), bytes.data(), bytes.size(), &status);
+    auto* owner = utext_clone_nid_postfix(nullptr, input, 1, 0, &status);
+    Require(input && owner && status == 0, "deep UTF-8 owner");
+    utext_close(input);
+    bytes[179] = 'b';
+    tracked = const_cast<void*>(owner->context);
+    released = false;
+    utext_setNativeIndex_nid_postfix(owner, 5);
+    Require(utext_clone_nid_postfix(owner, owner, 0, 1, &status) == owner && status == 0, "shallow self-clone");
+    Require(!released && utext_getNativeIndex_nid_postfix(owner) == 5, "self-clone released UTF-8 storage");
+    auto* borrowed = utext_clone_nid_postfix(nullptr, owner, 0, 1, &status);
+    Require(borrowed && borrowed->context == owner->context && status == 0, "shallow UTF-8 alias");
+    utext_setNativeIndex_nid_postfix(borrowed, 33);
+    Require(utext_clone_nid_postfix(owner, borrowed, 0, 0, &status) == owner && status == 0, "clone into UTF-8 owner");
+    Require(!released && utext_getNativeIndex_nid_postfix(owner) == 33, "aliased clone released UTF-8 storage");
+    Require(utext_char32At_nid_postfix(owner, 179) == 'Z' && utext_getNativeIndex_nid_postfix(borrowed) == 33, "reused UTF-8 owner cursor");
+    Require(utext_char32At_nid_postfix(borrowed, 179) == 'Z', "reused UTF-8 borrower cursor");
+    utext_close(borrowed);
+    Require(!released && !utext_close(owner) && released, "release the UTF-8 allocation once");
 }
 
 void CheckUtf8() {
@@ -383,6 +484,9 @@ int main() {
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &memoryStatus);
     Require(memoryStatus == ZeroError, "u_setMemoryFunctions failed");
     CheckSetup();
+    CheckUtf8OwnerLifetime();
+    CheckFailedUtf8Clone();
+    CheckUtf8Owner();
     CheckUtf8();
     const char16_t text[] = {0x0041, 0xd83d, 0xde00, 0x0042, 0};
     alignas(16) std::uint8_t storage[StructSize];

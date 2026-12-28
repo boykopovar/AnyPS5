@@ -417,13 +417,17 @@ void CopyUtf8Chunk(UText* text) {
     if (text->b >= 0) text->providerProperties &= ~ProviderLengthIsExpensive;
 }
 
+struct Utf8Storage {
+    std::shared_ptr<char> bytes;
+    std::size_t length = 0;
+};
+
 void APS5_VABI Utf8Close(UText* text) {
     Icu::Utf8Text::Close(text->privP);
     text->privP = nullptr;
-    if ((text->providerProperties & ProviderOwnsText) != 0) {
-        ReleaseText(const_cast<void*>(text->context));
-        text->context = nullptr;
-    }
+    delete static_cast<const Utf8Storage*>(text->p);
+    text->p = nullptr;
+    text->context = nullptr;
 }
 
 std::int64_t APS5_VABI Utf8Length(UText* text) {
@@ -454,30 +458,36 @@ std::int32_t APS5_VABI Utf8ChunkOffset(const UText* text, std::int64_t index) {
     return Icu::Utf8Text::ChunkOffset(text->privP, index);
 }
 
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage);
+
 UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
     if (Failed(status)) return nullptr;
     const auto index = utext_getNativeIndex_nid_postfix(source);
     auto length = source->b;
     const auto* bytes = static_cast<const char*>(source->context);
-    char* copy = nullptr;
+    const auto* storage = static_cast<const Utf8Storage*>(source->p);
+    Utf8Storage copy;
     if (deep) {
         length = static_cast<std::int32_t>(Utf8Length(const_cast<UText*>(source)));
-        copy = static_cast<char*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(length) + 1));
-        if (!copy) {
+        copy.length = static_cast<std::size_t>(length);
+        auto* buffer = static_cast<char*>(uprv_malloc_nid_postfix(copy.length + 1));
+        if (!buffer) {
             *status = MemoryAllocationError;
             return nullptr;
         }
-        std::memcpy(copy, bytes, static_cast<std::size_t>(length));
-        copy[length] = 0;
-        bytes = copy;
+        try {
+            copy.bytes.reset(buffer, ReleaseText);
+        } catch (const std::bad_alloc&) {
+            *status = MemoryAllocationError;
+            return nullptr;
+        }
+        std::memcpy(buffer, bytes, copy.length);
+        buffer[copy.length] = 0;
+        bytes = buffer;
+        storage = &copy;
     }
-    auto* result = utext_openUTF8_nid_postfix(destination, bytes, length, status);
-    if (!result || Failed(status)) {
-        if (copy) ReleaseText(copy);
-        return result;
-    }
-    if (copy) result->providerProperties |= ProviderOwnsText;
-    if (index != 0) utext_setNativeIndex_nid_postfix(result, index);
+    auto* result = OpenUtf8(destination, bytes, length, status, storage);
+    if (result && !Failed(status) && index != 0) utext_setNativeIndex_nid_postfix(result, index);
     return result;
 }
 
@@ -485,6 +495,44 @@ const UTextFuncs Utf8Functions = {
     sizeof(UTextFuncs), 0, 0, 0, Utf8Clone, Utf8Length, Utf8Access, Utf8Extract,
     nullptr, nullptr, Utf8ByteIndex, Utf8ChunkOffset, Utf8Close, nullptr, nullptr, nullptr
 };
+
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage) {
+    if (!source && length == 0) source = "";
+    if (!storage && Valid(text) && (text->flags & Open) && text->pFuncs == &Utf8Functions && text->p) {
+        const auto* owner = static_cast<const Utf8Storage*>(text->p);
+        const auto offset = reinterpret_cast<std::uintptr_t>(source) - reinterpret_cast<std::uintptr_t>(owner->bytes.get());
+        if (offset <= owner->length) {
+            if (length > static_cast<std::int64_t>(owner->length + 1 - offset)) {
+                *status = Icu::IllegalArgument;
+                return nullptr;
+            }
+            storage = owner;
+        }
+    }
+    std::unique_ptr<Utf8Storage> keep;
+    if (storage) {
+        keep.reset(new (std::nothrow) Utf8Storage(*storage));
+        if (!keep) {
+            *status = MemoryAllocationError;
+            return nullptr;
+        }
+    }
+    std::unique_ptr<void, decltype(&Icu::Utf8Text::Close)> handle(
+        Icu::Utf8Text::Open(source, length, *status), Icu::Utf8Text::Close);
+    if (!handle || Failed(status)) return nullptr;
+    text = utext_setup_nid_postfix(text, 0, status);
+    if (!text || Failed(status)) return text;
+    text->context = source;
+    text->privP = handle.release();
+    text->pFuncs = &Utf8Functions;
+    if (keep) {
+        text->p = keep.release();
+        text->providerProperties |= ProviderOwnsText;
+    }
+    if (length == -1) text->providerProperties |= ProviderLengthIsExpensive;
+    CopyUtf8Chunk(text);
+    return text;
+}
 
 const UTextFuncs StringFunctions = {
     sizeof(UTextFuncs),
@@ -597,20 +645,7 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
 UText* APS5_VABI utext_openUTF8_nid_postfix(UText* text, const char* source, std::int64_t length,
                                             std::int32_t* status) {
     if (Failed(status)) return nullptr;
-    if (!source && length == 0) source = "";
-    auto* handle = Icu::Utf8Text::Open(source, length, *status);
-    if (!handle) return nullptr;
-    text = utext_setup_nid_postfix(text, 0, status);
-    if (Failed(status)) {
-        Icu::Utf8Text::Close(handle);
-        return text;
-    }
-    text->context = source;
-    text->privP = handle;
-    text->pFuncs = &Utf8Functions;
-    if (length == -1) text->providerProperties |= ProviderLengthIsExpensive;
-    CopyUtf8Chunk(text);
-    return text;
+    return OpenUtf8(text, source, length, status, nullptr);
 }
 
 UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* source, std::int64_t length,
