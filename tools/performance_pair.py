@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -138,14 +139,15 @@ def render(captures, scene, order):
         apart = max(before) < min(after) or max(after) < min(before)
         lines.append(f"| {name} | {middle:.2f} ({spread(before)}) | {moved:.2f} ({spread(after)}) | "
                      f"{moved - middle:+.2f}{percent} | {'separate' if apart else 'overlap'} |")
-    lines += ["", "Where the ranges overlap, the difference is not larger than the variation between runs of one build. "
-              "The scene is the operator's description and was not verified."]
+    chance = 200 / math.comb(sum(len(captures[side]) for side in SIDES), len(captures["main"]))
+    lines += ["", f"Two equally fast builds give separate ranges by chance in {chance:.1f}% of comparisons with this number of captures. "
+              "Overlapping ranges do not show a difference. The scene is the operator's description and was not verified."]
     warnings = [f"- {side} capture {number}: {warning}" for side in SIDES
                 for number, run in enumerate(captures[side], 1) for warning in run["warnings"]]
     if warnings:
         lines += ["", *warnings]
-    lines += ["", "<details><summary>Summary lines</summary>", "", "```json",
-              *[run["line"] for side in SIDES for run in captures[side]], "```", "", "</details>", ""]
+    lines += ["", "<details><summary>Summary line of the first capture of each build; summaries.txt holds all</summary>", "", "```json",
+              *[captures[side][0]["line"] for side in SIDES], "```", "", "</details>", ""]
     return "\n".join(lines)
 
 
@@ -155,6 +157,8 @@ def write_report(out, captures, scene, order):
         raise ValueError("the report does not satisfy the performance-number check of tools/pr_labels.py")
     report = out / "report.md"
     report.write_text(text, encoding="utf-8", newline="\n")
+    summaries = out / "summaries.txt"
+    summaries.write_text("".join(run["line"] + "\n" for side in SIDES for run in captures[side]), encoding="utf-8", newline="\n")
     digests = []
     for side in SIDES:
         for number, run in enumerate(captures[side], 1):
@@ -165,7 +169,7 @@ def write_report(out, captures, scene, order):
             digest = out / f"digest-{side}-{number}.md"
             digest.write_text(done.stdout, encoding="utf-8", newline="\n")
             digests.append(digest)
-    return report, digests
+    return report, summaries, digests
 
 
 def main(argv=None):
@@ -189,7 +193,7 @@ def main(argv=None):
     window = parser.add_mutually_exclusive_group(required=True)
     window.add_argument("--trace-frames", metavar="START:COUNT")
     window.add_argument("--trace-seconds", metavar="START:LENGTH")
-    parser.add_argument("--rounds", type=int, default=2, help="captures of each build (default: 2)")
+    parser.add_argument("--rounds", type=int, default=4, help="captures of each build (default: 4)")
     parser.add_argument("--warmup-seconds", type=int, help="passed to title_run.py")
     parser.add_argument("--seconds", type=int, help="passed to title_run.py")
     parser.add_argument("--titles", type=Path, help="passed to title_run.py")
@@ -225,12 +229,12 @@ def main(argv=None):
             print(f"capture {number} of {len(order)}: {side}. Bring the title to the same scene each time.", flush=True)
             captures[side].append(capture(args.title, builds[side], out / side, forwarded))
             check_captures(captures, commits)
-        report, digests = write_report(out, captures, args.scene, order)
+        report, summaries, digests = write_report(out, captures, args.scene, order)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130, f"{parser.prog}: cancelled\n")
-    print(f"\npaste into the pull request: {report}\nattach the traces:")
+    print(f"\npaste into the pull request: {report}\nattach the summary lines and traces:\n  {summaries}")
     for side in SIDES:
         for run in captures[side]:
             print(f"  {run['trace']}")

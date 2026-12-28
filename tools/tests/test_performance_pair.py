@@ -118,19 +118,24 @@ class OrderAndChecks(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
-    def test_report_passes_the_label_check_and_keeps_every_line(self):
+    def test_report_passes_the_label_check_with_one_line_of_each_build(self):
         captures = pair()
         text = performance_pair.render(captures, "menu | <b>", performance_pair.capture_order(2))
         self.assertTrue(pr_labels.has_numbers(text))
-        for side in performance_pair.SIDES:
-            for capture in captures[side]:
-                self.assertIn(capture["line"], text.splitlines())
+        self.assertEqual([line for line in text.splitlines() if line.startswith("{")],
+                         [captures[side][0]["line"] for side in performance_pair.SIDES])
         self.assertIn("menu &#124; &lt;b&gt;", text)
         self.assertIn("| p50 frame interval | 20.50 (20.00 to 21.00) | 10.50 (10.00 to 11.00) | -10.00 (-48.8%) | separate |", text)
 
     def test_overlapping_ranges_are_named(self):
         text = performance_pair.render(pair((20.0, 24.0), (19.0, 21.0)), "menu", ["main"])
         self.assertIn("-2.00 (-9.1%) | overlap |", text)
+
+    def test_chance_of_separate_ranges_is_stated(self):
+        for count, chance in ((2, "33.3%"), (4, "2.9%")):
+            with self.subTest(count=count):
+                text = performance_pair.render(pair((20.0,) * count, (10.0,) * count), "menu", ["main"])
+                self.assertIn(f"by chance in {chance} of comparisons", text)
 
     def test_zero_baseline_has_no_percentage(self):
         captures = {"main": [run(MAIN, gpu_busy_ms_per_present=0.0)] * 2, "change": [run(CHANGE)] * 2}
@@ -249,7 +254,7 @@ class EndToEnd(unittest.TestCase):
 
     def invoke(self):
         command = [sys.executable, str(performance_pair.TOOLS / "performance_pair.py"), "PPSA00001", "--games", str(self.root / "games"),
-                   "--builds", *map(str, self.builds), "--trace-frames", "3:2", "--warmup-seconds", "1", "--seconds", "20",
+                   "--builds", *map(str, self.builds), "--trace-frames", "3:2", "--rounds", "2", "--warmup-seconds", "1", "--seconds", "20",
                    "--scene", "main menu", "--out", str(self.root / "out")]
         controller, terminal = os.openpty()
         with os.fdopen(controller, "rb", buffering=0) as reader:
@@ -275,6 +280,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("in the order main, change, change, main", text)
         self.assertEqual(len(list((self.root / "out").glob("digest-*.md"))), 4)
         self.assertEqual(output.count("aps5-trace-"), 4)
+        commits = [json.loads(line)["commit"] for line in (self.root / "out/summaries.txt").read_text().splitlines()]
+        self.assertEqual([commits[0], commits[2]], [commits[1], commits[3]])
+        self.assertNotEqual(commits[0], commits[2])
 
     def test_stale_library_is_rejected(self):
         self.builds[1] = self.make_build("three", 10.0, commit="0" * 12)
