@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [UCharsTrie](../../../core/libs/prx/libSceIcu/UCharsTrie.cpp) (libSceIcu) - 21 exports have no console ABI or behavior verification. The object layout, the vtable slots used to call a guest `Appendable` and the behavior follow ICU 68.2's [ucharstrie.h](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/ucharstrie.h), [appendable.h](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/appendable.h) and [ucharstrie.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/ucharstrie.cpp). As there, the unique value search does not compare the halves of a branch of more than 5 units. A trie, object, text or `Appendable` that cannot be read or written throws, and malformed trie data is followed as in ICU. The three `UCharsTrie::Iterator` exports still throw. Closes when: compared with the console and the iterator is implemented.
