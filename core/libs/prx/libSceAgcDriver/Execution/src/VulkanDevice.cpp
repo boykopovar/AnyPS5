@@ -33,6 +33,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ImageViewMinLodProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/LaneOperationProbe.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FragmentBarycentricProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -3658,6 +3659,17 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         if (!conclusive) std::fprintf(stderr, "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: %s (%.0f ms)\n", failure.empty() ? "its control without a clamp differs from the Vulkan levels" : failure.c_str(), elapsed);
         else std::fprintf(stderr, "[image-lod] T# MIN_LOD in the %s (%u of %u image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, %.0f ms)\n", shaderLane ? "shader" : "image view", probe.mismatches, probe.compared, elapsed);
     }
+    if (std::getenv("APS5_NO_LANE_OPERATION_PROBE") == nullptr) {
+        if (state->subgroup.subgroupSize < 32u) {
+            std::fprintf(stderr, "[lane-operations] not checked: subgroups of %u lanes do not hold half a wave64\n", state->subgroup.subgroupSize);
+        } else {
+            const auto probeStart = std::chrono::steady_clock::now();
+            state->probingFloatControls = true;
+            const auto probe = ProbeLaneOperations(*this, ComputeTarget(32u), ComputeTarget(64u));
+            state->probingFloatControls = false;
+            std::fprintf(stderr, "[lane-operations] %s (%.0f ms)\n", DescribeLaneOperations(probe).c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        }
+    }
     if (state->bindlessTable) {
         auto options = Graphics::TextureService::OptionsFromEnvironment(Graphics::SampledTextureCacheBudget(state->context) / 2u);
         const bool liveBudget = std::getenv("APS5_BINDLESS_BUDGET_MIB") == nullptr;
@@ -6113,6 +6125,9 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+#ifdef _WIN32
+    target.laneReadShuffle = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_LANE_READ_SHUFFLE") == nullptr;
+#endif
     target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
     target.inlineNanRepairs = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
     target.sharedInt64Atomics = state->sharedInt64Atomics;
@@ -6495,7 +6510,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
             if (state->queuedGraphicsKeys.erase(key) == 0) return false;
             graphicsLibrariesBuiltAhead.fetch_add(1, std::memory_order_relaxed);
         } else {
-            state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return state->prebuildingGraphicsKeys.count(key) == 0; });
+            if (state->prebuildingGraphicsKeys.contains(key)) {
+                std::optional<PipelineWaitClockPause> pause;
+                if (HostStall::guestBlocking) pause.emplace();
+                state->prebuiltGraphicsKeysSettled.wait(keyLock, [&] { return !state->prebuildingGraphicsKeys.contains(key); });
+            }
             if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
             if (state->queuedGraphicsKeys.erase(key) != 0) graphicsLibrariesTakenOver.fetch_add(1, std::memory_order_relaxed);
         }
