@@ -1904,6 +1904,7 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         if (noRoomForFirstFrame) {
             OpenAac(instance);
+            instance.aacFrameSamples = 0;
             result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }

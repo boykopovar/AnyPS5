@@ -1948,6 +1948,18 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     const auto retry = RunAacFrames(context, fresh, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
     Require(retry.result == 0 && retry.numFrames == AAC_FRAMES && retried == whole);
     Require(sceAjmInstanceDestroy(context, fresh) == 0);
+
+    constexpr std::uint8_t mono[] = {0xff, 0xf9, 0x4c, 0x60, 0x01, 0x60, 0x00, 0x00, 0xd0, 0x00, 0x07};
+    const std::uint32_t replacement = CreateAac(context, M4AAC_STEREO | M4AAC_NONDELAY, 1, 0);
+    std::array<std::int16_t, AAC_FRAME_SAMPLES> monoPcm{};
+    monoPcm.fill(-1);
+    const auto rejected = RunAacFrames(context, replacement, 0, AAC_STEREO, sizeof(AAC_STEREO), monoPcm.data(), sizeof(monoPcm));
+    Require(rejected.result == 0x10 && rejected.inputConsumed == 0 && rejected.outputWritten == 0 && rejected.totalDecodedSamples == 0);
+    const auto accepted = RunAacFrames(context, replacement, 0, mono, sizeof(mono), monoPcm.data(), sizeof(monoPcm));
+    Require(accepted.result == 0 && accepted.inputConsumed == sizeof(mono) && accepted.outputWritten == sizeof(monoPcm) && accepted.totalDecodedSamples == AAC_FRAME_SAMPLES);
+    Require(std::all_of(monoPcm.begin(), monoPcm.end(), [](std::int16_t sample) { return sample == 0; }));
+    Require(sceAjmInstanceDestroy(context, replacement) == 0);
+
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
     Require(noRoom.result == 0x10 && noRoom.inputConsumed == 0 && noRoom.outputWritten == 0);
     const auto partial = RunAacFrames(context, adts, 0, AAC_STEREO, offsets[1] - 1, whole.data(), whole.size() * sizeof(std::int16_t));
