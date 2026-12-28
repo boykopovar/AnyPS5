@@ -1597,10 +1597,15 @@ void APS5_VABI DecideV2(const void* page, const void* frame, std::uint32_t type,
     PolicySceneOf(clientInfo).Asked("v2", page, frame, type, modifiers, button, originatingFrame, originalRequest, request, listener);
 }
 
+void APS5_VABI UnusedResponseV0(const void*, const void*, const void*, const void*, const void*, const void*, const void*) { std::abort(); }
+void APS5_VABI UnusedResponseV1(const void*, const void*, const void*, const void*, bool, const void*, const void*, const void*) { std::abort(); }
+
 void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2, bool hasUnable) {
     WKPagePolicyClientV2 client{};
     client.base = {version, this};
-    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.decidePolicyForResponse = &Unused;
+    client.decidePolicyForNewWindowAction = &Unused;
+    client.decidePolicyForResponse_deprecatedForUseWithV0 = &UnusedResponseV0;
+    client.decidePolicyForResponse = &UnusedResponseV1;
     if (hasUnable) client.unableToImplementPolicy = &Unused;
     if (hasV0) client.decidePolicyForNavigationAction_deprecatedForUseWithV0 = &DecideV0;
     if (hasV1) client.decidePolicyForNavigationAction_deprecatedForUseWithV1 = &DecideV1;

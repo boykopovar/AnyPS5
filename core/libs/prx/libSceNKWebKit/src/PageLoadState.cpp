@@ -190,6 +190,10 @@ void PageLoadState::DidStartProgress() {
     uncommittedChanges().estimatedProgress = kInitialProgressValue;
 }
 
+void PageLoadState::DidChangeProgress(double value) {
+    uncommittedChanges().estimatedProgress = value;
+}
+
 void PageLoadState::DidFinishProgress() {
     uncommittedChanges().estimatedProgress = 1.0;
 }

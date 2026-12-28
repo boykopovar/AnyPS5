@@ -63,6 +63,7 @@
 
 #include "prx/libSceNKWebKit/include/PageLoadExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
+#include "prx/libSceNKWebKit/src/LoadError.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
@@ -77,6 +78,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -110,6 +112,7 @@ struct WebProcess {
     bool hasCommittedLoad = false;
     bool hasCommittedLoadBesidesAbout = false;
     std::optional<std::string> site;
+    std::set<std::string> readableDirectories;
     Retained<Connection> connection;
 
     std::size_t synchronousMessages = 0;
@@ -137,16 +140,20 @@ private:
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
+    std::string requestURL;
     std::optional<std::string> unreachableURL;
     std::string mimeType;
     DocumentSource source;
     DocumentSettings settings;
     LoadedDocument content;
     bool usesNetwork = false;
+    bool readsFile = false;
     bool reloadsCurrentItem = false;
     Retained<BackForwardListItem> targetItem;
     bool isFirstPageOfProcess = false;
     bool isBlobOfShownDocument = false;
+    bool isErrorPage = false;
+    bool hasOpenQuestion = false;
 
     bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
 };
@@ -173,6 +180,7 @@ public:
     void InitializeWebPage();
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
     void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
+    void LoadFile(const std::string& address, const std::optional<std::string>& resourceDirectory, const char* function);
     void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
     void StopLoading();
     void SetPageScaleFactor(double scale);
@@ -251,6 +259,16 @@ private:
         std::vector<std::shared_ptr<Link>> links;
     };
 
+    enum class LoadResult : std::uint8_t { Succeeded, Failed, Cancelled };
+
+    struct PolicyQuestion {
+        Load load;
+        std::string address;
+        std::uint64_t navigationID;
+        bool isOfItem;
+        bool isBlobOfShownDocument;
+    };
+
     struct Question {
         std::uint64_t identifier;
         WebProcess::Answer answer;
@@ -269,6 +287,7 @@ private:
     void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
     void postToWebPageByWayOfNetworkProcess(Message message);
+    void askNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
     void endQuestions();
     void endQuestionsWithCommit();
@@ -280,21 +299,26 @@ private:
     void resetStateAfterProcessExited();
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
-    bool swapsProcess(const DocumentLoad& load) const;
-    void requireNoProcessSwap(const DocumentLoad& load) const;
-    void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
-    void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
+    bool swapsProcess(const PolicyQuestion& question) const;
+    void requireNoProcessSwap(const PolicyQuestion& question) const;
+    void assumeReadAccess(const std::string& address);
+    bool mayLoad(const std::string& address) const;
+    void setUpPolicyListener(FramePolicyListener& listener, std::function<void(PageLoader&, const FramePolicyListener&)> receive);
+    void receivedPolicyDecision(const PolicyQuestion& question, const FramePolicyListener& listener);
+    void receivedResponsePolicyDecision(const PolicyQuestion& question, const FramePolicyListener& listener);
     void askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const;
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
     void didCreateMainFrame(bool isFocused, const std::u16string& defaultEncoding);
     void decidePolicyForNavigationAction(const Load& load);
+    void decidePolicyForResponse(const Load& load);
     void didStartProgress();
+    void didChangeProgress(double value);
     void didFinishProgress();
     void setNetworkRequestsInProgress(bool networkRequestsInProgress);
     void didStartProvisionalLoad(const Load& load);
-    void didFailProvisionalLoad(const Load& load);
+    void didFailProvisionalLoad(const Load& load, const LoadError& reason);
     void didCommitLoad(const Load& load);
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
@@ -302,21 +326,26 @@ private:
     void didDisplayInsecureContent();
     void endPresentation();
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
-    void reportPageLoadResult(bool cancelled);
+    void reportPageLoadResult(LoadResult result);
     void requireNoWebPageDiagnostics() const;
     void didNavigateWithNavigationData(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
 
-    void webPageLoadData(const Load& load);
+    void webPageLoad(const Load& load);
     void webPageGoToItem(const Load& load);
     void webPageLoadItem(const Load& load);
     void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
     void webPageIgnorePolicyLoad(Message next);
     void webPageStopLoading(Message next);
     void webPageCancelProvisionalLoad();
+    void webPageEndProvisionalLoad(const LoadError& reason);
+    void webPageLoadErrorPage(const std::string& address, const LoadError& reason);
     void webPageReceivedPolicyDecision(const Load& load, bool use);
-    void webPageLoadSubstituteData(const Load& load);
+    void webPageReceiveResponse(const Load& load);
+    void webPageReceivedResponsePolicyDecision(const Load& load, bool use);
+    void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
+    void webPageShowDocument(const Load& load);
     void webPageSetPageScaleFactor(double scale);
     void webPageUpdateTitle(const Load& load);
     void webPageTellWaitingTitle();
@@ -329,6 +358,7 @@ private:
     WKPageDiagnosticLoggingClientV1 diagnosticLoggingClient{};
     std::optional<std::chrono::steady_clock::time_point> pageLoadStart;
     std::shared_ptr<WebProcess> process;
+    std::set<std::string> visitedDirectories;
     bool isAttachedToProcess = false;
     std::atomic<bool> isWebPageClosed = false;
     bool lostDocument = false;

@@ -81,6 +81,7 @@ public:
     void SetCanGoBack(bool canGoBack);
     void SetCanGoForward(bool canGoForward);
     void DidStartProgress();
+    void DidChangeProgress(double value);
     void DidFinishProgress();
     void SetNetworkRequestsInProgress(bool networkRequestsInProgress);
     void DidSwapWebProcesses();

@@ -75,6 +75,11 @@ void DispatchOnMainRunLoop(std::function<void()> task) {
     _ZN3WTF7RunLoop8dispatchEONS_8FunctionIFvvEEE(_ZN3WTF7RunLoop4mainEv(), &owned.function);
 }
 
+void EnsureOnMainRunLoop(std::function<void()> task) {
+    if (_ZN3WTF13isMainRunLoopEv()) task();
+    else DispatchOnMainRunLoop(std::move(task));
+}
+
 void FireTimerOnMainRunLoop(std::function<void()> timer) {
     OwnedFunction owned(std::move(timer));
     WtfAbi::StartMainRunLoopTimer(owned.function);

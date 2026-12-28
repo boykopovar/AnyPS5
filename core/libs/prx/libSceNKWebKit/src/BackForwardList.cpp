@@ -31,6 +31,7 @@
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <iterator>
+#include <mutex>
 
 namespace NKWebKit {
 
@@ -38,7 +39,37 @@ namespace {
 
 constexpr std::size_t kCapacity = 100;
 
+struct Items {
+    std::mutex mutex;
+    std::vector<const BackForwardListItem*> all;
+};
+
+Items& AllItems() {
+    static auto& items = *new Items;
+    return items;
+}
+
 }  // namespace
+
+BackForwardListItem::Registration::Registration(const BackForwardListItem& item) : item(item) {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    items.all.push_back(&item);
+}
+
+BackForwardListItem::Registration::~Registration() {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    std::erase(items.all, &item);
+}
+
+bool BackForwardListItem::AnyOf(const std::function<bool(const std::string& url)>& isWanted) {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    return std::ranges::any_of(items.all, [&isWanted](const BackForwardListItem* item) {
+        return (item->url && isWanted(*item->url)) || (item->originalURL && isWanted(*item->originalURL));
+    });
+}
 
 std::size_t BackForwardList::BackCount() const {
     return attached && currentIndex && *currentIndex < entries.size() ? *currentIndex : 0;

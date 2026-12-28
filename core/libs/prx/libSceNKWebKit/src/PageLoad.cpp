@@ -134,6 +134,12 @@ void LoadAlternateString(const void* pageRef, const void* stringRef, const void*
     loader.LoadAlternateHTML(text.data, text.encoding, AddressOf(baseURLRef, function), unreachableURL, function);
 }
 
+void LoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    const auto resourceDirectory = resourceDirectoryURLRef ? std::optional(AddressOf(resourceDirectoryURLRef, function)) : std::nullopt;
+    loader.LoadFile(AddressOf(fileURLRef, function), resourceDirectory, function);
+}
+
 void LoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
     if (!dataRef) GuestFault_nid_no_patch(function);
@@ -259,6 +265,14 @@ void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const vo
 
 void APS5_VABI WKPageLoadDataWithUserData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const void*) {
     LoadData(pageRef, dataRef, mimeTypeRef, encodingRef, baseURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef) {
+    LoadFile(pageRef, fileURLRef, resourceDirectoryURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadFileWithUserData(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const void*) {
+    LoadFile(pageRef, fileURLRef, resourceDirectoryURLRef, __func__);
 }
 
 void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringRef, const void* baseURLRef) {

@@ -223,7 +223,6 @@ int APS5_VABI WKPageHandleMouseEvent();
 int APS5_VABI WKPageHandleWheelEvent();
 int APS5_VABI WKPageHideFindUI();
 int APS5_VABI WKPageIsMockRealtimeMediaSourceCenterEnabled();
-int APS5_VABI WKPageLoadFileWithUserData();
 int APS5_VABI WKPageLoadURL();
 int APS5_VABI WKPageLoadURLRequest();
 int APS5_VABI WKPageLoadURLRequestWithUserData();
