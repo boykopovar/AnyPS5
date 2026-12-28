@@ -53,10 +53,11 @@ class ToolScriptModeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            script = root / unusual_path
+            script = root / unicode_path
             script.parent.mkdir()
             script.write_bytes(b"#!/usr/bin/env python3\n")
-            self.assertEqual(script_mode_problems(modes, root), [f"{unusual_path} has a shebang but mode 100644"])
+            self.assertEqual(script_mode_problems({unicode_path: "100644"}, root),
+                             [f"{unicode_path} has a shebang but mode 100644"])
 
 
 if __name__ == "__main__":
