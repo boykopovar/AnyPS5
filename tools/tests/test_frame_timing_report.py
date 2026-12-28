@@ -98,6 +98,12 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(report['stages'][0]['stage'], 'Driver.Draw.total')
         self.assertAlmostEqual(report['stages'][0]['ms_per_frame'], 100.0)
 
+    def test_invalid_completion_time_cannot_shift_the_window(self):
+        for value in ('12ms', '12.0extra', '1..2', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'line 2: invalid flip_complete_at_ms'):
+                frame_timing_report.summarize(['startup\n', f'[FrameTiming] flip_complete_at_ms={value}\n'])
+
+
     def test_empty_window(self):
         self.assertEqual(frame_timing_report.summarize(LOG, 10.0, 20.0), {'frames': 0, 'stages': []})
 
