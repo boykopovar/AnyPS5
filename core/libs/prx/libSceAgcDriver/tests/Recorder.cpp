@@ -8589,14 +8589,14 @@ void drawSnapshotReuseTests(const Device& device, Recorder& recorder) {
     recorder.Activate();
 }
 
-void drawSnapshotBindingRefreshTests(const Device& device, Recorder& recorder) {
-    if (SkipOnCpuVulkan(device, "a cached draw binding copied a changed draw input instead of refreshing it in place")) return;
+bool drawSnapshotBindingRefreshTests(const Device& device, Recorder& recorder) {
+    if (SkipOnCpuVulkan(device, "a cached draw binding copied a changed draw input instead of refreshing it in place")) return false;
     const auto& context = device.GetContext();
     constexpr std::size_t bytes = 2 * 65536;
     void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
     if (block == nullptr) {
         std::cout << "host imports or write watching unavailable: draw snapshot binding refresh not tested\n";
-        return;
+        return false;
     }
     struct Release {
         void* block;
@@ -8628,11 +8628,11 @@ void drawSnapshotBindingRefreshTests(const Device& device, Recorder& recorder) {
     } unregister{context, block};
     if (HostImportFor(context, address, bytes) == nullptr) {
         std::cout << "host import of the watched block refused: draw snapshot binding refresh not tested\n";
-        return;
+        return false;
     }
     if (!AgcDriver::GuestMemory::Watched(address, bytes)) {
         std::cout << "host imports are compared, not watched: draw snapshot binding refresh not tested\n";
-        return;
+        return false;
     }
     const auto element = address + 4096;
     constexpr std::size_t elementBytes = 65536;
@@ -8677,6 +8677,7 @@ void drawSnapshotBindingRefreshTests(const Device& device, Recorder& recorder) {
         snapshotRecorder.Sync();
     }
     recorder.Activate();
+    return true;
 }
 
 void drawSnapshotPatchTests(const Device& device) {
@@ -25871,8 +25872,7 @@ int main(int argc, char** argv) {
             return drawSnapshotEpochTests(device) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-snapshot-bindings-only") {
-            drawSnapshotBindingRefreshTests(device, recorder);
-            return 0;
+            return drawSnapshotBindingRefreshTests(device, recorder) ? 0 : 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--kept-input-mirrors-only") {
             if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors() || DrawPipelineEnabled()) {
@@ -25967,7 +25967,6 @@ int main(int argc, char** argv) {
         pendingUploadGpuCopyTests(device, recorder);
         pendingUploadGpuCopyBytesTests(device, recorder);
         drawSnapshotReuseTests(device, recorder);
-        drawSnapshotBindingRefreshTests(device, recorder);
         drawDescriptorWriteTests(device, recorder);
         drawSnapshotTableSetTests(device, recorder);
         imageTableFirstLayerRevalidateTests(device, recorder);
@@ -26064,6 +26063,7 @@ int main(int argc, char** argv) {
         drawSnapshotEpochTests(device);
         gpu.lock();
         recorder.Activate();
+        static_cast<void>(drawSnapshotBindingRefreshTests(device, recorder));
         std::cout << "Recorder read tracking and label tests passed\n";
         return 0;
     }
