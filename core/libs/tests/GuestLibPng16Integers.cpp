@@ -1,10 +1,98 @@
 #include "prx/libpng16/libpng16.hpp"
+#include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <png.h>
+#include <stdexcept>
+#include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+int failures = 0;
+
+void Require(bool condition, const char* message) {
+    if (!condition) {
+        std::fputs(message, stderr);
+        std::fputc('\n', stderr);
+        ++failures;
+    }
+}
+
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* name, const char* message) {
+    *__error_nid_postfix() = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string text = error.what();
+        Require(text.starts_with(name) && text.find("faults on") != std::string::npos && *__error_nid_postfix() == 71, message);
+        return;
+    }
+    Require(false, message);
+}
+
+class GuardPages {
+public:
+    GuardPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr, "PNG integer guard pages were not allocated");
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "PNG integer guard page was not protected");
+#else
+        const long nativePageSize = sysconf(_SC_PAGESIZE);
+        Require(nativePageSize > 0, "PNG integer page size is unknown");
+        pageSize = static_cast<std::size_t>(nativePageSize);
+        allocation = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED, "PNG integer guard pages were not allocated");
+        Require(mprotect(allocation + pageSize, pageSize, PROT_NONE) == 0, "PNG integer guard page was not protected");
+#endif
+    }
+
+    ~GuardPages() {
+#ifdef _WIN32
+        if (allocation != nullptr) VirtualFree(allocation, 0, MEM_RELEASE);
+#else
+        if (allocation != nullptr && allocation != MAP_FAILED) munmap(allocation, pageSize * 2);
+#endif
+    }
+
+    GuardPages(const GuardPages&) = delete;
+    GuardPages& operator=(const GuardPages&) = delete;
+
+    std::uint8_t* End() const { return allocation + pageSize; }
+
+    void MapSecondPage() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(allocation + pageSize, pageSize, PAGE_READWRITE, &previous) != 0, "PNG integer second page was not mapped");
+#else
+        Require(mprotect(allocation + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0, "PNG integer second page was not mapped");
+#endif
+    }
+
+private:
+    std::uint8_t* allocation = nullptr;
+    std::size_t pageSize = 0;
+};
+
+}
 
 int main() {
     alignas(4) std::array<std::uint8_t, 5> input{};
@@ -58,5 +146,34 @@ int main() {
             return 1;
         }
     }
-    return 0;
+
+    const auto* unmapped = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x10});
+    RequireGuestFault([] { png_get_uint_16_nid_postfix(nullptr); }, "png_get_uint_16_nid_postfix", "png_get_uint_16 did not fault on a null buffer");
+    RequireGuestFault([unmapped] { png_get_uint_16_nid_postfix(unmapped); }, "png_get_uint_16_nid_postfix", "png_get_uint_16 did not fault on an unmapped buffer");
+    RequireGuestFault([] { png_get_uint_32_nid_postfix(nullptr); }, "png_get_uint_32_nid_postfix", "png_get_uint_32 did not fault on a null buffer");
+    RequireGuestFault([unmapped] { png_get_uint_32_nid_postfix(unmapped); }, "png_get_uint_32_nid_postfix", "png_get_uint_32 did not fault on an unmapped buffer");
+
+    GuardPages pages;
+    auto* straddling16 = pages.End() - 1;
+    straddling16[0] = 0x12;
+    RequireGuestFault([straddling16] { png_get_uint_16_nid_postfix(straddling16); }, "png_get_uint_16_nid_postfix", "png_get_uint_16 did not fault on a straddling buffer");
+    auto* straddling32 = pages.End() - 3;
+    straddling32[0] = 0x12;
+    straddling32[1] = 0x34;
+    straddling32[2] = 0x56;
+    RequireGuestFault([straddling32] { png_get_uint_32_nid_postfix(straddling32); }, "png_get_uint_32_nid_postfix", "png_get_uint_32 did not fault on a straddling buffer");
+
+    pages.MapSecondPage();
+    auto* crossing16 = pages.End() - 1;
+    crossing16[0] = 0x12;
+    crossing16[1] = 0x34;
+    Require(png_get_uint_16_nid_postfix(crossing16) == 0x1234u, "png_get_uint_16 failed on a mapped page boundary");
+    auto* crossing32 = pages.End() - 2;
+    crossing32[0] = 0x12;
+    crossing32[1] = 0x34;
+    crossing32[2] = 0x56;
+    crossing32[3] = 0x78;
+    Require(png_get_uint_32_nid_postfix(crossing32) == 0x12345678u, "png_get_uint_32 failed on a mapped page boundary");
+
+    return failures == 0 ? 0 : 1;
 }

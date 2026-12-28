@@ -613,7 +613,12 @@ static Ngs2ParamControl CopyParam(const Ngs2VoiceParamHeader& param) {
 }
 
 static bool SetupPending(const Ngs2Voice& voice) {
-    return std::any_of(voice.pendingControls.begin(), voice.pendingControls.end(), [](const auto& control) { return std::holds_alternative<Ngs2ParamControl>(control); });
+    return std::any_of(voice.pendingControls.begin(), voice.pendingControls.end(), [&](const auto& control) {
+        const auto* value = std::get_if<Ngs2ParamControl>(&control);
+        if (!value) return false;
+        const auto id = PendingParam(*value).id;
+        return IsSamplerSetup(voice, id) || id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP;
+    });
 }
 
 static Ngs2MatrixControl CaptureMatrixControl(const Ngs2Voice& voice, std::uint32_t index, const float* levels, std::uint32_t count) {
@@ -726,6 +731,11 @@ static Ngs2SamplerVoiceFilterParam SamplerFilterParam(const Ngs2VoiceParamHeader
 }
 
 static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
+        Ngs2CustomGainIndex(voice, param.id);
+        ParamAs<Ngs2CustomVoiceGainParam>(param);
+        return CopyParam(param);
+    }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
         Ngs2CheckDelayControl(voice, param);
         return CopyParam(param);
@@ -1368,10 +1378,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                 auto queue = CurrentShape(voice);
                 if (!QueueBlocks(queue, ParamAs<Ngs2SamplerVoiceWaveformBlocksParam>(*param), voice.rack->maxWaveformBlocks)) return FULL_WAVEFORM_BLOCKS;
             }
-            if ((param->id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
-                const auto result = Ngs2ApplyCustomGainParam(voice, *param);
-                if (result != SCE_NGS2_OK) return result;
-            } else ApplyParam(voice, *param);
+            ApplyParam(voice, *param);
             if (param->next == 0) break;
         }
     } catch (const Ngs2ReturnCode& result) {

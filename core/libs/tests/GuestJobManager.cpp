@@ -324,7 +324,10 @@ static void APS5_VABI LeaderJob(void* argument, std::uint32_t) {
 
 static void RequireParked(int clock);
 
+enum class WorkerWaitKind { Sequence, Callback, External };
+
 struct WorkerWait {
+    WorkerWaitKind kind;
     int spareClock = 0;
     ISequence* child;
     std::atomic<bool> publisherEntered{false};
@@ -335,7 +338,9 @@ struct WorkerWait {
 };
 
 static void APS5_VABI WorkerWaitChild(void* argument, std::uint32_t) {
-    ++static_cast<WorkerWait*>(argument)->childCalls;
+    auto& calls = static_cast<WorkerWait*>(argument)->childCalls;
+    ++calls;
+    calls.notify_one();
 }
 
 static void APS5_VABI WorkerWaitPublisher(void* argument, std::uint32_t index) {
@@ -347,12 +352,13 @@ static void APS5_VABI WorkerWaitPublisher(void* argument, std::uint32_t index) {
     }
     state.publisherEntered = true;
     while (!state.publish) std::this_thread::yield();
-    Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
-    Require(state.child->Wait() == 0);
+    if (state.kind != WorkerWaitKind::External) Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
+    if (state.kind == WorkerWaitKind::Sequence) Require(state.child->Wait() == 0);
+    else state.childCalls.wait(0);
     state.finished = true;
 }
 
-static void WorkerWaitCase() {
+static void WorkerWaitCase(WorkerWaitKind kind) {
     Block block(SizeFor(2, 2, 4, 0, 4));
     ManagerObject manager;
     const ConfigParams config{0, 0x21fff, 0x10000, 0x2bc, "WorkerWait", 0, 0, 0, 0};
@@ -361,6 +367,7 @@ static void WorkerWaitCase() {
     ISequenceFactory* factory = Factories(manager.storage, 0);
     ISequence* publisher = nullptr;
     WorkerWait state{};
+    state.kind = kind;
     Require(factory->Create(&publisher, 2, 1, 0, 1, "publisher") == 0);
     Require(factory->Create(&state.child, 1, 1, 0, 1, "child") == 0);
     Require(publisher->Dispatch(WorkerWaitPublisher, &state, 2, "park spare") == 0);
@@ -369,6 +376,7 @@ static void WorkerWaitCase() {
     Require(state.publisherEntered && state.spareEntered);
     RequireParked(state.spareClock);
     state.publish = true;
+    if (kind == WorkerWaitKind::External) Require(state.child->Dispatch(WorkerWaitChild, &state, 1, "child") == 0);
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!state.finished && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
     Require(state.finished && state.childCalls == 1);
@@ -757,6 +765,24 @@ struct WorkerProbe {
     }
 };
 
+static void APS5_VABI WorkerDispatchGate(void* argument, std::uint32_t) {
+    auto& arrived = *static_cast<std::atomic<unsigned>*>(argument);
+    ++arrived;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (arrived != 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(arrived == 2);
+}
+
+static void WorkerDispatchCase() {
+    WorkerProbe probe(0, false, "WorkerDispatch");
+    std::atomic<unsigned> arrived{0};
+    Require(probe.held->SyncPoint() == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "first") == 0);
+    Require(probe.held->Dispatch(WorkerDispatchGate, &arrived, 1, "second") == 0);
+    probe.Release();
+    Require(arrived == 2);
+}
+
 struct InterleavedSpinSamples {
     SpinSample parked;
     SpinSample spinning;
@@ -1032,8 +1058,11 @@ int RunJobManagerCase(const char* caseName) {
     else if (name == "priority") PriorityCase();
     else if (name == "shutdown") ShutdownCase();
     else if (name == "worker_policy") WorkerPolicyCase();
-    else if (name == "worker_wait") WorkerWaitCase();
+    else if (name == "worker_wait") WorkerWaitCase(WorkerWaitKind::Sequence);
+    else if (name == "worker_child") WorkerWaitCase(WorkerWaitKind::Callback);
+    else if (name == "worker_external") WorkerWaitCase(WorkerWaitKind::External);
     else if (name == "worker_wake") WorkerWakeCase();
+    else if (name == "worker_dispatch") WorkerDispatchCase();
     else if (name == "worker_spin") WorkerSpinCase();
     else if (name == "worker_count") WorkerCountCase();
     else if (name == "shutdown_running") ShutdownActiveCase(false, false, false);

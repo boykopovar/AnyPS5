@@ -1922,10 +1922,6 @@ int APS5_VABI sceKernelMapperGetUsageStatsData() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceKernelPltTrap() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3067,8 +3063,8 @@ int APS5_VABI sceKernelMapperGetUsageStatsData_nid_no_patch(void) {
     return sceKernelMapperGetUsageStatsData();
 }
 
-int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(void) {
-    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold();
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(int threshold) {
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(threshold);
 }
 
 int APS5_VABI sceKernelMemoryPoolMove_nid_no_patch(void) {
