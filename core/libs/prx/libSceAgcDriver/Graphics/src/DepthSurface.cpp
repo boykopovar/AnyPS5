@@ -6013,11 +6013,14 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (stencilWritten || created || stencilRebound) surface->MarkStencilStale(stencilWritten);
 }
 
-bool retireOtherTilings(const Context& context, const DepthTarget& target) {
+bool retireOtherTilings(const Context& context, DepthSurface& surface, bool created, VkImageAspectFlags clearAspects) {
+    const auto& target = surface.target;
     if (!target.gcnTileMode.has_value() || !mirrorable(target)) return false;
     bool retiled = false;
     for (const auto& candidate : surfaces()) {
         if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || candidate->retired || !mirrorable(candidate->target) || !sameStorage(candidate->target, target) || sameSurface(candidate->target, target)) continue;
+        const auto stencilOwner = stencilOwners().find({context.device, target.stencilAddress});
+        if (target.stencilAddress != 0u && stencilOwner != stencilOwners().end() && stencilOwner->second.surface == candidate.get()) takePlane(surface, stencilOwners(), target.stencilAddress, VK_IMAGE_ASPECT_STENCIL_BIT, created, clearAspects);
         retireStoringStale(*candidate);
         retiled = true;
     }
@@ -6120,7 +6123,6 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     }
     const bool created = surface == nullptr;
     if (!created) surface->ProveOverwrite();
-    const bool retiled = retireOtherTilings(context, target);
     GuestAllocations::Lease creationLease;
     if (created) {
         const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
@@ -6153,6 +6155,8 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         }
         surface = surfaces().back().get();
     }
+    const bool retiled = retireOtherTilings(context, *surface, created, htileCleared);
+    if (created && retiled) releaseRetired(context);
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
     return surface->view;
