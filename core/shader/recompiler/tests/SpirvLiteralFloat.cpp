@@ -38,8 +38,10 @@ std::uint32_t Swap(std::uint32_t word) {
 }
 
 int main() {
-    constexpr std::array<std::uint32_t, 8> literals{0, 0x80000000u, 0x3f800000u, 0xbf800000u,
-                                                 0x20202020u, 0x7f7fffffu, 1, 0x80800000u};
+    constexpr std::array<std::uint32_t, 14> literals{0, 0x80000000u, 0x3f800000u, 0xbf800000u,
+                                                  0x20202020u, 0x7f7fffffu, 1, 0x80800000u,
+                                                  0x7f800000u, 0xff800000u, 0x7fc00001u,
+                                                  0x7fc12345u, 0xffc00001u, 0xffc54321u};
     spvtools::Context context(SPV_ENV_UNIVERSAL_1_6);
     spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_6);
     unsigned failed = 0;
