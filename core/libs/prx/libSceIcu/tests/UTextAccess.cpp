@@ -98,6 +98,31 @@ void CheckFailedUtf8Clone() {
     utext_close(destination);
 }
 
+void CheckUtf8ExtractAfterOpen() {
+    alignas(16) std::uint8_t input[StructSize];
+    const char bytes[] = "A\xf0\x9f\x98\x80\xc3\xa9Z";
+    std::int32_t status = 0;
+    auto* text = utext_openUTF8_nid_postfix(Prepare(input), bytes, -1, &status);
+    Require(text && !status && utext_isLengthExpensive_nid_postfix(text), "UTF-8 length should start unknown");
+    char16_t result[5] = {0, 0, 0, SentinelUnit, SentinelUnit};
+    Require(utext_extract_nid_postfix(text, 1, 7, result, 5, &status) == 3 && !status, "first UTF-8 extraction lost the range");
+    Require(result[0] == 0xd83d && result[1] == 0xde00 && result[2] == 0xe9 && !result[3] && result[4] == SentinelUnit,
+            "first UTF-8 extraction returned the wrong contents");
+    Require(!utext_isLengthExpensive_nid_postfix(text) && utext_getNativeIndex_nid_postfix(text) == 7,
+            "first UTF-8 extraction did not update length and cursor");
+    Require(utext_next32_nid_postfix(text) == 'Z', "wrong cursor after first UTF-8 extraction");
+    Require(utext_openUTF8_nid_postfix(text, bytes, -1, &status) == text && !status, "reopen before UTF-8 preflight");
+    Require(!utext_extract_nid_postfix(text, 0, 1, nullptr, 1, &status) && status == IllegalArgument, "invalid UTF-8 destination");
+    Require(utext_isLengthExpensive_nid_postfix(text), "invalid UTF-8 extraction scanned the input");
+    status = 0;
+    Require(utext_extract_nid_postfix(text, 0, 50, nullptr, 0, &status) == 5 && status == 15, "first UTF-8 preflight did not clip the limit");
+    status = 0;
+    Require(utext_openUTF8_nid_postfix(text, "", -1, &status) == text && !status, "open empty UTF-8 for extraction");
+    result[0] = SentinelUnit;
+    Require(!utext_extract_nid_postfix(text, 0, 1, result, 1, &status) && !status && !result[0], "first empty UTF-8 extraction");
+    utext_close(text);
+}
+
 void CheckUtf8OwnerLifetime() {
     std::string bytes(256, 'x');
     bytes[199] = 'Q';
@@ -484,6 +509,7 @@ int main() {
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &memoryStatus);
     Require(memoryStatus == ZeroError, "u_setMemoryFunctions failed");
     CheckSetup();
+    CheckUtf8ExtractAfterOpen();
     CheckUtf8OwnerLifetime();
     CheckFailedUtf8Clone();
     CheckUtf8Owner();

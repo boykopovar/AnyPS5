@@ -34,6 +34,7 @@ std::int32_t Extract(void* handle, std::int32_t offset, std::int64_t start, std:
     auto error = static_cast<UErrorCode>(status);
     auto* text = static_cast<UText*>(handle);
     text->chunkOffset = offset;
+    if (text->b < 0 && capacity >= 0 && (output || capacity == 0)) utext_nativeLength(text);
     const auto result = utext_extract(text, start, limit, output, capacity, &error);
     status = error;
     return result;
