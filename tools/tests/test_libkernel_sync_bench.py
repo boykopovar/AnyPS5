@@ -32,9 +32,9 @@ class RunTests(unittest.TestCase):
     def test_command_carries_the_affinity_and_the_filter(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1 cpu_0=2\n"
         with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)) as run:
-            bench.run(Path("bench.exe"), "0-3", 4, "mutex")
+            bench.run(Path("bench.exe"), "0xf", 4, "mutex")
         self.assertEqual(run.call_args.args[0],
-                         ["bench.exe", "--bench", "--scale=4", "--affinity=0-3", "--filter=mutex"])
+                         ["bench.exe", "--bench", "--scale=4", "--affinity=0xf", "--filter=mutex"])
 
     def test_a_non_zero_exit_is_reported_with_both_streams(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1000 cpu_0=900\n"
@@ -161,6 +161,26 @@ class MainTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             bench.main()
         self.assertEqual(order, ["base.exe", "change.exe", "change.exe", "base.exe"])
+
+    def test_invalid_affinity_masks_do_not_launch_the_benchmark(self):
+        for mask in ("", "0", "-1", "2-5", "3,4", "0x10z", "078", "1_0", "18446744073709551616"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", side_effect=RuntimeError("launched")) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], [f"--affinity={mask}"])), \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as raised:
+                    bench.main()
+                run.assert_not_called()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--affinity", error.getvalue())
+                self.assertIn("mask", error.getvalue())
+
+    def test_affinity_masks_reach_both_builds_unchanged(self):
+        for mask in ("60", "074", "0x3c", "+60", "0XFFFFFFFFFFFFFFFF"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", return_value=self.rows(1, 2)) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], ["--affinity", mask])), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                bench.main()
+                self.assertEqual([call.args[1] for call in run.call_args_list], [mask, mask])
 
     def test_a_zero_run_count_is_refused(self):
         error = io.StringIO()

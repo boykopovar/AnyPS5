@@ -22,6 +22,14 @@ void StopCompareHelpers();
 unsigned CompareHelpersRunning();
 bool CompareHelperServesGpuHolder();
 
+class CompareHelperScope {
+public:
+    explicit CompareHelperScope(bool gpuHolder);
+    ~CompareHelperScope();
+    CompareHelperScope(const CompareHelperScope&) = delete;
+    CompareHelperScope& operator=(const CompareHelperScope&) = delete;
+};
+
 }
 
 #endif

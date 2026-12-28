@@ -131,7 +131,7 @@ bool Equal(const String& a, const String& b) {
     return _ZN3WTF5equalEPKNS_10StringImplES2_(a.impl, b.impl);
 }
 
-using NKWebKit::HttpAbi::HTTPHeaderName;
+using HTTPHeaderName = NKWebKit::HttpAbi::ProgramHeaderName;
 
 static_assert(sizeof(NKWebKit::WebCoreAbi::HTTPHeaderMap) == sizeof(NKWebKit::HttpAbi::HTTPHeaderMap));
 static_assert(alignof(NKWebKit::WebCoreAbi::HTTPHeaderMap) == alignof(NKWebKit::HttpAbi::HTTPHeaderMap));
@@ -647,7 +647,7 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(ResourceReq
     auto& request = Checked(self);
     UpdateResourceRequest(request);
     auto* headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-    constexpr HTTPHeaderName conditionalHeaders[] = {
+    const HTTPHeaderName conditionalHeaders[] = {
         HTTPHeaderName::IfMatch,
         HTTPHeaderName::IfModifiedSince,
         HTTPHeaderName::IfNoneMatch,

@@ -18,6 +18,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <limits>
@@ -136,11 +137,6 @@ void TestRejectedArguments() {
     Require(sceAmprCommandBufferSetMarker(&recorder.buffer, nullptr) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, nullptr, &color) == invalidArgument);
     Require(sceAmprCommandBufferSetMarkerWithColor(&recorder.buffer, "frame", nullptr) == invalidArgument);
-    Require(sceAmprCommandBufferPushMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferPushMarkerWithColor(nullptr, "frame", color) == invalidArgument);
-    Require(sceAmprCommandBufferSetMarker(nullptr, "frame") == invalidArgument);
-    Require(sceAmprCommandBufferSetMarkerWithColor(nullptr, "frame", &color) == invalidArgument);
-    Require(sceAmprCommandBufferPopMarker(nullptr) == invalidArgument);
     Require(recorder.Offset() == 0 && recorder.Commands() == 0);
 
     const auto rejected = static_cast<std::uint64_t>(static_cast<std::uint32_t>(invalidArgument));
@@ -591,12 +587,52 @@ void TestNopObjectFaults() {
     };
     const std::array<std::uint32_t, 2> words{1u, 2u};
     const std::array<std::uint8_t, 8> payload{};
+    constexpr std::uint32_t color = 0x11223344;
+    alignas(8) std::uint64_t word = 0;
+    std::array<std::uint8_t, 16> destination{};
+    std::uint64_t gather = 0;
+    std::uint64_t scatter = 0;
+    const std::vector<std::function<int(Apr::CommandBufferObject*)>> recorders{
+        [](auto* object) { return sceAmprCommandBufferSetMarker(object, "m"); },
+        [&](auto* object) { return sceAmprCommandBufferSetMarkerWithColor(object, "m", &color); },
+        [](auto* object) { return sceAmprCommandBufferPushMarker(object, "m"); },
+        [&](auto* object) { return sceAmprCommandBufferPushMarkerWithColor(object, "m", color); },
+        [](auto* object) { return sceAmprCommandBufferPopMarker(object); },
+        [](auto* object) { return sceAmprCommandBufferConstructMarker(object, 1, "m", nullptr); },
+        [](auto* object) { return sceAmprCommandBufferConstructMarker(object, 2, "m", nullptr); },
+        [](auto* object) { return sceAmprCommandBufferConstructMarker(object, 3, nullptr, nullptr); },
+        [&](auto* object) { return sceAmprCommandBufferConstructMarker(object, 5, "m", &color); },
+        [&](auto* object) { return sceAmprCommandBufferConstructMarker(object, 6, "m", &color); },
+        [&](auto* object) { return sceAmprAprCommandBufferReadFileScatter(object, &gather, &scatter, destination.data(), destination.size()); },
+        [&](auto* object) { return sceAmprAprCommandBufferReadFileGatherScatter(object, &gather, &scatter, destination.data(), destination.size(), 0); },
+        [&](auto* object) { return sceAmprCommandBufferWaitOnAddress_04_00(object, &word, 0, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWaitOnCounter_04_00(object, 0, 1, 0, 0, 0, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromCounterPair_04_00(object, &word, 0, 1); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromCounter_04_00(object, &word, 0, 1); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(object, &word, 1); },
+        [&](auto* object) { return sceAmprCommandBufferWriteCounter_04_00(object, 0, 1, 0, 0, 1); },
+        [&](auto* object) { return sceAmprCommandBufferWriteKernelEventQueue_04_00(object, 1, 0, 0, 1); },
+        [&](auto* object) { return sceAmprCommandBufferWaitOnAddress(object, &word, 0, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWaitOnCounter(object, 0, 0, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressOnCompletion(object, &word, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteCounterOnCompletion(object, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteKernelEventQueueOnCompletion(object, 1, 0, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromTimeCounterOnCompletion(object, &word); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromCounterOnCompletion(object, &word, 0); },
+        [&](auto* object) { return sceAmprCommandBufferWriteAddressFromCounterPairOnCompletion(object, &word, 0); },
+        [](auto* object) { return sceAmprAprCommandBufferMapBegin(object, 0x1000000000ull, 0x10000, 0, 3); },
+        [](auto* object) { return sceAmprAprCommandBufferMapDirectBegin(object, 0x1000000000ull, 0, 0x10000, 0, 3); },
+    };
     const auto requireFaults = [&](Apr::CommandBufferObject* object) {
         Require(faults([&] { sceAmprCommandBufferNop(object, 2); }));
         Require(faults([&] { sceAmprCommandBufferNopWithData(object, 2, words.data()); }));
         Require(faults([&] { sceAmprCommandBufferConstructNop(object, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr); }));
+        for (const auto& record : recorders) Require(faults([&] { record(object); }));
     };
     requireFaults(nullptr);
+    const auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    Require(faults([&] { sceAmprCommandBufferSetMarker(nullptr, unreadable); }));
+    Require(faults([&] { sceAmprCommandBufferPushMarker(nullptr, unreadable); }));
     requireFaults(reinterpret_cast<Apr::CommandBufferObject*>(0x10));
 
 #ifdef _WIN32
@@ -612,12 +648,16 @@ void TestNopObjectFaults() {
     auto* const pages = static_cast<std::uint8_t*>(mapped);
 #endif
     Recorder recorder;
+    recorder.buffer.recording |= Apr::ScatterGatherValid;
     recorder.memory.fill(0xA5);
     const auto memory = recorder.memory;
     auto* const readOnly = reinterpret_cast<Apr::CommandBufferObject*>(pages);
+    auto* const readOnlyWithoutBuffer = readOnly + 1;
     auto* const noAccess = reinterpret_cast<Apr::CommandBufferObject*>(pages + pageSize);
     std::memcpy(readOnly, &recorder.buffer, sizeof(recorder.buffer));
     std::memcpy(noAccess, &recorder.buffer, sizeof(recorder.buffer));
+    const Apr::CommandBufferObject withoutBuffer{};
+    std::memcpy(readOnlyWithoutBuffer, &withoutBuffer, sizeof(withoutBuffer));
 #ifdef _WIN32
     DWORD previous = 0;
     Require(VirtualProtect(pages, pageSize, PAGE_READONLY, &previous) != 0);
@@ -628,6 +668,17 @@ void TestNopObjectFaults() {
 #endif
     requireFaults(readOnly);
     requireFaults(noAccess);
+    for (const auto& record : recorders) Require(record(readOnlyWithoutBuffer) == permissionDenied);
+    const std::vector<std::function<int(Apr::CommandBufferObject*)>> invalidMaps{
+        [](auto* object) { return sceAmprAprCommandBufferMapBegin(object, 0x1000000001ull, 0x10000, 0, 3); },
+        [](auto* object) { return sceAmprAprCommandBufferMapDirectBegin(object, 0x1000000001ull, 0, 0x10000, 0, 3); },
+    };
+    for (const auto& map : invalidMaps) {
+        Require(map(readOnly) == invalidArgument);
+        Require(map(readOnlyWithoutBuffer) == permissionDenied);
+        Require(faults([&] { map(noAccess); }));
+    }
+    Require(std::memcmp(readOnlyWithoutBuffer, &withoutBuffer, sizeof(withoutBuffer)) == 0);
     Require(std::memcmp(readOnly, &recorder.buffer, sizeof(recorder.buffer)) == 0);
     Require(recorder.memory == memory);
 #ifdef _WIN32
@@ -1010,7 +1061,6 @@ void TestVersionedCounters() {
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 128, size4, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, 8, 0, store, 0) == invalidArgument);
     Require(sceAmprCommandBufferWriteCounter_04_00(&empty.buffer, 0, size4, 0, 5, 0) == invalidArgument);
-    Require(sceAmprCommandBufferWriteCounter_04_00(nullptr, 0, size4, 0, store, 0) == invalidArgument);
     Require(empty.Offset() == 0 && empty.Commands() == 0);
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(200, size1Offset3, 0, 6, 1, 0, 1) == sizeof(Apr::WaitCommand));
     Require(sceAmprMeasureCommandSizeWaitOnCounter_04_00(0, 8, 0, 0, 0, 0, 0) == rejected);

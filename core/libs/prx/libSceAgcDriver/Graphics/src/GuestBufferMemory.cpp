@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -14,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
@@ -527,6 +529,7 @@ struct HostImports {
     std::uint64_t labelBytes = 0;
     std::map<std::uint64_t, ImportFailure> failed;
     std::map<std::uint64_t, ImportFailure> failedJoins;
+    std::map<std::uint64_t, ImportFailure> failedPieces;
     std::map<std::uint64_t, std::uint64_t> sparseRunEnds;
     std::map<std::uint64_t, std::uint32_t> sparseRunJoins;
     std::set<std::pair<std::uint64_t, std::size_t>> importedAtMap;
@@ -2275,15 +2278,37 @@ bool sameRange(const ImportFailure& entry, const GuestAllocations::Lease& lease,
     return sameRun(entry, lease, importRunBounds(lease, entry.base, std::numeric_limits<std::uint64_t>::max(), budget));
 }
 
+bool carriedInto(const HostImport& entry, const GuestAllocations::Range* current) {
+    const auto& part = *entry.range;
+    return current != nullptr && current->mappingSerial == part.mappingSerial && current->allocationAddress == part.allocationAddress && current->releasable == part.releasable && sameAccess(part, *current);
+}
+
 bool sameRange(const HostImport& entry, const GuestAllocations::Lease& lease) {
+    if (entry.carried) return carriedInto(entry, leasedRangeOwner(lease, entry.base, entry.base + entry.bytes).get());
     return std::all_of(entry.ranges.begin(), entry.ranges.end(), [&](const auto& range) {
         const auto current = leasedRangeOwner(lease, range->address);
         return current != nullptr && !range.owner_before(current) && !current.owner_before(range);
     });
 }
 
+bool canCarry(const HostImport& entry) {
+    if (entry.joined || entry.label || entry.alias != nullptr || entry.chunk != nullptr || entry.range == nullptr || entry.ranges.size() != 1 || entry.ranges.front() != entry.range) return false;
+    return entry.base >= entry.range->address && entry.base + entry.bytes <= entry.range->address + entry.range->bytes;
+}
+
 bool stillRegistered(const HostImport& entry) {
-    return std::all_of(entry.ranges.begin(), entry.ranges.end(), [](const auto& range) { return GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(range->address, range->bytes) == range; });
+    if (entry.carried) return carriedInto(entry, GuestAllocations::GuestAllocationsReadablePart_nid_no_patch(entry.base, entry.bytes).get());
+    if (std::all_of(entry.ranges.begin(), entry.ranges.end(), [](const auto& range) { return GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(range->address, range->bytes) == range; })) return true;
+    return canCarry(entry) && GuestAllocations::GuestAllocationsReadablePart_nid_no_patch(entry.base, entry.bytes) == entry.range;
+}
+
+void settleCarried(HostImport& entry) {
+    if (!entry.carried) return;
+    auto current = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(entry.base, entry.bytes);
+    if (!carriedInto(entry, current.get())) return;
+    entry.ranges.assign(1, current);
+    entry.range = std::move(current);
+    entry.carried = false;
 }
 
 std::uint64_t effectiveUse(const HostImports& state, const HostImport& entry) {
@@ -2588,6 +2613,7 @@ constexpr std::uint64_t LabelImportWindow = 64ull << 10u;
 constexpr std::uint64_t LabelImportLimit = 16ull << 20u;
 std::atomic<std::uint64_t> rangeImportWindow{64ull << 20u};
 std::atomic<std::uint64_t> importMaxBytes{0};
+std::atomic<std::uint64_t> importPieceBytes{0};
 
 // The import of an access to a registered range larger than the range window: the cells the access touches, grown to
 // the union of the range's imports it overlaps, so accesses across neighbouring cell edges share one import instead of
@@ -2946,6 +2972,83 @@ std::vector<ImportPiece> mixedImportPieces(const Context& context, HostImports& 
     return pieces;
 }
 #endif
+
+constexpr std::size_t SteadyImportKinds = 64;
+
+std::vector<ImportPiece> steadyImportPieces(const Context& context, HostImports& state, const std::shared_ptr<const GuestAllocations::Range>& range, const GuestAllocations::Lease& lease) {
+    const auto grid = importPieceBytes.load(std::memory_order_relaxed);
+    const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+    const auto alignment = context.hostImportAlignment;
+    if (grid == 0 || range->bytes <= grid || (limit != 0 && grid > limit) || alignment == 0 || grid % alignment != 0 || range->address % alignment != 0 || range->bytes % alignment != 0) return {};
+    const auto end = range->address + range->bytes;
+    if (const auto* whole = peekImport(state, range->address, end); whole != nullptr) return {};
+    const ImportRun wholeRun{range->address, range->bytes, {range}};
+    if (const auto failed = state.failedPieces.find(range->address); failed != state.failedPieces.end() && sameRun(failed->second, wholeRun)) return {};
+    std::uint64_t missing = range->bytes;
+    for (auto it = state.imports.lower_bound(range->address); it != state.imports.end() && it->first < end; ++it) {
+        if (!it->second.label && it->first + it->second.bytes <= end) missing -= std::min(missing, it->second.bytes);
+    }
+    if (missing != 0 && pinnedTotal(state) + missing > effectiveBudget(context, state)) return {};
+    std::vector<ImportPiece> pieces;
+    const auto import = [&](std::uint64_t begin, std::uint64_t finish) {
+        const ImportRun run{begin, finish - begin, {range}};
+        const auto* entry = importRunAt(context, state, run, false, begin, lease, finish, false, ImportRequester::Build);
+        if (entry == nullptr || entry->base > begin || entry->base + entry->bytes < finish) {
+            if (const auto failed = state.failed.find(begin); entry == nullptr && failed != state.failed.end() && sameRun(failed->second, run)) state.failedPieces.insert_or_assign(range->address, ImportFailure{range->address, range->bytes, GuestAllocations::Mapped(wholeRun.ranges.begin(), wholeRun.ranges.end())});
+            return false;
+        }
+        pieces.push_back({begin, finish, entry});
+        return true;
+    };
+    const auto split = [&](std::uint64_t begin, std::uint64_t finish) {
+        for (auto cursor = begin; cursor < finish;) {
+            const auto stop = std::min(finish, (cursor / grid + 1) * grid);
+            if (!import(cursor, stop)) return false;
+            cursor = stop;
+        }
+        return true;
+    };
+    const auto fill = [&](std::uint64_t begin, std::uint64_t finish) {
+#ifdef _WIN32
+        auto part = *range;
+        part.address = begin;
+        part.bytes = static_cast<std::size_t>(finish - begin);
+        const auto kinds = importKinds(part, alignment);
+        if (kinds.empty() || kinds.size() > SteadyImportKinds || (kinds.size() > 1 && !SplitsMixedImports())) return false;
+        for (const auto& [first, last, shared] : kinds) {
+            if (shared ? !import(first, last) : !split(first, last)) return false;
+        }
+        return true;
+#else
+        return split(begin, finish);
+#endif
+    };
+#ifdef _WIN32
+    if (missing == range->bytes) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(range->address), &info, sizeof(info)) == 0) return {};
+        if (info.Type == MEM_MAPPED) {
+            if (const auto kinds = importKinds(*range, alignment); kinds.size() == 1) return {};
+        }
+    }
+#endif
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    for (auto it = state.imports.lower_bound(range->address); it != state.imports.end() && it->first < end; ++it) {
+        const auto& entry = it->second;
+        if (entry.label || entry.joined || it->first + entry.bytes > end || (!kept.empty() && it->first < kept.back().second)) continue;
+        if (entry.range == range || (entry.carried && carriedInto(entry, range.get()))) kept.emplace_back(it->first, it->first + entry.bytes);
+    }
+    auto cursor = range->address;
+    for (const auto& [begin, finish] : kept) {
+        if (cursor < begin && !fill(cursor, begin)) return {};
+        const auto* entry = findImport(state, begin, finish);
+        if (entry == nullptr) return {};
+        pieces.push_back({begin, finish, entry});
+        cursor = finish;
+    }
+    if (cursor < end && !fill(cursor, end)) return {};
+    return pieces;
+}
 
 std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImports& state, const GuestAllocations::Range& range, const GuestAllocations::Lease& lease) {
     const auto alignment = context.hostImportAlignment;
@@ -3632,6 +3735,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.labelBytes = 0;
         state.failed.clear();
         state.failedJoins.clear();
+        state.failedPieces.clear();
         state.failedBlocks.clear();
         state.refusals.clear();
         state.evictingRefusals.clear();
@@ -3692,6 +3796,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
         const bool leased = sameRange(it->second, lease);
         if (leased || stillRegistered(it->second)) {
+            settleCarried(it->second);
             if (it->second.unwatched) GuestMemory::UnwatchImportBookkeeping(it->first, it->second.bytes);
             if (leased) kept.push_back(it->first);
             else state.pendingImports.insert(it->first);
@@ -3723,6 +3828,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     }
     rewatchRetired(state, std::move(unwatched));
     for (auto it = state.failed.begin(); it != state.failed.end();) it = !affected(it->second.base, it->second.bytes) || sameRange(it->second, lease, budget) ? std::next(it) : state.failed.erase(it);
+    for (auto it = state.failedPieces.begin(); it != state.failedPieces.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, exactRun(lease, it->second.base, it->second.bytes)) ? std::next(it) : state.failedPieces.erase(it);
     for (auto it = state.failedJoins.begin(); it != state.failedJoins.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, joinedRun(lease, it->second.base, it->second.base + it->second.bytes)) ? std::next(it) : state.failedJoins.erase(it);
 #ifdef _WIN32
     std::erase_if(state.waitingJoins, [&](const auto& waiting) {
@@ -3889,6 +3995,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     auto& mapped = state.loggedMapped;
     mapped.clear();
     for (const auto* entry : checked) {
+        if (entry->carried) return false;
         for (const auto& range : entry->ranges) mapped.emplace_back(range);
     }
     const auto local = mapped.empty() ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(mapped);
@@ -4503,9 +4610,11 @@ public:
         }
         // Every caller holds the device lock today; the pool serializes its jobs regardless.
         std::lock_guard running(runMutex);
+        const bool gpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
         {
             std::lock_guard lock(mutex);
             job = blocks;
+            jobGpuHolder = gpuHolder;
             next.store(0, std::memory_order_relaxed);
             copiedBlocks.store(0, std::memory_order_relaxed);
             finished = 0;
@@ -4516,6 +4625,7 @@ public:
         std::unique_lock lock(mutex);
         done.wait(lock, [&] { return finished == helpers; });
         job = {};
+        jobGpuHolder = false;
         return copiedBlocks.load(std::memory_order_relaxed);
     }
 
@@ -4545,13 +4655,18 @@ private:
         std::uint64_t seen = 0;
         for (;;) {
             std::span<const RefreshBlock> blocks;
+            bool gpuHolder = false;
             {
                 std::unique_lock lock(mutex);
                 if (!wake.wait(lock, token, [&] { return serial != seen; })) return;
                 seen = serial;
                 blocks = job;
+                gpuHolder = jobGpuHolder;
             }
-            work(blocks);
+            {
+                const CompareHelperScope scope(gpuHolder);
+                work(blocks);
+            }
             {
                 std::lock_guard lock(mutex);
                 ++finished;
@@ -4567,6 +4682,7 @@ private:
     std::condition_variable_any wake;
     std::condition_variable done;
     std::span<const RefreshBlock> job;
+    bool jobGpuHolder = false;
     std::uint64_t serial = 0;
     unsigned finished = 0;
     std::atomic<std::size_t> next{0};
@@ -5372,12 +5488,35 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
     return retired;
 }
 
+std::atomic<std::uint64_t> carriedImports{0};
+
+bool carryImportsBeside(HostImports& imports, std::uint64_t address, std::uint64_t end) {
+    bool carried = false;
+    std::lock_guard importsLock(imports.mutex);
+    for (auto& [base, entry] : imports.imports) {
+        if (entry.carried || !canCarry(entry)) continue;
+        if (!holdsRangeOver(entry, address, end) || (entry.base < end && address < entry.base + entry.bytes)) continue;
+        auto part = *entry.range;
+        part.address = entry.base;
+        part.bytes = static_cast<std::size_t>(entry.bytes);
+        auto pin = std::make_shared<const GuestAllocations::Range>(part);
+        GuestAllocations::GuestAllocationsCarryPin_nid_no_patch(pin);
+        entry.ranges.assign(1, pin);
+        entry.range = std::move(pin);
+        entry.carried = true;
+        carriedImports.fetch_add(1, std::memory_order_relaxed);
+        carried = true;
+    }
+    return carried;
+}
+
 bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     const auto start = std::chrono::steady_clock::now();
     bool synced = false;
     bool drained = false;
     bool retiredImport = false;
     bool droppedAddressSpace = false;
+    bool carriedImport = false;
     // A range pinned only by the cached address space is released by dropping the cache's
     // reference: no GPU wait, no device lock (the mutating thread may be a driver thread holding
     // it). The registry rescans; a range still pinned by a build or a batch holding the space comes
@@ -5419,7 +5558,9 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         const auto end = static_cast<std::uint64_t>(address) + bytes;
         auto& imports = Imports();
         if (releaseParkedImports(imports, address, end)) retiredImport = true;
+        const bool carried = carryImportsBeside(imports, address, end);
         if (retireImportsOver(imports, address, end)) retiredImport = true;
+        carriedImport = carried;
 #ifdef _WIN32
         if (releaseSettleRetired(imports, address, end)) retiredImport = true;
 #endif
@@ -5455,6 +5596,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         const auto end = static_cast<std::uint64_t>(address) + bytes;
         auto& imports = Imports();
         if (releaseParkedImports(imports, address, end)) retiredImport = true;
+        carriedImport = carryImportsBeside(imports, address, end);
         bool overlapsImport = false;
         {
             std::lock_guard importsLock(imports.mutex);
@@ -5491,7 +5633,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
     if (synced) ++state.stats.contentionSyncs;
     if (drained) ++state.stats.contentionDrains;
     state.stats.contentionMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    return synced || retiredImport;
+    return synced || retiredImport || carriedImport;
 }
 
 void ensurePinWaiter() {
@@ -5654,6 +5796,33 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {
     return hold;
 }
 
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions) {
+    const auto firstEndingAfter = [&](std::uint64_t address) { return std::partition_point(space.begin(), space.end(), [&](const auto& range) { return range.end <= address; }); };
+    const auto covered = [&](const ShaderRecompiler::BdaAbi::Range& range) {
+        auto reached = range.begin;
+        for (auto at = firstEndingAfter(range.begin); at != space.end() && at->begin <= reached && reached < range.end; ++at) reached = at->end;
+        return reached >= range.end;
+    };
+    const auto overReadOnly = [&](std::uint64_t begin, std::uint64_t end) {
+        for (auto at = firstEndingAfter(begin); at != space.end() && at->begin < end; ++at) {
+            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return true;
+        }
+        return false;
+    };
+    AddressTableInputs inputs;
+    for (const auto& region : regions) {
+        if (region.overlay || !covered(region.range)) inputs.regions.push_back(region.range);
+    }
+    for (const auto& [begin, end] : writes) {
+        const bool overRegion = std::any_of(inputs.regions.begin(), inputs.regions.end(), [&](const auto& range) { return range.begin < end && begin < range.end; });
+        if (overRegion || overReadOnly(begin, end)) inputs.writes.emplace_back(begin, end);
+    }
+    if (inputs.writes.empty()) return inputs;
+    inputs.regions.clear();
+    for (const auto& region : regions) inputs.regions.push_back(region.range);
+    return inputs;
+}
+
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores) {
     std::vector<std::uint64_t> key;
     key.reserve(writes.size() * 2u + 1u + own.size() * 4u);
@@ -5740,6 +5909,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.labelBytes = 0;
     state.failed.clear();
     state.failedJoins.clear();
+    state.failedPieces.clear();
     state.failedBlocks.clear();
     state.refusals.clear();
     state.evictingRefusals.clear();
@@ -6056,6 +6226,14 @@ void SetHostImportWindow(std::uint64_t bytes) {
 
 void SetHostImportRangeWindow(std::uint64_t bytes) {
     rangeImportWindow.store(bytes, std::memory_order_relaxed);
+}
+
+void SetHostImportPieceBytes(std::uint64_t bytes) {
+    importPieceBytes.store(bytes, std::memory_order_relaxed);
+}
+
+std::uint64_t CarriedHostImports() {
+    return carriedImports.load(std::memory_order_relaxed);
 }
 
 void SetHostImportMaxBytes(std::uint64_t bytes) {
@@ -7146,11 +7324,17 @@ void GuestBufferMemory::AcquireRegistered() {
             const auto limit = importMaxBytes.load(std::memory_order_relaxed);
             if (importable && covering != nullptr && range->address >= coveredBegin && range->address + range->bytes <= coveredEnd) {
                 entry = covering;
-            } else if (importable && limit != 0 && range->bytes > limit) {
+            } else if (importable) {
+                auto& state = Imports();
+                std::lock_guard lock(state.mutex);
+                pieces = steadyImportPieces(context, state, range, lease);
+            }
+            const bool unresolved = importable && entry == nullptr && pieces.empty();
+            if (unresolved && limit != 0 && range->bytes > limit) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
                 pieces = importPieces(context, state, *range, lease);
-            } else if (importable) {
+            } else if (unresolved) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
                 const auto refusals = state.budgetRefusals;
@@ -7528,7 +7712,7 @@ bool partialBaseOverlayable(const Context& context, const Regions& base, std::ui
 void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly) {
     validate(address, bytes);
     const auto begin = address & ~std::uint64_t{3};
-    const auto end = begin == address ? address + bytes : (address + bytes + 3) & ~std::uint64_t{3};
+    const auto end = (address + bytes + 3) & ~std::uint64_t{3};
     const Region* inside = nullptr;
     bool overlay = false;
     bool partialOverlay = false;
@@ -8037,6 +8221,7 @@ void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
             std::snprintf(text, sizeof(text), "guest snapshot differs from registered memory: snapshot 0x%llx+0x%zx (%s region 0x%llx+0x%llx%s%s%s) differs first at +0x%zx", static_cast<unsigned long long>(snapshot.address), snapshot.bytes.size(), live ? "live" : "snapshot-backed", static_cast<unsigned long long>(owner->begin), static_cast<unsigned long long>(owner->end - owner->begin), owner->writable ? ", writable" : "", owner->hostBacked ? ", host-backed" : "", owner->mirror != nullptr ? ", mirrored" : "", first);
             static const bool fatal = std::getenv("APS5_SNAPSHOT_CHECK_FATAL") != nullptr;
             if (!live || fatal) throw std::runtime_error(text);
+            NoteResultWarning(ResultWarning::SnapshotChanged);
             static AgcDriver::Mutex reportMutex;
             static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
             std::lock_guard lock(reportMutex);
@@ -10705,7 +10890,6 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
 }
 
 std::uint64_t GuestBufferMemory::ViewBytes(std::uint64_t bytes, std::uint32_t adjustment) {
-    if (adjustment % 4 == 0) return bytes + adjustment;
     const auto dwords = adjustment / 4 + bytes / 4 + (adjustment % 4 + bytes % 4 + 3) / 4;
     Require(dwords <= std::numeric_limits<std::uint64_t>::max() / 4, "guest buffer view range overflow");
     return 4 * dwords;
@@ -10893,24 +11077,20 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
-    if (!shadowOverlays.empty()) return std::nullopt;
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
-    const auto& spaceRanges = space->ranges;
-    const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
-        auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
-        for (; at != spaceRanges.end() && at->begin < written.second; ++at) {
-            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return false;
-        }
-        return true;
-    });
-    if (inWritable) return CachedTable{space->serial, &space->ranges};
-    std::vector<ShaderRecompiler::BdaAbi::Range> own;
+    std::vector<AddressTableRegion> own;
     own.reserve(regions.size());
-    for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own, addressStores);
+    for (const auto& region : regions) own.push_back({addressRange(region), region.overlay});
+    const auto inputs = AddressTableInputsOver(space->ranges, writes, own);
+    if (inputs.writes.empty() && inputs.regions.empty() && shadowOverlays.empty()) return CachedTable{space->serial, &space->ranges};
+    auto key = AddressTableKey(inputs.writes, inputs.regions, addressStores);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
+        if (std::find(inputs.writes.begin(), inputs.writes.end(), *at) == inputs.writes.end()) continue;
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
+    }
+    if (!shadowOverlays.empty()) {
+        key.push_back(std::numeric_limits<std::uint64_t>::max() - 2u);
+        for (const auto& overlay : shadowOverlays) key.insert(key.end(), {overlay.begin, overlay.end, overlay.deviceAddress, overlay.importBase, overlay.importAddress});
     }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
     std::lock_guard lock(space->tableMutex);
@@ -10985,6 +11165,9 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
     };
     for (const auto& region : regions) add(region.begin, region.end, 0);
     for (const auto& [begin, end] : writes) add(begin, end, Recorder::RunAccessWritten);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> partial;
+    PartialDwordStores(partial);
+    for (const auto& [begin, end] : partial) add(begin, end, Recorder::RunAccessWritten);
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {
@@ -10998,6 +11181,14 @@ void GuestBufferMemory::MarkStagedWrites() const {
         const auto generation = GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order);
         directWritesGeneration = std::max(directWritesGeneration, order);
         if (found->resident) residentStagedWrite(found->begin, found->end, found->buffer, generation);
+    }
+}
+
+void GuestBufferMemory::PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except) const {
+    for (const auto& [begin, end] : writes) {
+        if (((begin | end) & 3u) == 0 || std::find(except.begin(), except.end(), std::pair(begin, end)) != except.end()) continue;
+        const auto* found = owner(begin, end);
+        if (found != nullptr && found->direct != nullptr) out.emplace_back(begin & ~std::uint64_t{3}, (end + 3) & ~std::uint64_t{3});
     }
 }
 
@@ -11027,7 +11218,9 @@ void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder, bool copyBack
             if (recordOrder == 0) recordOrder = NextRecordOrder();
             directWritesOrder = recordOrder;
             std::uint64_t order = 0;
-            const auto generation = GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order);
+            const auto first = region.direct != nullptr ? begin & ~std::uint64_t{3} : begin;
+            const auto last = region.direct != nullptr ? (end + 3) & ~std::uint64_t{3} : end;
+            const auto generation = GuestMemory::MarkPossiblyWritten(first, static_cast<std::size_t>(last - first), order);
             directWritesGeneration = std::max(directWritesGeneration, order);
             for (auto& entry : resident) {
                 if (entry.region == &region) entry.marked = std::max(entry.marked, generation);
