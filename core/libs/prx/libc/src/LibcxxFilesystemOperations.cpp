@@ -8,12 +8,14 @@
 // https://github.com/llvm/llvm-project/blob/6009708b4367171ccdbf4b5905cb6a803753fe18/libcxx/src/filesystem/operations.cpp
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestDirectory.hpp"
 #include "prx/libc/include/LibcxxFilesystem.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <utility>
@@ -34,6 +36,7 @@ constexpr int Exists = 17;
 constexpr int NotDirectory = 20;
 constexpr int IsDirectory = 21;
 constexpr int Invalid = 22;
+constexpr int ReadOnlyFilesystem = 30;
 constexpr int NotSupported = 45;
 constexpr std::uint32_t KernelErrnoMask = 0xffffu;
 constexpr std::uint16_t DefaultDirectoryMode = 0777;
@@ -120,6 +123,16 @@ std::vector<std::string> ReadNames(void* directory, int& failure) {
     return names;
 }
 
+int ProtectApp0(const std::string& path) {
+    try {
+        std::filesystem::path directory;
+        if (const int error = ResolvePathError_nid_no_patch(path.c_str(), directory)) return error;
+        return HoldsApp0_nid_no_patch(directory) ? ReadOnlyFilesystem : 0;
+    } catch (const std::filesystem::filesystem_error& error) {
+        return FilesystemError(error.code());
+    }
+}
+
 std::uint64_t RemoveAll(const std::string& path, int& failure) {
     const auto attributes = InspectLink(path);
     if (attributes.error == NoSuchFile) return 0;
@@ -129,6 +142,8 @@ std::uint64_t RemoveAll(const std::string& path, int& failure) {
     }
     std::uint64_t count = 0;
     if (attributes.type == FileType::Directory) {
+        failure = ProtectApp0(path);
+        if (failure != 0) return 0;
         void* const directory = opendir_nid_postfix(path.c_str());
         if (directory == nullptr) {
             failure = *__error_nid_postfix();

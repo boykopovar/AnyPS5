@@ -1390,6 +1390,24 @@ static bool GuestConfinedPath(const std::filesystem::path& directory, const std:
     return true;
 }
 
+extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory) {
+    const RestoreErrno restore;
+    const auto same = [&directory](const std::filesystem::path& folder) {
+#ifdef _WIN32
+        return SameDirectoryIdentity(directory, folder);
+#else
+        std::error_code error;
+        return std::filesystem::equivalent(directory, folder, error);
+#endif
+    };
+    auto folder = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"));
+    while (!same(folder)) {
+        if (!folder.has_relative_path()) return false;
+        folder = folder.parent_path();
+    }
+    return true;
+}
+
 #ifndef _WIN32
 extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory) {
     const RestoreErrno restore;

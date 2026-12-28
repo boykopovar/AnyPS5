@@ -39,6 +39,7 @@ constexpr int NoSuchFile = 2;
 constexpr int Exists = 17;
 constexpr int NotDirectory = 20;
 constexpr int IsDirectory = 21;
+constexpr int ReadOnly = 30;
 constexpr int NotSupported = 45;
 #ifndef _WIN32
 constexpr int NameTooLong = 63;
@@ -436,6 +437,60 @@ void CheckRemoveAll(const std::filesystem::path& host) {
     removeAll("tree", 2, 0);
 }
 
+void CheckRemoveAllApp0(const std::filesystem::path& host) {
+    const auto removeAll = [](const std::string& path, std::uint64_t expected, int error) {
+        RequireResult([&](void* code) { return RemoveAll(GuestPath(path), code); }, expected, error, "__remove_all " + path);
+    };
+    const auto app0 = host / "title/app0";
+    std::filesystem::create_directories(app0 / "data/inner");
+    std::filesystem::create_directories(host / "title/beside");
+    for (const char* const file : {"title/before", "title/zlast", "title/app0/eboot.bin", "title/app0/data/one", "title/app0/data/inner/two"}) WriteFile(host / file);
+    const auto entries = [&host] {
+        std::size_t count = 0;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(host / "title")) count += entry.exists() ? 1 : 0;
+        return count;
+    };
+    const auto complete = entries();
+    const auto refuse = [&](const std::string& path) {
+        removeAll(path, UnknownSize, ReadOnly);
+        Require(entries() == complete, "__remove_all deleted part of the title through", path);
+    };
+    const char* const sandbox = "/mnt/sandbox/TEST00000_000/app0";
+    const char* const nested = "/libcxx-filesystem-operations/outer/app0";
+    AddPathAlias_nid_no_patch("/app0", app0.string().c_str());
+    AddPathAlias_nid_no_patch(sandbox, app0.string().c_str());
+    for (const char* const path : {"/app0", "/app0/", "/app0/.", "/app0/data/..", "/mnt/sandbox/TEST00000_000/app0", "/mnt/sandbox/TEST00000_000/app0/data/..",
+                                   "title/app0", "title", "title/", "title/beside/..", "."})
+        refuse(path);
+#ifndef _WIN32
+    std::filesystem::create_directory_symlink("title", host / "way");
+    std::filesystem::create_directory_symlink("title/app0", host / "link");
+    for (const char* const path : {"way/", "way/app0", "way/app0/data/..", "link/"}) refuse(path);
+    removeAll("link", 1, 0);
+    removeAll("way", 1, 0);
+    Require(entries() == complete, "__remove_all followed a link to the title");
+#endif
+    std::filesystem::create_directories(host / "outer/app0");
+    AddPathAlias_nid_no_patch(nested, app0.string().c_str());
+    removeAll("outer", UnknownSize, NotEmpty);
+    Require(entries() == complete, "__remove_all deleted the title through a mounted folder");
+    RemovePathAlias_nid_no_patch(nested);
+    removeAll("outer", 2, 0);
+
+    removeAll("title/beside", 1, 0);
+    removeAll("/app0/data", 4, 0);
+    removeAll("/mnt/sandbox/TEST00000_000/app0/eboot.bin", 1, 0);
+    Require(std::filesystem::is_empty(app0), "__remove_all must remove entries inside the title");
+    removeAll("/app0", UnknownSize, ReadOnly);
+    Require(std::filesystem::exists(app0), "__remove_all deleted an empty title folder");
+    std::filesystem::remove(app0);
+    removeAll("title", UnknownSize, ReadOnly);
+    Require(std::filesystem::exists(host / "title/before"), "__remove_all deleted the folder of a missing title folder");
+    RemovePathAlias_nid_no_patch(sandbox);
+    RemovePathAlias_nid_no_patch("/app0");
+    removeAll("title", 3, 0);
+}
+
 #ifndef __APPLE__
 struct ThrownError {
     const void* const* vtable;
@@ -532,6 +587,7 @@ int main() {
     CheckSymlinkStatus(host);
     CheckLastWriteTime();
     CheckRemoveAll(host);
+    CheckRemoveAllApp0(host);
     Require(liveAllocations == before, "operations leaked guest allocations");
 #ifndef __APPLE__
     CheckExceptions();
