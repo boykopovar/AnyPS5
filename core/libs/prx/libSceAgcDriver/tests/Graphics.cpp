@@ -3984,6 +3984,14 @@ void depthExpandPassTests() {
     colored.context[0x202] = 0x00cc0010u;
     colored.context[0x8f] = 0xfu;
     expectFailure([&] { AgcDriver::Graphics::DecodeDepthExpandPass(colored); }, "with color writes");
+    auto objectColored = expand();
+    objectColored.context[0x202] = 0x00cc0010u;
+    objectColored.context[0x8e] = 0x80000000u;
+    objectColored.context[0x8f] = 0xfu;
+    objectColored.context[0x2a6] = 9u;
+    objectColored.context[0x20d] = 2u;
+    objectColored.context[0x385] = 0x410u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeDepthExpandPass(objectColored); }, "with color writes");
     auto formatless = colored;
     formatless.context[0x31c] = 0u;
     Require(AgcDriver::Graphics::DecodeDepthExpandPass(formatless).has_value(), "the DB expand of a draw whose only color target has an INVALID format was refused for color writes");
@@ -21635,8 +21643,10 @@ void ObjectPrimitiveIdTests() {
             }
             return mockProc(device, name);
         };
+        auto rectProvoking = rectState;
+        rectProvoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
         const std::array<AgcDriver::Graphics::CompiledShader, 2> rectShaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &result, AgcDriver::Graphics::PipelinePushSlotBytes}}};
-        const AgcDriver::Graphics::Pipeline rectPipeline(context, rectState, AgcDriver::Graphics::VertexInputLayout{}, AgcDriver::Graphics::PipelineSetLayouts{}, rectShaders, VK_IMAGE_LAYOUT_GENERAL);
+        const AgcDriver::Graphics::Pipeline rectPipeline(context, rectProvoking, AgcDriver::Graphics::VertexInputLayout{}, AgcDriver::Graphics::PipelineSetLayouts{}, rectShaders, VK_IMAGE_LAYOUT_GENERAL);
         static_cast<void>(rectPipeline);
         mock = MockVulkan{};
     }

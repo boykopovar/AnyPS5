@@ -309,6 +309,7 @@ bool ReadsProvokingVertex(const ShaderRecompiler::RecompileResult& program) {
         case spv::BuiltInSamplePosition:
         case spv::BuiltInSampleMask:
         case spv::BuiltInHelperInvocation:
+        case spv::BuiltInPrimitiveId:
         case spv::BuiltInSubgroupSize:
         case spv::BuiltInSubgroupLocalInvocationId:
             return false;

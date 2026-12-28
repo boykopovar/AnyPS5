@@ -3396,7 +3396,9 @@ std::optional<DepthExpandPass> DecodeDepthExpandPass(const QueueState& queue) {
     if ((control & 0x40u) == 0) reject("without DEPTH_COMPRESS_DISABLE");
     if ((value(0x200) & 0xc000000fu) != 0) reject("with depth, stencil or depth bounds tests");
     const bool colorMasks = find(cx, 0x8e) != cx.end() && find(cx, 0x8f) != cx.end();
-    if (((value(0x202) >> 4u) & 7u) != 0 && colorMasks && ColorWriteMask(cx) != 0) reject("with color writes");
+    std::uint32_t objectOutput = 0;
+    const bool objectWrites = ObjectPrimitiveIdTarget(cx, objectOutput);
+    if (((value(0x202) >> 4u) & 7u) != 0 && colorMasks && (ColorWriteMask(cx) != 0 || objectWrites)) reject("with color writes");
     if ((zInfo & 3u) == 0u) reject("of a surface without a depth plane");
     if ((zInfo & 3u) == 2u) reject("of a Z_24 depth plane");
     if (((zInfo >> 2u) & 3u) != 0) reject("of a multisampled depth surface");
