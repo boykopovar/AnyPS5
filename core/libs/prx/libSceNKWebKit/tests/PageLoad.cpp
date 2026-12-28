@@ -1758,22 +1758,45 @@ void TestInsecureContentOfAPage() {
     }
 }
 
+NKWebKit::WebCoreAbi::Element* ElementOfThePage(const char16_t* id) {
+    Require(AllDocuments().size() == 1);
+    const auto name = NKWebKit::WtfAbi::MakeString(id);
+    return _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF6StringE(&AllDocuments().front()->scope, &name);
+}
+
 void TestFormAProgramCanRead() {
     const ProgramOf program(0x06000000);
     Scene scene("the form of a loaded page");
     scene.Load("<form id=form action=x><label id=label for=name>n</label><input id=name size=7><select id=list><option>a<option>b</select><textarea id=text>c</textarea></form>");
     scene.Turn();
-    Require(AllDocuments().size() == 1);
-    const auto& scope = AllDocuments().front()->scope;
-    const auto elementNamed = [&](const char16_t* id) {
-        const auto name = NKWebKit::WtfAbi::MakeString(id);
-        return _ZNK7WebCore9TreeScope14getElementByIdERKN3WTF6StringE(&scope, &name);
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore15HTMLFormElement6actionEv(ElementOfThePage(u"form")).impl, "https://example.test/x"));
+    Require(_ZNK7WebCore16HTMLLabelElement7controlEv(ElementOfThePage(u"label")).Get() == ElementOfThePage(u"name"));
+    Require(_ZNK7WebCore16HTMLInputElement4sizeEv(ElementOfThePage(u"name")) == 7);
+    Require(_ZNK7WebCore17HTMLSelectElement6lengthEv(ElementOfThePage(u"list")) == 2);
+    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore19HTMLTextAreaElement12defaultValueEv(ElementOfThePage(u"text")).impl, "c"));
+}
+
+void TestFormHeldAfterItsPage() {
+    using HeldElement = NKWebKit::Dom::Ref<NKWebKit::WebCoreAbi::Element>;
+    const ProgramOf program(0x06000000);
+    HeldElement form;
+    HeldElement fieldset;
+    HeldElement legend;
+    const auto isStillTheOwner = [&] {
+        return _ZNK7WebCore15HTMLFormElement6lengthEv(form.Get()) == 1 && _ZNK7WebCore17HTMLLegendElement4formEv(legend.Get()) == form.Get();
     };
-    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore15HTMLFormElement6actionEv(elementNamed(u"form")).impl, "https://example.test/x"));
-    Require(_ZNK7WebCore16HTMLLabelElement7controlEv(elementNamed(u"label")).Get() == elementNamed(u"name"));
-    Require(_ZNK7WebCore16HTMLInputElement4sizeEv(elementNamed(u"name")) == 7);
-    Require(_ZNK7WebCore17HTMLSelectElement6lengthEv(elementNamed(u"list")) == 2);
-    Require(NKWebKit::WtfAbi::EqualsLiteral(_ZNK7WebCore19HTMLTextAreaElement12defaultValueEv(elementNamed(u"text")).impl, "c"));
+    {
+        Scene scene("a form that a program holds longer than its page");
+        scene.Load("<form id=x></form><fieldset id=s form=x><legend id=g></legend></fieldset>");
+        scene.Turn();
+        form = HeldElement(ElementOfThePage(u"x"));
+        fieldset = HeldElement(ElementOfThePage(u"s"));
+        legend = HeldElement(ElementOfThePage(u"g"));
+        Require(isStillTheOwner());
+    }
+    RunUntilIdle();
+    Require(!form->parentNode && !fieldset->parentNode);
+    Require(isStillTheOwner());
 }
 
 void TestOriginOfALocalPage() {
@@ -3688,6 +3711,7 @@ int main() {
     TestDocumentsAProgramCanFind();
     TestInsecureContentOfAPage();
     TestFormAProgramCanRead();
+    TestFormHeldAfterItsPage();
     TestOriginOfALocalPage();
     TestContentsOfPlainText();
     TestElementsThatExportsRead();

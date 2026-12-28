@@ -565,6 +565,7 @@ void AddId(TreeScope& scope, const StringImpl& id, Element& element) {
 }
 
 void RemoveId(TreeScope& scope, const StringImpl& id, Element& element) {
+    if (!scope.elementsById) return;
     RemoveFromMap(scope.elementsById, id, element);
     FormIdChanged(*scope.documentScope, id);
 }
