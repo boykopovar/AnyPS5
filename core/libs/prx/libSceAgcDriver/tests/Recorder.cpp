@@ -7099,14 +7099,30 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     void* block = std::aligned_alloc(65536, bytes);
 #endif
     Require(block != nullptr, "cannot allocate the imported epoch reuse block");
+#ifdef _WIN32
+    void* other = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* other = std::aligned_alloc(65536, bytes);
+#endif
+    Require(other != nullptr, "cannot allocate the unrelated epoch reuse block");
     std::memset(block, 0, bytes);
+    std::memset(other, 0, bytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto otherAddress = reinterpret_cast<std::uint64_t>(other);
     {
         GuestAllocations::Mutation mutation;
         mutation.Add(block, bytes, true, true, true);
+        mutation.Add(other, bytes, true, true, true);
     }
-    if (HostImportFor(context, address, bytes) == nullptr) {
+    if (HostImportFor(context, address, bytes) == nullptr || HostImportFor(context, otherAddress, bytes) == nullptr) {
         std::cout << "host import of the imported epoch reuse block refused: not tested\n";
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+            mutation.Remove(other);
+        }
+        static_cast<void>(HostImportFor(context, address, bytes));
+        static_cast<void>(HostImportFor(context, otherAddress, bytes));
         return false;
     }
     const auto element = address + 65536u;
@@ -7129,14 +7145,39 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     if (!resources->Reusable() || !inPlace) {
         std::cout << "the read-only element was not bound in place from its import in a reusable build: not tested\n";
         resources.reset();
-        GuestAllocations::Mutation mutation;
-        mutation.Remove(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+            mutation.Remove(other);
+        }
+        static_cast<void>(HostImportFor(context, address, bytes));
+        static_cast<void>(HostImportFor(context, otherAddress, bytes));
         return false;
     }
     Require(resources->Revalidate(compute), "the imported build did not prove current after it was built");
     const auto reusesBefore = EpochProofCounts().resourceReuses.Sum();
     Require(resources->Revalidate(compute), "the imported build did not prove current through the epoch exit");
     Require(EpochProofCounts().resourceReuses.Sum() == reusesBefore + 1, "the imported build did not take the epoch exit before its import was replaced");
+    const auto unrelatedBefore = HostImportSerial(context, otherAddress, bytes, true);
+    Require(unrelatedBefore != 0, "the unrelated block has no import serial before it is replaced");
+    const auto retiredBefore = RetiredImportSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(other);
+    }
+    static_cast<void>(HostImportFor(context, otherAddress, bytes));
+    Require(RetiredImportSerial() != retiredBefore, "removing the unrelated block did not retire its import");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(other, bytes, true, true, true);
+    }
+    const auto unrelatedAfter = HostImportFor(context, otherAddress, bytes);
+    Require(unrelatedAfter != nullptr, "the unrelated block's import was not remade after its allocation was added again");
+    const auto unrelatedSerialAfter = HostImportSerial(context, otherAddress, bytes, true);
+    Require(unrelatedSerialAfter != 0 && unrelatedSerialAfter != unrelatedBefore, "the unrelated block's import kept its identity after it was removed and added again");
+    const auto unrelatedReuses = EpochProofCounts().resourceReuses.Sum();
+    Require(resources->Revalidate(compute), "the imported build did not prove current after an unrelated import was retired");
+    Require(EpochProofCounts().resourceReuses.Sum() == unrelatedReuses + 1, "an unrelated import retirement took the cached build off the epoch exit");
     const auto importBefore = HostImportSerial(context, element, elementBytes, true);
     Require(importBefore != 0, "the imported build's element has no import serial before it is replaced");
     {
@@ -7168,8 +7209,15 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);
+        mutation.Remove(other);
     }
     static_cast<void>(HostImportFor(context, address, bytes));
+    static_cast<void>(HostImportFor(context, otherAddress, bytes));
+#ifdef _WIN32
+    VirtualFree(other, 0, MEM_RELEASE);
+#else
+    std::free(other);
+#endif
     recorder.Sync();
     return true;
 }
