@@ -1728,6 +1728,7 @@ static void CheckConnectEndsWithItsSocket(bool close, bool abortedBefore = false
         }
         const auto start = std::chrono::steady_clock::now();
         Require((close ? sceNetSocketClose(client) : sceNetSocketAbort(client, 0)) == 0);
+        Require(attempt.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
         const int result = attempt.get();
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
         std::fprintf(stderr, "blocking connect after %s: 0x%x, %lld ms\n", close ? "close" : "abort", static_cast<unsigned>(result), static_cast<long long>(waited.count()));
@@ -1737,6 +1738,26 @@ static void CheckConnectEndsWithItsSocket(bool close, bool abortedBefore = false
     }
     for (const int descriptor : queued) Require(sceNetSocketClose(descriptor) == 0);
     Require(sceNetSocketClose(listener) == 0);
+}
+#endif
+
+#ifdef _WIN32
+static void CheckAcceptEndsWithItsSocket(bool close, bool abortedBefore = false) {
+    const int listener = sceNetSocket("accept-abort", 2, 1, 6);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0);
+    if (abortedBefore) Require(sceNetSocketAbort(listener, 0) == 0);
+    Require(sceNetListen(listener, 1) == 0);
+    auto waiter = std::async(std::launch::async, [listener] { return sceNetAccept(listener, nullptr, nullptr); });
+    Require(waiter.wait_for(std::chrono::milliseconds(150)) == std::future_status::timeout);
+    Require((close ? sceNetSocketClose(listener) : sceNetSocketAbort(listener, 0)) == 0);
+    if (waiter.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        std::fprintf(stderr, "blocking accept still waits 2 s after %s\n", close ? "close" : "abort");
+        std::_Exit(1);
+    }
+    Require(waiter.get() == static_cast<int>(0x80410135));
+    if (!close) Require(sceNetSocketClose(listener) == 0);
 }
 #endif
 
@@ -4789,6 +4810,9 @@ int main(int argc, char** argv) {
         CheckConnectEndsWithItsSocket(false);
         CheckConnectEndsWithItsSocket(true);
         CheckConnectEndsWithItsSocket(false, true);
+        CheckAcceptEndsWithItsSocket(false);
+        CheckAcceptEndsWithItsSocket(true);
+        CheckAcceptEndsWithItsSocket(false, true);
         return 0;
     }
 #endif

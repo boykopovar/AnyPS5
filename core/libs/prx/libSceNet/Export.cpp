@@ -1023,7 +1023,7 @@ int connect_within(NativeSocket native, const sockaddr* address, NativeLength le
 #ifdef _WIN32
 constexpr int CONNECT_ENDED = -2;
 
-bool connect_ended(int s, const Sock& socket) {
+bool socket_ended(int s, const Sock& socket) {
     std::lock_guard lock(g_mutex);
     const auto current = g_socks.find(s);
     return current == g_socks.end() || current->second.native != socket.native || current->second.aborts != socket.aborts;
@@ -1045,7 +1045,7 @@ int wait_for_connect(int s, const Sock& socket, int microseconds) {
         const timeval limit{0, static_cast<long>(wait)};
         const int ready = ::select(0, nullptr, &writable, &failed, &limit);
         if (ready != 0 || wait == 0) return ready;
-        if (connect_ended(s, socket)) return CONNECT_ENDED;
+        if (socket_ended(s, socket)) return CONNECT_ENDED;
         KernelReapRaisedDeliveries_nid_no_patch();
     }
 }
@@ -1989,6 +1989,13 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
             result = ::accept(listener.native->value,
                 addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
         } while (result == INVALID_NATIVE_SOCKET && host_timeout_ended_accept(*listener.native));
+#ifdef _WIN32
+        if (result == INVALID_NATIVE_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && !listener.native->nonblock) {
+            const bool ended = socket_ended(s, listener);
+            WSASetLastError(ended ? WSAECONNABORTED : WSAEWOULDBLOCK);
+            if (ended) return result;
+        }
+#endif
         if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
 #ifdef _WIN32
         readShut = WSAGetLastError() == WSAEWOULDBLOCK;
