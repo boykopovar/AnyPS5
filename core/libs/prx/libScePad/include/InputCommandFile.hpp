@@ -77,12 +77,14 @@ public:
             auto command = read();
             if (command.sequence > lastSequence) {
                 lastSequence = command.sequence;
-                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1);
+                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1, true);
+                const auto replacedButtons = now == started ? inheritedButtons : now > started ? InputAt(now - started - 1).buttons : 0u;
                 appendTransitions(history, reportedAt, now);
                 if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
                 events = std::move(command.events);
                 started = now;
                 inherited = replaced;
+                inheritedButtons = replacedButtons;
             }
         }
         if (events.empty() || now < started) return {};
@@ -94,16 +96,27 @@ public:
         const auto elapsed = now - started;
         auto event = std::upper_bound(events.begin(), events.end(), elapsed,
             [](std::uint64_t time, const Event& candidate) { return time < candidate.end; });
-        std::uint32_t held = ~0u;
-        for (auto through = elapsed; event != events.end() && event->start <= through; ++event) {
-            held &= event->input.buttons;
-            if ((held & ~event->captured) == 0) break;
-            event->captured |= held;
-            through = event->end;
+        if (event == events.end() || event->start > elapsed) return;
+        const auto pressed = event->input.buttons & ~event->captured;
+        if (!pressed) return;
+        reported.buttons &= ~pressed;
+        event->captured |= pressed;
+        auto held = pressed;
+        for (auto it = event; it != events.begin() && std::prev(it)->end == it->start;) {
+            --it;
+            held &= it->input.buttons & ~it->captured;
+            if (!held) break;
+            it->captured |= held;
         }
-        history.clear();
-        reportedAt = now;
-        reported = InputAt(elapsed);
+        held = pressed;
+        for (auto it = std::next(event); it != events.end() && std::prev(it)->end == it->start; ++it) {
+            held &= it->input.buttons & ~it->captured;
+            if (!held) break;
+            it->captured |= held;
+        }
+        for (auto& [at, input] : history) {
+            if (at >= started && input.buttons != 0) input.buttons &= InputAt(at - started).buttons;
+        }
     }
 
     std::vector<std::pair<std::uint64_t, Input>> PendingTransitions(std::uint64_t now) const {
@@ -171,7 +184,7 @@ private:
         const auto add = [&](std::uint64_t edge) {
             const std::uint64_t at = started + edge;
             if (at <= since || at >= now) return;
-            const Input input = InputAt(edge);
+            const Input input = InputAt(edge, true);
             if (changes.size() > first && changes.back().first == at) changes.back().second = input;
             else changes.emplace_back(at, input);
         };
@@ -183,10 +196,14 @@ private:
         std::size_t kept = first;
         for (std::size_t index = first; index < changes.size(); ++index) {
             const auto& [at, input] = changes[index];
-            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1);
-            if (input != before) changes[kept++] = changes[index];
+            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1, true);
+            if (input != before || (at == started && InputAt(0).buttons != inheritedButtons)) changes[kept++] = changes[index];
         }
         changes.resize(kept);
+        for (std::size_t index = first; index < kept; ++index) {
+            auto& [at, input] = changes[index];
+            if (input.buttons != 0) input.buttons = InputAt(at - started).buttons;
+        }
     }
 
     Input InputAt(std::uint64_t elapsed, bool raw = false) const {
@@ -363,6 +380,7 @@ private:
     std::uint64_t started = 0;
     std::vector<Event> events;
     Input inherited;
+    std::uint32_t inheritedButtons = 0;
     std::vector<std::pair<std::uint64_t, Input>> history;
     std::uint64_t reportedAt = 0;
     Input reported;

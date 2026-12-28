@@ -1863,7 +1863,8 @@ static void CheckCaptureHidesEarlierInjectedInput(const std::filesystem::path& p
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     PadPublishInput_nid_postfix(captured);
     const int count = Pad::Read(samples, 64);
-    Require(count >= 1);
+    Require(count >= 3);
+    Require(samples[1].timestamp - samples[0].timestamp == 40000);
     for (int index = 0; index < count; ++index) Require(samples[index].buttons == intercepted);
     PadPublishInput_nid_postfix(PadInputState{});
     Pad::Read(samples, 64);
