@@ -744,7 +744,7 @@ private:
     void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
-    void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
+    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
     std::pair<std::uint64_t, std::uint64_t> cutStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers) const;
@@ -888,6 +888,7 @@ private:
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
     void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
     bool hasTiledReadbackEdges() const;
+    bool unitUnmapped(std::uint32_t unit) const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();

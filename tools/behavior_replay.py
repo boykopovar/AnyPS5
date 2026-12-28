@@ -100,7 +100,7 @@ def first_divergence(a, b, tolerance):
             if right[1]:
                 for j in range(i + 1, len(b)):
                     row = b[j][1]
-                    if (row["function"], row["args"]) != (right[1]["function"], right[1]["args"]):
+                    if row["function"] != right[1]["function"] or any(differences(row["args"], right[1]["args"], 0)):
                         break
                     retry += 1
             return dict(matched=i, reference_line=left[0], actual_line=right[0],

@@ -523,10 +523,7 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                     flags.spsPresent = 1;
                     auto [id, sps] = ParseSps(bits);
                     sps.bytes = bytes;
-                    if (state.sps[id]) {
-                        if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                        if (state.sps[id]->bytes != bytes) sps.unsupported = "HEVC SPS replacement metadata is unsupported until decoder recreation";
-                    }
+                    if (state.activeSps == id && state.sps[id]->bytes != bytes) state.activeSps.reset();
                     state.sps[id] = std::move(sps);
                 } else if (type == 34) {
                     flags.ppsPresent = 1;
@@ -563,8 +560,11 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
     metadata.info = sps.info;
     const bool newSequence = !state.hadPicture || (*pictureType >= 16 && *pictureType <= 20) || (*pictureType == 21 && state.afterEnd);
     if (newSequence) {
+        state.activeSps = pictureSps;
         state.preferredTransfer.reset();
         state.transferUnsupported.clear();
+    } else if (state.activeSps != pictureSps && metadata.unsupported.empty()) {
+        metadata.unsupported = "HEVC SPS changed within a coded video sequence";
     }
     if ((state.afterEnd || !state.hadPicture) && !flags.irap)
         state.transferUnsupported = "HEVC non-IRAP continuation after reset/flush is unsupported";

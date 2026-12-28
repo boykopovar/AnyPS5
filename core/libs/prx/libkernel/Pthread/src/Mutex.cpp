@@ -10,6 +10,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -267,8 +268,11 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     if (!mutex)
         GuestFault_nid_no_patch(__func__);
     PthreadMutex probe = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
-        return SCE_KERNEL_ERROR_EFAULT;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(InitializationMutex());
     PthreadMutex destroyed = destroyedMutex();
     if (*mutex == destroyed)

@@ -110,7 +110,7 @@ and registration files, even when a directory fallback selects tests. Both field
 Use repository-relative Git paths with forward slashes. Review unmatched paths against the wider component
 and check the graph's configuration and age. An exact input match does not establish behavioral coverage.
 
-[`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
+[`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. When a change touches `tools/library-oracle/` or anything the measured libraries are built from, it also replays the [console measurements](REVERSE_ENGINEERING.md) (`library_oracle_*`). [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
 ## Pinned CTest result bundles
 
