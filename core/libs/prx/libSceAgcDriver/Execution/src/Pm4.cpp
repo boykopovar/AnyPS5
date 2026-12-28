@@ -1152,16 +1152,16 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     require(queue.indexType <= 2, "unsupported index type");
     const std::uint32_t indexSize = queue.indexType == 0 ? 2 : queue.indexType == 1 ? 4 : 1;
     const auto base = explicitAddress ? address(packet[2], packet[3]) : queue.indexBase;
-    const auto count = std::min(explicitAddress ? packet[4] : packet[3], packet[1]);
+    const auto count = explicitAddress ? packet[4] : packet[3];
     require(base != 0 && base % indexSize == 0, "null or misaligned index base");
     const auto offset = explicitAddress ? 0 : static_cast<std::uint64_t>(packet[2]) * indexSize;
     require(offset <= std::numeric_limits<std::uint64_t>::max() - base, "index address overflow");
     const auto address = base + offset;
-    const auto bytes = static_cast<std::uint64_t>(count) * indexSize;
+    const auto bytes = static_cast<std::uint64_t>(std::min(count, packet[1])) * indexSize;
     require(bytes <= std::numeric_limits<std::size_t>::max(), "index range size overflow");
     GuestMemory::CheckRange(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), indexSize);
     APS5_LOG_OUT_DEBUG("ResolveDraw context targetMask=0x%x shaderMask=0x%x indexCount=%u indexType=%u instances=%u", queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u, count, queue.indexType, queue.instanceCount);
-    return {address, count, indexSize, queue.instanceCount, packet.back(), true, vertexIndexOffset(queue), 0};
+    return {address, count, indexSize, queue.instanceCount, packet.back(), true, vertexIndexOffset(queue), 0, std::nullopt, packet[1]};
 }
 
 std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
