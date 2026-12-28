@@ -48,8 +48,11 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
             raise ValueError(f"{prefix} must contain at_ms, hold_ms and buttons, and may contain left_stick and right_stick")
         start = integer(event["at_ms"], f"{prefix}.at_ms", 0, 3600000)
         duration = integer(event["hold_ms"], f"{prefix}.hold_ms", 1, 5000)
-        if start < previous_end or start + duration > 3600000:
-            raise ValueError(f"{prefix} overlaps an earlier event or exceeds one hour")
+        if start < previous_end:
+            raise ValueError(f"{prefix}.at_ms {start} overlaps an earlier event; earliest permitted start is {previous_end} ms")
+        end = start + duration
+        if end > 3600000:
+            raise ValueError(f"{prefix} ends at {end} ms, beyond one-hour limit of 3600000 ms")
         names = event["buttons"]
         if not isinstance(names, list) or not all(isinstance(name, str) and name in BUTTONS for name in names):
             raise ValueError(f"{prefix}.buttons must be a list of known button names")
@@ -68,7 +71,7 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
                     raise ValueError(f"{prefix}.{stick} must be [x, y]")
                 axes += "".join(f" {integer(axis, f'{prefix}.{stick}', 0, 255)}" for axis in position)
         events.append((start, duration, buttons, axes))
-        previous_end = start + duration
+        previous_end = end
     period = previous_end + gap_ms
     if (repeat - 1) * period + previous_end > 3600000:
         raise ValueError("repeated timeline exceeds one hour")

@@ -289,6 +289,41 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("Frame times:", summary)
         self.assertIn("Stop: none (guest-exit):", summary)
 
+    def test_recipe_identifies_truncated_input_recording(self):
+        report = self.report("stop-none.json")
+        setup = {
+            "recording": "anyps5-pad.txt", "recordingTruncated": False,
+            "script": None, "scriptLoopMs": None, "replay": None, "record": None,
+            "live": False, "keyboardIgnored": False,
+        }
+        recipe = {"format": "anyps5-recipe", "version": 1, "run": {"id": report["run"]["id"]}, "input": setup}
+        complete = render(report, recipe)
+        self.assertIn("  - input: recording=anyps5-pad.txt", complete.splitlines())
+        self.assertNotIn("Warning:", complete)
+
+        setup["recordingTruncated"] = True
+        truncated = render(report, recipe)
+        self.assertIn("  - input: recording=anyps5-pad.txt", truncated.splitlines())
+        self.assertEqual([line for line in truncated.splitlines() if line.startswith("Warning:")],
+                         ["Warning: input recording was truncated. Replay holds the last recorded state."])
+
+        setup.update(recording="pad\nfile.txt", recordingTruncated="false", replay="route.txt")
+        replay = render(report, recipe)
+        self.assertIn("  - input: replay=route.txt, recording=pad file.txt", replay.splitlines())
+        self.assertNotIn("Warning:", replay)
+        recipe["input"] = {"record": "manual.txt"}
+        self.assertIn("  - input: record=manual.txt", render(report, recipe).splitlines())
+
+    def test_recipe_reports_pad_script_loop_interval(self):
+        report = self.report("stop-none.json")
+        setup = {"script": "route.txt", "scriptLoopMs": 500, "live": True}
+        recipe = {"format": "anyps5-recipe", "version": 1, "run": {"id": report["run"]["id"]}, "input": setup}
+        self.assertIn("  - input: script=route.txt, scriptLoopMs=500, live=true", render(report, recipe).splitlines())
+        for value in (None, False, True, 0, -1, 1.5, "500"):
+            with self.subTest(value=value):
+                setup["scriptLoopMs"] = value
+                self.assertIn("  - input: script=route.txt, live=true", render(report, recipe).splitlines())
+
     def test_cli_recipe_displays_sorted_settings_and_checks_run_id(self):
         report = self.report("stop-missing-function.json")
         matching_recipe = {

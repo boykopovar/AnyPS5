@@ -110,6 +110,26 @@ class ConfigureSeedStdoutTests(unittest.TestCase):
                     self.assertEqual(cache.read_bytes(), original)
                     self.assertEqual(list(root.iterdir()), [cache])
 
+    def test_nul_cache_input_fails_before_stdout_or_seed_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "CMakeCache.txt"
+            cache.write_bytes(b"//Test FIRST\nFIRST:INTERNAL=1\n//Test SECOND\nSECOND:INTERNAL=a\0b\n")
+            seed = root / "seed.cmake"
+            sentinel = b"existing seed must survive\n"
+            seed.write_bytes(sentinel)
+            for arguments in (("--stdout",), (str(seed),)):
+                with self.subTest(arguments=arguments):
+                    result = subprocess.run([sys.executable, str(TOOL), str(cache), *arguments],
+                                            capture_output=True, text=True, encoding="utf-8")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(f"{cache}:4", result.stderr)
+                    self.assertIn("NUL byte", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(seed.read_bytes(), sentinel)
+                    self.assertEqual({path.name for path in root.iterdir()}, {cache.name, seed.name})
+
 
 class ConfigureSeedPathTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
@@ -369,6 +389,15 @@ class ConfigureSeedTests(ConfigureSeedProject):
         cache.write_text("//Path to a program.\nCMAKE_AR:FILEPATH=/usr/bin/ar\n", encoding="utf-8")
         self.assertEqual(self.seed(cache, "empty.cmake").read_text(encoding="utf-8"), "")
 
+    def test_filtered_type_size_is_recomputed(self):
+        seed = self.root / "guards.cmake"
+        subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
+                        "--include", "HAVE_*"], check=True, capture_output=True)
+        output = self.configure("guards", "-C", str(seed))
+        self.assertIn("Check size of int", output)
+        found = configure_seed.checks(self.root / "guards" / "CMakeCache.txt")
+        self.assertEqual(found["MINI_SIZEOF_INT"][0], str(ctypes.sizeof(ctypes.c_int)))
+
     def test_seed_filters_leave_excluded_checks_to_the_new_configure(self):
         seed = self.root / "filtered.cmake"
         result = subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
@@ -390,6 +419,35 @@ class ConfigureSeedTests(ConfigureSeedProject):
         subprocess.run([sys.executable, str(TOOL), str(self.root / "fresh" / "CMakeCache.txt"), str(seed),
                         "--include", "no_match_*"], check=True, capture_output=True)
         self.assertEqual(seed.read_text(encoding="utf-8"), "")
+
+    def test_prototype_definition_checks_are_seeded(self):
+        source = self.root / "prototype-source"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\nproject(prototype_check C)\n'
+            'include(CheckPrototypeDefinition)\n'
+            'check_prototype_definition(puts "int puts(const char *s)" "0" "stdio.h" MINI_PUTS_MATCHES)\n'
+            'check_prototype_definition(puts "int puts(char *s)" "0" "stdio.h" MINI_PUTS_DIFFERS)\n'
+            'set(MINI_STRING_CONTROL "1" CACHE STRING "Not a check result")\n', encoding="utf-8")
+
+        def configure(name, *extra):
+            return subprocess.run(["cmake", *extra, "-S", str(source), "-B", str(self.root / name), "-G", "Ninja",
+                                   f"-DCMAKE_C_COMPILER={self.compiler}"],
+                                  check=True, capture_output=True, text=True).stdout
+
+        fresh = configure("prototype-fresh")
+        self.assertIn("Checking prototype puts for MINI_PUTS_MATCHES", fresh)
+        self.assertIn("Checking prototype puts for MINI_PUTS_DIFFERS", fresh)
+        cache = self.root / "prototype-fresh" / "CMakeCache.txt"
+        found = configure_seed.checks(cache)
+        self.assertEqual(found["MINI_PUTS_MATCHES"], ("1", "Have correct prototype for puts"))
+        self.assertEqual(found["MINI_PUTS_DIFFERS"], ("0", "Have correct prototype for puts"))
+        self.assertNotIn("MINI_STRING_CONTROL", found)
+
+        seeded = self.seed(cache, "prototype.cmake")
+        output = configure("prototype-seeded", "-C", str(seeded))
+        self.assertNotIn("Checking prototype puts for", output)
+        self.assertEqual(configure_seed.checks(self.root / "prototype-seeded" / "CMakeCache.txt"), found)
 
 
 class ConfigureSeedCheckNameRoundTripTests(ConfigureSeedProject):
@@ -733,6 +791,20 @@ class ChecksParsingTests(unittest.TestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_filtered_size_result_leaves_its_compile_guard_to_cmake(self):
+        unrelated = {
+            "HAVE_OTHER": ("TRUE", "Result of TRY_COMPILE"),
+            "HAVE_HEADER": ("1", "Have include stdio.h"),
+        }
+        results = {
+            **unrelated,
+            "SIZEOF_INT": ("4", "CHECK_TYPE_SIZE: sizeof(int)"),
+            "HAVE_SIZEOF_INT": ("TRUE", "Result of TRY_COMPILE"),
+        }
+        self.assertEqual(configure_seed.selected(results, ["HAVE_*"], []), unrelated)
+        self.assertEqual(configure_seed.selected(results, [], ["SIZEOF_INT"]), unrelated)
+        self.assertEqual(configure_seed.selected(results, [], []), results)
+
     def test_selected_keeps_everything_without_filters_and_matches_includes(self):
         results = {'APS5_A': 1, 'APS5_B': 2, 'OTHER': 3}
         self.assertEqual(configure_seed.selected(results, [], []), results)

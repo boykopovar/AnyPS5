@@ -4,6 +4,10 @@
 
 The web converter also relinks ELF and fSELF modules directly inside `Media/Modules/` and `Media/Plugins/`, and `.prx`, `.sprx`, `.suprx` and `.debug_prx` modules beside the executable, with the same initialization behavior as the native relinker's `--module-dir` option.
 
+### Browser folder input
+
+Drop one app folder on the page or use **Choose folder**. Both read every file below the folder. A folder cannot be combined with other folders or ZIP archives.
+
 ### Browser folder output
 
 The online converter can save Linux output as an uncompressed folder in supported browsers. It does not overwrite an existing destination folder. If conversion fails or is cancelled, it aborts the active file and attempts to remove the newly created output folder. If the browser prevents cleanup, the error names the folder that may contain incomplete files.
@@ -241,6 +245,8 @@ The validator checks the index format, duplicate JSON keys, required and optiona
 Use `--json` to get the per-entry results on stdout with `entries`, `total` and `invalid`. Each entry includes its
 one-based index, patch path when available, validation status and error. If the index cannot be read or validated,
 the JSON instead contains a top-level `error`.
+
+Add `--summary` to count valid entries with and without declared test evidence and to summarize valid entries by stage and result. An entry counts once in each stage/result bucket, even if it has repeated records in that bucket. Invalid entries are excluded and reported as excluded. These are contributor-provided catalog claims; the summary does not independently verify launch or gameplay. With `--json --summary`, the same counts appear in `evidenceSummary` alongside the existing per-entry results. Without `--summary`, the existing output is unchanged.
 
 The validator reports each invalid entry and exits `2` if any entry is invalid; a valid catalog exits `0`. This is a structural check: the relinker accepts a stricter subset of TOML, and only `relinker --verify-patches` with the title files can establish whether the patch parses and matches those files. The validator does not read target files, download anything, or apply patches.
 
@@ -657,7 +663,7 @@ The report has fixed sections in a fixed order, so two runs on one machine print
 
 The report holds no user names, host names, serial numbers or MAC addresses. Any word that looks like a path (starting with `/` or `~`, containing a backslash or starting with a drive letter) prints as `<path>`, URLs print as `<url>`, MAC addresses as `<redacted>`, and the account name, host name and home directory name are replaced wherever they appear as a whole word. Check the text before posting it anyway, since the values of the variables it lists are printed as set.
 
-When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
+When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
 
 ### Profiles
 
