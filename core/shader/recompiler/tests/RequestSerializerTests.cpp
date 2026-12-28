@@ -1931,10 +1931,10 @@ void VerifyCoherentLoopLoadBarriersOption() {
                     const auto encoded = serializer.Serialize(request);
                     const auto bytes = DecodeBase64(encoded);
                     const std::size_t tail = barycentrics ? 1u : 0u;
-                    const std::size_t options = 11u + (written ? limitBytes : 0u);
-                    const std::size_t withoutOptions = coupled ? options - 5u : sharedInt64 ? options - 6u : written ? 3u + limitBytes : (gcn.has_value() ? 1u : 0u) + (heapOptions ? 2u : 0u);
+                    const std::size_t options = 15u + (written ? limitBytes : 0u);
+                    const std::size_t withoutOptions = coupled ? options - 9u : sharedInt64 ? options - 10u : written ? 3u + limitBytes : (gcn.has_value() ? 1u : 0u) + (heapOptions ? 2u : 0u);
                     Require(bytes[4] == ShaderRecompiler::LoopLoadBarriersRequestVersion && bytes.size() == without.size() + options - withoutOptions);
-                    Require(bytes[bytes.size() - 1u - tail] == 1u && bytes[bytes.size() - 6u - tail] == (coupled ? 1u : 0u) && bytes[bytes.size() - 7u - tail] == (sharedInt64 ? 1u : 0u) && bytes[bytes.size() - options - tail] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u));
+                    Require(bytes[bytes.size() - 1u - tail] == 1u && bytes[bytes.size() - 10u - tail] == (coupled ? 1u : 0u) && bytes[bytes.size() - 11u - tail] == (sharedInt64 ? 1u : 0u) && bytes[bytes.size() - options - tail] == (!gcn.has_value() ? 0u : *gcn ? 2u : 1u));
                     const auto replay = serializer.Deserialize(encoded);
                     Require(replay.request.target.coherentLoopLoadBarriers && replay.request.gcnGuestShaders == gcn && replay.request.target.bindlessImages == heapOptions && replay.request.target.sharedInt64Atomics == sharedInt64 && replay.request.target.coupledF16F64Denorms == coupled);
                     Require(replay.request.target.descriptorLimits.has_value() == written && (!written || replay.request.target.descriptorLimits->missingPlaceholderHeaps == 0x00f0e0d0c0b0a090ull));
