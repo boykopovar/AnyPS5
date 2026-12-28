@@ -290,6 +290,19 @@ int main() {
         return b.Folds(scaledOutside, false) && b.Keeps(scaledInside) && b.Folds(sumOutside, false) && b.Keeps(sumInside) && b.Folds(singleInside, true) && b.Folds(singleOutside, true);
     });
 
+    passed &= run("a finite subtraction folds absent values and keeps present alternatives dynamic", [] {
+        Builder b;
+        auto& condition = b.Emit(IrOpcode::IEqual32, IrType::Bool, {&b.Unknown(), &b.Constant(0u)});
+        auto& selected = b.Emit(IrOpcode::SelectU32, IrType::U32, {&condition, &b.Constant(0u), &b.Constant(4u)});
+        auto& subtracted = b.Binary(IrOpcode::ISub32, selected, 1u);
+        const auto absent = b.Equal(subtracted, 2u);
+        const auto presentAlternative = b.Equal(subtracted, 0xffffffffu);
+        auto& wide = b.Binary(IrOpcode::IAdd32, b.Binary(IrOpcode::UMin32, b.Unknown(), 63u), b.Binary(IrOpcode::UMin32, b.Unknown(), 63u));
+        const auto overBudget = b.Equal(b.Binary(IrOpcode::ISub32, wide, 1u), 1u);
+        b.Fold();
+        return b.Folds(absent, false) && b.Keeps(presentAlternative) && b.Keeps(overBudget);
+    });
+
     passed &= run("a sum of two 64-value sets is not enumerated and keeps its compares", [] {
         Builder b;
         auto& sum = b.Binary(IrOpcode::IAdd32, b.Binary(IrOpcode::UMin32, b.Unknown(), 63u), b.Binary(IrOpcode::UMin32, b.Unknown(), 63u));

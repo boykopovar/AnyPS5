@@ -569,10 +569,20 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
         case IrOpcode::IAdd32: {
             const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
             const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
-            if (!rhs || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
             std::vector<std::uint32_t> values;
             for (const std::uint32_t left : *lhs) {
                 for (const std::uint32_t right : *rhs) values.push_back(left + right);
+            }
+            return normalizedSet(std::move(values));
+        }
+        case IrOpcode::ISub32: {
+            const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
+            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            std::vector<std::uint32_t> values;
+            for (const std::uint32_t left : *lhs) {
+                for (const std::uint32_t right : *rhs) values.push_back(left - right);
             }
             return normalizedSet(std::move(values));
         }
