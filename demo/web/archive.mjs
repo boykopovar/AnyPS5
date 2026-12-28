@@ -333,15 +333,14 @@ export class Archive {
     return { pendingSelf: this.executable.self || pendingModules, pendingModules, name: this.executable.name, files: files.length, retainedEntryCount: this.files.length, entryCount: this.files.length, modules: confirmed.length, totalBytes: total, retainedBytes, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
 
-  selectedBytesForTarget(target) {
-    if (target !== "linux" && target !== "windows") throw new Error(translate(this.locale, "unsupportedTarget", { target }));
-    if (target === "windows" && (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT) throw new Error(translate(this.locale, "iconTooLargeStatic"));
+  selectedBytesForTarget(target, locale = this.locale) {
+    if (target !== "linux" && target !== "windows") throw new Error(translate(locale, "unsupportedTarget", { target }));
+    if (target === "windows" && (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT) throw new Error(translate(locale, "iconTooLargeStatic"));
     return target === "windows" ? this.windowsSelectedBytes : this.selectedBytes;
   }
 
-  async conversionInput(target, toIntel, report) {
-    const locale = this.locale;
-    const selectedBytes = this.selectedBytesForTarget(target);
+  async conversionInput(target, toIntel, report, locale = this.locale) {
+    const selectedBytes = this.selectedBytesForTarget(target, locale);
     if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
     let reserved = selectedBytes;
     let raw = 0;

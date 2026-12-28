@@ -115,7 +115,7 @@ async function convertInput(item, index, native, libraries, data, destination, d
   try {
     const itemReport = reportFor(item, index);
     if (inputs.length > 1) await current.inspect(itemReport);
-    const input = await current.conversionInput(data.target, data.toIntel, itemReport);
+    const input = await current.conversionInput(data.target, data.toIntel, itemReport, locale);
     if (data.mode === "memory" && summaries[index].pendingSelf) {
       const summary = summaries[index];
       const key = data.target === "windows" ? "windowsSelectedBytes" : "selectedBytes";
