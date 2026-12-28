@@ -810,6 +810,48 @@ static void TestBufferedAppendAfterDrain() {
     ResetBuffers(firstBuffer);
 }
 
+static void TestBufferedStereoAppend() {
+    const auto firstBuffer = usedBuffers;
+    std::array<std::int16_t, 32> pcm{};
+    pcm.fill(1000);
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto drained = Sampler(setup.system, false);
+    const auto reset = Sampler(setup.system, false);
+    const auto reconfigured = Sampler(setup.system, false);
+    const Ngs2SamplerVoiceSetupParam stereo{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}};
+    for (const auto voice : {drained, reset, reconfigured}) {
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, stereo);
+        const auto flags = voice == drained ? SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE : 0u;
+        Require(AddBlocks(voice, pcm.data(), flags, {0, sizeof(pcm), 0, 0, 16, 0, 0}) == SCE_NGS2_OK);
+    }
+    Patch(drained, setup.master);
+    Event(drained, SCE_NGS2_VOICE_EVENT_PLAY);
+    peer.action = [&](unsigned tick) {
+        if (tick != 1) return;
+        const auto append = [&](std::uintptr_t voice) {
+            return AddBlocks(voice, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND, {0, 4, 0, 0, 1, 0, 0});
+        };
+        unsigned accepted = 0;
+        ExpectRejected<std::invalid_argument>(accepted, "a stereo append after drain", [&] { append(drained); });
+        Control(drained, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{});
+        ExpectRejected<std::invalid_argument>(accepted, "a stereo append after an empty setup", [&] { append(drained); });
+        Require(accepted == 0);
+        Require(AddNoBlocks(reset, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET | SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE) == SCE_NGS2_OK);
+        Control(reconfigured, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, stereo);
+        for (const auto voice : {reset, reconfigured}) {
+            Require(append(voice) == SCE_NGS2_OK);
+            Patch(voice, setup.master);
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        }
+    };
+    Require(RenderEnergy(setup.system) > 0.0f && (Flags(drained) & SCE_NGS2_VOICE_STATE_FLAG_EMPTY) != 0);
+    for (unsigned grain = 0; grain < 3; ++grain) Require(RenderEnergy(setup.system) == 0.0f);
+    Require(peer.tick == 4 && Flags(reset) == 0 && Flags(reconfigured) == 0);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static void RequirePort(std::uintptr_t voice, std::uintptr_t dest, float volume) {
     Ngs2VoicePortInfo info{};
     Require(sceNgs2VoiceGetPortInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK);
@@ -1081,7 +1123,7 @@ static void TestPortVolumeOver() {
 int main(int argc, char** argv) {
     if (argc > 1) {
         const std::pair<const char*, void (*)()> scenarios[] = {{"over", TestPortVolumeOver}, {"validation", TestCaptureValidation}, {"filter", TestBufferedSamplerFilter}, {"drained", TestBufferedAppendAfterDrain},
-            {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}, {"pcmreset", TestScheduledPcmReset}};
+            {"stereoappend", TestBufferedStereoAppend}, {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}, {"pcmreset", TestScheduledPcmReset}};
         for (const auto& [name, run] : scenarios) {
             if (std::strcmp(argv[1], name) != 0) continue;
             run();
@@ -1145,6 +1187,7 @@ int main(int argc, char** argv) {
     ++cases;
     TestBufferedSamplerFilter();
     TestBufferedAppendAfterDrain();
+    if (!Ps4Library) { TestBufferedStereoAppend(); ++cases; }
     TestEmptySetupPort();
     TestBufferedCommandsKeepEarlierOnes();
     ++cases;
