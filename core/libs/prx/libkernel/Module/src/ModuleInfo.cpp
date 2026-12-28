@@ -514,7 +514,10 @@ std::uint64_t GuestSegmentBytes() {
     const auto executable = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     std::uint64_t bytes = 0;
     for (const auto& image : GuestImages()) {
-        if (image.address == executable || PathEndsWith(image.path, L".guest.prx")) bytes += ImageSegmentBytes(image.address);
+        if (image.address != executable &&
+            (!PathEndsWith(image.path, L".guest.prx") || !PathEndsWith(ModulePath(reinterpret_cast<HMODULE>(image.address)), L".guest.prx")))
+            continue;
+        bytes += ImageSegmentBytes(image.address);
     }
     return bytes;
 }

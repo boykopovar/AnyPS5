@@ -84,7 +84,7 @@ static int QueryWhileHostModulesUnload() {
     unsigned queries = 0;
     std::string failure;
     try {
-        for (; std::chrono::steady_clock::now() < deadline || unloads < 100; ++queries) {
+        for (; std::chrono::steady_clock::now() < deadline || unloads < 100 || queries < 100; ++queries) {
             std::size_t available = 0, count = 0;
             Require(sceKernelAvailableFlexibleMemorySize(&available) == 0);
             std::vector<KernelModule> handles(256);
