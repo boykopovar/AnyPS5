@@ -112,6 +112,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
         }
         return currentFlag == previous.allocationAndFlag;
     };
+    bool flagPublished = false;
     const auto restorePrevious = [&] {
         bool restored = false;
         try {
@@ -119,7 +120,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
         } catch (const std::exception&) {
             restored = false;
         }
-        if (!restored && !flagIsPrevious()) return;
+        if (!restored && flagPublished && !flagIsPrevious()) return;
         try {
             storeField(offsetof(StringStorage, dataAddress), previous.dataAddress);
         } catch (const std::exception&) {
@@ -139,8 +140,10 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
         return current != previous.dataAddress;
     };
     try {
-        if (!storeField(offsetof(StringStorage, dataAddress), newDataAddress) ||
-            !storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag))
+        if (!storeField(offsetof(StringStorage, dataAddress), newDataAddress))
+            throw std::invalid_argument("libc++ wide string growth: unwritable string");
+        flagPublished = storeField(offsetof(StringStorage, allocationAndFlag), newAllocationAndFlag);
+        if (!flagPublished)
             throw std::invalid_argument("libc++ wide string growth: unwritable string");
     } catch (...) {
         restorePrevious();

@@ -102,6 +102,36 @@ void ProtectingDescriptorWriteHook(std::uintptr_t address, std::size_t bytes) {
     if (protectedPage2 != nullptr) ProtectPage(protectedPage2);
 }
 
+void UnblockPage(void* page) {
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect);
+#else
+    mprotect(page, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ | PROT_WRITE);
+#endif
+}
+
+std::uintptr_t blockedFlagDescriptor = 0;
+void* blockedFlagPage = nullptr;
+bool blockedFlagProtected = false;
+
+void UnreadableFlagWriteHook(std::uintptr_t address, std::size_t) {
+    if (address != blockedFlagDescriptor) return;
+    if (!snapshotTaken) {
+        snapshotTaken = true;
+        std::memcpy(&snapshotDataAddress, reinterpret_cast<const void*>(blockedFlagDescriptor + 16),
+                    sizeof(snapshotDataAddress));
+    }
+    if (blockedFlagProtected) return;
+    blockedFlagProtected = true;
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    VirtualProtect(blockedFlagPage, 4096, PAGE_NOACCESS, &oldProtect);
+#else
+    mprotect(blockedFlagPage, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_NONE);
+#endif
+}
+
 void TestReadOnlyDescriptor() {
     alignas(8) static constexpr Representation readOnly{2, 0x41};
     auto* const descriptor = const_cast<Character*>(readOnly.data());
@@ -401,6 +431,59 @@ void TestProtectedShortString() {
 #endif
 }
 
+void TestUnreadableFlagString() {
+    const std::size_t pageSize =
+#ifdef _WIN32
+        4096;
+#else
+        static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    Representation storage{};
+    storage[0] = 20;
+    storage[1] = 0x4142;
+    storage[2] = 0x4344;
+    storage[3] = 0x4546;
+#ifdef _WIN32
+    void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    void* const pages = mapped;
+#endif
+    auto* const bytes = static_cast<unsigned char*>(pages);
+    auto* const descriptor = bytes + pageSize - 8;
+    std::memcpy(descriptor, storage.data(), sizeof(storage));
+    std::array<unsigned char, sizeof(Representation)> expected{};
+    std::memcpy(expected.data(), descriptor, expected.size());
+    blockedFlagDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
+    blockedFlagPage = bytes;
+    blockedFlagProtected = false;
+    snapshotTaken = false;
+    snapshotDataAddress = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(UnreadableFlagWriteHook);
+    bool rejected = false;
+    try {
+        _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+            descriptor, 10, 45, 10, 0, 0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    UnblockPage(bytes);
+    Require(rejected);
+    Require(snapshotTaken && snapshotDataAddress != 0 && blockedFlagProtected);
+    std::array<unsigned char, sizeof(Representation)> after{};
+    std::memcpy(after.data(), descriptor, after.size());
+    Require(after == expected);
+    Require(!IsLive(reinterpret_cast<void*>(snapshotDataAddress)));
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
 }
 
 int main() {
@@ -412,5 +495,6 @@ int main() {
     TestUnwritableDescriptorPage();
     TestMisalignedDescriptor();
     TestProtectedShortString();
+    TestUnreadableFlagString();
     return 0;
 }
