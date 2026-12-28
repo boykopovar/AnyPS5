@@ -241,6 +241,17 @@ struct TextureCache {
     std::list<CachedTexture> entries;
     std::unordered_map<TextureKey, std::list<CachedTexture>::iterator, TextureKeyHash> index;
     std::unordered_multimap<const StorageTexture*, std::list<CachedTexture>::iterator> views;
+    std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> transient;
+    std::uint64_t transientBytes = 0;
+    std::uint64_t transientAccounted = 0;
+    bool roomReported = false;
+    std::uint32_t roomHeap = 0;
+    std::uint64_t roomLimit = 0;
+    std::uint64_t roomOthers = 0;
+    std::uint64_t roomSampled = 0;
+    std::uint64_t roomStorage = 0;
+    VkPhysicalDevice roomDevice = VK_NULL_HANDLE;
+    std::chrono::steady_clock::time_point roomRead{};
     std::vector<std::pair<std::vector<std::byte>, std::uint64_t>> spare;
     std::uint64_t spareBytes = 0;
     std::uint64_t bytes = 0;
@@ -256,6 +267,8 @@ struct TextureCache {
         std::uint64_t stale = 0;
         std::uint64_t reclaimed = 0;
         std::uint64_t reclaimedBytes = 0;
+        std::uint64_t transientHits = 0;
+        std::uint64_t transientRefused = 0;
     } counts;
     std::chrono::steady_clock::time_point countsReported = std::chrono::steady_clock::now();
     VkPhysicalDevice budgetPhysical = VK_NULL_HANDLE;
@@ -378,6 +391,45 @@ void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
     OverBudgetReclaimScope::Invalidate();
 }
 
+constexpr std::uint64_t TransientSnapshotBytes = 256ull << 20;
+constexpr std::uint64_t TransientTextureBytes = 256ull << 20;
+constexpr std::uint64_t TransientHeapHeadroomDivisor = 16;
+
+std::uint64_t addBudgetBytes(std::uint64_t left, std::uint64_t right) {
+    return left + std::min(right, std::numeric_limits<std::uint64_t>::max() - left);
+}
+
+void eraseTransient(TextureCache& cache, std::unordered_map<TextureKey, CachedTexture, TextureKeyHash>::iterator it) {
+    cache.transientBytes -= it->second.bytes.size();
+    cache.transientAccounted -= it->second.accounted;
+    if (it->second.accounted != 0 && it->second.texture.use_count() > 1) noteReleased(it->second.texture, it->second.address);
+    cache.transient.erase(it);
+}
+
+void dropTransient(TextureCache& cache, VkDevice device = VK_NULL_HANDLE) {
+    for (auto it = cache.transient.begin(); it != cache.transient.end();) {
+        if (device != VK_NULL_HANDLE && it->first.device != device) {
+            ++it;
+            continue;
+        }
+        eraseTransient(cache, it++);
+    }
+}
+
+void expireTransient(TextureCache& cache, std::uint64_t present) {
+    for (auto it = cache.transient.begin(); it != cache.transient.end();) {
+        if (present <= it->second.present + 1u) {
+            ++it;
+            continue;
+        }
+        eraseTransient(cache, it++);
+    }
+}
+
+void expireTransient(TextureCache& cache) {
+    expireTransient(cache, Recorder::Presents());
+}
+
 void dropUncachedViews(TextureCache& cache) {
     auto& uncached = Uncached();
     if (!uncached.any.load(std::memory_order_acquire)) return;
@@ -387,10 +439,20 @@ void dropUncachedViews(TextureCache& cache) {
         images.swap(uncached.images);
         uncached.any.store(false, std::memory_order_release);
     }
+    std::unordered_set<const StorageTexture*> invalid;
     for (const auto& weak : images) {
         const auto image = weak.lock();
         if (image == nullptr) continue;
+        invalid.insert(image.get());
         for (auto view = cache.views.find(image.get()); view != cache.views.end(); view = cache.views.find(image.get())) eraseTexture(cache, view->second);
+    }
+    if (invalid.empty()) return;
+    for (auto it = cache.transient.begin(); it != cache.transient.end();) {
+        if (it->second.source != nullptr && invalid.contains(it->second.source.get())) {
+            eraseTransient(cache, it++);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -512,7 +574,7 @@ void reportCacheCounts(TextureCache& cache, std::uint64_t budget) {
     cache.countsReported = now;
     const auto held = snapshotsHeld(cache);
     const auto counts = std::exchange(cache.counts, {});
-    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu idle ones (%llu MiB) released for storage images of the last two presents, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu; host copies of guest bytes kept to compare: %llu MiB in %llu entries + %llu MiB spare, %llu more entries keep %llu KiB of page digests instead (none in the budget)\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.reclaimed), static_cast<unsigned long long>(counts.reclaimedBytes >> 20u), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(held.copyBytes >> 20u), static_cast<unsigned long long>(held.copyEntries), static_cast<unsigned long long>(cache.spareBytes >> 20u), static_cast<unsigned long long>(held.digestEntries), static_cast<unsigned long long>(held.digestBytes >> 10u));
+    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu idle ones (%llu MiB) released for storage images of the last two presents, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu; kept until the next present: %llu MiB in %zu, %llu reused, %llu released past the budget or the device's room; host copies of guest bytes kept to compare: %llu MiB in %llu entries + %llu MiB spare, %llu more entries keep %llu KiB of page digests instead (none in the budget)\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.reclaimed), static_cast<unsigned long long>(counts.reclaimedBytes >> 20u), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()), static_cast<unsigned long long>(cache.transientAccounted >> 20u), cache.transient.size(), static_cast<unsigned long long>(counts.transientHits), static_cast<unsigned long long>(counts.transientRefused), static_cast<unsigned long long>(held.copyBytes >> 20u), static_cast<unsigned long long>(held.copyEntries), static_cast<unsigned long long>(cache.spareBytes >> 20u), static_cast<unsigned long long>(held.digestEntries), static_cast<unsigned long long>(held.digestBytes >> 10u));
 }
 
 struct ImageMemoEntry {
@@ -1006,14 +1068,32 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
     std::unique_lock lock(cache.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return 0;
     const CacheHold held(sampledCacheHeld);
+    dropUncachedViews(cache);
     const auto present = Recorder::Presents();
+    expireTransient(cache, present);
     const auto idle = [&](const auto& entry) { return entry.present + 1u < present && entry.accounted != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()); };
+    const auto transientIdle = [&](const auto& entry) { return entry.present < present && entry.accounted != 0 && entry.texture.use_count() == 1 && (entry.source == nullptr || !entry.source->Dirty()); };
     if (release.unmoved != 0) {
         std::uint64_t releasable = 0;
         for (const auto& entry : cache.entries) releasable += idle(entry) ? entry.accounted : 0u;
+        for (const auto& [key, entry] : cache.transient) {
+            (void)key;
+            releasable += transientIdle(entry) ? entry.accounted : 0u;
+        }
         if (releasable <= release.unmoved) return 0;
     }
     std::uint64_t freed = 0;
+    for (auto it = cache.transient.begin(); it != cache.transient.end() && freed < release.whole;) {
+        if (!transientIdle(it->second)) {
+            ++it;
+            continue;
+        }
+        const auto next = std::next(it);
+        freed += it->second.accounted;
+        eraseTransient(cache, it);
+        ++cache.counts.reclaimed;
+        it = next;
+    }
     for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < release.whole;) {
         --it;
         if (!idle(*it)) continue;
@@ -1124,8 +1204,11 @@ constexpr std::uint64_t SampledReclaimHeadroom = 4ull << 20u;
 constexpr std::uint64_t DemandStorageSlack = 256ull << 20u;
 constexpr std::uint64_t DemandHeadroomDivisor = 16;
 
-std::uint64_t addBudgetBytes(std::uint64_t left, std::uint64_t right) {
-    return left + std::min(right, std::numeric_limits<std::uint64_t>::max() - left);
+std::atomic<std::uint64_t> sampledBudgetFloorOverride{0};
+
+std::uint64_t sampledBudgetFloor() {
+    const auto overridden = sampledBudgetFloorOverride.load(std::memory_order_relaxed);
+    return overridden != 0 ? overridden : SampledBudgetFloor;
 }
 
 std::uint64_t sampledBaseReserve(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t budget, std::uint64_t storageBytes, bool demand) {
@@ -1151,14 +1234,106 @@ void reportSampledPressure(const Context& context, std::uint32_t heap, SampledPr
         static_cast<unsigned long long>(reported.heapUsage[heap]), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(hostBudget));
 }
 
+void noteTransientRoom(const Context& context, TextureCache& cache, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::chrono::steady_clock::time_point now) {
+    cache.roomDevice = context.physical;
+    cache.roomRead = now;
+    const auto heap = largestDeviceLocalHeap(context.memory);
+    if (!heap || reported.heapBudget[*heap] == 0) {
+        cache.roomReported = false;
+        return;
+    }
+    const auto heapBudget = reported.heapBudget[*heap];
+    const auto usage = reported.heapUsage[*heap];
+    cache.roomReported = true;
+    cache.roomHeap = *heap;
+    cache.roomLimit = heapBudget - heapBudget / TransientHeapHeadroomDivisor;
+    cache.roomOthers = usage > cache.transientAccounted ? usage - cache.transientAccounted : 0u;
+    const auto sampled = SampledTextureMemory(context.device)[*heap];
+    cache.roomSampled = sampled > cache.transientAccounted ? sampled - cache.transientAccounted : 0u;
+    cache.roomStorage = storageCacheBytes(context.device);
+}
+
+std::uint64_t transientOthersNow(const Context& context, const TextureCache& cache) {
+    const auto sampled = SampledTextureMemory(context.device)[cache.roomHeap];
+    const auto nonTransient = sampled > cache.transientAccounted ? sampled - cache.transientAccounted : 0u;
+    std::uint64_t others = cache.roomOthers;
+    if (nonTransient >= cache.roomSampled) {
+        others = addBudgetBytes(others, nonTransient - cache.roomSampled);
+    } else {
+        const auto shrink = cache.roomSampled - nonTransient;
+        others = others > shrink ? others - shrink : 0u;
+    }
+    const auto storage = storageCacheBytes(context.device);
+    if (storage >= cache.roomStorage) {
+        others = addBudgetBytes(others, storage - cache.roomStorage);
+    } else {
+        const auto shrink = cache.roomStorage - storage;
+        others = others > shrink ? others - shrink : 0u;
+    }
+    return others;
+}
+
+bool transientHeapOver(const Context& context, const TextureCache& cache) {
+    if (!cache.roomReported) return false;
+    const auto others = transientOthersNow(context, cache);
+    if (others >= cache.roomLimit) return others > cache.roomLimit || cache.transientAccounted != 0;
+    return cache.transientAccounted > cache.roomLimit - others;
+}
+
+std::uint64_t transientRoomNow(const Context& context, const TextureCache& cache) {
+    if (!cache.roomReported) return TransientTextureBytes;
+    const auto others = transientOthersNow(context, cache);
+    const auto room = cache.roomLimit > others ? cache.roomLimit - others : 0u;
+    return std::min(room, TransientTextureBytes);
+}
+
+void trimTransient(const Context& context, TextureCache& cache, const TextureKey* keep = nullptr) {
+    if (cache.transient.empty()) return;
+    const auto room = transientRoomNow(context, cache);
+    if (cache.transientAccounted <= room) return;
+    bool protect = keep != nullptr && cache.transient.contains(*keep);
+    while (cache.transientAccounted > room) {
+        auto victim = cache.transient.end();
+        bool victimPinned = true;
+        for (auto it = cache.transient.begin(); it != cache.transient.end(); ++it) {
+            if (protect && it->first == *keep) continue;
+            const bool pinned = it->second.texture != nullptr && it->second.texture.use_count() > 1;
+            if (victim == cache.transient.end() || (victimPinned && !pinned) || (pinned == victimPinned && it->second.used < victim->second.used)) {
+                victim = it;
+                victimPinned = pinned;
+            }
+        }
+        if (victim == cache.transient.end()) {
+            if (!protect) break;
+            protect = false;
+            continue;
+        }
+        eraseTransient(cache, victim);
+        ++cache.counts.transientRefused;
+    }
+}
+
 std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
-    if (const auto forced = forcedCacheBudget(); forced != 0) return forced;
+    const auto now = std::chrono::steady_clock::now();
+    if (const auto forced = forcedCacheBudget(); forced != 0) {
+        if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) {
+            cache.roomDevice = VK_NULL_HANDLE;
+            cache.roomReported = false;
+        } else if (cache.roomDevice != context.physical || now - cache.roomRead >= std::chrono::seconds(1)) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+            properties.pNext = &reported;
+            context.memoryProperties2(context.physical, &properties);
+            noteTransientRoom(context, cache, reported, now);
+        }
+        return forced;
+    }
     const auto staticBudget = [&cache](const VkPhysicalDeviceMemoryProperties& memory) {
         cache.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
+        cache.roomReported = false;
         return TextureCacheBudget(memory);
     };
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return staticBudget(context.BudgetMemory());
-    const auto now = std::chrono::steady_clock::now();
     const bool fresh = cache.budgetPhysical != context.physical || cache.budgetDevice != context.device;
     if (!fresh && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
     const auto budgetMemory = context.BudgetMemory();
@@ -1172,6 +1347,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     std::uint64_t reserved = 0;
     const auto read = [&] {
         reported = context.ReportedBudget();
+        noteTransientRoom(context, cache, reported, now);
         const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
         sampled = SampledTextureMemory(context.device);
         const auto [storageAllocated, storageBudgeted] = StorageTexture::CachedMemoryOnHeap(context.device, *heap);
@@ -1182,16 +1358,17 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         reserved = addBudgetBytes(usage - credited, baseReserve);
     };
     read();
+    const auto floor = sampledBudgetFloor();
     const auto initialBudget = reported.heapBudget[*heap];
     const auto initialReserved = reserved;
-    const auto desired = addBudgetBytes(reserved, SampledBudgetFloor);
+    const auto desired = addBudgetBytes(reserved, floor);
     const bool pressure = initialBudget != 0 && desired >= initialBudget;
     const auto deficit = desired - std::min(desired, initialBudget);
     const auto previous = fresh ? SampledPressure::Healthy : cache.sampledPressure;
     const bool poolCanReclaim = !context.memoryPolicy.stagingPoolInSystemMemory && context.bufferPool != nullptr && context.bufferPool->CanReclaimIdleDeviceOnHeap(*heap);
-    const bool canRecover = poolCanReclaim && initialBudget > addBudgetBytes(baseReserve, SampledBudgetFloor);
+    const bool canRecover = poolCanReclaim && initialBudget > addBudgetBytes(baseReserve, floor);
     const bool observe = pressure && canRecover && previous == SampledPressure::Healthy && !fresh &&
-        cache.budget > SampledBudgetFloor && deficit < SampledPressureMargin;
+        cache.budget > floor && deficit < SampledPressureMargin;
     VkDeviceSize reclaimed = 0;
     if (poolCanReclaim && initialBudget != 0) {
         const auto target = pressure && canRecover && !observe ? addBudgetBytes(deficit, SampledReclaimHeadroom) : 0u;
@@ -1200,9 +1377,9 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     }
     const auto granted = reported.heapBudget[*heap];
     const auto limit = [&](std::uint64_t heapBudget, std::uint64_t charge) {
-        return heapBudget == 0 ? TextureCacheBudget(budgetMemory) : std::max(SampledBudgetFloor, heapBudget - std::min(heapBudget, charge));
+        return heapBudget == 0 ? TextureCacheBudget(budgetMemory) : std::max(floor, heapBudget - std::min(heapBudget, charge));
     };
-    const auto budget = observe ? std::min(cache.budget, SampledBudgetFloor + SampledPressureMargin) : limit(granted, reserved);
+    const auto budget = observe ? std::min(cache.budget, floor + SampledPressureMargin) : limit(granted, reserved);
     auto state = pressure ? SampledPressure::Floor : SampledPressure::Healthy;
     if (observe) state = SampledPressure::Observed;
     if (reclaimed != 0) state = SampledPressure::Reclaiming;
@@ -1657,77 +1834,122 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     std::lock_guard lock(cache.mutex);
     const CacheHold held(sampledCacheHeld);
     dropUncachedViews(cache);
-    std::vector<std::byte> recycled;
-    if (auto it = findTexture(cache, key); it != cache.entries.end()) {
-        if (it->source != nullptr) {
+    expireTransient(cache);
+    const auto serves = [&](CachedTexture& entry, bool transient) {
+        if (entry.source != nullptr) {
             // The view follows the storage image, whatever the GPU wrote to it since; guest memory
             // written meanwhile is taken in by refreshing the image. A fast clear the image cannot
             // see (keys, and no pending results to prefer) ends the view: a snapshot holds the clear.
-            const bool aliasServed = !stagedFlushed && source != nullptr && source != it->source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && it->source->IsPendingAlias(*source);
-            if (!stagedFlushed && it->surfaceBytes == guestBytes && (source == nullptr || source == it->source || aliasServed) && (source != nullptr || *keys == DccKeys::Uncompressed) && StorageImageServesMetadata(*it->source, resource)) {
-                if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, it->source->GenerationFor(address, bytes))) refreshForView(*it->source, resource);
-                if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
-                if (it->texture->IsDepthCopy()) it->texture->RefreshDepthCopy();
-                it->keys = *keys;
-                touchTexture(cache, it);
-                logLookup({it->texture.get(), resource, guestBytes, *keys, 0, it->source.get()});
-                reportTextureCounters();
-                if (profile) LookupOutcomes::Add(*keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
-                return it->texture;
+            const bool aliasServed = !stagedFlushed && source != nullptr && source != entry.source && *keys == DccKeys::Uncompressed && !RuntimeSwitches::Set(RuntimeSwitch::NoAliasViews) && entry.source->IsPendingAlias(*source);
+            if (stagedFlushed || entry.surfaceBytes != guestBytes || !(source == nullptr || source == entry.source || aliasServed) || !(source != nullptr || *keys == DccKeys::Uncompressed) || !StorageImageServesMetadata(*entry.source, resource)) return false;
+            if (transient && !entry.source->Cached()) return false;
+            if (aliasServed || !GuestMemory::UnchangedSince(address, bytes, entry.source->GenerationFor(address, bytes))) refreshForView(*entry.source, resource);
+            if (aliasServed) counters.aliasViews.fetch_add(1, std::memory_order_relaxed);
+            if (entry.texture->IsDepthCopy()) entry.texture->RefreshDepthCopy();
+            entry.keys = *keys;
+            logLookup({entry.texture.get(), resource, guestBytes, *keys, 0, entry.source.get()});
+            reportTextureCounters();
+            if (profile) LookupOutcomes::Add(*keys != DccKeys::Uncompressed ? LookupOutcomes::SampledHitClearedView : LookupOutcomes::SampledHitView, start);
+            return true;
+        }
+        if (source != nullptr || entry.surfaceBytes != guestBytes || entry.keys != *keys || entry.slabs != slabs || !stillCommitted(slabs, entry.slabs)) return false;
+        bool precomparedUsed = false;
+        const auto equalsCommitted = [&] {
+            const bool digested = !entry.slabs.has_value() && entry.digestMemo.Digests().size() == GuestMemory::DigestPages(address, bytes) && !entry.digestMemo.Digests().empty();
+            if (!digested && (entry.slabs.has_value() ? entry.bytes.size() != snapshotBytes(entry.slabs, bytes) : entry.bytes.empty())) return false;
+            const bool gpuWritePending = Recorder::SnapshotWriteOverlaps(address, bytes);
+            if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
+            const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
+            if (entry.slabs.has_value()) return equalsCommittedSlabs(address, *entry.slabs, entry.bytes);
+            if (const auto known = snapshotGeneration == 0 ? TakePrecompared(entry.serial) : std::nullopt; known.has_value() && !gpuWritePending && !GuestWritesQueuedIn(address, bytes)) {
+                GuestMemory::FlushGpuWrites(address, bytes);
+                if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
+                counters.precompareUsed.fetch_add(1, std::memory_order_relaxed);
+                precomparedUsed = true;
+                return *known;
             }
-        } else if (source == nullptr && it->surfaceBytes == guestBytes && it->keys == *keys && it->slabs == slabs && stillCommitted(slabs, it->slabs)) {
-            // Unwritten pages need no comparison; partially resident textures compare only committed
-            // pages. The compare goes through the flush hook: it waits for recorded work over the
-            // surface (counted, and named for the [hooksync] line).
-            bool precomparedUsed = false;
-            const auto equalsCommitted = [&] {
-                const bool digested = !it->slabs.has_value() && it->digestMemo.Digests().size() == GuestMemory::DigestPages(address, bytes) && !it->digestMemo.Digests().empty();
-                if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
-                const bool gpuWritePending = Recorder::SnapshotWriteOverlaps(address, bytes);
-                if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
-                const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
-                if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
-                if (const auto known = snapshotGeneration == 0 ? TakePrecompared(it->serial) : std::nullopt; known.has_value() && !gpuWritePending && !GuestWritesQueuedIn(address, bytes)) {
-                    GuestMemory::FlushGpuWrites(address, bytes);
-                    if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                    counters.precompareUsed.fetch_add(1, std::memory_order_relaxed);
-                    precomparedUsed = true;
-                    return *known;
-                }
-                if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
-                counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps, !RuntimeSwitches::Set(RuntimeSwitch::NoDigestAliasMemo));
-            };
-            const auto unchanged = [&] {
-                if (it->committed != committed) return false;
-                return committed.has_value() ? !Recorder::SnapshotWriteOverlaps(address, static_cast<std::size_t>(it->surfaceBytes)) && GuestMemory::UnchangedCommittedSince(*committed, it->generation) : GuestMemory::UnchangedSince(address, static_cast<std::size_t>(it->surfaceBytes), it->generation);
-            };
-            const auto kept = [&] {
-                if (untracked[0] == 0) return false;
-                const bool same = it->untracked == untracked && !Recorder::SnapshotWriteOverlaps(address, bytes);
-                (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
-                return same;
-            };
-            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
-                it->generation = snapshotGeneration;
-                it->committed = std::move(committed);
-                it->untracked = precomparedUsed ? std::array<std::uint64_t, 4>{} : untracked;
-                touchTexture(cache, it);
-                LookupRecord record{it->texture.get(), resource, guestBytes, *keys, generation, nullptr};
-                if (generation == 0 && it->committed.has_value()) {
-                    record.committedGeneration = snapshotGeneration;
-                    record.committed = *it->committed;
-                }
-                logLookup(record);
-                reportTextureCounters();
-                if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
-                return it->texture;
-            }
+            if (!digested) return GuestMemory::EqualsCommitted(address, entry.bytes);
+            counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
+            return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, entry.digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps, !RuntimeSwitches::Set(RuntimeSwitch::NoDigestAliasMemo));
+        };
+        const auto unchanged = [&] {
+            if (entry.committed != committed) return false;
+            return committed.has_value() ? !Recorder::SnapshotWriteOverlaps(address, static_cast<std::size_t>(entry.surfaceBytes)) && GuestMemory::UnchangedCommittedSince(*committed, entry.generation) : GuestMemory::UnchangedSince(address, static_cast<std::size_t>(entry.surfaceBytes), entry.generation);
+        };
+        const auto kept = [&] {
+            if (untracked[0] == 0) return false;
+            const bool same = entry.untracked == untracked && !Recorder::SnapshotWriteOverlaps(address, bytes);
+            (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
+            return same;
+        };
+        if (!((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted())) return false;
+        entry.generation = snapshotGeneration;
+        entry.committed = std::move(committed);
+        entry.untracked = precomparedUsed ? std::array<std::uint64_t, 4>{} : untracked;
+        LookupRecord record{entry.texture.get(), resource, guestBytes, *keys, generation, nullptr};
+        if (generation == 0 && entry.committed.has_value()) {
+            record.committedGeneration = snapshotGeneration;
+            record.committed = *entry.committed;
+        }
+        logLookup(record);
+        reportTextureCounters();
+        if (profile) LookupOutcomes::Add(LookupOutcomes::SampledHitSnapshot, start);
+        return true;
+    };
+    std::vector<std::byte> recycled;
+    if (auto it = findTexture(cache, key); it != cache.entries.end()) {
+        if (serves(*it, false)) {
+            touchTexture(cache, it);
+            return it->texture;
         }
         if (it->bytes.size() == snapshotSize) recycled = std::move(it->bytes);
         else parkSnapshot(cache, it->bytes);
         eraseTexture(cache, it);
         ++cache.counts.stale;
+    }
+    if (auto found = cache.transient.find(key); found != cache.transient.end()) {
+        if (serves(found->second, true)) {
+            auto texture = found->second.texture;
+            const auto budget = sampledBudget(context, cache);
+            trimTransient(context, cache, &key);
+            found = cache.transient.find(key);
+            if (found == cache.transient.end()) {
+                ++cache.counts.transientRefused;
+                markReleased(texture);
+                return texture;
+            }
+            ++cache.counts.transientHits;
+            auto transientAdmission = budget;
+            if (hostAdmissionApplies(context, cache, budget) && (!found->second.bytes.empty() || (found->second.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (found->second.source != nullptr && !found->second.source->Cached()))))) {
+                transientAdmission = cache.hostAdmissionBudget;
+            }
+            if (admitTexture(cache, key, found->second.accounted, transientAdmission)) {
+                auto entry = std::move(found->second);
+                cache.transientBytes -= entry.bytes.size();
+                cache.transientAccounted -= entry.accounted;
+                cache.transient.erase(found);
+                if (!entry.bytes.empty() && snapshotDigested(entry.keys, entry.generation, entry.slabs.has_value(), entry.address, entry.bytes.size())) {
+                    entry.digestMemo.Reset(entry.address, entry.bytes);
+                    if (entry.bytes.size() > SnapshotCompareBytes) parkSnapshot(cache, entry.bytes);
+                    else entry.bytes = std::vector<std::byte>{};
+                    counters.digested.fetch_add(1, std::memory_order_relaxed);
+                }
+                cache.bytes += entry.accounted;
+                entry.present = Recorder::Presents();
+                entry.used = std::chrono::steady_clock::now();
+                ++cache.counts.inserted;
+                const auto* viewed = entry.source.get();
+                cache.entries.push_front(std::move(entry));
+                cache.index[key] = cache.entries.begin();
+                if (viewed != nullptr) cache.views.emplace(viewed, cache.entries.begin());
+                trimTransient(context, cache);
+            } else {
+                found->second.present = Recorder::Presents();
+                found->second.used = std::chrono::steady_clock::now();
+            }
+            return texture;
+        }
+        eraseTransient(cache, found);
     }
     const auto clear = source == nullptr ? SampledClearColor(context, resource, *keys, depthCompare) : std::nullopt;
     static const bool sampledImport = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr;
@@ -1803,6 +2025,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         counters.snapshots.fetch_add(1, std::memory_order_relaxed);
     }
     const auto budget = sampledBudget(context, cache);
+    trimTransient(context, cache);
     auto texture = entry.texture;
     const auto madeRecord = [&] {
         LookupRecord record{texture.get(), resource, guestBytes, *keys, generation, source.get()};
@@ -1818,11 +2041,22 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         admissionBudget = cache.hostAdmissionBudget;
     }
     if (!admitTexture(cache, key, entry.accounted, admissionBudget)) {
-        markReleased(texture);
         logLookup(madeRecord());
         reportCacheCounts(cache, budget);
         reportTextureCounters();
         if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
+        if (transientHeapOver(context, cache) || entry.accounted > admissionBudget || cache.transientAccounted > admissionBudget - entry.accounted ||
+            entry.accounted > TransientTextureBytes || cache.transientAccounted > TransientTextureBytes - entry.accounted) {
+            ++cache.counts.transientRefused;
+            markReleased(texture);
+            return texture;
+        }
+        if (entry.bytes.size() > TransientSnapshotBytes || cache.transientBytes > TransientSnapshotBytes - entry.bytes.size()) parkSnapshot(cache, entry.bytes);
+        cache.transientBytes += entry.bytes.size();
+        cache.transientAccounted += entry.accounted;
+        entry.present = Recorder::Presents();
+        entry.used = std::chrono::steady_clock::now();
+        cache.transient.insert_or_assign(key, std::move(entry));
         return texture;
     }
     if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), address, entry.bytes.size())) {
@@ -1839,6 +2073,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     cache.entries.push_front(std::move(entry));
     cache.index[key] = cache.entries.begin();
     if (source != nullptr) cache.views.emplace(source.get(), cache.entries.begin());
+    trimTransient(context, cache);
     reportCacheCounts(cache, budget);
     reportTextureCounters();
     if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
@@ -1965,6 +2200,10 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
         if (auto texture = provedSampledLookup(context, found->second)) {
             auto& cache = Textures();
             std::lock_guard lock(cache.mutex);
+            if (!cache.transient.empty()) {
+                expireTransient(cache);
+                trimTransient(context, cache);
+            }
             if (const auto it = findTexture(cache, found->second.cacheKey); it != cache.entries.end() && it->texture == texture) {
                 touchTexture(cache, it);
                 logLookup(found->second.record);
@@ -2370,6 +2609,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     std::vector<Eviction> evicted;
     std::vector<std::shared_ptr<ShaderResources>> evictedResources;
     std::shared_ptr<StorageTexture> texture;
+    bool added = false;
     {
         std::lock_guard lock(cache.mutex);
         const CacheHold held(storageCacheHeld);
@@ -2509,6 +2749,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
+            added = true;
             if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) recorder->ForgetKeptBytes(texture.get());
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
@@ -2531,10 +2772,12 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             recorder->Keep(std::move(resource));
         }
     }
-    if (!evicted.empty()) {
+    if (!evicted.empty() || added) {
         auto& sampled = Textures();
         std::lock_guard lock(sampled.mutex);
-        dropUncachedViews(sampled);
+        if (!evicted.empty()) dropUncachedViews(sampled);
+        expireTransient(sampled);
+        trimTransient(context, sampled);
     }
     return texture;
 }
@@ -2566,7 +2809,7 @@ StorageTextureBudgetSnapshot CalculateStorageTextureBudget(const VkPhysicalDevic
     const auto heapBudget = reported->heapBudget[*heap];
     const auto usage = reported->heapUsage[*heap];
     const auto other = usage - std::min<std::uint64_t>(usage, sampledBytes + storageBytes);
-    snapshot.reserved = demand ? other + std::min<std::uint64_t>(sampledBytes, SampledBudgetFloor) + heapBudget / DemandHeadroomDivisor : other + sampledBytes + heapBudget / 8u;
+    snapshot.reserved = demand ? other + std::min<std::uint64_t>(sampledBytes, sampledBudgetFloor()) + heapBudget / DemandHeadroomDivisor : other + sampledBytes + heapBudget / 8u;
     snapshot.available = heapBudget > snapshot.reserved ? heapBudget - snapshot.reserved : 0u;
     snapshot.deficit = snapshot.reserved > heapBudget ? snapshot.reserved - heapBudget : 0u;
     snapshot.ceiling = std::max<std::uint64_t>(512ull << 20u, std::min<std::uint64_t>(memory.memoryHeaps[*heap].size / 2u, heapBudget / 2u));
@@ -2577,7 +2820,8 @@ StorageTextureBudgetSnapshot CalculateStorageTextureBudget(const VkPhysicalDevic
 SampledRelease SampledReleaseForStorage(const StorageTextureBudgetSnapshot& snapshot, std::uint64_t needed, bool demand) {
     needed = std::min(needed, snapshot.ceiling);
     if (needed <= snapshot.selectedBudget) return {};
-    const auto unmoved = snapshot.deficit + (demand && snapshot.sampledBytes > SampledBudgetFloor ? snapshot.sampledBytes - SampledBudgetFloor : 0u);
+    const auto floor = sampledBudgetFloor();
+    const auto unmoved = snapshot.deficit + (demand && snapshot.sampledBytes > floor ? snapshot.sampledBytes - floor : 0u);
     const auto available = std::min(snapshot.available, snapshot.selectedBudget);
     return {snapshot.selectedBudget - available + unmoved, needed - available + unmoved};
 }
@@ -2589,7 +2833,7 @@ std::uint64_t SampledTextureBudget(const VkPhysicalDeviceMemoryProperties& memor
     const auto usage = reported->heapUsage[*heap];
     const auto other = usage - std::min<std::uint64_t>(usage, textureBytes);
     const auto reserved = addBudgetBytes(other, sampledBaseReserve(memory, budget, storageBytes, demand));
-    return std::max<std::uint64_t>(SampledBudgetFloor, budget > reserved ? budget - reserved : 0u);
+    return std::max<std::uint64_t>(sampledBudgetFloor(), budget > reserved ? budget - reserved : 0u);
 }
 
 bool SampledBudgetReportDue(std::uint64_t reported, std::uint64_t budget, std::chrono::steady_clock::duration sinceReport) {
@@ -2613,12 +2857,17 @@ void OverrideCacheBudgetForTest(std::uint64_t bytes) {
     budgetOverride.store(bytes, std::memory_order_relaxed);
 }
 
+void OverrideSampledBudgetFloorForTest(std::uint64_t bytes) {
+    sampledBudgetFloorOverride.store(bytes, std::memory_order_relaxed);
+}
+
 TextureCacheUse TextureCacheUsage() {
     TextureCacheUse use;
     {
         auto& sampled = Textures();
         std::lock_guard lock(sampled.mutex);
         dropUncachedViews(sampled);
+        expireTransient(sampled);
         use.sampledEntries = sampled.entries.size();
         use.sampledBytes = sampled.bytes;
         use.spareEntries = sampled.spare.size();
@@ -2636,7 +2885,25 @@ TextureCacheUse TextureCacheUsage() {
 std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
-    return sampledBudget(context, cache);
+    const auto budget = sampledBudget(context, cache);
+    trimTransient(context, cache);
+    return budget;
+}
+
+std::uint64_t SampledTransientRoomForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    static_cast<void>(sampledBudget(context, cache));
+    const auto room = transientRoomNow(context, cache);
+    trimTransient(context, cache);
+    return room;
+}
+
+void ExpireTransientTextures() {
+    auto& cache = Textures();
+    std::unique_lock lock(cache.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || cache.transient.empty()) return;
+    expireTransient(cache, Recorder::Presents());
 }
 
 void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
@@ -2746,12 +3013,15 @@ void ClearCachedTextures(VkDevice device) {
             if (it->key.device == device) eraseTexture(sampled, it++);
             else ++it;
         }
+        dropTransient(sampled, device);
         sampled.spare.clear();
         sampled.spareBytes = 0;
         if (sampled.budgetDevice == device) {
             sampled.budgetDevice = VK_NULL_HANDLE;
             sampled.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
         }
+        sampled.roomDevice = VK_NULL_HANDLE;
+        sampled.roomReported = false;
     }
     auto& storage = StorageTextures();
     storage.allRecentAtPresent.store(0, std::memory_order_relaxed);
@@ -2891,6 +3161,18 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         } else {
             const auto evictUnusedSampled = [&] {
                 bool sawPinned = false;
+                for (auto it = cache.transient.begin(); it != cache.transient.end() && freed < bytes;) {
+                    if (it->second.texture.use_count() != 1) {
+                        sawPinned = true;
+                        ++it;
+                        continue;
+                    }
+                    const auto next = std::next(it);
+                    eraseTransient(cache, it);
+                    ++sampledEntries;
+                    freed = ImageMemoryReleasedBytes() - releasedBefore;
+                    it = next;
+                }
                 for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
                     --it;
                     if (it->source != nullptr && it->source->Dirty()) continue;
