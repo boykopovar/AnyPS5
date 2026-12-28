@@ -1948,11 +1948,13 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             ThreadCancel::Wait(thread->_join_cv, lock, deadline);
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
+                exitCleanup.Unregister();
                 lock.unlock();
                 reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
+                exitCleanup.Register(ReleaseJoinWaitOnThreadExit, &exitContext);
             }
         }
         thread->_joining = false;
