@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/RecordingTurn.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
@@ -723,6 +724,38 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 }
 
 
+namespace {
+
+RecordingTurn& SideTurn() {
+    static auto* turn = new RecordingTurn;
+    return *turn;
+}
+
+void reportTurns() {
+    static std::atomic<std::int64_t> reported{0};
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = reported.load(std::memory_order_relaxed);
+    if (nowMs - last < 10000 || !reported.compare_exchange_strong(last, nowMs)) return;
+    static RecordingTurn::Counts before;
+    const auto counts = SideTurn().Totals();
+    ProfilePrint_nid_no_patch("[turns] (10 s) %llu turns of side queues with %llu dispatches, %llu ended full, %llu taken back; queue 0's committer waited %llu times, %.1f ms\n", static_cast<unsigned long long>(counts.turns - before.turns), static_cast<unsigned long long>(counts.jobs - before.jobs), static_cast<unsigned long long>(counts.full - before.full), static_cast<unsigned long long>(counts.expired - before.expired), static_cast<unsigned long long>(counts.waits - before.waits), static_cast<double>(counts.waitedNs - before.waitedNs) / 1e6);
+    before = counts;
+}
+
+}
+
+DrawPipeline::SideJob::SideJob(std::uint32_t queue) : begun(queue != 0 && Depth() != 0 && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoRecordingTurns)) {
+    if (begun) SideTurn().Begin();
+}
+
+DrawPipeline::SideJob::~SideJob() {
+    if (begun) SideTurn().End();
+}
+
+DrawPipeline::LeaveSideTurn::~LeaveSideTurn() {
+    SideTurn().Leave();
+}
+
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
@@ -756,6 +789,7 @@ void DrawPipeline::run() {
         bool failed = false;
         bool shutdown = false;
         try {
+            if (commit != nullptr && this == &Queue0()) SideTurn().Await();
             if (commit != nullptr) (*commit)();
             if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
@@ -797,6 +831,7 @@ void DrawPipeline::run() {
             }
         }
         if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
+        if (timed) reportTurns();
     }
     runningCommitters.fetch_sub(1, std::memory_order_acq_rel);
 }
