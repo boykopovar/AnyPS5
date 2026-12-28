@@ -198,7 +198,9 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     } else if (!restart && SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED) {
         if (now < port.nextDefaultInputCheck) return;
         port.nextDefaultInputCheck = now + DEFAULT_INPUT_CHECK;
+        lock.unlock();
         const auto name = defaultInputName();
+        lock.lock();
         if (name.empty() || name == port.defaultInput) return;
     }
     const SDL_AudioDeviceID oldDevice = port.device;
