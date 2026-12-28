@@ -233,6 +233,7 @@ int main() {
     Require(reinitializeAllocations == std::vector<std::size_t>{0x7b8, 0x28} && reinitializeAllocated.size() == 2, "the callback did not initialize a separate parser and helper pair");
     const auto secondAllocationCount = reinitializeAllocations.size();
     Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(config.data()) == kNotInitialized, "a duplicate initialization replaced the callback-created parser");
+    Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(reinitializeConfig.data()) == kNotInitialized, "a duplicate initialization through the second allocator table was accepted");
     Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(nullptr) == kNotInitialized, "a duplicate initialization read a null table before refusing");
     Require(reinitializeAllocations.size() == secondAllocationCount, "a refused duplicate initialization allocated through the second table");
     Require(_ZN23sceMetadataReaderWriter11gvMp4Parser19gvMp4ParserFinalizeEv() == 0, "Finalize after callback reinitialization failed");
