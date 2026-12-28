@@ -1603,8 +1603,6 @@ struct WindowCopy {
         return page >= first && (page - first) / WritePageBytes < hashes.size();
     }
 
-    // Linux reports a dirty page at every address of its memory. For a page at another address this is
-    // the same page in the window, whose bytes were hashed; only the window was checked for reading.
     std::uint64_t SourceOf(std::uintptr_t page) const {
         if (held == StampKind::Driver || Contains(page)) return page;
         std::array<std::uintptr_t, 64> ranges{};
