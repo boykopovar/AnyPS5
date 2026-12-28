@@ -135,7 +135,7 @@ bool Player::WarningDelivered(std::uint64_t ticket) {
 }
 
 void Player::OnError() {
-    queue({0, 0, false, true});
+    queue({0, 0, false, true, 0, playback});
 }
 
 void Player::controllerLoop(const bool& closed) {
@@ -164,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && state != State::Stop) {
+        if (source && event.playback == playback && state != State::Stop && state != State::EndOfFile) {
             previous = state;
             state = State::Error;
         }
@@ -257,6 +257,7 @@ int Player::AddSource(std::string_view path, std::uint32_t sourceType) {
         queue({EventWarningId, SCE_AVPLAYER_ERROR_NOT_SUPPORTED, false, false});
         return SCE_OK;
     }
+    opened->SetLooping(looping);
     opened->SetSpeed(speed);
     opened->SetSyncMode(syncMode);
     opened->SetDemuxVideoBufferSize(demuxVideoBytes);
@@ -322,7 +323,7 @@ int Player::Start(std::uint64_t startTime) {
 int Player::startLocked(std::uint64_t startTime) {
     if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    source->SetLooping(looping);
+    ++playback;
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;

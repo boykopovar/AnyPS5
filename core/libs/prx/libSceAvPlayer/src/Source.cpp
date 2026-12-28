@@ -361,6 +361,7 @@ public:
             stopping = false;
             reposition.reset();
             demuxState = DemuxState::Reading;
+            looping = requestedLooping;
             demuxEpoch = 1;
             minEpoch = 1;
             clockEpoch = 0;
@@ -401,6 +402,7 @@ public:
         for (auto* decoder : {&video, &audio}) {
             if (decoder->thread.joinable()) decoder->thread.join();
         }
+        if (format->pb) format->pb->error = 0;
         releaseDecoders();
         for (auto* decoder : {&video, &audio}) {
             if (decoder->switchTo >= 0) decoder->stream = decoder->switchTo;
@@ -440,6 +442,7 @@ public:
     void SetLooping(bool enabled) override {
         {
             std::lock_guard lock(mutex);
+            requestedLooping = enabled;
             if (enabled && finishedLocked()) return;
             looping = enabled;
             if (enabled && demuxState == DemuxState::End) demuxState = DemuxState::Loop;
@@ -999,6 +1002,7 @@ private:
                     presentationClock.Rebase(static_cast<double>(requested->target));
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
+                    looping = requestedLooping;
                     loopEpochs.clear();
                     loopWarning.reset();
                     for (auto* decoder : {&video, &audio}) {
@@ -1363,6 +1367,7 @@ private:
     bool stopping = false;
     bool paused = false;
     DemuxState demuxState = DemuxState::Reading;
+    bool requestedLooping = false;
     bool looping = false;
     std::atomic<std::uint32_t> syncMode = SyncModeDefault;
     std::int32_t speed = NormalSpeed;
