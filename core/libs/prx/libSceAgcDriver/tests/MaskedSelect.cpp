@@ -1176,6 +1176,49 @@ int main() {
         return values.size() == 256u && values.front() == 0u && values.back() == 255u;
     });
 
+    passed &= run("a negated export guard discards an unreachable stencil select arm", [] {
+        Builder b;
+        b.program.Resources().stage = IrShaderStage::Pixel;
+        auto& condition = b.emit(IrOpcode::UndefU1, IrType::Bool, {});
+        auto& unknown = b.emit(IrOpcode::UndefU32, IrType::U32, {});
+        auto& selected = b.select(condition, unknown, b.constant(44u));
+        auto& zero = b.constant(0u);
+        auto& value = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &selected, &zero, &zero});
+        auto& active = b.emit(IrOpcode::LogicalNot, IrType::Bool, {&condition});
+        ExportInfo info{};
+        info.kind = ExportTargetKind::MrtZ;
+        info.en = 2u;
+        info.vm = true;
+        b.program.Metadata().exportInfo.push_back(info);
+        ExportFlags flags{0u};
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &flags, sizeof(flags));
+        b.emit(IrOpcode::SetAttribute, IrType::Void, {&value, &active}, bits);
+        return StencilReferenceValues(b.program) == std::vector<std::uint32_t>{44u};
+    });
+
+    passed &= run("an unrelated export guard keeps unknown stencil select arms conservative", [] {
+        Builder b;
+        b.program.Resources().stage = IrShaderStage::Pixel;
+        auto& condition = b.emit(IrOpcode::UndefU1, IrType::Bool, {});
+        auto& active = b.emit(IrOpcode::UndefU1, IrType::Bool, {});
+        auto& unknown = b.emit(IrOpcode::UndefU32, IrType::U32, {});
+        auto& selected = b.select(condition, unknown, b.constant(44u));
+        auto& zero = b.constant(0u);
+        auto& value = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &selected, &zero, &zero});
+        ExportInfo info{};
+        info.kind = ExportTargetKind::MrtZ;
+        info.en = 2u;
+        info.vm = true;
+        b.program.Metadata().exportInfo.push_back(info);
+        ExportFlags flags{0u};
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &flags, sizeof(flags));
+        b.emit(IrOpcode::SetAttribute, IrType::Void, {&value, &active}, bits);
+        const auto values = StencilReferenceValues(b.program);
+        return values.size() == 256u && values.front() == 0u && values.back() == 255u;
+    });
+
     passed &= run("stencil replay admits own-lane masks and their whole-quad expansion as export guards", [&] {
         Builder b;
         b.program.Resources().stage = IrShaderStage::Pixel;
