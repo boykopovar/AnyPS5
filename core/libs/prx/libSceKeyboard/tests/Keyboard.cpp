@@ -205,6 +205,43 @@ static void CheckHistoryWrap() {
     Require(data[0].connected && data[0].length == 1 && data[0].key_code[0] == 0);
 }
 
+static void CheckClosedLockState() {
+    KeyboardInput input;
+    Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE);
+    input.HandleEvent(KeyEvent(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK, KMOD_CAPS), 7);
+    input.HandleEvent(KeyEvent(SDL_KEYUP, SDL_SCANCODE_CAPSLOCK, KMOD_CAPS), 7);
+    for (const bool caps : {false, true}) {
+        Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK);
+        const Uint16 mod = caps ? KMOD_CAPS : 0;
+        input.HandleEvent(KeyEvent(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK, mod), 7);
+        input.HandleEvent(KeyEvent(SDL_KEYUP, SDL_SCANCODE_CAPSLOCK, mod), 7);
+        input.HandleEvent(KeyEvent(SDL_KEYDOWN, SDL_SCANCODE_LSHIFT, mod | KMOD_LSHIFT), 7);
+        input.HandleEvent(KeyEvent(SDL_KEYDOWN, SDL_SCANCODE_A, mod | KMOD_LSHIFT), 7);
+
+        Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE);
+        KeyboardData sample{};
+        KeyboardData state{};
+        Require(sceKeyboardRead(KEYBOARD_HANDLE, &sample, 1) == 1);
+        Require(sceKeyboardRead(KEYBOARD_HANDLE, &sample, 1) == 0);
+        Require(sceKeyboardReadState(KEYBOARD_HANDLE, &state) == KEYBOARD_OK);
+        for (const auto& data : {sample, state}) {
+            Require(data.led == (caps ? KEYBOARD_LED_CAPS_LOCK : 0));
+            Require(data.connected && data.length == 1 && data.key_code[0] == 0 && data.modifier_key == 0);
+        }
+        input.HandleEvent(KeyEvent(SDL_KEYUP, SDL_SCANCODE_A, mod | KMOD_LSHIFT), 7);
+        input.HandleEvent(KeyEvent(SDL_KEYUP, SDL_SCANCODE_LSHIFT, mod), 7);
+        Require(sceKeyboardRead(KEYBOARD_HANDLE, &sample, 1) == 0);
+    }
+    Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK);
+    Require(sceKeyboardDisconnectAll() == KEYBOARD_OK);
+    input.HandleEvent(KeyEvent(SDL_KEYDOWN, SDL_SCANCODE_A), 7);
+    Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE);
+    KeyboardData state{};
+    Require(sceKeyboardReadState(KEYBOARD_HANDLE, &state) == KEYBOARD_OK);
+    Require(!state.connected && state.led == KEYBOARD_LED_CAPS_LOCK);
+    Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK);
+}
+
 int main() {
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     KeyboardData data[16]{};
@@ -441,6 +478,8 @@ int main() {
     Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK);
     Require(sceKeyboardDebugGetDeviceId(KEYBOARD_HANDLE, &deviceId) == KEYBOARD_ERROR_INVALID_HANDLE && deviceId == -1);
     Require(sceKeyboardGetHandle(InitialUserId, 0, 0) == KEYBOARD_ERROR_NO_HANDLE);
+
+    CheckClosedLockState();
 
     bool threwConnect = false;
     try {

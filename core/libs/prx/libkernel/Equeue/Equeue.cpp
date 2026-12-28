@@ -859,6 +859,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             GuestCopyOut_nid_no_patch(out, &zero, sizeof(zero));
             errno = savedErrno;
         }
+        if (error != SCE_KERNEL_ERROR_EINVAL) *__error_nid_postfix() = error & 0xffff;
         return error;
     };
     if (num < 1) {

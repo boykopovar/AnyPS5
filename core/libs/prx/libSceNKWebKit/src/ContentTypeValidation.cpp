@@ -30,6 +30,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/WebCoreParsersExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <stdexcept>
 #include <string_view>
@@ -73,7 +74,8 @@ template<typename Character> bool Parse(std::basic_string_view<Character> input,
         }
         if (index == start) return false;
         if (trailingWhitespace) {
-            while (index && (rfc ? input[index - 1] == ' ' : IsHTTPSpace(input[index - 1]))) --index;
+            const bool isEveryHTTPSpaceSkipped = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610;
+            while (index && (isEveryHTTPSpaceSkipped ? IsHTTPSpace(input[index - 1]) : input[index - 1] == ' ')) --index;
         }
         return true;
     };

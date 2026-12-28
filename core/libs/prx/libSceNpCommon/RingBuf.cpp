@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -35,14 +34,14 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(function) + ": the guest memory is not readable");
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* function) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(function) + ": the guest memory is not writable");
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 template <typename Value>

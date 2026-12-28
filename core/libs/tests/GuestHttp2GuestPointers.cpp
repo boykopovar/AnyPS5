@@ -9,6 +9,7 @@
 #endif
 #include "SceTypes.hpp"
 #include "prx/libSceHttp2/Transport.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include <array>
@@ -829,7 +830,9 @@ void PreservedHeaderValueAfterFailedCopy(int tmpl) {
 }
 
 int main() {
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     Require(context > 0);
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     Require(tmpl > 0);
@@ -892,6 +895,9 @@ int main() {
     PartialCopyOutToleratesShortReads(tmpl);
     PreservedHeaderValueAfterFailedCopy(tmpl);
 
+    Require(sceHttp2DeleteCookieBox(box) == 0);
+    Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     std::puts("guest_http2_guest_pointers ok");
     return 0;
 }
