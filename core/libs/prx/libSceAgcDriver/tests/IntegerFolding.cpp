@@ -423,6 +423,18 @@ int main() {
         return b.Folds(scaledBelow, true) && b.Keeps(scaledEdge) && b.Folds(maskedBelow, true) && b.Keeps(maskedEdge) && b.Folds(raisedAbove, false) && b.Keeps(raisedEdge) && b.Keeps(lane);
     });
 
+    passed &= run("relative indexing compares fold for an offset of 4 * i + 1", [] {
+        Builder b;
+        auto& index = b.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&b.Shifted(2u), &b.Emit(IrOpcode::IEqual32, IrType::Bool, {&b.Unknown(), &b.Constant(0u)})});
+        auto& offset = b.Binary(IrOpcode::IAdd32, index, 1u);
+        std::vector<std::size_t> hits;
+        for (std::uint32_t entry = 1u; entry < 16u; ++entry) hits.push_back(b.Equal(offset, entry));
+        b.Fold();
+        bool matched = true;
+        for (std::uint32_t entry = 1u; entry < 16u; ++entry) matched &= (entry & 3u) == 1u ? b.Keeps(hits[entry - 1u]) : b.Folds(hits[entry - 1u], false);
+        return matched;
+    });
+
     passed &= run("unsigned maximum preserves finite alternatives and bounded high-end values", [] {
         Builder b;
         auto& condition = b.Emit(IrOpcode::ULessThan32, IrType::Bool, {&b.Unknown(), &b.Constant(16u)});
@@ -437,18 +449,6 @@ int main() {
         const auto noWrap = b.Equal(absoluteMaximum, 0xffffffffu);
         b.Fold();
         return b.Folds(absent, false) && b.Keeps(present) && b.Folds(belowHighRange, false) && b.Keeps(highEdge) && b.Folds(noWrap, true);
-    });
-
-    passed &= run("relative indexing compares fold for an offset of 4 * i + 1", [] {
-        Builder b;
-        auto& index = b.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&b.Shifted(2u), &b.Emit(IrOpcode::IEqual32, IrType::Bool, {&b.Unknown(), &b.Constant(0u)})});
-        auto& offset = b.Binary(IrOpcode::IAdd32, index, 1u);
-        std::vector<std::size_t> hits;
-        for (std::uint32_t entry = 1u; entry < 16u; ++entry) hits.push_back(b.Equal(offset, entry));
-        b.Fold();
-        bool matched = true;
-        for (std::uint32_t entry = 1u; entry < 16u; ++entry) matched &= (entry & 3u) == 1u ? b.Keeps(hits[entry - 1u]) : b.Folds(hits[entry - 1u], false);
-        return matched;
     });
 
     return passed ? 0 : 1;
