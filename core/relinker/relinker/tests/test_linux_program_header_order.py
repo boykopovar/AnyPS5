@@ -84,19 +84,37 @@ def run_expecting_trap(name, output):
     assert executed.returncode == -signal.SIGTRAP, (name, executed.returncode, executed.stderr)
 
 
+def check_empty_load_placement(convert):
+    distant = (PT_LOAD, 4, 0, 0x90000000, 0, 0, PAGE)
+    aligned = (PT_LOAD, 4, 0, 0, 0, 0, 0x800000)
+    zero = (PT_LOAD, 4, 0, 0, 0, 0, PAGE)
+    placements = (("distant", distant), ("aligned", aligned))
+    for options, cases in (((), placements), (("--lazy-binding",), placements),
+                           (("--linux-page-zero-alias",), (("zero", zero),))):
+        control = convert("control", multi_load_fixture([TEXT, DATA]), *options).read_bytes()
+        expected = [h for h in program_headers(control) if h[0] == PT_LOAD]
+        for name, empty in cases:
+            output = convert(name, multi_load_fixture([empty, TEXT, DATA]), *options).read_bytes()
+            loads = [h for h in program_headers(output) if h[0] == PT_LOAD]
+            assert loads == expected, (name, options, loads, expected)
+            assert output[24:32] == control[24:32], (name, options)
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-phdr-order-") as directory:
         work = Path(directory)
 
-        def convert(name, image):
+        def convert(name, image, *options):
             source = work / (name + ".elf")
             output = work / (name + ".out.elf")
             source.write_bytes(image)
-            result = subprocess.run([str(relinker), "--skip-sce-module", str(source), str(output)],
+            result = subprocess.run([str(relinker), "--skip-sce-module", *options, str(source), str(output)],
                                     capture_output=True, text=True, timeout=20)
             assert result.returncode == 0, (name, result.stdout, result.stderr)
             return output
+
+        check_empty_load_placement(convert)
 
         single = convert("single-load", single_load_fixture())
         check_order("single-load", single.read_bytes())
