@@ -94,7 +94,7 @@ void* Build(std::byte* stream, const Destructors& methods, Vtables& tables) {
 
 void TestDestructors(const Destructors& methods) {
     const auto before = BytesInUse();
-    alignas(16) std::array<std::byte, 0x10 + IosSize> storage;
+    alignas(16) std::array<std::byte, 0x10 + IosSize> storage{};
     Vtables tables{};
     for (const bool thunk : {false, true}) {
         auto* const ios = Build(storage.data(), methods, tables);
@@ -125,7 +125,7 @@ void TestTypeInfo(const Destructors& methods) {
     Require(ios == streams[0].type->bases[0].type && std::strcmp(ios->name, "NSt3__19basic_iosIwNS_11char_traitsIwEEEE") == 0);
     Require(ios->vtable == narrow.bases[0].type->vtable && ios->base == narrow.bases[0].type->base);
 
-    alignas(16) std::array<std::byte, 0x10 + IosSize> storage;
+    alignas(16) std::array<std::byte, 0x10 + IosSize> storage{};
     Vtables tables{};
     auto* const object = Build(storage.data(), methods, tables);
     using ClassType = __cxxabiv1::__class_type_info;
