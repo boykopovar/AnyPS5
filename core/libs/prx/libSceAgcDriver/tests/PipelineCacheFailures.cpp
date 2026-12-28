@@ -446,6 +446,7 @@ int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
     Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
     const auto postponedBefore = PipelineCache::PostponedSaves();
