@@ -2669,7 +2669,7 @@ public:
             };
             return Collection(position, '{', '}',
                 [](ObjectLink* link) { return NextObjectLink(link); },
-                [this, &value](ObjectLink* link) { Escape(link->pair.key); Character(':'); return SerializeValue(link->pair.value, &value); });
+                [this, &value](ObjectLink* link) { Escape(link->pair.key, true); Character(':'); return SerializeValue(link->pair.value, &value); });
         }
         return 0;
     }
@@ -2689,13 +2689,14 @@ private:
         ClearText(buffer);
         return result;
     }
-    void Escape(const String& string) {
+    void Escape(const String& string, bool objectKey = false) {
         Character('"');
         const auto view = View(string);
         const char* data = view.data();
         const std::size_t size = view.size();
         for (std::size_t i = 0; i < size;) {
             const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (objectKey && c == 0) break;
             if (CallbackSafeChar[c]) {
                 if (const std::size_t copied = AppendToSpareCapacityWhileSafe(buffer, data + i, size - i, CallbackSafeChar)) {
                     i += copied;
