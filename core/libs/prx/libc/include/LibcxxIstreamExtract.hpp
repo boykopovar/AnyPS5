@@ -18,6 +18,7 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERx_nid_postfix
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERy_nid_postfix(void* self, std::uint64_t* value);
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix(void* self, float* value);
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(void* self, double* value);
+void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(void* self, long double* value);
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERPv_nid_postfix(void* self, void** value);
 
 }

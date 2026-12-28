@@ -608,6 +608,43 @@ auto UnsignedInOctOrHex(TValue value) {
     };
 }
 
+int CurrentCharacter(LibcxxStreambuf* buffer) {
+    const auto* const current = Read(&buffer->getCurrent);
+    if (current == Read(&buffer->getEnd)) return Virtual(buffer, &LibcxxStreambufVtable::underflow)(buffer);
+    return static_cast<unsigned char>(Read(current));
+}
+
+void SkipCharacter(LibcxxStreambuf* buffer) {
+    auto* const current = Read(&buffer->getCurrent);
+    if (current == Read(&buffer->getEnd)) Virtual(buffer, &LibcxxStreambufVtable::uflow)(buffer);
+    else Write(&buffer->getCurrent, current + 1);
+}
+
+bool TransferCharacters(LibcxxStreambuf* source, LibcxxStreambuf* destination) {
+    bool transferred = false;
+    while (CurrentCharacter(source) != Eof) {
+        if (destination == nullptr || PutCharacter(destination, static_cast<char>(CurrentCharacter(source))) == Eof) break;
+        SkipCharacter(source);
+        transferred = true;
+    }
+    return transferred;
+}
+
+void InsertBuffer(BasicIos* ios, LibcxxStreambuf* source) {
+    if (source == nullptr) {
+        SetState(ios, BadBit);
+        return;
+    }
+    try {
+        if (!TransferCharacters(source, BufferOf(ios))) SetState(ios, FailBit);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        Write(&ios->base.state, Read(&ios->base.state) | FailBit);
+        if ((Read(&ios->base.exceptions) & FailBit) != 0) throw;
+    }
+}
+
 void* WriteCharacters(void* self, const void* data, std::int64_t count) {
     auto* const ios = IosOf(self);
     try {
@@ -726,12 +763,33 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(
     return Insert(self, &NumPutVtable::putUnsignedLong, Unchanged(value));
 }
 
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEx_nid_postfix(void* self, std::int64_t value) {
+    return Insert(self, &NumPutVtable::putLongLong, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEy_nid_postfix(void* self, std::uint64_t value) {
+    return Insert(self, &NumPutVtable::putUnsignedLongLong, Unchanged(value));
+}
+
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(void* self, float value) {
     return Insert(self, &NumPutVtable::putDouble, Unchanged(static_cast<double>(value)));
 }
 
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(void* self, double value) {
     return Insert(self, &NumPutVtable::putDouble, Unchanged(value));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(void* self, void* source) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios)) InsertBuffer(ios, static_cast<LibcxxStreambuf*>(source));
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
