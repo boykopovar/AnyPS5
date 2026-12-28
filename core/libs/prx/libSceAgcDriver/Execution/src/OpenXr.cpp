@@ -568,3 +568,7 @@ void Shutdown() {
 extern "C" bool AgcDriverOpenXrSessionActive_nid_no_patch() {
     return AgcDriver::OpenXr::SessionActive();
 }
+
+extern "C" bool AgcDriverOpenXrHeadsetAvailable_nid_no_patch() {
+    return AgcDriver::OpenXr::Requested() && AgcDriver::OpenXr::Prepare();
+}
