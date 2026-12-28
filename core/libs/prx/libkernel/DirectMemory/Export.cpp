@@ -686,24 +686,24 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   int recorded = 0;
   if (GuestProtection(std::max<uintptr_t>(address, info->start), &recorded)) info->protection = recorded;
   const bool mapKnown = GuestMapRange(std::max<uintptr_t>(address, info->start), &info->start, &info->end, &info->protection);
-  std::uintptr_t directStart = 0;
-  std::uintptr_t directEnd = 0;
+  std::uintptr_t backingStart = 0;
+  std::uintptr_t backingEnd = 0;
   std::uint64_t physicalOffset = 0;
   int memoryType = 0;
-  const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType, mapKnown ? info->start : 0, mapKnown ? info->end : 0);
+  const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &backingStart, &backingEnd, &physicalOffset, &memoryType, mapKnown ? info->start : 0, mapKnown ? info->end : 0);
   info->is_direct = direct ? 1u : 0u;
   const bool pooled = GuestPoolCommit(std::max<uintptr_t>(address, info->start));
   info->is_pooled = pooled ? 1u : 0u;
   info->is_flexible = direct || pooled ? 0u : 1u;
-  if (direct) {
-   info->start = std::max(info->start, directStart);
-   info->end = std::min(info->end, directEnd);
-   info->memory_type = memoryType;
+  if (direct || mapKnown) {
+   info->start = std::max(info->start, backingStart);
+   info->end = std::min(info->end, backingEnd);
   }
+  if (direct) info->memory_type = memoryType;
   info->is_committed = 1;
   info->is_stack = !direct && OnThreadStack(std::max<uintptr_t>(address, info->start)) ? 1u : 0u;
   ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
-  if (direct) info->offset = physicalOffset + info->start - directStart;
+  if (direct) info->offset = physicalOffset + info->start - backingStart;
   return 0;
  }
  // Memory the registry does not know (the title's own heap blocks, stacks): the host's committed
