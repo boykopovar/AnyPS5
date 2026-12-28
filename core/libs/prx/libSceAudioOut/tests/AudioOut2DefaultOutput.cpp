@@ -2,6 +2,7 @@
 #include "SDL.h"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
+#include "prx/libScePad/include/HostVolumeControl.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 constexpr const char* outputs[] = {"Main speakers", "USB headset"};
@@ -25,8 +27,12 @@ int opened = 0;
 int closed = 0;
 int failNextOpens = 0;
 int failedOpens = 0;
+bool failDefaultInfo = false;
+bool allowUnnamedOpen = false;
+int defaultInfoQueries = 0;
 std::chrono::milliseconds failDelay{0};
 std::chrono::steady_clock::time_point lastOpen{};
+SDL_AudioSpec outputSpec{};
 std::chrono::steady_clock::time_point lastFailedOpen{};
 
 void Require(bool value, const char* message) {
@@ -35,6 +41,49 @@ void Require(bool value, const char* message) {
 
 bool SecondPassedSince(std::chrono::steady_clock::time_point stamp) {
     return std::chrono::steady_clock::now() - stamp >= std::chrono::seconds(1);
+}
+
+void CheckUnnamedOutputResumesTracking() {
+    defaultName = outputs[0];
+    failDefaultInfo = true;
+    allowUnnamedOpen = true;
+    const int openedBefore = opened;
+    const int closedBefore = closed;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 4;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0,
+            "the context with an unnamed default output was not created");
+    Require(opened == openedBefore + 1 && openedName.empty(),
+            "the unnamed default output did not open with a null device name");
+    allowUnnamedOpen = false;
+
+    const int initialLookups = defaultInfoQueries;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == openedBefore + 1 &&
+            defaultInfoQueries == initialLookups + 1,
+            "the context did not retry an unresolved default output name");
+    failDefaultInfo = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == openedBefore + 1 &&
+            defaultInfoQueries == initialLookups + 2,
+            "discovering the default output name reopened the healthy device");
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == openedBefore + 1,
+            "the recovered default output name was not retained");
+
+    defaultName = outputs[1];
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == openedBefore + 2 &&
+            closed == closedBefore + 1 && openedName == outputs[1],
+            "the unnamed-started context did not follow a later default output change");
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && opened == openedBefore + 2,
+            "the context reopened repeatedly after following the new default");
+    Require(sceAudioOut2ContextDestroy(context) == 0 && closed == closedBefore + 2,
+            "the unnamed-started context did not destroy its current output");
+    failDefaultInfo = false;
+    allowUnnamedOpen = false;
+    defaultName = outputs[0];
 }
 
 void CheckOutputThatAppearsLater() {
@@ -208,6 +257,43 @@ void CheckRequestedOutputRetriesItsFirstOpen() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context for a busy requested output was not destroyed");
 }
 
+void CheckMuteBeforeReopen() {
+    SetRequestedOutput("");
+    defaultName = outputs[0];
+    HostVolumeConfigure_nid_no_patch("100", nullptr);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.queue_depth = 16;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0, "the playback context was not created");
+    auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+    const auto first = device;
+    const auto samples = static_cast<std::size_t>(outputSpec.samples) * outputSpec.channels;
+    Require(samples != 0 && outputSpec.format == AUDIO_F32SYS, "expected a float output buffer");
+    {
+        std::lock_guard lock(state.lock);
+        state.output.assign(2 * samples, 0.25f);
+        state.priming = false;
+    }
+    const auto checkPlayback = [&](float expected, const char* message) {
+        Require(outputSpec.callback && outputSpec.userdata == &state, "the output callback was not installed");
+        std::vector<float> buffer(samples, -1.0f);
+        outputSpec.callback(outputSpec.userdata, reinterpret_cast<Uint8*>(buffer.data()), static_cast<int>(buffer.size() * sizeof(float)));
+        for (float sample : buffer) Require(sample == expected, message);
+    };
+    checkPlayback(0.25f, "the original output did not play the queued samples");
+    Require(HostVolumeApply_nid_no_patch(HostVolumeCommand::ToggleMute, nullptr), "mute failed");
+    unplugged = true;
+    Require(sceAudioOut2ContextPush(context, 0) == 0 && device != first, "the stopped output was not replaced");
+    {
+        std::lock_guard lock(state.lock);
+        Require(state.output.size() >= samples && state.output.front() == 0.25f, "the replacement lost the queued samples");
+    }
+    checkPlayback(0.0f, "the first callback on the replacement output played audio after mute");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the playback context was not destroyed");
+    HostVolumeConfigure_nid_no_patch(nullptr, nullptr);
+}
+
 void CheckLongQueueFillsToItsDepth(bool advanced) {
     SetRequestedOutput("");
     defaultName = outputs[0];
@@ -254,7 +340,9 @@ extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *
 extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "wasapi"; }
 extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
+    ++defaultInfoQueries;
     Require(capture == 0 && spec != nullptr, "the default output was not queried as an output");
+    if (failDefaultInfo) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
     *name = static_cast<char*>(std::malloc(bytes));
     std::memcpy(*name, defaultName, bytes);
@@ -262,7 +350,7 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 }
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
-    Require(capture == 0 && name != nullptr && (std::string_view(name) == defaultName || std::string_view(name) == outputs[1]), "the main output was not opened by the name of an output");
+    Require(capture == 0 && (allowUnnamedOpen ? name == nullptr : name != nullptr && (std::string_view(name) == defaultName || std::string_view(name) == outputs[1])), "the main output was not opened by the selected name");
     if (failNextOpens > 0) {
         --failNextOpens;
         ++failedOpens;
@@ -270,10 +358,11 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
         lastFailedOpen = std::chrono::steady_clock::now();
         return 0;
     }
-    openedName = name;
+    openedName = name ? name : "";
     ++opened;
     device = static_cast<SDL_AudioDeviceID>(10 + opened);
     unplugged = false;
+    outputSpec = *desired;
     *obtained = *desired;
     lastOpen = std::chrono::steady_clock::now();
     return device;
@@ -296,6 +385,8 @@ int main() {
         unsetenv("ANYPS5_AUDIO_DEVICE");
 #endif
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
+        CheckUnnamedOutputResumesTracking();
+        opened = closed = 0;
         CheckOutputThatAppearsLater();
         AudioOut2ContextParam params{};
         Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
@@ -337,6 +428,7 @@ int main() {
         CheckRequestedOutput("USB headset", "USB headset", "USB headset");
         CheckRequestedOutput("Not connected", "Main speakers", "TV");
         CheckRequestedOutputRetriesItsFirstOpen();
+        CheckMuteBeforeReopen();
         CheckLongQueueFillsToItsDepth(false);
         CheckLongQueueFillsToItsDepth(true);
         std::puts("AudioOut2 default output tests passed");

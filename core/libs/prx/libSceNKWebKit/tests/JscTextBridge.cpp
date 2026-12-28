@@ -54,7 +54,6 @@ std::u16string Contents(const Builder& builder) {
 Stream NewStream() {
     Stream stream{Builder{WtfString()}, 0, 0, true};
     stream.text.shouldCrashOnOverflow = true;
-    stream.text.is8Bit = true;
     return stream;
 }
 
@@ -79,7 +78,7 @@ void Format(Stream& stream, double value) {
 std::u16string Formatted(double value) {
     Stream stream = NewStream();
     Format(stream, value);
-    Require(stream.text.is8Bit && stream.text.buffer && stream.text.buffer->length == 16);
+    Require(stream.text.buffer && (stream.text.buffer->hashAndFlags & 4) && stream.text.buffer->length == 16);
     Require(stream.formattingFlags == 0 && stream.indent == 0 && stream.multiLineMode);
     std::u16string text = Contents(stream.text);
     Free(stream);
@@ -89,7 +88,7 @@ std::u16string Formatted(double value) {
 void AppendWide(Stream& stream) {
     const char16_t alpha[] = {0x3b1};
     _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&stream.text, alpha, 1);
-    Require(!stream.text.is8Bit);
+    Require(stream.text.buffer && !(stream.text.buffer->hashAndFlags & 4));
 }
 
 void TestWriteIndent() {
@@ -120,7 +119,7 @@ void TestWriteIndent() {
     Stream wide = NewStream();
     AppendWide(wide);
     Indent(wide, 2);
-    Require(!wide.text.is8Bit && Contents(wide.text) == u"α    ");
+    Require(!(wide.text.buffer->hashAndFlags & 4) && Contents(wide.text) == u"α    ");
     Free(wide);
 
     Require(ThrowsInvalidArgument([] { _ZN3WTF11writeIndentERNS_10TextStreamEi(nullptr, 1); }));
@@ -167,7 +166,7 @@ void TestFormatNumberRespectingIntegers() {
     AppendWide(wide);
     Format(wide, 1.5);
     Format(wide, 3.0);
-    Require(!wide.text.is8Bit && Contents(wide.text) == u"α1.503");
+    Require(!(wide.text.buffer->hashAndFlags & 4) && Contents(wide.text) == u"α1.503");
     Free(wide);
 
     Stream target = NewStream();
@@ -175,6 +174,28 @@ void TestFormatNumberRespectingIntegers() {
     Require(ThrowsInvalidArgument([&] { _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(nullptr, &number); }));
     Require(ThrowsInvalidArgument([&] { _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE(Guest(target), nullptr); }));
     Require(target.text.length == 0 && !target.text.buffer);
+}
+
+void TestLegacyTextStream() {
+    NKWebKit::WtfAbi::LegacyTextStream legacy{{WtfString()}};
+    legacy.text.shouldCrashOnOverflow = true;
+    legacy.text.is8Bit = true;
+    legacy.formattingFlags = 1;
+    legacy.indent = 5;
+    auto& stream = reinterpret_cast<Stream&>(legacy);
+    Indent(stream, 0);
+    Require(!legacy.text.length && !legacy.text.buffer && !legacy.text.string.impl);
+    Indent(stream, 2);
+    Format(stream, 3.0);
+    Format(stream, 1.5);
+    Require(legacy.text.buffer && legacy.text.characters == legacy.text.buffer->data && legacy.text.is8Bit && !legacy.text.overflowed);
+    Require(legacy.text.length == 9 && Units(legacy.text.buffer, 9) == u"    31.50");
+    const char16_t alpha[] = {0x3b1};
+    _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&stream.text, alpha, 1);
+    Format(stream, 4.0);
+    Require(!legacy.text.is8Bit && legacy.text.length == 11 && Units(legacy.text.buffer, 11) == u"    31.50\x3b1" u"4");
+    Require(legacy.formattingFlags == 1 && legacy.indent == 5 && !legacy.multiLineMode);
+    NKWebKit::WtfAbi::Release(legacy.text.buffer);
 }
 
 WtfUrl UrlOf(const WtfString& string, bool valid, unsigned queryEnd) {
@@ -276,6 +297,7 @@ void TestRemoveFragmentIdentifier() {
 int main() {
     TestWriteIndent();
     TestFormatNumberRespectingIntegers();
+    TestLegacyTextStream();
     TestRemoveFragmentIdentifier();
     return 0;
 }
