@@ -1643,6 +1643,30 @@ void Http1FoldedFields(int ssl) {
     server.Join();
 }
 
+void AsyncUpload(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    std::string upload(32769, '\0');
+    for (std::size_t index = 0; index < upload.size(); ++index) upload[index] = static_cast<char>(index % 127);
+    for (const auto& [mode, version] : cases) {
+        for (const std::size_t chunk : {upload.size(), std::size_t{16385}}) {
+            Server server(mode);
+            Client client(ssl, 1, 0, version);
+            client.Create(server.Url(), "POST", upload.size());
+            for (std::size_t offset = 0; offset < upload.size(); offset += chunk) {
+                auto piece = upload.substr(offset, chunk);
+                Require(sceHttp2SendRequestAsync(client.request, piece.data(), piece.size(), nullptr, nullptr) == 0, "async upload submission");
+                std::fill(piece.begin(), piece.end(), '?');
+                Http2AsyncResult result{};
+                Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "async upload completion");
+                Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "async upload result");
+            }
+            Response(client, 200);
+            server.Join();
+            Require(server.Upload() == upload, "async upload preserves submitted bytes");
+        }
+    }
+}
+
 void StreamedUpload(int ssl) {
     const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
     std::string upload(8192 + 8192 + 412, 'u');
@@ -3936,6 +3960,7 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--async") {
         Async(ssl);
         AsyncWithoutQueue(ssl);
+        AsyncUpload(ssl);
         AsyncOptionalArguments(ssl);
         AsyncUnregisteredEvent(ssl);
         AsyncBlockingWait(ssl);
