@@ -195,11 +195,18 @@ void CheckEventQueue(GuardedPage& guard) {
 
 void CheckAccessibilityAndPresets(GuardedPage& guard) {
     std::int32_t value = -1;
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null before user");
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null");
-    RequireThrows([&] {
-        sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, &value);
-    }, "Keyremap throws NotImplemented");
+    for (auto fn : {sceUserServiceGetAccessibilityKeyremapEnable, sceUserServiceGetAccessibilityZoom}) {
+        Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting null before user");
+        Require(fn(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting null");
+        value = 99;
+        Require(fn(USER_SERVICE_INITIAL_USER_ID + 1, &value) == USER_SERVICE_ERROR_UNKNOWN_USER && value == 99, "standalone setting unlogged user");
+        Require(RequireErrno(0x1311, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "standalone setting unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting unmapped");
+        Require(RequireErrno(0x1314, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.StraddlingPtr<std::int32_t>(2)); }, "standalone setting straddling errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting straddling");
+        guard.SetFirstPageReadOnly(true);
+        Require(RequireErrno(0x1312, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, guard.FirstPagePtr<std::int32_t>()); }, "standalone setting ro errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "standalone setting ro");
+        guard.SetFirstPageReadOnly(false);
+        Require(RequireErrno(0x1313, [&] { return fn(USER_SERVICE_INITIAL_USER_ID, &value); }, "standalone setting valid errno") == USER_SERVICE_OK && value == 0, "standalone setting valid");
+    }
 
     for (auto fn : {sceUserServiceGetAccessibilityPressAndHoldDelay, sceUserServiceGetAccessibilityZoomEnabled, sceUserServiceGetPlatformPrivacyWs1}) {
         Require(fn(USER_SERVICE_USER_ID_INVALID, nullptr) == (fn == sceUserServiceGetPlatformPrivacyWs1 ? USER_SERVICE_ERROR_INVALID_ARGUMENT : USER_SERVICE_ERROR_NOT_LOGGED_IN), "setting invalid user before null");
@@ -223,7 +230,13 @@ void CheckAccessibilityAndPresets(GuardedPage& guard) {
     guard.SetFirstPageReadOnly(false);
     std::memset(&presets, 0x5A, sizeof(presets));
     Require(RequireErrno(0x1306, [&] { return sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets); }, "GamePresets valid errno") == USER_SERVICE_OK, "GamePresets valid");
+    Require(presets.this_size == 0x5A5A5A5A5A5A5A5Aull, "GamePresets other size kept");
     Require(presets.display_sub_titles <= 2u, "GamePresets subtitles preset");
+    std::memset(&presets, 0x5A, sizeof(presets));
+    presets.this_size = sizeof(presets);
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID, &presets) == USER_SERVICE_OK, "GamePresets sized");
+    Require(presets.this_size == sizeof(presets), "GamePresets size field kept");
+    Require(presets.difficulty == 0u && presets.priority == 0u && presets.audio_language == 0u, "GamePresets other fields");
 
     const char* priorPtr = std::getenv("ANYPS5_SUBTITLES");
     const bool hadPrior = priorPtr != nullptr;
@@ -310,8 +323,8 @@ void CheckUserQueriesAndGroups(GuardedPage& guard) {
     Require(sceUserServiceGetUserNumber(USER_SERVICE_USER_ID_INVALID, &i32) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserNumber invalid user");
     Require(RequireErrno(0x1501, [&] { return sceUserServiceGetUserNumber(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<std::int32_t>()); }, "GetUserNumber unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserNumber unmapped");
 
-    Require(sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor null");
-    Require(sceUserServiceGetUserColor(USER_SERVICE_USER_ID_INVALID, &numOrColor) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetUserColor invalid user");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, nullptr); }), "GetUserColor null");
+    Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_USER_ID_INVALID, &numOrColor); }), "GetUserColor invalid user");
     Require(Faults([&] { sceUserServiceGetUserColor(USER_SERVICE_INITIAL_USER_ID, guard.UnmappedPtr<int>()); }), "GetUserColor unmapped");
 
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "GetForegroundUser null");

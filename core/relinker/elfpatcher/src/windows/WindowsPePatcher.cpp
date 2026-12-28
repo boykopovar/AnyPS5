@@ -1,3 +1,5 @@
+#include <elfpatcher/general/ElfConstants.hpp>
+#include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <elfpatcher/windows/WindowsElfPatcher.hpp>
 #include <elfpatcher/windows/WindowsEntryStubBuilder.hpp>
 #include <elfpatcher/windows/WindowsExportBuilder.hpp>
@@ -10,6 +12,7 @@
 #include <domain/ImportModule.hpp>
 #include <io/BufferUtils.hpp>
 #include <filesystem>
+#include <limits>
 #include <set>
 
 
@@ -99,7 +102,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     WindowsTlsLayout tlsLayout;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;
@@ -143,8 +146,24 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
+    std::vector<PeRelroRange> relroRanges;
+    if (!lazyBinding) {
+        constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
+        for (const auto& header : originalHeaders) {
+            if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+            if (!HasWritableLoadCoverage(originalHeaders, header)) continue;
+            if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+                throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+            if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
+            const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
+            const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
+            if (relroEnd <= relroStart) continue;
+            const auto size = relroEnd - relroStart;
+            relroRanges.push_back({image.GetRva(relroStart, size), CheckedRva(size)});
+        }
+    }
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;
