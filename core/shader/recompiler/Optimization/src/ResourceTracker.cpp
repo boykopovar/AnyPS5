@@ -863,8 +863,8 @@ private:
         IrValue* selector = nullptr;
         std::uint32_t stride = 0;
         std::uint32_t addend = 0;
-        if (MatchAffineOffset(key->Argument(1), selector, stride, addend)) {
-            return KeyDomain{sourceIndex, memory->offset + addend, stride};
+        if (MatchAffineOffset(key->Argument(1), selector, stride, addend) && addend < 0x80000000u) {
+            return KeyDomain{sourceIndex, (memory->offset & ~3u) + (addend & ~3u), stride};
         }
         const auto bits = possibleU32Bits(key->Argument(1));
         const auto zeros = bits == 0u ? 31u : std::min<std::uint32_t>(static_cast<std::uint32_t>(std::countr_zero(bits)), 31u);
@@ -976,7 +976,7 @@ private:
             } else if (addressRead != address || memory->offset + readAddend != first + baseAddend + dword * static_cast<std::uint32_t>(sizeof(std::uint32_t))) {
                 return false;
             } else if (readAddend != baseAddend) {
-                if (readAddend < baseAddend || static_cast<std::uint64_t>(memory->offset) + (readAddend - baseAddend) > 0x7fffffffu) {
+                if (readAddend < baseAddend || (readAddend - baseAddend) % 4u != 0u || static_cast<std::uint64_t>(memory->offset) + (readAddend - baseAddend) > 0x7fffffffu) {
                     return false;
                 }
                 folded = true;
@@ -1032,7 +1032,7 @@ private:
                 if (!laneBase || !ParseFirstLaneOffset(leaf.Argument(1)->Resolve(), nullptr, lane, phiSearchDepth) || !SameFirstLaneOffset(baseLane, lane, RuntimeReadComparison::SameInstruction)) return false;
                 leafAddend = lane.addend;
             }
-            return leafMemory != nullptr && static_cast<std::uint64_t>(leafMemory->offset) + leafAddend == static_cast<std::uint64_t>(first) + baseAddend + dword * sizeof(std::uint32_t);
+            return leafMemory != nullptr && (leafAddend - baseAddend) % 4u == 0u && static_cast<std::uint64_t>(leafMemory->offset) + leafAddend == static_cast<std::uint64_t>(first) + baseAddend + dword * sizeof(std::uint32_t);
         };
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;

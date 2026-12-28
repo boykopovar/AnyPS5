@@ -114,6 +114,7 @@ std::vector<AppliedPatch> ApplyPatches(std::vector<std::uint8_t>& bytes, const s
 
 PatchedTarget PatchTarget(std::vector<std::uint8_t>& bytes, const std::string& target, const std::vector<PatchEntry>& entries);
 
+[[nodiscard]] std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patched);
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers);
 
 void MatchTargets(const std::vector<PatchEntry>& entries, const std::vector<std::string>& targetNames);

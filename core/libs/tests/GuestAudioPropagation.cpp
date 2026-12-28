@@ -1,4 +1,5 @@
 #include "prx/libSceAudioPropagation/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include "prx/libSceAudioPropagation/AudioPropagation.hpp"
 #include "prx/libSceAudioPropagation/RenderDsp.hpp"
@@ -18,10 +19,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #include <stdexcept>
+#include <typeinfo>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -91,6 +94,20 @@ void RequireThrows(TCall call, const char* message) {
     } catch (const TException&) {
         return;
     } catch (...) {
+        Require(false, message);
+    }
+    Require(false, message);
+}
+
+template<typename TCall>
+void RequireNotImplemented(TCall call, const char* function, const char* message) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        if (typeid(error) == typeid(std::runtime_error) &&
+            std::string(error.what()) == std::string(function) + " not implemented" &&
+            NotImplementedCalls_nid_no_patch() > before) return;
         Require(false, message);
     }
     Require(false, message);
@@ -1018,7 +1035,7 @@ void TestMeasuredGpuContracts() {
     Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short cpu memory");
     candidate = memory;
     candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = cpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
-    RequireThrows<std::invalid_argument>([&] { (void)attempt(candidate); }, "measured GPU create rejects working GPU pointer safely");
+    RequireNotImplemented([&] { (void)attempt(candidate); }, "sceAudioPropagationSystemCreate", "measured GPU create did not report the GPU mode as unimplemented");
     auto nonGpu = options;
     nonGpu.flags = 0; nonGpu.frameSamples = 256;
     auto nonGpuMemory = Memory();
