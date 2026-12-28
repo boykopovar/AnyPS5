@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -306,6 +307,18 @@ std::size_t glyphRuns(const std::string& line) {
 }
 
 void layoutTests() {
+    NpTrophy2Unlock unlock{};
+    const std::string longTitle(4096, 'W');
+    unlock.gameTitle = longTitle;
+    unlock.trophyName = "A & B! \xf0\x9f\x8f\x86 \xff\xc3";
+    unlock.icon = "\x89PNG\r\n";
+    unlock.grade = -1;
+    const auto trophy = AgcDriver::DrawTrophy(unlock, {1920, 1080});
+    require(trophy.bounds.width == 500 && trophy.bounds.height == 112 && !trophy.rects.empty(), "the trophy notice lost its card");
+    require(trophy.rects.front().color == 0xff0c0807u, "the trophy notice has the wrong background");
+    for (const auto& rect : trophy.rects) {
+        require(rect.x >= 1360 && rect.y >= 60 && rect.x + rect.width <= 1860 && rect.y + rect.height <= 172, "a trophy notice drew outside the card");
+    }
     const std::vector<std::string> one{"P1 DUALSENSE  WIRED"};
     const auto big = AgcDriver::LayOutPadStatus(one, {1920, 1080}, OverlayCorner::TopLeft);
     require(big.scale == 2, "the panel is not drawn at scale 2 on 1080 lines");

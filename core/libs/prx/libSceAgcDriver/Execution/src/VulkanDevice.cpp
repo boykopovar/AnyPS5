@@ -1927,6 +1927,7 @@ VulkanDevice::VulkanDevice(CompileOnly options) : VulkanDevice(nullptr, true, op
 
 VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
+    if (!compileOnly) state->trophies = std::make_unique<TrophyOverlay>();
     state->warm = options.warm;
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
@@ -5582,8 +5583,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     const auto systemLayout = SystemOverlayLayout(state->extent);
     const bool keyboard = systemLayout.has_value();
     const auto padStatusLines = PadStatusOverlayLines();
-    if (!state->trophies) state->trophies = std::make_unique<TrophyOverlay>();
-    const auto* trophy = keyboard || padStatusLines ? nullptr : state->trophies->Current(state->extent);
+    const auto* trophy = keyboard || padStatusLines || !state->trophies ? nullptr : state->trophies->Current(state->extent);
     const bool padStatusShown = trophy || PadStatusDrawn(padStatusLines.has_value(), keyboard);
     const bool drawsOver = overlay || keyboard || padStatusShown || plane != nullptr;
     if (display != nullptr && resident == nullptr) {

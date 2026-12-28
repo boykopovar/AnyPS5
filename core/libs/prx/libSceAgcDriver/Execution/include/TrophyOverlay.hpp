@@ -8,6 +8,8 @@
 
 namespace AgcDriver {
 
+OverlayLayout DrawTrophy(const NpTrophy2Unlock& unlock, VkExtent2D extent);
+
 class TrophyOverlay {
 public:
     TrophyOverlay();

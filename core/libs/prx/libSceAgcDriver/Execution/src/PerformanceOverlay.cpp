@@ -56,6 +56,8 @@ static_assert(sizeof(OverlayRect) == 20, "overlay rectangles are read as one ive
 struct OverlayParameters {
     std::array<std::array<float, 4>, OverlayColorCount> palette;
     std::array<float, 2> extent;
+    std::uint32_t linear;
+    float pqWhite;
 };
 
 std::atomic<std::uint64_t> toggleCount{0};
@@ -1255,7 +1257,8 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     state.BindPipeline(context, drawing, 0);
     state.SetViewport(context, {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f});
     state.SetScissor(context, area);
-    const OverlayParameters parameters{OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)}};
+    const OverlayParameters parameters{OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)},
+                                       srgbFormat(format) ? 1u : 0u, colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? PqReferenceWhiteNits : 0.0f};
     context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
     const VkBuffer buffer = slot.rects->Handle();
     const VkDeviceSize offset = 0;
