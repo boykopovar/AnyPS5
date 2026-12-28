@@ -2123,6 +2123,7 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
     assert.equal(lookups, waitsForLock ? 0 : 2);
     assert.equal(created, waitsForLock ? 0 : 1);
     assert.deepEqual(removed, waitsForLock ? [] : [["first-linux", { recursive: true }]]);
+    assert.equal(get("cleanup-warning").hidden, true);
     assert.deepEqual(original.messages.map(message => message.type), ["inspect"]);
     assert.equal(get("archive-name").textContent, "replacement.zip");
   });
@@ -2175,12 +2176,27 @@ for (const stage of ["during creation", "on lock release", "after replacement", 
     if (stage === "after replacement failure") {
       assert.equal(error.hidden, false);
       assert.equal(error.children[0].textContent, "replacement failed");
+      assert.equal(get("cleanup-warning").hidden, false);
+      assert.equal(get("cleanup-warning").textContent, translate("en", "discardFolderFailed", { name: "app-linux", message: "busy" }));
       return;
     }
     if (replacement) {
       assert.equal(replacement.terminated, false);
       assert.equal(get("archive-name").textContent, "replacement.zip");
       assert.equal(error.hidden, true);
+      assert.equal(get("cleanup-warning").hidden, false);
+      assert.equal(get("cleanup-warning").textContent, translate("en", "discardFolderFailed", { name: "app-linux", message: "busy" }));
+      if (stage === "after replacement") {
+        selectLanguage(get, "de");
+        assert.equal(get("cleanup-warning").textContent, translate("de", "discardFolderFailed", { name: "app-linux", message: "busy" }));
+        await get("convert").onclick();
+        await replacement.onmessage({ data: { type: "complete", mode: "disk", outputName: "eboot.elf", size: 1, release: "v1-test", apps: 1 } });
+        assert.equal(get("done").hidden, false);
+        assert.equal(get("error").hidden, true);
+        assert.equal(get("cleanup-warning").hidden, false);
+        get("change").onclick();
+        assert.equal(get("cleanup-warning").hidden, true);
+      }
       return;
     }
     for (const locale of ["en", "de"]) {
@@ -2192,6 +2208,33 @@ for (const stage of ["during creation", "on lock release", "after replacement", 
     }
   });
 }
+
+test("a late NotFoundError during folder cleanup stays quiet", async t => {
+  const waiting = deferred();
+  const resume = deferred();
+  let removed = 0;
+  const parent = {
+    async getDirectoryHandle(name, options) {
+      if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+      waiting.resolve();
+      await resume.promise;
+      return { name };
+    },
+    async removeEntry() { removed++; throw new DOMException("Folder not found", "NotFoundError"); }
+  };
+  const { get, workers } = await setup(t, "cancel-folder-cleanup-not-found", { showDirectoryPicker: async () => parent });
+  const worker = await selected(get, workers, "app.zip");
+  get("save").value = "disk";
+  get("save").listeners.get("change")();
+  const converting = get("convert").onclick();
+  await waiting.promise;
+  await get("cancel").onclick();
+  resume.resolve();
+  await converting;
+  assert.equal(removed, 1);
+  assert.equal(get("error").children[0].textContent, translate("en", "cancelled"));
+  assert.equal(get("cleanup-warning").hidden, true);
+});
 
 test("folder output accepts a ZIP name at the filesystem limit", async t => {
   const stem = "a".repeat(233) + "\u{1F4C1}" + "b".repeat(14);
