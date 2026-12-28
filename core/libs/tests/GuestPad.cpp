@@ -1873,17 +1873,21 @@ static void CheckBufferedDialogPress(const std::filesystem::path& path) {
     constexpr std::uint32_t cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     PadData samples[64]{};
     Pad::Read(samples, 64);
-    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 100 16384\n100 100 24576\n250 40 16384\n";
-    WaitForInjectedButton(cross);
-    PadInputState dialog{};
-    PadApplyInjectedInput_nid_postfix(&dialog);
-    Require((dialog.buttons & cross) != 0);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 250 16384\n250 100 24576\n400 40 16384\n";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        PadInputState dialog{};
+        PadApplyInjectedInput_nid_postfix(&dialog);
+        if ((dialog.buttons & cross) != 0) break;
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     PadInputState captured{};
     captured.intercepted = true;
     PadPublishInput_nid_postfix(captured);
     Pad::Read(samples, 64);
     PadPublishInput_nid_postfix(PadInputState{});
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
     const int count = Pad::Read(samples, 64);
     Require(count >= 5 && samples[0].buttons == 0);
     Require(CountPresses(samples, count, cross) == 1);
