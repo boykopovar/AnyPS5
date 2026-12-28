@@ -287,7 +287,7 @@ def load_frame_intervals(path):
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
     parsed_whole_json = False
-    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -321,14 +321,6 @@ def load_frame_intervals(path):
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
-            if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
-                continue
             if item.startswith("{"):
                 try:
                     record = json.loads(item, object_pairs_hook=unique_json_object)
@@ -342,6 +334,15 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
