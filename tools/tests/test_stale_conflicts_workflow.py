@@ -131,6 +131,25 @@ class ConflictLabelPullRequestTests(unittest.TestCase):
         self.assertEqual(sum("/pulls/42" in call[1] for call in calls), 1)
         self.assertEqual(sum("DELETE" in call for call in calls), 1)
 
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "runs the workflow's Bash step locally")
+    def test_failed_delete_succeeds_only_when_the_followup_read_confirms_removal(self):
+        result, calls, _ = self.run_label_step(["true true", "false"], delete_fails=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum("DELETE" in call for call in calls), 1)
+        self.assertEqual(sum("/pulls/42" in call[1] for call in calls), 2)
+
+        result, calls, _ = self.run_label_step(["true true", "true"], delete_fails=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sum("DELETE" in call for call in calls), 1)
+        self.assertEqual(sum("/pulls/42" in call[1] for call in calls), 2)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "runs the workflow's Bash step locally")
+    def test_twenty_unknown_mergeability_responses_do_not_write_labels(self):
+        result, calls, _ = self.run_label_step(["null false"] * 20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum("/pulls/42" in call[1] for call in calls), 20)
+        self.assertFalse(any("/issues/42/labels" in call[1] for call in calls))
+
     def test_the_check_runs_no_pull_request_code(self):
         text = PR_CONFLICT_WORKFLOW.read_text(encoding="utf-8")
         triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
