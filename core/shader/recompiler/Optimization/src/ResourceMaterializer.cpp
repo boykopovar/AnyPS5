@@ -735,6 +735,8 @@ bool BindlessLazy() {
     return enabled;
 }
 
+constexpr std::uint64_t LazyLinearPageLimit = 1024u;
+
 struct LayoutMemo {
     ColumnKey key;
     std::vector<std::pair<std::uint64_t, bool>> pages;
@@ -1803,8 +1805,10 @@ private:
         const auto first = records.base + firstOffset;
         const auto last = records.base + lastOffset;
         if (first > last) return false;
+        const auto firstPage = first & ~(PageBytes - 1u);
+        if ((last - 1u) / PageBytes - firstPage / PageBytes + 1u > LazyLinearPageLimit) return false;
         LayoutChecks checks;
-        for (auto page = first & ~(PageBytes - 1u); page < last;) {
+        for (auto page = firstPage; page < last;) {
             const bool accessible = PageAccessible(page, records.base, records.base + records.size);
             checks.pages.emplace_back(page, accessible);
             if (!accessible) return false;

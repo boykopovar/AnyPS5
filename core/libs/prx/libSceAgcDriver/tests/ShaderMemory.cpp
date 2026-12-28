@@ -9314,6 +9314,66 @@ void verifyBindlessLazyLayoutFallbacks() {
     const auto second = Recompile(splitRequest, *secondCapture);
     require(secondCapture->snapshot.tables.layoutOnly && secondColumn.layoutOnly && !secondColumn.lazyLinear && secondColumn.codes == firstColumn.codes, "bindless lazy layouts: a repeated span crossing an inaccessible page reused a generic layout memo as a lazy linear one");
     require(second->bindlessTables.size() == 1u && second->bindlessTables[0].base == tableAddress && second->bindlessTables[0].records == 2u && second->bindlessTables[0].stride == 32u && second->bindlessTables[0].dwords == 8u, "bindless lazy layouts: the repeated inaccessible span registered unmapped records");
+    const bool lazy = [] {
+        const char* value = std::getenv("APS5_BINDLESS_LAZY");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    if (lazy) {
+        alignas(4096) static std::array<std::uint32_t, 20> spanSrt{};
+        alignas(4096) static std::array<std::array<std::uint32_t, 4>, 3> spanMaterials{};
+        alignas(4096) static std::array<std::uint32_t, 4> spanOutput{};
+        alignas(4096) static std::array<std::uint32_t, 8> spanLow{};
+        alignas(4096) static std::array<std::uint32_t, 8> spanHigh{};
+        spanLow = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+        spanHigh = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+        constexpr std::uint64_t SpanBase = 0x40000ull;
+        constexpr std::uint64_t SpanStride = 0x20000000ull;
+        constexpr std::uint64_t SpanSize = 0x20000020ull;
+        const auto heapV = TableV(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(SpanBase)), 0u, static_cast<std::uint32_t>(SpanSize));
+        const auto materialsV = TableV(spanMaterials.data(), 16u, 3u);
+        const auto outV = TableV(spanOutput.data(), 0u, 16u);
+        spanSrt.fill(0u);
+        std::copy(heapV.begin(), heapV.end(), spanSrt.begin());
+        std::copy(materialsV.begin(), materialsV.end(), spanSrt.begin() + 8u);
+        std::copy(outV.begin(), outV.end(), spanSrt.begin() + 12u);
+        const auto rootAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(spanSrt.data()));
+        const std::array<std::uint32_t, 2> spanUserData{static_cast<std::uint32_t>(rootAddress), static_cast<std::uint32_t>(rootAddress >> 32u)};
+        const std::vector<std::uint32_t> spanCode{
+            0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u,
+            0x7e200500u, 0x87108110u, 0x8f109d10u, 0xf42c0502u, 0x20000000u, 0xf09c0f08u, 0x00450000u,
+            0xe0700000u, 0x80070000u, 0xbf810000u,
+        };
+        const std::array<MemoryRegion, 5> spanRegions{{
+            {rootAddress, std::as_bytes(std::span(spanSrt))},
+            {reinterpret_cast<std::uintptr_t>(spanMaterials.data()), std::as_bytes(std::span(spanMaterials))},
+            {reinterpret_cast<std::uintptr_t>(spanOutput.data()), std::as_bytes(std::span(spanOutput))},
+            {SpanBase, std::as_bytes(std::span(spanLow))},
+            {SpanBase + SpanStride, std::as_bytes(std::span(spanHigh))},
+        }};
+        auto spanRequest = TableRequest(spanCode, spanUserData);
+        spanRequest.shader.codeAddress = 0x3a000u;
+        spanRequest.target.bindlessImages = true;
+        spanRequest.context.memory = spanRegions;
+        const auto spanPlan = GetResourcePlan(spanRequest);
+        require(spanPlan->info.images.size() == 1u && spanPlan->info.images[0].table == 0u, "bindless lazy layouts: the sparse linear table was not planned as a table");
+        const auto& spanColumnPlan = *spanPlan->descriptorSources.at(spanPlan->info.images[0].source).tableColumn;
+        require(!spanColumnPlan.address && spanColumnPlan.stride == SpanStride && spanColumnPlan.dwordCount == 8u, "bindless lazy layouts: the sparse linear column is wrong");
+        RequestMemoryView spanView(spanRegions);
+        auto spanRuntime = spanView.MakeRuntime(spanUserData, spanRequest.shader.codeAddress);
+        spanRuntime.bindlessImages = true;
+        static std::uint64_t accessibleCalls = 0;
+        accessibleCalls = 0;
+        spanRuntime.accessible = +[](void*, std::uint64_t, std::uint64_t) {
+            ++accessibleCalls;
+            return true;
+        };
+        const auto spanCapture = CaptureResources(spanRequest, spanRuntime);
+        const auto& spanTables = spanCapture->snapshot.tables;
+        require(spanTables.tables.size() == 1u, "bindless lazy layouts: the sparse linear table was not captured");
+        const auto& spanColumn = spanTables.tables.at(0);
+        require(spanTables.layoutOnly && spanColumn.layoutOnly && !spanColumn.lazyLinear && spanColumn.keys == 2u && spanColumn.codes.size() == 2u, "bindless lazy layouts: a sparse linear span kept the lazy linear fast path past the page limit");
+        require(accessibleCalls < 10000u, ("bindless lazy layouts: the sparse linear span checked " + std::to_string(accessibleCalls) + " pages before falling back").c_str());
+    }
 }
 
 void verifyPointerHopRuntimeHeap() {
