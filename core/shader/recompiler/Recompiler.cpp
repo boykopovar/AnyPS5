@@ -207,10 +207,10 @@ std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, 
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
-std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint64_t threads, bool computeDerivatives) {
+std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, std::uint64_t threads) {
     const auto waveSize = request.context.waveSize;
     const auto subgroupSize = request.target.subgroupSize;
-    if (computeDerivatives || (waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
+    if ((waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
     return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
 }
 std::uint32_t OrderedLdsScratchBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool hasOrderedExchange) {
@@ -369,7 +369,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.nativeFloat16 = supports(spv::CapabilityFloat16) && supports(spv::CapabilityRoundingModeRTE) && supports(spv::CapabilityDenormPreserve);
     translateOptions.interpolationFunctions = supports(spv::CapabilityInterpolationFunction);
     translateOptions.hostInterpolationOffsets = hostInterpolationFirst || !request.target.fragmentBarycentricBuiltins;
-    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && supports(spv::CapabilityFMAKHR);
+    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && (supports(spv::CapabilityFMAKHR) || request.target.float16FusedFma);
     translateOptions.float16HostNans = translateOptions.nativeFloat16 && request.target.float16HostNans;
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
     translateOptions.floatMode = request.context.floatMode;
@@ -417,7 +417,11 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     constexpr MaskedSelectEliminator maskedSelectEliminator;
     constexpr VectorWindowIndexNarrower vectorWindowIndexNarrower;
     constexpr VectorWindowStoreEliminator vectorWindowStoreEliminator;
+    const bool computeQuads = inputInfo.compute != nullptr && !inputInfo.compute->partialGroups && supports(spv::CapabilityComputeDerivativeGroupLinearKHR) &&
+        std::ranges::any_of(request.target.supportedExtensions, [](std::string_view extension) { return extension == "SPV_KHR_compute_shader_derivatives" || extension == "SPV_NV_compute_shader_derivatives"; }) &&
+        std::uint64_t{std::max(inputInfo.compute->threadsNum[0], 1u)} * std::max(inputInfo.compute->threadsNum[1], 1u) * std::max(inputInfo.compute->threadsNum[2], 1u) % 4u == 0u;
     const auto simplify = [&] {
+        program.Metadata().computeSamplesBaseLevel = stageKind == ShaderStageKind::Compute && !computeQuads;
         dumpIr("translate");
         ssaBuilder.Rewrite(program);
         dumpIr("ssa");
@@ -529,7 +533,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
     }
     const auto invocations = inputInfo.compute == nullptr ? 0u : WorkgroupInvocations(program, *inputInfo.compute, computeDerivatives);
-    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations, computeDerivatives) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
+    const auto exchangeBytes = (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, invocations) : 0u) + NarrowWaveExchangeBytes(request, invocations) + (inputInfo.compute == nullptr ? 0u : OrderedLdsScratchBytes(request, *inputInfo.compute, computeDerivatives, hasOrderedExchange));
     const auto spannedBytes = inputInfo.compute != nullptr ? SpannedWaveWorkgroupBytes(request, *inputInfo.compute, computeDerivatives, liveSpannedBallot, liveSpannedShuffle, !hasSplitBlocker) : 0u;
     const auto reservedWorkgroupBytes = exchangeBytes + spannedBytes;
     if (translateOptions.sharedMemoryBytes == 0u && reservedWorkgroupBytes != 0u && DeviceMemoryLdsBytes(request, reservedWorkgroupBytes) != 0u) {
@@ -598,6 +602,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
+    if (stageKind == ShaderStageKind::Compute) {
+        const auto baseLevel = [&](const IrValue* value) {
+            if (value->Opcode() != IrOpcode::ImageSampleRaw) return false;
+            const auto& memory = program.Resources().memoryInfo.at(value->Flags<MemoryFlags>().index);
+            return !ImageSampleExplicitLod(memory.imageSampleFlags, IrShaderStage::Compute) && SampleExplicitLod(program, memory);
+        };
+        if (std::ranges::any_of(program.BlockOrder(), [&](const IrBlock* block) { return std::ranges::any_of(block->Instructions(), baseLevel); })) {
+            std::fprintf(stderr, "[recompile] compute shader 0x%llx samples without a LOD at LOD 0: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), program.Metadata().computeSamplesBaseLevel ? "no complete derivative quads" : "descriptor table");
+        }
+    }
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
     if (request.context.convertedSamples) {
@@ -1266,6 +1280,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     targetOptions.laneReadShuffle = request.target.laneReadShuffle;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.float16FusedFma = request.target.float16FusedFma;
     targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;

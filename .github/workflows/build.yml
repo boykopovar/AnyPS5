@@ -150,7 +150,7 @@ jobs:
                   'core/libs/', 'cmake/', '3rdparty/', '.gitmodules', 'tools/build_mingw_host_only_tests.py',
                   'tools/build_changed_guest_tests.py', 'tools/configure_seed.py', 'tools/select_tests.py',
                   'tools/tests/test_build_changed_guest_tests.py', 'tools/tests/test_mingw_host_only_test_targets.py', 'CMakeLists.txt'
-                ),
+                ) || paths.some((path) => /^tools\/library-oracle\/(CMakeLists\.txt|[^/]+\.(cpp|tsv))$/.test(path)),
               };
             };
             const relinkerHosts = (full, linux, intelMac = true) => JSON.stringify([
@@ -629,8 +629,9 @@ jobs:
           test -w "$CCACHE_DIR" && test -w "$MESA_SHADER_CACHE_DIR"
           ccache --zero-stats
           ccache --show-config
-          dpkg-query -W mesa-vulkan-drivers
           grep -m1 '^model name' /proc/cpuinfo
+      - name: Verify lavapipe
+        run: bash tools/ci_lavapipe.sh
       - name: Check CMake and CTest on the Linux runner
         shell: bash
         env:
