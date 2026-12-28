@@ -17012,6 +17012,32 @@ void validationTests() {
         AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false, false, false, false, false, false, false, false, false, false, false, false, true, true);
     }
     {
+        using AgcDriver::Graphics::Context;
+        struct ContextFlag {
+            spv::Capability capability;
+            bool Context::*member;
+        };
+        constexpr std::array flags{std::to_array<ContextFlag>({
+            {spv::CapabilityInt64Atomics, &Context::bufferInt64Atomics},
+            {spv::CapabilityInt64ImageEXT, &Context::imageInt64Atomics},
+            {spv::CapabilityMinLod, &Context::shaderResourceMinLod},
+            {spv::CapabilityClipDistance, &Context::shaderClipDistance},
+            {spv::CapabilityCullDistance, &Context::shaderCullDistance},
+            {spv::CapabilityRuntimeDescriptorArray, &Context::runtimeDescriptorArray},
+            {spv::CapabilityFMAKHR, &Context::fmaFloat16},
+        })};
+        for (const auto& [capability, member] : flags) {
+            ShaderRecompiler::RecompileResult vertex;
+            vertex.spirv = makeModule({});
+            vertex.spirv.insert(vertex.spirv.begin() + 5, {(2u << 16u) | spv::OpCapability, static_cast<std::uint32_t>(capability)});
+            const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            Context context{};
+            expectFailure([&] { AgcDriver::Graphics::ValidateShaders(shaders, state, context); }, "device");
+            context.*member = true;
+            AgcDriver::Graphics::ValidateShaders(shaders, state, context);
+        }
+    }
+    {
         ShaderRecompiler::RecompileResult vertex;
         vertex.spirv = makeModule({.layerOutput = true});
         const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};

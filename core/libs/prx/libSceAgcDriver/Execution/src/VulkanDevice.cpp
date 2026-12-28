@@ -3861,7 +3861,7 @@ void VulkanDevice::CancelPipelineWarm() {
 namespace {
 
 bool NeedsLivePipelineAddress(const ShaderRecompiler::RecompileResult& shader) {
-    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id); });
+    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsPipelineAddress(constant.id); });
 }
 
 }
@@ -3893,7 +3893,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
     }
     if (NeedsLivePipelineAddress(shader)) {
         counters.skipped.fetch_add(1, std::memory_order_relaxed);
-        report("skipped-atomic-lock-table", 0);
+        report("skipped-pipeline-address", 0);
         return Outcome::Skipped;
     }
     const bool dryRun = state->warm == CompileOnly::Warm::DryRun;
@@ -3979,7 +3979,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     }
     if (NeedsLivePipelineAddress(shader)) {
         Graphics::RecordComputePipeline(shader, pushConstants);
-        return {Outcome::Journaled, "the atomic lock table address is provided by the live device"};
+        return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device"};
     }
     const auto start = std::chrono::steady_clock::now();
     const auto replay = warmComputePipeline(shader, pushConstants, stop, shader.bindlessHeap);
@@ -4011,11 +4011,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     auto heapDeferral = heapProgram ? heapRefusal(heap) : std::string{};
     std::set<std::uint32_t> outputs;
     if (heapDeferral.empty()) {
-        outputs = Graphics::ValidateShaders(shaders, outputsOnly, context.subgroup, context.fragmentShaderBarycentric,
-            context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading,
-            context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer,
-            context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader,
-            context.shaderResourceMinLod, context.fmaFloat16);
+        outputs = Graphics::ValidateShaders(shaders, outputsOnly, context);
     } else {
         auto anySubgroup = context.subgroup;
         anySubgroup.supportedStages = VK_SHADER_STAGE_ALL;
