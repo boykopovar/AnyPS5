@@ -2431,17 +2431,20 @@ static int ProtectRegisteredRanges(GuestAllocations::Mutation& mutation, const s
     GuestAllocations::Spans runs;
     for (const auto& [spanAddress, spanBytes] : spans) {
         const auto* span = reinterpret_cast<const void*>(spanAddress);
-        mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
+        try {
+            mutation.Protect(span, spanBytes, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0, [&] {
 #if defined(__APPLE__) || defined(__linux__)
-            const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection);
+                const int error = GuestWriteWatch::GuestWriteWatchProtect_nid_postfix(const_cast<void*>(span), spanBytes, nativeProtection);
 #else
-            const int error = mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0 ? errno : 0;
+                const int error = mprotect(const_cast<void*>(span), spanBytes, nativeProtection) != 0 ? errno : 0;
 #endif
-            if (error == 0) return;
+                if (error != 0) throw std::system_error(error, std::generic_category(), "mprotect failed");
+            });
+            RecordProtection(span, spanBytes, prot);
+        } catch (...) {
             ForgetNativeProtection(span, spanBytes);
-            throw std::system_error(error, std::generic_category(), "mprotect failed");
-        });
-        RecordProtection(span, spanBytes, prot);
+            throw;
+        }
         for (const auto& [start, length] : MovePoolCommitment(span, spanBytes, commitment)) ForgetMap(reinterpret_cast<const void*>(start), length);
         if (!runs.empty() && runs.back().first + runs.back().second == spanAddress) runs.back().second += spanBytes;
         else runs.emplace_back(spanAddress, spanBytes);
