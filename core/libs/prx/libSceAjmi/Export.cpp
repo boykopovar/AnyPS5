@@ -183,11 +183,11 @@ void* APS5_VABI sceAjmBatchJobRunBufferRa_nid_disambig1(void* position, uint32_t
 extern "C" {
 
 int APS5_VABI sceAjmiBatchCancel(std::uint32_t context, std::uint32_t batch) {
-    return sceAjmBatchCancel(context, batch);
+    return sceAjmBatchCancel_nid_no_patch(context, batch);
 }
 
 int APS5_VABI sceAjmiBatchWait(std::uint32_t context, std::uint32_t batch, std::uint32_t timeout, AjmBatchError* error) {
-    return sceAjmBatchWait(context, batch, timeout, error);
+    return sceAjmBatchWait_nid_no_patch(context, batch, timeout, error);
 }
 
 void* APS5_VABI sceAjmiBatchJobInlineBuffer_nid_no_patch(void* position, const void* data, std::size_t size, const void** address) {
@@ -196,19 +196,19 @@ void* APS5_VABI sceAjmiBatchJobInlineBuffer_nid_no_patch(void* position, const v
 APS5_EXPORT("4MsUK9kAnKg", sceAjmiBatchJobInlineBuffer_nid_no_patch);
 
 int APS5_VABI sceAjmiModuleUnregister(std::uint32_t context, std::uint32_t codec) {
-    return sceAjmModuleUnregister(context, codec);
+    return sceAjmModuleUnregister_nid_no_patch(context, codec);
 }
 
 int APS5_VABI sceAjmiBatchStartBuffer(std::uint32_t context, const std::uint8_t* batch, std::uint32_t batchSize, int priority, AjmBatchError* error, std::uint32_t* batchId) {
-    return sceAjmBatchStartBuffer(context, batch, batchSize, priority, error, batchId);
+    return sceAjmBatchStartBuffer_nid_no_patch(context, batch, batchSize, priority, error, batchId);
 }
 
 int APS5_VABI sceAjmiFinalize(std::uint32_t context) {
-    return sceAjmFinalize(context);
+    return sceAjmFinalize_nid_no_patch(context);
 }
 
 const char* APS5_VABI sceAjmiStrError(int error) {
-    return sceAjmStrError(error);
+    return sceAjmStrError_nid_no_patch(error);
 }
 
 void* APS5_VABI sceAjmiBatchJobControlBufferRa_nid_no_patch(void* position, std::uint32_t instance, std::uint64_t flags, const void* sidebandInput, std::size_t sidebandInputSize, void* sidebandOutput, std::size_t sidebandOutputSize, void* returnAddress) {
@@ -221,15 +221,15 @@ int APS5_VABI sceAjmiInstanceSwitch() {
 }
 
 int APS5_VABI sceAjmiDecAt9ParseConfigData(const void* configData, AjmDecAt9ConfigDataInfo* configInfo) {
-    return sceAjmDecAt9ParseConfigData(configData, configInfo);
+    return sceAjmDecAt9ParseConfigData_nid_no_patch(configData, configInfo);
 }
 
 int APS5_VABI sceAjmiInitialize(std::int64_t reserved, std::uint32_t* context) {
-    return sceAjmInitialize(reserved, context);
+    return sceAjmInitialize_nid_no_patch(reserved, context);
 }
 
 int APS5_VABI sceAjmiBatchErrorDump(const AjmBatchInfo* info, AjmBatchError* error) {
-    return sceAjmBatchErrorDump(info, error);
+    return sceAjmBatchErrorDump_nid_no_patch(info, error);
 }
 
 std::uint32_t APS5_VABI sceAjmiInstanceCodecType(std::uint32_t instanceId) {
@@ -237,23 +237,23 @@ std::uint32_t APS5_VABI sceAjmiInstanceCodecType(std::uint32_t instanceId) {
 }
 
 int APS5_VABI sceAjmiMemoryUnregister(std::uint32_t context, void* ptr) {
-    return sceAjmMemoryUnregister(context, ptr);
+    return sceAjmMemoryUnregister_nid_no_patch(context, ptr);
 }
 
 int APS5_VABI sceAjmiInstanceDestroy(std::uint32_t context, std::uint32_t instance) {
-    return sceAjmInstanceDestroy(context, instance);
+    return sceAjmInstanceDestroy_nid_no_patch(context, instance);
 }
 
 int APS5_VABI sceAjmiDecMp3ParseFrame(const std::uint8_t* stream, std::uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
-    return sceAjmDecMp3ParseFrame(stream, streamSize, parseOfl, frame);
+    return sceAjmDecMp3ParseFrame_nid_no_patch(stream, streamSize, parseOfl, frame);
 }
 
 int APS5_VABI sceAjmiMemoryRegister(std::uint32_t context, void* ptr, std::size_t pages) {
-    return sceAjmMemoryRegister(context, ptr, pages);
+    return sceAjmMemoryRegister_nid_no_patch(context, ptr, pages);
 }
 
 int APS5_VABI sceAjmiModuleRegister(std::uint32_t context, std::uint32_t codec, std::int64_t reserved) {
-    return sceAjmModuleRegister(context, codec, reserved);
+    return sceAjmModuleRegister_nid_no_patch(context, codec, reserved);
 }
 
 void* APS5_VABI sceAjmiBatchJobRunBufferRa_nid_no_patch(void* position, std::uint32_t instance, std::uint64_t flags, const void* input, std::size_t inputSize, void* output, std::size_t outputSize, void* sideband, std::size_t sidebandSize, void* returnAddress) {
@@ -262,7 +262,7 @@ void* APS5_VABI sceAjmiBatchJobRunBufferRa_nid_no_patch(void* position, std::uin
 APS5_EXPORT("m0xisYC6U2w", sceAjmiBatchJobRunBufferRa_nid_no_patch);
 
 int APS5_VABI sceAjmiInstanceCreate(std::uint32_t context, std::uint32_t codec, std::uint64_t flags, std::uint32_t* instance) {
-    return sceAjmInstanceCreate(context, codec, flags, instance);
+    return sceAjmInstanceCreate_nid_no_patch(context, codec, flags, instance);
 }
 
 int APS5_VABI sceAjmiInstanceExtend() {
@@ -273,5 +273,65 @@ void* APS5_VABI sceAjmiBatchJobRunSplitBufferRa_nid_no_patch(void* position, std
     return sceAjmBatchJobRunSplitBufferRa_nid_disambig1(position, instance, flags, inputBuffers, inputBuffersNum, outputBuffers, outputBuffersNum, sidebandOutput, sidebandOutputSize, returnAddress);
 }
 APS5_EXPORT("r7NMFYcJi08", sceAjmiBatchJobRunSplitBufferRa_nid_no_patch);
+
+int APS5_VABI sceAjmBatchCancel_nid_disambig1(uint32_t context, uint32_t batch) {
+    return sceAjmBatchCancel_nid_no_patch(context, batch);
+}
+
+int APS5_VABI sceAjmBatchErrorDump_nid_disambig1(const AjmBatchInfo* info, AjmBatchError* error) {
+    return sceAjmBatchErrorDump_nid_no_patch(info, error);
+}
+
+int APS5_VABI sceAjmBatchStartBuffer_nid_disambig1(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id) {
+    return sceAjmBatchStartBuffer_nid_no_patch(context, batch, batch_size, priority, error, batch_id);
+}
+
+int APS5_VABI sceAjmBatchWait_nid_disambig1(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
+    return sceAjmBatchWait_nid_no_patch(context, batch, timeout, error);
+}
+
+int APS5_VABI sceAjmDecAt9ParseConfigData_nid_disambig1(const void* configData, AjmDecAt9ConfigDataInfo* configInfo) {
+    return sceAjmDecAt9ParseConfigData_nid_no_patch(configData, configInfo);
+}
+
+int APS5_VABI sceAjmDecMp3ParseFrame_nid_disambig1(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
+    return sceAjmDecMp3ParseFrame_nid_no_patch(stream, streamSize, parseOfl, frame);
+}
+
+int APS5_VABI sceAjmFinalize_nid_disambig1(uint32_t context) {
+    return sceAjmFinalize_nid_no_patch(context);
+}
+
+int APS5_VABI sceAjmInitialize_nid_disambig1(int64_t reserved, uint32_t* context) {
+    return sceAjmInitialize_nid_no_patch(reserved, context);
+}
+
+int APS5_VABI sceAjmInstanceCreate_nid_disambig1(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
+    return sceAjmInstanceCreate_nid_no_patch(context, codec, flags, instance);
+}
+
+int APS5_VABI sceAjmInstanceDestroy_nid_disambig1(uint32_t context, uint32_t instance) {
+    return sceAjmInstanceDestroy_nid_no_patch(context, instance);
+}
+
+int APS5_VABI sceAjmMemoryRegister_nid_disambig1(uint32_t context, void* ptr, size_t pages) {
+    return sceAjmMemoryRegister_nid_no_patch(context, ptr, pages);
+}
+
+int APS5_VABI sceAjmMemoryUnregister_nid_disambig1(uint32_t context, void* ptr) {
+    return sceAjmMemoryUnregister_nid_no_patch(context, ptr);
+}
+
+int APS5_VABI sceAjmModuleRegister_nid_disambig1(uint32_t context, uint32_t codec, int64_t reserved) {
+    return sceAjmModuleRegister_nid_no_patch(context, codec, reserved);
+}
+
+int APS5_VABI sceAjmModuleUnregister_nid_disambig1(uint32_t context, uint32_t codec) {
+    return sceAjmModuleUnregister_nid_no_patch(context, codec);
+}
+
+const char* APS5_VABI sceAjmStrError_nid_disambig1(int error) {
+    return sceAjmStrError_nid_no_patch(error);
+}
 
 }

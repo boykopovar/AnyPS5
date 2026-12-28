@@ -192,7 +192,7 @@ void ProcessMetaElement(const Element& meta) {
         content->refCount += 2;
         document.contentLanguage = String(content);
     }
-    const bool isPolicy = WtfAbi::EqualsLettersIgnoringAsciiCase(header, "content-security-policy");
+    const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(header, "content-security-policy");
     if (isPolicy && IsDescendantOf(meta, HeadOf(document))) UnsupportedStateOf(document).hasContentSecurityPolicy = true;
 }
 
