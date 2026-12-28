@@ -42,18 +42,25 @@ class AgainstCpuTests(unittest.TestCase):
         self.assertIn("no shader", against.render([copy], 0.01, 10))
 
     def test_names_no_address_of_the_title(self):
-        unknown = entry("0.0.1", 1000)
-        del unknown["programs"][0]["hash"]
-        text = against.render([unknown], 0.01, 10)
-        self.assertIn("pixel without a hash", text)
-        self.assertNotIn("0x100", text)
-        self.assertNotIn("256", text)
+        unknown = [entry("0.0.1", 1000), entry("0.0.2", 0), entry("0.0.3", 1000)]
+        for item, address in zip(unknown, (256, 512, 256)):
+            del item["programs"][0]["hash"]
+            item["programs"][0]["address"] = address
+        against.number_unhashed(unknown)
+        text = against.render(unknown, 0.01, 10)
+        self.assertIn("  pixel 1 without a hash: 2 of 2, ", text)
+        for address in ("256", "0x100", "512", "0x200"):
+            self.assertNotIn(address, text)
 
     def test_reads_only_compared_entries(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "passes.jsonl"
             path.write_text("\n".join(json.dumps(item) for item in ({"kind": "start"}, entry("0.0.1", 1), {"kind": "end"})) + "\n", encoding="utf-8")
             self.assertEqual([item["pass"] for item in against.read_passes(path)], ["0.0.1"])
+            unhashed = entry("0.0.2", 1)
+            del unhashed["programs"][0]["hash"]
+            path.write_text(json.dumps(unhashed), encoding="utf-8")
+            self.assertEqual(against.read_passes(path)[0]["programs"][0]["hash"], "1 without a hash")
             path.write_text(json.dumps({"pass": "0.0.1", "compared": {"same": 1}}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 against.read_passes(path)

@@ -37,7 +37,17 @@ def read_passes(path):
     for entry in compared:
         if any(type(entry["compared"].get(band)) is not int for band in BANDS):
             raise ValueError(f"{path}: pass {entry.get('pass')} has no complete comparison")
+    number_unhashed(compared)
     return compared
+
+
+def number_unhashed(passes):
+    numbers = {}
+    for entry in passes:
+        for program in entry.get("programs", []):
+            if "hash" not in program:
+                number = numbers.setdefault((program["stage"], program["address"]), len(numbers) + 1)
+                program["hash"] = f"{number} without a hash"
 
 
 def share(entry, *bands):
@@ -50,7 +60,7 @@ def differs(entry, least):
 
 
 def programs(entry):
-    return {(program["stage"], program.get("hash", "without a hash")) for program in entry.get("programs", [])}
+    return {(program["stage"], program["hash"]) for program in entry.get("programs", [])}
 
 
 def suspects(passes, least):
