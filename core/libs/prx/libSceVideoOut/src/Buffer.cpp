@@ -38,6 +38,13 @@ AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, co
     return result;
 }
 
+int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum) {
+    for (int i = 0; i < bufferNum; ++i) {
+        if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
+    }
+    return cfg.groups[setIndex].occupied ? VIDEO_OUT_ERROR_INVALID_VALUE : 0;
+}
+
 namespace {
 
 AgcDriver::DisplayBuffer DescribeBufferMemory(const VideoOutBuffer& buffer, BufferAttributeGroup group) {
@@ -52,9 +59,8 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
     if (!group.ps4) {
-        for (int i = 0; i < bufferNum; i++) {
-            if (cfg.buffers[bufferIndexStart + i].Occupied()) return VIDEO_OUT_ERROR_SLOT_OCCUPIED;
-        }
+        const int refused = CheckBufferSlots_nid_no_patch(cfg, setIndex, bufferIndexStart, bufferNum);
+        if (refused != 0) return refused;
     }
     if (setIndex < 0) {
         for (int index = 0; index < VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX && setIndex < 0; ++index)
@@ -62,8 +68,6 @@ int CommitBufferGroup(const std::string& function, VideoOutConfig& cfg, int setI
         if (setIndex < 0) {
             throw std::runtime_error(function + ": VIDEO_OUT_ERROR_NO_EMPTY_SLOT");
         }
-    } else if (cfg.groups[setIndex].occupied) {
-        throw std::runtime_error(function + ": VIDEO_OUT_ERROR_INVALID_INDEX");
     }
     for (int i = 0; i < bufferNum; i++) {
         if (cfg.buffers[bufferIndexStart + i].Occupied()) {
@@ -169,6 +173,7 @@ void APS5_VABI sceVideoOutRemoveBufferAttributeOption(VideoOutBufferAttribute2* 
 
 int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIndexStart, const VideoOutBuffers* buffers, int bufferNum, const VideoOutBufferAttribute2* attribute, int category, void* option) try {
     if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (handle == VIDEO_OUT_HMD_HANDLE && !VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
@@ -186,7 +191,8 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (bufferIndexStart + bufferNum > VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_VALUE;
-    if (category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED) {
+    const bool hmdCategory = category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2 && cfg->busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+    if (!hmdCategory && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED && category != VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_CATEGORY");
     }
     VideoOutBufferAttribute2 attributeValue{};
@@ -197,9 +203,20 @@ int APS5_VABI sceVideoOutRegisterBuffers2(int handle, int setIndex, int bufferIn
     if (!GuestPtr<const VideoOutBuffers>(buffers).CopyIn(bufferValues.data(), static_cast<std::size_t>(bufferNum))) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
+    if (hmdCategory) {
+        for (int i = 0; i < bufferNum; ++i) {
+            std::array<std::uint64_t, 2> pair{};
+            std::uint64_t record = 0;
+            if (!GuestPtr<const std::uint64_t>(bufferValues[i].data).CopyIn(pair.data(), pair.size()) || pair[1] != 2
+                || !GuestPtr<const std::uint64_t>(reinterpret_cast<const void*>(pair[0])).CopyIn(&record, 1)) {
+                throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+            }
+            bufferValues[i].data = reinterpret_cast<const void*>(record >> 24);
+        }
+    }
     BufferAttributeGroup group{};
     group.attribute = attributeValue;
-    group.category = category;
+    group.category = hmdCategory ? VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED : category;
     group.occupied = true;
     const int committed = CommitBufferGroup(__func__, *cfg, setIndex, bufferIndexStart, bufferValues.data(), bufferNum, group);
     return committed < 0 ? committed : 0;

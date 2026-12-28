@@ -154,7 +154,7 @@ struct Preflight {
         const auto& map = Map(base);
         for (unsigned index = 0; index < map.common.size; ++index) {
             const auto& header = map.common.buffer[index];
-            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key)];
+            text += NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key.Name().value())];
             text += ": " + Contents(header.value.impl) + "\n";
         }
         Require(map.uncommon.size == 0);
@@ -288,9 +288,12 @@ static void TestRequestHeaders() {
     }
     {
         Request request;
-        request.Set("Content-Type", "text/plain\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
+        request.Set("Content-Type", "text/html\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
         Preflight preflight(request);
         Require(preflight.RequestHeaders() == "accept,content-type");
+        request.Set("Content-Type", "text/plain\t;charset=utf-8");
+        Preflight form(request);
+        Require(form.RequestHeaders() == "accept");
     }
     {
         Request request;

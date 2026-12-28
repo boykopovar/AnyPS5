@@ -262,7 +262,7 @@ std::vector<GuestVmEntry> GuestVmEntries() {
         entry.start = start;
         entry.end = end;
         VirtualQueryInfo info{};
-        if (sceKernelVirtualQuery(reinterpret_cast<const void*>(start), 0, &info, sizeof(info)) == 0) entry.protection = info.protection & 7;
+        if (QueryGuestRange(start, info)) entry.protection = info.protection & 7;
         entries.push_back(entry);
     }
     return entries;
@@ -368,11 +368,7 @@ std::int64_t APS5_VABI sysconf_nid_postfix(int name) {
             break;
         case 57: // _SC_NPROCESSORS_CONF
         case 58: // _SC_NPROCESSORS_ONLN
-#ifdef _WIN32
-            result = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-            result = ::sysconf(name == 57 ? _SC_NPROCESSORS_CONF : _SC_NPROCESSORS_ONLN);
-#endif
+            result = 16;
             break;
         case 72:
             result = 255;

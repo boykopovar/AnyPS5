@@ -30,6 +30,7 @@
 #include "prx/libSceNKWebKit/src/HtmlTokenizer.hpp"
 
 #include "prx/libSceNKWebKit/src/HtmlEntities.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -451,6 +452,10 @@ Tokenizer::Step Tokenizer::processCharacter(InputStream& source) {
         appendText(u']');
         return reconsumeIn(State::CdataSection);
     case State::CdataSectionDoubleRightSquareBracket:
+        if (character == u']' && ProgramWebKitVersion() == WebKitVersion::V616) {
+            appendText(u']');
+            return advanceTo(source, State::CdataSectionDoubleRightSquareBracket);
+        }
         if (character == u'>') return advanceTo(source, State::Data);
         appendText("]]");
         return reconsumeIn(State::CdataSection);

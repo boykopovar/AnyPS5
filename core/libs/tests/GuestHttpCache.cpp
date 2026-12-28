@@ -788,6 +788,164 @@ void TestMemoryPool() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestMemoryPoolWriteValidation() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = static_cast<std::size_t>(info.dwPageSize);
+    auto* guardBase = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* roBase = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(guardBase != nullptr && roBase != nullptr);
+    DWORD oldProtect = 0;
+    std::memset(guardBase, 0xa5, pageSize);
+    std::memset(roBase, 0xa5, pageSize);
+    Require(VirtualProtect(guardBase + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+    Require(VirtualProtect(roBase, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = rawPageSize > 0 ? static_cast<std::size_t>(rawPageSize) : 4096;
+    auto* guardBase = static_cast<std::uint8_t*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* roBase = static_cast<std::uint8_t*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardBase != MAP_FAILED && roBase != MAP_FAILED);
+    std::memset(guardBase, 0xa5, pageSize);
+    std::memset(roBase, 0xa5, pageSize);
+    Require(mprotect(guardBase + pageSize, pageSize, PROT_NONE) == 0);
+    Require(mprotect(roBase, pageSize, PROT_READ) == 0);
+#endif
+    auto* guard = guardBase + pageSize;
+    auto* roReq = reinterpret_cast<Request*>(roBase);
+    auto* roResp = reinterpret_cast<Response*>(roBase);
+    auto* roSize = reinterpret_cast<std::size_t*>(roBase);
+    const auto allSentinel = [](const std::uint8_t* ptr, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptr[i] != 0xa5) return false;
+        }
+        return true;
+    };
+
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://pool-guard/hit", {{"Cache-Control", "max-age=600"}}, "body");
+    const Request hitQuery{0, 0, "http://pool-guard/hit", 0, nullptr};
+    std::size_t hitSize = 0;
+    std::int32_t result = -1;
+    Response response{};
+    Request next{};
+    const int hitReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitReq > 0);
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitReq, &hitQuery, nullptr, nullptr, &result, nullptr, &hitSize, 0) == 0 && result == 1);
+    Require(hitSize > 0 && hitSize <= pageSize);
+    Require(sceHttpCacheDeleteRequest(hitReq) == 0);
+
+    std::array<std::uint8_t, 512> pool{};
+    pool.fill(0xa5);
+    const int hitRoRespReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitRoRespReq > 0);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitRoRespReq, &hitQuery, roResp, nullptr, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && ReadAll(hitRoRespReq).empty());
+    Require(sceHttpCacheDeleteRequest(hitRoRespReq) == 0);
+
+    const int hitGuardReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(hitGuardReq > 0);
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8) && ReadAll(hitGuardReq).empty());
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, guard - hitSize, nullptr, hitSize + 16) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - hitSize, hitSize) && ReadAll(hitGuardReq).empty());
+    Require(sceHttpCacheRetrieveWithMemoryPool(hitGuardReq, &hitQuery, &response, nullptr, &result, pool.data(), nullptr, hitSize) == 0 && result == 1 && response.contentLength == 4);
+    Require(sceHttpCacheDeleteRequest(hitGuardReq) == 0);
+
+    Cached(exchange, "http://pool-guard/reval", {{"Cache-Control", "no-cache, max-age=60"}, {"ETag", "\"r1\""}}, "rev");
+    const Request revalQuery{0, 0, "http://pool-guard/reval", 0, nullptr};
+    const int revalRoReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(revalRoReq > 0);
+    pool.fill(0xa5);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, roReq, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()));
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, &next, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8) && next.url == nullptr);
+    Require(sceHttpCacheRetrieveWithMemoryPool(revalRoReq, &revalQuery, nullptr, &next, &result, pool.data(), nullptr, pool.size()) == 0 && result == 2 && next.url != nullptr);
+    Require(sceHttpCacheDeleteRequest(revalRoReq) == 0);
+
+    Cached(exchange, "http://pool-guard/swr", {{"Cache-Control", "max-age=60, stale-while-revalidate=600"}, {"ETag", "\"s1\""}}, "swr");
+    Cached(exchange, "http://pool-guard/reval-ro", {{"Cache-Control", "max-age=60"}, {"ETag", "\"o1\""}}, "old");
+    Advance(120);
+
+    const Request swrQuery{0, 0, "http://pool-guard/swr", 0, nullptr};
+    const int swrSizeRoReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrSizeRoReq > 0);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrSizeRoReq, &swrQuery, nullptr, nullptr, &result, nullptr, roSize, 0) == InvalidValue && errno == 71);
+    Require(ReadAll(swrSizeRoReq).empty());
+    std::size_t swrTotalSize = 0;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrSizeRoReq, &swrQuery, nullptr, nullptr, &result, nullptr, &swrTotalSize, 0) == 0 && result == 2);
+    Require(swrTotalSize > 16 && swrTotalSize <= pool.size() && swrTotalSize <= pageSize);
+    Require(sceHttpCacheDeleteRequest(swrSizeRoReq) == 0);
+
+    const int swrShortReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrShortReq > 0);
+    pool.fill(0xa5);
+    next = Request{};
+    response = Response{};
+    std::size_t untouchedSize = 7;
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrShortReq, &swrQuery, &response, &next, &result, pool.data(), &untouchedSize, swrTotalSize - 1) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0 && response.headers == nullptr && untouchedSize == 7);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrShortReq, &swrQuery, nullptr, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0);
+    Require(sceHttpCacheDeleteRequest(swrShortReq) == 0);
+
+    const int swrReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(swrReq > 0);
+    pool.fill(0xa5);
+    next = Request{};
+    response = Response{};
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, roResp, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()) && next.url == nullptr && next.headerCount == 0 && ReadAll(swrReq).empty());
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, &response, &next, &result, guard - (swrTotalSize - 1), &untouchedSize, swrTotalSize) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - (swrTotalSize - 1), swrTotalSize - 1) && next.url == nullptr && next.headerCount == 0 && ReadAll(swrReq).empty());
+    Require(sceHttpCacheRetrieveWithMemoryPool(swrReq, &swrQuery, &response, &next, &result, pool.data(), &untouchedSize, swrTotalSize) == 0 && result == 2);
+    Require(next.headerCount == 1 && response.headerCount == 4);
+    Require(sceHttpCacheDeleteRequest(swrReq) == 0);
+
+    const Request revalRoQuery{0, 0, "http://pool-guard/reval-ro", 0, nullptr};
+    const int revalPoolReq = sceHttpCacheCreateRequest(exchange.cache, InitialUser);
+    Require(revalPoolReq > 0);
+    Require(sceHttpCacheRetrieve(revalPoolReq, &revalRoQuery, &response, &next, &result) == 0 && result == 2);
+    const Header refreshed[]{{"Cache-Control", "max-age=3600"}};
+    const ResponseHeader notModified{304, 0, 1, refreshed};
+    pool.fill(0xa5);
+    errno = 71;
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, roResp, &result, pool.data(), nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(pool.data(), pool.size()));
+    std::memset(guardBase, 0xa5, pageSize);
+    errno = 71;
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, &response, &result, guard - 8, nullptr, pool.size()) == InvalidValue && errno == 71);
+    Require(allSentinel(guard - 8, 8));
+    Require(exchange.Retrieve("http://pool-guard/reval-ro") == 0 && exchange.result == 2);
+    exchange.Done();
+    Require(sceHttpCacheRevalidateWithMemoryPool(revalPoolReq, &notModified, &response, &result, pool.data(), nullptr, pool.size()) == 0 && result == 1);
+    Require(sceHttpCacheDeleteRequest(revalPoolReq) == 0);
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+
+#ifdef _WIN32
+    Require(VirtualFree(guardBase, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(roBase, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardBase, pageSize * 2) == 0);
+    Require(munmap(roBase, pageSize) == 0);
+#endif
+}
+
 void TestTrailingEqualsDirective() {
     Exchange exchange{sceHttpCacheInit(0)};
     Cached(exchange, "http://trailing-eq/hit", {{"Cache-Control", "max-age=60="}, {"ETag", "\"t1\""}}, "ok");
@@ -856,6 +1014,7 @@ int main() {
     TestPublicResponses();
     TestTags();
     TestMemoryPool();
+    TestMemoryPoolWriteValidation();
     TestTrailingEqualsDirective();
     TestCacheInfoAndPoolRequest();
     {

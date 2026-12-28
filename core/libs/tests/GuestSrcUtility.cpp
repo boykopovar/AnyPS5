@@ -516,6 +516,8 @@ void CheckOutputRejectedBeforeAllocation() {
     const pid_t probe = fork();
     Require(probe >= 0, "fork must succeed");
     if (probe == 0) {
+        void* reserved = mmap(nullptr, Span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reserved == MAP_FAILED) _exit(54);
         struct rusage probeBefore {};
         if (getrusage(RUSAGE_SELF, &probeBefore) != 0) _exit(50);
         std::vector<std::uint8_t> resident;
@@ -559,6 +561,34 @@ void CheckOutputRejectedBeforeAllocation() {
     Require(waitpid(child, &status, 0) == child, "the child must finish");
     Require(WIFEXITED(status), "the output refusal must stay inside the export");
     Require(WEXITSTATUS(status) == 0, "an unwritable output must be refused before the input frame vector is allocated");
+}
+
+void CheckDelayQueryUnderProbeFailure() {
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork must succeed");
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        const int delay = sceSrcUtilityGetDelaySamples(22050, 44100);
+        if (delay <= 0) _exit(23);
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child, "the child must finish");
+    Require(WIFEXITED(status), "the delay query under probe failure must stay inside the export");
+    Require(WEXITSTATUS(status) == 0, "a valid rate-only query must return a delay when the probe cannot read the host map");
 }
 #endif
 
@@ -615,6 +645,9 @@ int main() {
         std::fprintf(stderr, "the process parameters fixture could not be installed\n");
         return 2;
     }
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_LEAK__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckDelayQueryUnderProbeFailure();
+#endif
     CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();

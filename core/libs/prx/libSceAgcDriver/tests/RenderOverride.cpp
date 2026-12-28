@@ -5,6 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <stdlib.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -27,6 +30,35 @@ void WriteState(const std::filesystem::path& path, const char* text, std::filesy
         file << text;
     }
     std::filesystem::last_write_time(path, stamp);
+}
+#ifndef _WIN32
+void RetriesAfterFailedOpen(const std::filesystem::path& path, std::filesystem::file_time_type stamp) {
+    WriteState(path, "disable_cull=1\n", stamp);
+    rlimit limit{};
+    Require(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    const rlimit none{0, limit.rlim_max};
+    Require(setrlimit(RLIMIT_NOFILE, &none) == 0);
+    const bool loaded = AgcDriver::Graphics::PollRenderOverride();
+    Require(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    Require(!loaded);
+    Require(!AgcDriver::Graphics::CurrentRenderOverride().Any());
+    Require(AgcDriver::Graphics::PollRenderOverride());
+    Require(AgcDriver::Graphics::CurrentRenderOverride().disableCull);
+}
+#endif
+
+void RetriesAfterFailedRead(const std::filesystem::path& path, std::filesystem::file_time_type stamp) {
+    WriteState(path, "disable_blend=1\n", stamp);
+    Require(AgcDriver::Graphics::PollRenderOverride());
+    std::filesystem::remove(path);
+    std::filesystem::create_directory(path);
+    const auto unread = std::filesystem::last_write_time(path);
+    Require(!AgcDriver::Graphics::PollRenderOverride());
+    Require(AgcDriver::Graphics::CurrentRenderOverride().disableBlend);
+    std::filesystem::remove(path);
+    WriteState(path, "disable_dcc=1\n", unread);
+    Require(AgcDriver::Graphics::PollRenderOverride());
+    Require(AgcDriver::Graphics::CurrentRenderOverride().disableDcc);
 }
 
 }
@@ -66,6 +98,10 @@ int main() {
     WriteState(path, "force_opaque_alpha=1\nfallback_magenta=1\n", first + std::chrono::seconds(4));
     Require(AgcDriver::Graphics::PollRenderOverride());
     Require(!AgcDriver::Graphics::CurrentRenderOverride().Any());
+#ifndef _WIN32
+    RetriesAfterFailedOpen(path, first + std::chrono::seconds(6));
+#endif
+    RetriesAfterFailedRead(path, first + std::chrono::seconds(8));
     Require(!AgcDriver::Graphics::ConsumeShaderReload());
     AgcDriver::Graphics::TriggerShaderReload();
     Require(AgcDriver::Graphics::ConsumeShaderReload());
