@@ -6447,7 +6447,8 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
                 const bool importsDisjoint = (proved.importSet == stamp.importSet && proved.retired == stamp.retired) || ImportChangesOverlap(proved.importSet, proved.importSet != stamp.importSet, proved.retired, proved.retired != stamp.retired, &ShaderResources::ImportOverlapProbe, this) == ImportChangeOverlap::Disjoint;
                 bool allocationsDisjoint = proved.allocations == stamp.allocations;
                 if (importsDisjoint && !allocationsDisjoint) {
-                    static thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+                    struct AllocationChangesTag {};
+                    auto& changes = ThreadScratch<std::vector<std::pair<std::uint64_t, std::uint64_t>>, AllocationChangesTag>();
                     changes.clear();
                     std::uint64_t current = 0;
                     allocationsDisjoint = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(proved.allocations, changes, current) && current == stamp.allocations && std::none_of(changes.begin(), changes.end(), [&](const auto& span) { return overlapsImportChange(span.first, span.second); });

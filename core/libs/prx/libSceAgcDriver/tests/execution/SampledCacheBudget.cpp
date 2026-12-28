@@ -967,6 +967,7 @@ void remappedEpochTests(Context context) {
         bool importProved = false;
         const bool importExited = reused(*resources, shader, importProved);
         Require(importExited && importProved, "an unrelated host import retirement kept a texture template off the epoch exit");
+        ClearHostImports(context.device);
     }
     resources.reset();
     ClearCachedTextures(context.device);

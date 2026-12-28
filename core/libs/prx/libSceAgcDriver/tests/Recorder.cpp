@@ -7100,19 +7100,26 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     AgcDriver::GuestMemory::MarkProofThread();
     recorder.Sync();
     constexpr std::size_t bytes = 4u << 20u;
+    constexpr std::size_t guard = 65536u;
     constexpr std::size_t elementBytes = 1u << 20u;
 #ifdef _WIN32
-    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* allocation = VirtualAlloc(nullptr, 2 * bytes + guard, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    void* block = std::aligned_alloc(65536, bytes);
+    void* allocation = std::aligned_alloc(65536, 2 * bytes + guard);
 #endif
-    Require(block != nullptr, "cannot allocate the imported epoch reuse block");
+    Require(allocation != nullptr, "cannot allocate the imported epoch reuse block");
+    struct FreeAllocation {
+        void* allocation;
+        ~FreeAllocation() {
 #ifdef _WIN32
-    void* other = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            VirtualFree(allocation, 0, MEM_RELEASE);
 #else
-    void* other = std::aligned_alloc(65536, bytes);
+            std::free(allocation);
 #endif
-    Require(other != nullptr, "cannot allocate the unrelated epoch reuse block");
+        }
+    } freeAllocation{allocation};
+    void* block = allocation;
+    void* other = static_cast<std::byte*>(allocation) + bytes + guard;
     std::memset(block, 0, bytes);
     std::memset(other, 0, bytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
@@ -7221,11 +7228,6 @@ bool importedEpochReuseTests(const Device& device, Recorder& recorder) {
     }
     static_cast<void>(HostImportFor(context, address, bytes));
     static_cast<void>(HostImportFor(context, otherAddress, bytes));
-#ifdef _WIN32
-    VirtualFree(other, 0, MEM_RELEASE);
-#else
-    std::free(other);
-#endif
     recorder.Sync();
     return true;
 }
