@@ -1,6 +1,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/LengthValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 #include "prx/libSceNKWebKit/tests/DumpedText.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
@@ -634,7 +636,9 @@ void TestBlendFromOperation() {
     auto* percentFromSelf = static_cast<WebCore::TranslateTransformOperation*>(percentFrom.m_ptr);
     auto mixed = BlendOp(toSelf, percentFrom.m_ptr, 0.5, false);
     auto* mixedOp = static_cast<WebCore::TranslateTransformOperation*>(mixed.m_ptr);
-    Require(GetX(mixedOp).isCalculated() && GetXSize(mixedOp, WebCore::FloatSize{200.0f, 100.0f}) == 50 + toSelf->m_x.m_intValue / 2.0);
+    const Length mixedX = GetX(mixedOp);
+    Require(mixedX.isCalculated() && GetXSize(mixedOp, WebCore::FloatSize{200.0f, 100.0f}) == 50 + toSelf->m_x.m_intValue / 2.0);
+    NKWebKit::Lengths::DerefCalculation(WebCore::FromProgramLength(mixedX).m_calculationValueHandle, __func__);
     D0(mixedOp);
 
     auto zeroProgress = BlendOp(toSelf, percentFrom.m_ptr, 0.0, false);

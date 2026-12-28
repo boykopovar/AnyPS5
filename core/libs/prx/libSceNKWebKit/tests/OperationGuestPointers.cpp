@@ -640,6 +640,7 @@ static void LeavesStreamAlone(const char* name, TDump dump) {
     unsigned length = 0;
     std::memcpy(&length, last + 16, sizeof(length));
     Require(length && !std::memcmp(last - sizeof(guard), guard, sizeof(guard)));
+    NKWebKit::WtfAbi::Clear(stream.text);
 }
 
 static void TestDumps() {
