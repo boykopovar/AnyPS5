@@ -2,4 +2,4 @@
 
 ## add Functional
 
-- [AvPlayer paused preview timing](../../../core/libs/prx/libSceAvPlayer/src/Source.cpp) preserves the paused clock when the first picture after a seek starts before the requested position. The console's exact clock behavior when polling a preview between picture timestamps is unmeasured.
+- The console's [paused clock behavior between picture timestamps](../../../core/libs/prx/libSceAvPlayer/src/Source.cpp) is unmeasured. Reading a preview on the host keeps the later of the clock and picture time.
