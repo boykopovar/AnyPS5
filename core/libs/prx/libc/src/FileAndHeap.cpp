@@ -1402,6 +1402,8 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
 }
 
 #ifdef _WIN32
+static bool WritingStream(std::FILE* native);
+
 static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes) {
     constexpr std::uintptr_t PageBytes = 0x1000;
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
@@ -1473,6 +1475,10 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     const int previousError = errno;
 #ifdef _WIN32
     if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
+        errno = previousError;
+        GuestFault_nid_no_patch("fread_nid_postfix");
+    }
+    if (!wholeWritable && WritingStream(handle)) {
         errno = previousError;
         GuestFault_nid_no_patch("fread_nid_postfix");
     }
