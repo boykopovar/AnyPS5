@@ -1438,6 +1438,34 @@ void TestHtileClearFollowsBinding(const Context& context) {
         Require(!clears(sharer), "a shader clear that " + settled + " on one surface was still taken by another one after a draw into the HTILE");
     }
 
+    for (const bool filled : {false, true}) {
+        for (const bool written : {true, false}) {
+            NoteHtileDepthClear(first.htileAddress, bytes);
+            if (filled) NoteDepthMetadataFill(first.address, static_cast<std::size_t>(DepthSliceBytes(extent, 4u)), 0x3f000000u);
+            static_cast<void>(lookup(context, {first.address, FormatR32Float, extent.width, extent.height}));
+            auto leaving = sharer;
+            leaving.htileAddress = second.htileAddress;
+            image = sharing[1].second;
+            Require(!clears(leaving), "a shader clear of an HTILE cleared the surface when it was bound with another HTILE");
+            image = sharing[0].second;
+            clearedImages.clear();
+            DepthSurfaceView(context, first, written);
+            Require(clearedImages.empty(), std::string("a shader clear that a sample had used up cleared the surface at its next ") + (written ? "" : "read-only ") + "bind, because another surface left the HTILE before");
+            image = sharing[1].second;
+            Require(clears(sharer) != written, written ? "a shader clear was still taken by a surface that came back after a draw into the HTILE" : "a read-only bind ended a shader clear that another surface still waits for");
+            DepthSurfaceView(context, first);
+        }
+    }
+
+    for (const bool earlier : {false, true}) {
+        start(first);
+        if (earlier) NoteHtileDepthClear(first.htileAddress, bytes);
+        AgcDriver::Graphics::HtileFillNote note;
+        NoteHtileDepthClear(first.htileAddress, bytes, bytes, note);
+        AgcDriver::Graphics::DropHtileFill(note);
+        Require(clears(first) == earlier, earlier ? "a dropped dispatch took an earlier shader clear of the same HTILE with it" : "a shader clear of a dispatch that was dropped cleared the surface bound with its HTILE");
+    }
+
     start(first);
     DepthSurfaceView(context, [&] {
         auto elsewhere = sharer;
@@ -1573,6 +1601,23 @@ void TestStencilClearHandedToDepthOnlyHtile(const Context& context) {
     DepthSurfaceView(context, next);
     Require(!clearedImages.empty(), "a pending stencil clear was not handed to the next surface of the stencil plane");
     Require(lastClearValue.stencil == ownerClear, "a stencil clear handed to a surface without stencil in its HTILE took the clear value of that surface");
+    ClearDepthSurfaces(context.device);
+
+    std::ranges::fill(words, 0xffffffffu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto elsewhere = owner;
+    elsewhere.htileAddress += bytes;
+    DepthSurfaceView(context, elsewhere);
+    DepthSurfaceView(context, owner);
+    std::fill(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(words.size() / 2u), 0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    NoteDepthMetadataFill(owner.htileAddress, bytes, 0u);
+    auto depthOnly = owner;
+    depthOnly.htileStencil = false;
+    depthOnly.clearStencil = 0x33u;
+    clearedImages.clear();
+    DepthSurfaceView(context, depthOnly);
+    Require(!clearedImages.empty() && lastClearValue.stencil == ownerClear, "a stencil clear through an HTILE took the clear value of a later bind without stencil in the same HTILE");
     ClearDepthSurfaces(context.device);
 }
 
