@@ -98,6 +98,26 @@ class PatchAdvisorJsonTests(unittest.TestCase):
         self.assertEqual(self.run_json(), (2, {"schemaVersion": 1, "status": "error", "entries": [],
                                               "error": "param.json must be an object"}))
 
+    def test_json_module_conflicts_fail_before_catalog_verification(self):
+        self.write_index([self.entry])
+        conflicts = (("--module-dir", "Media/Modules"), ("--executable", "eboot.bin"))
+        for option, value in conflicts:
+            for arguments in (("--skip-sce-module", option, value), (option, value, "--skip-sce-module")):
+                with self.subTest(arguments=arguments):
+                    output = io.StringIO()
+                    with patch.object(suggest_patches.subprocess, "run", side_effect=AssertionError("verification ran")), \
+                            contextlib.redirect_stdout(output):
+                        code = suggest_patches.main([
+                            "--catalog", str(self.catalog), "--param-json", str(self.param),
+                            "--input", str(self.input), "--relinker", str(self.relinker),
+                            "--json", *arguments,
+                        ])
+                    data = json.loads(output.getvalue())
+                    self.assertEqual(code, 2)
+                    self.assertEqual(data["status"], "error")
+                    self.assertIn(f"--skip-sce-module conflicts with {option}", data["error"])
+                    self.assertEqual(data["entries"], [])
+
     def test_json_verification_rejection_reasons(self):
         mismatch_out = ("mismatch: Media/Modules/module.prx va=0x1000 off=0x1000 expected 00 found 01\n"
                         "Verified 1 patches: 0 ok, 0 not-checked, 1 mismatch\n")

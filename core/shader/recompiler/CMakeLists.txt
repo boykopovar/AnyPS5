@@ -360,6 +360,7 @@ function(add_shader_recompiler target runtimeTarget)
             GcnImageTilingIndex
             GcnImagePitch
             GcnImagePow2Pad
+            GcnImageWords
             RuntimeAbi::HeapCapacity
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
