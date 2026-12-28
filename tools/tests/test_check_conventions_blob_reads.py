@@ -168,12 +168,9 @@ class PartialCloneTests(unittest.TestCase):
         os.chdir(root)
         try:
             check = Check(base, head)
-            check.code()
-            check.build()
-            check.repository()
-            check.docs()
-            check.workflows()
-            check.commits()
+            for name in ("code", "build", "shaders", "assembly", "repository", "docs", "debt_entries",
+                         "debt_fragments", "workflows", "commits", "env_reference"):
+                getattr(check, name)()
         finally:
             os.chdir(previous)
         return sorted(check.findings)
