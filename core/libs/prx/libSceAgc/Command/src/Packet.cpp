@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -163,9 +165,63 @@ private:
     const CommandBuffer* buffer;
 };
 
+struct Cursors {
+    std::uintptr_t bottom;
+    std::uintptr_t top;
+    std::uintptr_t up;
+    std::uintptr_t down;
+};
+
+constexpr std::chrono::milliseconds CursorChangeLimit{100};
+
+Cursors readCursors(const CommandBuffer& buffer) {
+    const auto load = [](std::uint32_t* const& cursor) {
+        return reinterpret_cast<std::uintptr_t>(std::atomic_ref(const_cast<std::uint32_t*&>(cursor)).load(std::memory_order_acquire));
+    };
+    Cursors cursors{load(buffer.bottom), load(buffer.top), load(buffer.cursor_up), load(buffer.cursor_down)};
+    if (cursors.down == 0) cursors.down = cursors.top;
+    return cursors;
+}
+
+const char* cursorFault(const Cursors& cursors) {
+    if (((cursors.bottom | cursors.top | cursors.up | cursors.down) & 3u) != 0) return "misaligned command buffer";
+    if (cursors.bottom > cursors.up || cursors.up > cursors.down || cursors.down > cursors.top) return "invalid command buffer cursors";
+    if (cursors.bottom == 0 && cursors.top != 0) return "null command buffer storage";
+    return nullptr;
+}
+
+Cursors settledCursors(const CommandBuffer& buffer, const char* function) {
+    auto cursors = readCursors(buffer);
+    const auto* fault = cursorFault(cursors);
+    if (fault == nullptr) return cursors;
+    const auto limit = std::chrono::steady_clock::now() + CursorChangeLimit;
+    while (fault != nullptr && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::yield();
+        cursors = readCursors(buffer);
+        fault = cursorFault(cursors);
+    }
+    Require(fault == nullptr, function, fault);
+    return cursors;
+}
+
+struct Space {
+    std::uint32_t* up;
+    std::uint32_t words;
+};
+
+Space availableSpace(const CommandBuffer& buffer, const char* function) {
+    const auto cursors = settledCursors(buffer, function);
+    const auto count = (cursors.down - cursors.up) / sizeof(std::uint32_t);
+    auto* const up = reinterpret_cast<std::uint32_t*>(cursors.up);
+    if (count <= buffer.reserved_dw) return {up, 0};
+    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
+    return {up, static_cast<std::uint32_t>(count - buffer.reserved_dw)};
+}
+
 const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
-                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock) {
-    if (AvailableWords(*buffer, function) >= count) return nullptr;
+                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, Space& space) {
+    space = availableSpace(*buffer, function);
+    if (space.words >= count) return nullptr;
     if (buffer->callback == nullptr) return "command buffer exhausted";
     if (count > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return "command buffer allocation overflow";
     bool grew;
@@ -174,15 +230,14 @@ const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char*
         grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
     }
     if (!grew) return "command buffer allocation callback failed";
-    if (AvailableWords(*buffer, function) < count) return "command buffer allocation callback returned insufficient space";
+    space = availableSpace(*buffer, function);
+    if (space.words < count) return "command buffer allocation callback returned insufficient space";
     return nullptr;
 }
 
-std::uint32_t* advanceCommandCursor(CommandBuffer* buffer, std::uint32_t count) {
-    auto* result = buffer->cursor_up;
-    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
-    buffer->cursor_up += count;
-    return result;
+bool advanceCommandCursor(CommandBuffer* buffer, std::uint32_t* from, std::uint32_t count) {
+    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(from), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+    return std::atomic_ref(buffer->cursor_up).compare_exchange_strong(from, from + count, std::memory_order_acq_rel);
 }
 
 std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const char* function, bool allowFailure) {
@@ -190,14 +245,14 @@ std::uint32_t* allocatePacket(CommandBuffer* buffer, std::uint32_t count, const 
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
     stripe.wait(serialized, buffer);
-    if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized)) {
-        Require(allowFailure, function, failure);
-        return nullptr;
-    }
-    auto* result = buffer->cursor_up;
-    AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(result), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
-    buffer->cursor_up += count;
-    return result;
+    Space space{};
+    do {
+        if (const auto* failure = reserveWords(buffer, count, function, stripe, serialized, space)) {
+            Require(allowFailure, function, failure);
+            return nullptr;
+        }
+    } while (!advanceCommandCursor(buffer, space.up, count));
+    return space.up;
 }
 
 }
@@ -216,17 +271,7 @@ CommandBufferAllocationScope::~CommandBufferAllocationScope() {
 }
 
 std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function) {
-    const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
-    const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
-    const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
-    const auto down = buffer.cursor_down != nullptr ? reinterpret_cast<std::uintptr_t>(buffer.cursor_down) : top;
-    Require(((bottom | top | up | down) & 3u) == 0, function, "misaligned command buffer");
-    Require(bottom <= up && up <= down && down <= top, function, "invalid command buffer cursors");
-    Require(bottom != 0 || top == 0, function, "null command buffer storage");
-    const auto count = (down - up) / sizeof(std::uint32_t);
-    if (count <= buffer.reserved_dw) return 0;
-    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
-    return static_cast<std::uint32_t>(count - buffer.reserved_dw);
+    return availableSpace(buffer, function).words;
 }
 
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
@@ -234,7 +279,8 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
     stripe.wait(serialized, buffer);
-    const auto* failure = reserveWords(buffer, count, function, stripe, serialized);
+    Space space{};
+    const auto* failure = reserveWords(buffer, count, function, stripe, serialized, space);
     Require(failure == nullptr, function, failure);
 }
 
@@ -252,16 +298,20 @@ std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t requi
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
     stripe.wait(serialized, buffer);
-    if (AvailableWords(*buffer, function) < required) {
+    Space space{};
+    do {
+        space = availableSpace(*buffer, function);
+        if (space.words >= required) continue;
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         if (required > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return nullptr;
         {
             const GrowScope growing(stripe, serialized, buffer);
             buffer->callback(buffer, required + buffer->reserved_dw, buffer->user_data);
         }
-        if (AvailableWords(*buffer, function) < required) return nullptr;
-    }
-    return advanceCommandCursor(buffer, count);
+        space = availableSpace(*buffer, function);
+        if (space.words < required) return nullptr;
+    } while (!advanceCommandCursor(buffer, space.up, count));
+    return space.up;
 }
 
 std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload, const char* function) {

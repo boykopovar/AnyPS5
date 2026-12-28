@@ -60,7 +60,7 @@ constexpr int GuestNonBlocking = 0x1200;
 constexpr short PollIn = 1;
 constexpr short PollOut = 4;
 
-enum class ServerMode { Exchange, DelayedExchange, HandshakeOnly, Reset, PendingWrite, RenegotiatePendingWrite, StalledAlert };
+enum class ServerMode { Exchange, ExchangeWithoutNotify, DelayedExchange, HandshakeOnly, Reset, PendingWrite, RenegotiatePendingWrite, StalledAlert };
 
 void Require(bool condition, int line) {
     if (condition) return;
@@ -227,7 +227,8 @@ struct Server {
                                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
                             }
                             mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>("pong"), 4);
-                            mbedtls_ssl_close_notify(&ssl);
+                            if (mode == ServerMode::ExchangeWithoutNotify) Check(shutdown(client.fd, 1) == 0);
+                            else mbedtls_ssl_close_notify(&ssl);
                         }
                     }
                     sawCloseNotify = AwaitCloseNotify(ssl);
@@ -311,6 +312,37 @@ void TestHandshakeAndExchange(Server& server) {
     Check(tls_read_nid_postfix(client, reply.data(), reply.size()) == -1);
     Check(tls_error_nid_postfix(client) != nullptr);
 
+    tls_free_nid_postfix(client);
+    tls_config_free_nid_postfix(config);
+    thread.join();
+    Check(server.sawCloseNotify);
+    Check(close_nid_postfix(sock) == 0);
+}
+
+void TestCloseAfterEof(Server& server, bool notified) {
+    auto thread = server.Spawn(notified ? ServerMode::Exchange : ServerMode::ExchangeWithoutNotify);
+    const int sock = OpenGuestSocket(server.port);
+    TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
+    TlsContext* client = tls_client_nid_postfix();
+    Check(client != nullptr && tls_configure_nid_postfix(client, config) == 0);
+    Check(tls_connect_socket_nid_postfix(client, sock, "localhost") == 0);
+    Check(tls_write_nid_postfix(client, "ping", 4) == 4);
+    std::array<char, 8> reply{};
+    std::size_t total = 0;
+    while (total < 4) {
+        const auto count = tls_read_nid_postfix(client, reply.data() + total, reply.size() - total);
+        Check(count > 0);
+        total += static_cast<std::size_t>(count);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Check(tls_read_nid_postfix(client, reply.data(), reply.size()) == 0);
+        Check(tls_error_nid_postfix(client) == nullptr);
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Check(tls_close_nid_postfix(client) == (notified ? 0 : -1));
+        const char* const error = tls_error_nid_postfix(client);
+        Check(notified ? error == nullptr : error != nullptr && std::strcmp(error, "EOF without close notify") == 0);
+    }
     tls_free_nid_postfix(client);
     tls_config_free_nid_postfix(config);
     thread.join();
@@ -903,7 +935,7 @@ void TestSystemCaFallback(Server& server) {
     }
 }
 
-std::vector<int> OfferedSuites(Server& server, const char* preset) {
+std::vector<int> OfferedSuites(Server& server, const char* preset, const char* rejected = nullptr) {
     std::vector<unsigned char> hello;
     std::thread thread([&server, &hello] {
         mbedtls_net_context client;
@@ -922,6 +954,7 @@ std::vector<int> OfferedSuites(Server& server, const char* preset) {
     const int sock = OpenGuestSocket(server.port);
     TlsConfig* config = MakeConfig(RootPem, sizeof(RootPem) - 1);
     Check(tls_config_set_ciphers_nid_postfix(config, preset) == 0);
+    if (rejected) Check(tls_config_set_ciphers_nid_postfix(config, rejected) == -1);
     TlsContext* client = tls_client_nid_postfix();
     Check(client != nullptr);
     Check(tls_configure_nid_postfix(client, config) == 0);
@@ -974,6 +1007,15 @@ void TestPresetCiphers(Server& server) {
     Check(OfferedSuites(server, "insecure") == all);
 }
 
+void TestCustomCiphers(Server& server) {
+    const char* mixed = "ADH:RC4-MD5:NULL-SHA:ECDHE-RSA-AES128-GCM-SHA256:AES128-SHA";
+    const auto expected = Negotiable({0x1302, 0x1303, 0x1301, 0xC02F, 0x002F});
+    Check(OfferedSuites(server, mixed) == expected);
+    Check(OfferedSuites(server, mixed, "bogus") == expected);
+    Check(OfferedSuites(server, "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:+ECDHE-RSA-AES128-SHA:!TLSv1.3") ==
+        Negotiable({0xC014, 0xC013}));
+}
+
 void TestReset(Server& server) {
     auto thread = server.Spawn(ServerMode::Reset);
     const int sock = OpenGuestSocket(server.port);
@@ -1006,6 +1048,8 @@ int main() {
     RegisterHeap();
     Server server;
     TestHandshakeAndExchange(server);
+    TestCloseAfterEof(server, false);
+    TestCloseAfterEof(server, true);
     TestImplicitHandshakeAndNoVerifyName(server, "mismatch.example");
     TestImplicitHandshakeAndNoVerifyName(server, nullptr);
     TestNonBlockingPoll(server);
@@ -1020,6 +1064,7 @@ int main() {
     TestErrors(server);
     TestSystemCaFallback(server);
     TestPresetCiphers(server);
+    TestCustomCiphers(server);
     TestReset(server);
     std::puts("libtls transport tests passed");
     return 0;

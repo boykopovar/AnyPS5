@@ -158,7 +158,11 @@ static void TestPcmBlockEnd() {
     Require(Flags(sampler) == (SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_PLAYING) && callbackFlags.empty());
 
     Ngs2SamplerVoiceState state{};
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(sceNgs2VoiceGetState(sampler, &state.voice_state, sizeof(Ngs2VoiceState) + 1) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+#else
     Require(sceNgs2VoiceGetState(sampler, &state.voice_state, sizeof(state) - 8) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+#endif
     Require(sceNgs2VoiceGetState(sampler, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
     Require(state.num_decoded_samples == Grain && state.decoded_data_size == Grain * 2 && state.user_data == 0x55);
     Require(state.waveform_data == pcm.data() + Grain);
@@ -172,6 +176,15 @@ static void TestPcmBlockEnd() {
         Require(sceNgs2VoiceGetState(sampler, &common.state, sizeof(common.state)) == SCE_NGS2_OK);
         Require(common.state.state_flags == state.voice_state.state_flags && common.state.error_code == state.voice_state.error_code);
         Require(common.before == UINT64_MAX && common.after == UINT64_MAX);
+        struct GuardedPs4State {
+            std::uint64_t before;
+            Ngs2Ps4SamplerVoiceState state;
+            std::uint64_t after;
+        } ps4{UINT64_MAX, {}, UINT64_MAX};
+        Require(sceNgs2VoiceGetState(sampler, reinterpret_cast<Ngs2VoiceState*>(&ps4.state), sizeof(ps4.state)) == SCE_NGS2_OK);
+        Require(ps4.state.num_decoded_samples == Grain && ps4.state.decoded_data_size == Grain * 2 && ps4.state.user_data == 0x55);
+        Require(ps4.state.waveform_data == pcm.data() + Grain);
+        Require(ps4.before == UINT64_MAX && ps4.after == UINT64_MAX);
     }
 #endif
 
@@ -598,6 +611,18 @@ static void TestPcmCallbackSetup() {
     }
 }
 
+static int APS5_VABI EnablePeakMeters(Ngs2UserFxProcessContext* context) {
+    const auto enable = [](uintptr_t voice, std::uint32_t id) {
+        Ngs2VoicePeakMeterParam peak{{sizeof(peak), 0, id}, 1, 0};
+        Require(sceNgs2VoiceControl(voice, &peak.header) == SCE_NGS2_OK);
+        peak.detect_type = 3;
+        Require(sceNgs2VoiceControl(voice, &peak.header) == SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE);
+    };
+    enable(context->user_data0, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER);
+    enable(context->user_data1, SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER);
+    return SCE_NGS2_OK;
+}
+
 static void TestPeakMeter() {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
@@ -649,6 +674,16 @@ static void TestPeakMeter() {
     peak.detect_type = 3;
     peak.header = {sizeof(peak), 0, SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER};
     Require(sceNgs2VoiceControl(submixer, &peak.header) == SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE);
+
+    peak.detect_type = 0;
+    Control(sampler, SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER, peak);
+    Control(submixer, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX, Ngs2SubmixerVoiceUserFxParam{{}, EnablePeakMeters, sampler, submixer, 0});
+    for (const float expected : {0.0f, 0.5f}) {
+        render();
+        Require(sceNgs2VoiceGetState(sampler, &samplerState.voice_state, sizeof(samplerState)) == SCE_NGS2_OK);
+        Require(sceNgs2VoiceGetState(submixer, &submixerState.voice_state, sizeof(submixerState)) == SCE_NGS2_OK);
+        Require(samplerState.peak_height == expected && submixerState.peak_height == expected);
+    }
 
     Ngs2SubmixerRackOption invalid{};
     invalid.rack_option.size = sizeof(invalid);
