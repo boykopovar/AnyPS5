@@ -261,7 +261,59 @@ void ConcurrentCase() {
     reader.Done();
 }
 
-void GpuBarrierCase(bool mixed, bool cpuAfter) {
+enum class GpuBarrier { ComputeOnly, Mixed, CpuAfter, Shutdown, ShutdownBeforeCpu, SubmitAfterStop };
+
+struct ComputeWait {
+    ISequence* sequence;
+    const void* lateShader;
+    std::atomic<bool> submit{false};
+    std::atomic<bool> submitted{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> returned{false};
+};
+
+void APS5_VABI WaitForCompute(void* argument, std::uint32_t) {
+    auto& wait = *static_cast<ComputeWait*>(argument);
+    wait.entered.store(true);
+    if (wait.lateShader != nullptr) {
+        Await(wait.submit);
+        Require(wait.sequence->DispatchCompute(wait.lateShader, nullptr, 1, 1, 1, nullptr) == 0);
+        wait.submitted.store(true);
+    }
+    Require(wait.sequence->Wait() == 0);
+    wait.returned.store(true);
+}
+
+void ShutdownWithComputeWait(Fixture& fixture, ISequence* sequence, std::uint32_t& gate, GpuBarrier mode, const void* shader) {
+    Context skipped;
+    if (mode == GpuBarrier::ShutdownBeforeCpu) Require(sequence->Dispatch(Job, &skipped, 1, nullptr) == 0);
+    if (mode == GpuBarrier::Shutdown) Require(sequence->SyncPoint() == 0);
+    ISequence* consumer = fixture.Create(nullptr);
+    ISequence* marker = fixture.Create(nullptr);
+    ComputeWait wait{sequence, mode == GpuBarrier::SubmitAfterStop ? shader : nullptr};
+    Require(consumer->Dispatch(WaitForCompute, &wait, 1, nullptr) == 0);
+    Await(wait.entered);
+    Context canceled;
+    Require(marker->Dispatch(Job, &canceled, 1, nullptr) == 0);
+    std::atomic<bool> stopped{false};
+    std::thread shutdown([&] {
+        fixture.Stop();
+        stopped.store(true);
+    });
+    Require(marker->Wait() == 0);
+    if (wait.lateShader != nullptr) {
+        wait.submit.store(true);
+        Await(wait.submitted);
+    }
+    Require(!stopped.load() && !wait.returned.load() && !canceled.entered.load());
+    std::atomic_ref<std::uint32_t>(gate).store(1);
+    shutdown.join();
+    Require(wait.returned.load() && !canceled.entered.load() && !skipped.entered.load());
+}
+
+void GpuBarrierCase(GpuBarrier mode) {
+    const bool mixed = mode == GpuBarrier::Mixed;
+    const bool cpuAfter = mode == GpuBarrier::CpuAfter;
     Fixture fixture;
     ISequence* sequence = fixture.Create(nullptr, true);
     alignas(256) static const std::array<std::uint32_t, 1> code{0xbf810000u};
@@ -287,12 +339,20 @@ void GpuBarrierCase(bool mixed, bool cpuAfter) {
         Await(context.entered);
     }
     Require(sequence->DispatchCompute(shader.data(), nullptr, 1, 1, 1, nullptr) == 0);
+    if (mode == GpuBarrier::SubmitAfterStop) {
+        ShutdownWithComputeWait(fixture, sequence, gate, mode, shader.data());
+        return;
+    }
     Require(sequence->SyncPoint() == 0);
     if (cpuAfter) {
         Require(sequence->Dispatch(Job, &context, 1, nullptr) == 0);
         Require(sequence->SyncPoint() == 0);
     }
     Require(sequence->DispatchCompute(shader.data(), nullptr, 1, 1, 1, nullptr) == 0);
+    if (mode == GpuBarrier::Shutdown || mode == GpuBarrier::ShutdownBeforeCpu) {
+        ShutdownWithComputeWait(fixture, sequence, gate, mode, shader.data());
+        return;
+    }
     context.released.store(true);
     std::atomic_ref<std::uint32_t>(gate).store(1);
     Require(sequence->Wait() == 0);
@@ -374,9 +434,12 @@ int main(int argc, char** argv) {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
-        GpuBarrierCase(false, false);
-        GpuBarrierCase(false, true);
-        GpuBarrierCase(true, false);
+        GpuBarrierCase(GpuBarrier::ComputeOnly);
+        GpuBarrierCase(GpuBarrier::CpuAfter);
+        GpuBarrierCase(GpuBarrier::Mixed);
+        GpuBarrierCase(GpuBarrier::Shutdown);
+        GpuBarrierCase(GpuBarrier::ShutdownBeforeCpu);
+        GpuBarrierCase(GpuBarrier::SubmitAfterStop);
         AgcDriverShutdown_nid_postfix();
         std::puts("job manager GPU profiler tests passed");
         return 0;

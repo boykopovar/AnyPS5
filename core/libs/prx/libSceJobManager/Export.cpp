@@ -413,6 +413,7 @@ void Sequence::Advance() {
             profileActive = true;
             profileCpu = true;
             if (!manager->running) {
+                FlushCompute(false);
                 if (outstanding == 0) CancelWaits();
                 return;
             }
@@ -424,8 +425,9 @@ void Sequence::Advance() {
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
-            if (!manager->running) {
-                if (outstanding == 0 && !item.encoded) CancelWaits();
+            if (!manager->running && !item.encoded) {
+                FlushCompute(false);
+                if (outstanding == 0) CancelWaits();
                 return;
             }
             if (!profileActive) Profile(3);
