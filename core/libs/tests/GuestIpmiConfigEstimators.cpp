@@ -26,6 +26,18 @@ int main() {
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(first) == 0x400, "Server::Config takes the larger first value");
     const std::uint64_t second[] = {0x500, 0x100};
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(second) == 0x600, "Server::Config takes the larger second value");
+
+    alignas(8) unsigned char object[0x40];
+    std::memset(object, 0x5a, sizeof(object));
+    Require(_ZN4IPMI4impl10ClientImpl12tryGetResultEjPiPvPmm(object, 0, nullptr, nullptr, nullptr, 0) == 0,
+            "ClientImpl::tryGetResult returns zero");
+    Require(_ZN4IPMI4impl10ClientImpl17invokeAsyncMethodEjPKvmPjPKNS_6Client12EventNotifeeE(object, 0, nullptr, 0, nullptr, nullptr) == 0,
+            "ClientImpl::invokeAsyncMethod returns zero");
+    Require(_ZN4IPMI4impl11SessionImpl11tryDispatchEPvm(object, nullptr, 0) == 0, "SessionImpl::tryDispatch returns zero");
+    for (std::size_t index = 0; index < sizeof(object); ++index) {
+        Require(object[index] == 0x5a, "the query leaves the object untouched");
+    }
+
     std::uint64_t above32Bits[] = {0xffffff80, 0};
     Require(_ZNK4IPMI6Server6Config29estimateTempWorkingMemorySizeEv(above32Bits) == 0x100000080,
             "Server::Config preserves a first estimate above 32 bits");
@@ -41,17 +53,6 @@ int main() {
             "Server::Config adds its overhead to equal 64-bit counts");
     Require(equalAbove32Bits[0] == 0x100000001 && equalAbove32Bits[1] == 0x100000001,
             "Server::Config changed equal input counts");
-
-    alignas(8) unsigned char object[0x40];
-    std::memset(object, 0x5a, sizeof(object));
-    Require(_ZN4IPMI4impl10ClientImpl12tryGetResultEjPiPvPmm(object, 0, nullptr, nullptr, nullptr, 0) == 0,
-            "ClientImpl::tryGetResult returns zero");
-    Require(_ZN4IPMI4impl10ClientImpl17invokeAsyncMethodEjPKvmPjPKNS_6Client12EventNotifeeE(object, 0, nullptr, 0, nullptr, nullptr) == 0,
-            "ClientImpl::invokeAsyncMethod returns zero");
-    Require(_ZN4IPMI4impl11SessionImpl11tryDispatchEPvm(object, nullptr, 0) == 0, "SessionImpl::tryDispatch returns zero");
-    for (std::size_t index = 0; index < sizeof(object); ++index) {
-        Require(object[index] == 0x5a, "the query leaves the object untouched");
-    }
 
     std::puts("libSceIpmi config estimator checks passed");
     return 0;
