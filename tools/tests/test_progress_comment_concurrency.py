@@ -105,6 +105,27 @@ class ProgressCommentConcurrencyTests(unittest.TestCase):
     def test_group_sits_on_the_job_that_carries_the_success_condition(self):
         self.assertEqual(problems(WORKFLOW.read_text(encoding="utf-8")), [])
 
+    def test_expression_wrapped_success_condition_is_accepted(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        wrapped = text.replace(f"if: {SUCCESS}", "if: ${{ " + SUCCESS + " }}", 1)
+        self.assertEqual(problems(wrapped), [])
+
+    def test_negated_and_extended_success_conditions_fail(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        failure = "job comment sets concurrency without the success condition"
+        mutations = {
+            "negated predicate": text.replace(f"if: {SUCCESS}", f"if: !({SUCCESS})", 1),
+            "success or failure": text.replace(
+                f"if: {SUCCESS}",
+                f"if: {SUCCESS} || github.event.workflow_run.conclusion == 'failure'",
+                1,
+            ),
+            "always-true suffix": text.replace(f"if: {SUCCESS}", f"if: {SUCCESS} || true", 1),
+        }
+        for mutation, changed in mutations.items():
+            with self.subTest(mutation=mutation):
+                self.assertIn(failure, problems(changed))
+
     def test_workflow_level_group_fails(self):
         self.assertIn("concurrency is set at workflow level", problems(OLD_WORKFLOW))
 
