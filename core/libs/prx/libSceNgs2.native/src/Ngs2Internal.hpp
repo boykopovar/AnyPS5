@@ -328,6 +328,7 @@ struct Ngs2Voice {
     std::vector<float> samples;
     std::vector<std::vector<float>> customBuffers;
     std::vector<std::vector<float>> peakMeterHistory;
+    std::vector<std::uint32_t> peakMeterFrames;
     std::uint32_t peakMeterMode = 0;
     std::uint32_t peakMeterCount = 0;
     std::uint32_t peakMeterCursor = 0;

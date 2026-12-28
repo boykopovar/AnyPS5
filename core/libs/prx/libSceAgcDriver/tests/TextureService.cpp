@@ -25,6 +25,7 @@
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
 #include "SoftwareLookupDevice.hpp"
+#include "execution/FixtureDeviceSelection.hpp"
 #include <SDL_loadso.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -165,17 +166,21 @@ private:
             const auto physicalFeatures2 = function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+            const auto selection = RequestedFixtureDeviceRequest();
             int selectedRank = -1;
+            std::uint32_t selectedDeviceIndex = 0;
             std::vector<VkExtensionProperties> available;
             VkPhysicalDeviceRobustness2FeaturesEXT supportedRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             std::uint32_t family = 0;
-            for (const auto physical : devices) {
+            for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+                const auto physical = devices[deviceIndex];
                 VkPhysicalDeviceProperties candidate{};
                 physicalProperties(physical, &candidate);
                 if (candidate.apiVersion < VK_API_VERSION_1_2) continue;
-                const int rank = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+                if (!FixtureDeviceMatchesRequest(candidate, deviceIndex, selection)) continue;
+                const int rank = FixtureDeviceRank(candidate.deviceType, selection);
                 if (rank <= selectedRank) continue;
                 std::uint32_t extCount = 0;
                 if (extensions(physical, nullptr, &extCount, nullptr) != VK_SUCCESS) continue;
@@ -215,6 +220,7 @@ private:
                 supported12 = features12;
                 supported = features;
                 family = candidateFamily;
+                selectedDeviceIndex = static_cast<std::uint32_t>(deviceIndex);
                 selectedRank = rank;
             }
             if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
@@ -289,7 +295,7 @@ private:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << (hostImports ? " (host memory imports)" : " (no host memory imports)") << '\n';
+            std::cout << "Vulkan device [" << selectedDeviceIndex << "]: " << properties.deviceName << (hostImports ? " (host memory imports)" : " (no host memory imports)") << '\n';
         } catch (...) {
             release();
             throw;
