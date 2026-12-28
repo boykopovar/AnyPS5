@@ -225,6 +225,7 @@ static void UpdateMainDevice(AudioOut2Context& context) {
         CloseDevice(current);
     }
     context.defaultOutput.clear();
+    context.hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     const auto device = OpenDevice(context);
     if (device == 0) context.nextDeviceRetry = Clock::now() + DEFAULT_OUTPUT_CHECK;
     std::lock_guard lock(context.lock);

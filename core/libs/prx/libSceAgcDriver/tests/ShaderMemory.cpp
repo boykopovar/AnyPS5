@@ -900,7 +900,7 @@ void verifyLayoutPairVariant(const ShaderRecompiler::SourceHandle& paired, const
         return p.location == q.location && p.sourceLocation == q.sourceLocation && p.flat == q.flat && p.perVertex == q.perVertex && p.custom == q.custom && p.flatP10 == q.flatP10;
     };
     require(a.vertexInputPatches == b.vertexInputPatches && a.memoryOffsetDword == b.memoryOffsetDword && a.shaderDataDwords == b.shaderDataDwords && a.imageMetadataDword == b.imageMetadataDword && a.runtimeImageCount == b.runtimeImageCount && a.runtimeImageResources == b.runtimeImageResources && a.registrationModule == b.registrationModule && a.bdaAbiVersion == b.bdaAbiVersion && a.runtimeAbiVersion == b.runtimeAbiVersion, "layout pair: the artifact's bindings or ABI differ from an isolated compile");
-    require(a.vertexInputs == b.vertexInputs && a.vertexOffsetSgpr == b.vertexOffsetSgpr && a.instanceOffsetSgpr == b.instanceOffsetSgpr && a.vertexOffsetShared == b.vertexOffsetShared && a.instanceOffsetShared == b.instanceOffsetShared && a.vertexOffsetConflict == b.vertexOffsetConflict && a.instanceOffsetConflict == b.instanceOffsetConflict && a.hostSubgroupSize == b.hostSubgroupSize, "layout pair: the artifact's vertex interface differs from an isolated compile");
+    require(a.vertexInputs == b.vertexInputs && a.vertexOffsetSgpr == b.vertexOffsetSgpr && a.instanceOffsetSgpr == b.instanceOffsetSgpr && a.vertexOffsetShared == b.vertexOffsetShared && a.instanceOffsetShared == b.instanceOffsetShared && a.observesVertexIndex == b.observesVertexIndex && a.vertexOffsetConflict == b.vertexOffsetConflict && a.instanceOffsetConflict == b.instanceOffsetConflict && a.hostSubgroupSize == b.hostSubgroupSize, "layout pair: the artifact's vertex interface differs from an isolated compile");
     require(a.parameterExports == b.parameterExports && std::ranges::equal(a.fragmentParameters, b.fragmentParameters, sameParameter) && a.barycentricEmulation.active == b.barycentricEmulation.active && a.barycentricEmulation.smooth == b.barycentricEmulation.smooth && a.barycentricEmulation.linear == b.barycentricEmulation.linear, "layout pair: the artifact's fragment interface differs from an isolated compile");
     const auto& x = left.info;
     const auto& y = right.info;
@@ -5755,6 +5755,13 @@ void verifyTableEdgeStore() {
     std::cout << "table edge store passed\n";
 }
 
+void TestMergedImageTableRanges() {
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Ranges ranges{{0x3000u, 16u}, {0x1010u, 16u}, {0x1000u, 16u}, {0x3000u, 16u}, {0x1008u, 4u}, {0x1030u, 8u}, {0u, 0x10000u}};
+    ShaderRecompiler::ResourceMaterializer::MergeRanges(ranges);
+    require(ranges == Ranges{{0u, 0x10000u}, {0x1000u, 32u}, {0x1030u, 8u}, {0x3000u, 16u}}, "image table ranges: repeated, contained and adjacent ranges were not merged, or a null base absorbed the ranges after it");
+}
+
 void verifySharedImageTableResolution() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -9148,6 +9155,51 @@ void verifyBindlessTablePushReuse() {
 #endif
 }
 
+#ifdef _WIN32
+void verifyBindlessTableHeldArming() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+    const std::span heap(reinterpret_cast<std::array<std::uint32_t, 8>*>(AllocateWatchedTable(65536u)), 2048u);
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    const auto first = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto second = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    std::fill_n(heap.begin(), 4u, first);
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(TableWholeCode, userData);
+    request.target.bindlessImages = true;
+    const auto capture = [&](const std::array<std::uint32_t, 8>& expected) {
+        const auto before = ResourceMaterializer::TableReuse().pushed;
+        AgcDriver::ShaderMemory memory({});
+        const auto result = memory.Capture(request);
+        const auto& column = result->snapshot.tables.tables.at(0);
+        require(column.words.at(column.codes.at(2)).dwords == expected, "bindless table held arming: a capture read a record's old words");
+        return ResourceMaterializer::TableReuse().pushed - before;
+    };
+    const auto address = reinterpret_cast<std::uintptr_t>(heap.data());
+    GuestArena::GuestArenaHoldArming_nid_no_patch(address, 4096u);
+    static_cast<void>(capture(first));
+    require(capture(first) == 0u && !GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(address, 4096u), "bindless table held arming: a table was armed or reused through the push channel while its arming was held");
+    heap[2] = second;
+    require(capture(second) == 0u && capture(second) == 0u, "bindless table held arming: a rewritten table was reused through the push channel while its arming was held");
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
+    heap[2] = first;
+    static_cast<void>(capture(first));
+    require(capture(first) != 0u, "bindless table held arming: a table written after the release was not reused through the push channel");
+    GuestArena::GuestArenaHoldArming_nid_no_patch(address, 4096u);
+    heap[2] = second;
+    static_cast<void>(capture(second));
+    GuestArena::GuestArenaReleaseArming_nid_no_patch(address, 4096u);
+    static_cast<void>(capture(second));
+    require(GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(address, 4096u) && capture(second) != 0u, "bindless table held arming: a table that did not change after the release was not armed and reused through the push channel");
+    heap[2] = first;
+    static_cast<void>(capture(first));
+    GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+}
+#endif
+
 struct TableRace {
     std::array<std::uint32_t, 8>* record = nullptr;
     std::array<std::uint32_t, 8> words{};
@@ -9421,6 +9473,47 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+}
+
+void* lowGcnMemory(std::size_t bytes) {
+    constexpr std::uint64_t GcnBufferBaseLimit = 1ull << 44u;
+#ifdef ANYPS5_ENABLE_ASAN
+    constexpr std::uintptr_t LowAddressHint = 0x60000000;
+#else
+    constexpr std::uintptr_t LowAddressHint = std::uintptr_t{1} << 40u;
+#endif
+#ifdef _WIN32
+    void* block = VirtualAlloc(reinterpret_cast<void*>(LowAddressHint), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (block == nullptr) block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = mmap(reinterpret_cast<void*>(LowAddressHint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (block == MAP_FAILED) block = nullptr;
+#endif
+    require(block != nullptr && reinterpret_cast<std::uintptr_t>(block) + bytes <= GcnBufferBaseLimit, "bindless GCN heap lowering: cannot allocate the image table below the 44-bit GCN buffer base limit");
+    return block;
+}
+
+void verifyBindlessGcnHeapLowering() {
+    using namespace ShaderRecompiler;
+    const std::vector<std::uint32_t> code{0xc0820100u, 0xc0840104u, 0xc0860108u, 0xc08e010cu, 0x7e200500u, 0x8f108510u, 0xc2ca0410u, 0xf09c0f00u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    const GuestShaderMode gcn(true);
+    struct Memory {
+        alignas(4096) TableTexture texture;
+        alignas(4096) TableGuest guest;
+    };
+    auto* const memory = new (lowGcnMemory(sizeof(Memory))) Memory;
+    auto& texture = memory->texture;
+    auto& guest = memory->guest;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data())) >> 8u;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (10u << 20u), 0x0000c003u, 0x90800facu, 0x00006000u, 0u, 0u, 0u});
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto request = TableRequest(code, userData);
+    request.target.bindlessImages = true;
+    const auto compiled = CompileTable(request);
+    require(compiled.result && compiled.result->bindlessHeap, "bindless GCN heap lowering: the image table of a GCN shader was not lowered to the bindless heap");
+    require(TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr, "bindless GCN heap lowering: bindless lowering kept an ImageTable binding");
+    std::cout << "Bindless GCN heap lowering passed\n";
 }
 
 void verifyMeshRuntimeImageAddress() {
@@ -12048,7 +12141,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQV0AAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUYAAAA=", "NVNQQUsAAAA=", "NVNQQVQAAAA=", "NVNQQV4AAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -14388,6 +14481,36 @@ void verifyScaledAndSliceFilteredSamplers() {
     require((valueOf(PipelineSpecialization::VolumeFilterBase + 1u) & VolumeFilter::NearestSlice) != 0u && valueOf(PipelineSpecialization::VolumeFilterBase) == 0u, "scaled and slice filtered samplers: only the 3D image's sampler has to filter slices");
 }
 
+void verifyGatheredHalfBorderSampler() {
+    using namespace ShaderRecompiler;
+    ImageResource plane{};
+    plane.resourceClass = ImageResourceClass::Sampled;
+    plane.numericClass = IrTextureNumericClass::Float;
+    plane.dimension = RdnaImageDimension::Dim2D;
+    plane.read = true;
+    const auto clampWord = [&](std::uint32_t uses, std::uint32_t word0) {
+        SamplerResource sampler{};
+        sampler.uses = uses;
+        ShaderInfo info;
+        info.images = {plane};
+        info.samplers = {sampler};
+        info.sampledPairs.push_back({0u, 0u, 0u});
+        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(plane));
+        ResourceSnapshot snapshot;
+        snapshot.images = {DescriptorValue{{0x00002000u, 0x03800000u, 0x0000c000u, 0x90000facu, 0u, 0u, 0u, 0u}, 8u}};
+        snapshot.samplers = {DescriptorValue{{word0, 0x00fff000u, 0x04000000u, 0u}, 4u}};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors.push_back({DescriptorBindingForImage(plane), {0u}});
+        allocation.layout.descriptors.push_back({DescriptorBindingKind::Samplers, {0u}});
+        DescriptorBindingBuilder{}.Populate(allocation, info, IrShaderStage::Compute, 0u, snapshot, {});
+        return allocation.bindings.back().guestDescriptor.at(0);
+    };
+    require(clampWord(SamplerUseExplicitLod, 0x124u) == 0x124u, "half border sampler: a sampler that no gather uses was changed");
+    require(clampWord(SamplerUseGather, 0x124u) == 0x136u, "half border sampler: a gather does not keep the border on X and Y");
+    require(clampWord(SamplerUseGather | SamplerUseExplicitLod, 0x124u) == 0x136u, "half border sampler: a sampler shared by a sample and a gather does not keep the border");
+    require(clampWord(SamplerUseGather, 0x114u) == 0x116u && clampWord(SamplerUseGather, 0x0a2u) == 0x0b2u, "half border sampler: a gather changed an axis that is not in mode 4");
+}
+
 void verifyNullVolumeUnnormalizedSampler() {
     using namespace ShaderRecompiler;
     ImageResource volume{};
@@ -16621,7 +16744,7 @@ void verifyGcnTableImageConversion() {
         const auto fault = resolved.map.at(bad + Abi::ImageRecordFlags);
         require((fault & Abi::PoisonFlag) != 0u, "GCN table image conversion: raw GCN descriptor in PS5 mode was not poisoned");
         const auto& poison = resolved.poison.at(fault & ~Abi::PoisonFlag);
-        require(poison.reason == Abi::PoisonReason::NumericClass, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on numeric class");
+        require(poison.reason == Abi::PoisonReason::Conversion, "GCN table image conversion: raw GCN descriptor in PS5 mode did not poison on the converted scaled format it reads as");
     }
 }
 
@@ -18098,6 +18221,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
+            TestMergedImageTableRanges();
             verifySharedImageTableResolution();
             verifySharedDecodeMemo();
             verifyColumnDecodeMemo();
@@ -18262,6 +18386,10 @@ int main(int argc, char** argv) {
             verifyBindlessTablePushReuse();
             verifyBindlessTablePushRace();
             verifyBindlessTablePushRace(true);
+            verifyBindlessGcnHeapLowering();
+#ifdef _WIN32
+            verifyBindlessTableHeldArming();
+#endif
             verifyMeshRuntimeImageAddress();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
@@ -18406,6 +18534,10 @@ int main(int argc, char** argv) {
         verifyBindlessTablePushReuse();
         verifyBindlessTablePushRace();
         verifyBindlessTablePushRace(true);
+        verifyBindlessGcnHeapLowering();
+#ifdef _WIN32
+        verifyBindlessTableHeldArming();
+#endif
         verifyMeshRuntimeImageAddress();
         verifyDescriptorPhis();
         verifyUniformTableImage();
@@ -18447,6 +18579,7 @@ int main(int argc, char** argv) {
         verifyNullVolumeUnnormalizedSampler();
     verifyAnisotropicUnnormalizedSampler();
         verifyScaledAndSliceFilteredSamplers();
+        verifyGatheredHalfBorderSampler();
         verifyDsSwizzleFftMode();
         verifyWaveUniformValues();
         verifyTwoLaneUniformValues();

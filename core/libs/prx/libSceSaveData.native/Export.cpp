@@ -19,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,6 +53,7 @@
 
 extern "C" {
 static int publish_transactions(const std::vector<const MountSlot*>& mounts);
+static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted);
 }
 
 static constexpr char SAVE_DIR[] = "_sd";
@@ -74,7 +76,10 @@ static std::mutex g_state_mutex;
 static std::deque<SaveDataEvent> g_events;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP = 1;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_BACKUP = 2;
+constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_MEMORY_SYNC = 3;
+constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP = 4;
 constexpr std::uint32_t SAVE_DATA_EVENT_TYPE_CONVERT = 5;
+constexpr std::size_t KEPT_SYNC_EVENTS_MAX = 1024;
 
 namespace {
 
@@ -164,14 +169,43 @@ bool InEventCallback() {
     return callbacks.delivering != nullptr && scePthreadEqual(scePthreadSelf(), callbacks.delivering) != 0;
 }
 
+template<typename Queue, typename Projection>
+void MakeRoomForSync(Queue& queue, const SaveDataEvent& added, Projection eventOf) {
+    if (added.type != SAVE_DATA_EVENT_TYPE_MEMORY_SYNC) return;
+    const auto isSync = [](const SaveDataEvent& event) { return event.type == SAVE_DATA_EVENT_TYPE_MEMORY_SYNC; };
+    if (static_cast<std::size_t>(std::ranges::count_if(queue, isSync, eventOf)) >= KEPT_SYNC_EVENTS_MAX) queue.erase(std::ranges::find_if(queue, isSync, eventOf));
+}
+
 void DeliverEvent(const SaveDataEvent& event) {
     auto& callbacks = Callbacks();
     {
         std::lock_guard lock(callbacks.mutex);
         if (callbacks.callback == nullptr || callbacks.worker == nullptr) return;
+        MakeRoomForSync(callbacks.pending, event, &EventDelivery::event);
         callbacks.pending.push_back({event, callbacks.callback, callbacks.userdata});
     }
     callbacks.wake.notify_all();
+}
+
+void KeepEvent(const SaveDataEvent& event) {
+    std::lock_guard lock(g_state_mutex);
+    MakeRoomForSync(g_events, event, std::identity{});
+    g_events.push_back(event);
+}
+
+void PostEvent(const SaveDataEvent& event) {
+    KeepEvent(event);
+    DeliverEvent(event);
+}
+
+void NameTitle(SaveDataEvent& event) {
+    AppTitleId title{};
+    try {
+        title = GetAppTitleId_nid_postfix();
+    } catch (const std::exception&) {
+        return;
+    }
+    std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
 }
 
 }
@@ -314,6 +348,10 @@ constexpr char MEM_DIR[] = "_sd_mem";
 constexpr std::size_t MEM_MAX_SIZE = 32u * 1024u * 1024u;
 constexpr std::uint32_t LEGACY_MEMORY_SLOT_COUNT = 4;
 std::mutex g_mem_mutex;
+
+std::string memory_dir_name(std::uint32_t slot) {
+    return slot == 0 ? "sce_sdmemory" : "sce_sdmemory" + std::to_string(slot);
+}
 
 std::string mem_path(std::int32_t user_id, std::uint32_t slot, const char* ext) {
     char buf[96];
@@ -605,7 +643,7 @@ extern "C" {
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     SaveDataCommitParam local{};
     if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
-    if (local.commit_mode != 0) NotImplemented_nid_no_patch(__func__);
+    if ((local.commit_mode & ~SAVE_DATA_COMMIT_MODE_BACKUP) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
     std::vector<const MountSlot*> mounts;
     for (const auto& slot : g_slots) {
@@ -614,6 +652,9 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     const int rc = publish_transactions(mounts);
     for (auto& slot : g_slots) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) slot.committed = rc == SAVE_DATA_OK;
+    }
+    if (rc == SAVE_DATA_OK && (local.commit_mode & SAVE_DATA_COMMIT_MODE_BACKUP) != 0) {
+        for (const auto* mounted : mounts) PostEvent(backup_mount(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP, *mounted));
     }
     SAVEDATA_TRACE("commit resource=%d mode=0x%x mounts=%zu -> 0x%08x", local.resource, local.commit_mode, mounts.size(), static_cast<unsigned>(rc));
     return rc;
@@ -2180,9 +2221,7 @@ static int setupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDat
     std::vector<char> legacyData;
     bool importLegacy = false;
     if (!have && localParam.user_id >= 0 && localParam.slot_id < LEGACY_MEMORY_SLOT_COUNT) {
-        std::string legacyDirectory = "sce_sdmemory";
-        if (localParam.slot_id != 0) legacyDirectory += std::to_string(localParam.slot_id);
-        const auto legacyPath = std::filesystem::path(SAVE_DIR) / legacyDirectory / std::to_string(localParam.user_id) / "memory.dat";
+        const auto legacyPath = std::filesystem::path(SAVE_DIR) / memory_dir_name(localParam.slot_id) / std::to_string(localParam.user_id) / "memory.dat";
         std::error_code error;
         const auto status = std::filesystem::status(legacyPath, error);
         if (error && error != std::errc::no_such_file_or_directory) return SAVE_DATA_ERROR_INTERNAL;
@@ -2238,25 +2277,31 @@ int APS5_VABI sceSaveDataSyncSaveDataMemory(const void* sync_param) {
     if (sync_param == nullptr) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    std::uint32_t syncWords[2]{};
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(syncWords, sync_param, sizeof(syncWords));
-    errno = savedErrno;
-    if (!copied) {
+    SaveDataMemorySync sync{};
+    if (!readGuest(static_cast<const SaveDataMemorySync*>(sync_param), sync)) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (g_initializations == 0) {
         return SAVE_DATA_ERROR_NOT_INITIALIZED;
     }
-    // Every Set already writes straight through to disk; sync only has to confirm the memory exists.
-    const auto user_id = static_cast<std::int32_t>(syncWords[0]);
-    const std::uint32_t slot_id = syncWords[1];
-    std::lock_guard<std::mutex> lk(g_mem_mutex);
-    replay_memory_journal(user_id, slot_id);
-    std::size_t size = 0;
-    if (!file_size_of(mem_path(user_id, slot_id, "bin"), &size)) {
-        return SAVE_DATA_ERROR_MEMORY_NOT_READY;
+    if (sync.option > SAVE_DATA_MEMORY_SYNC_BLOCKING) throw std::runtime_error("sceSaveDataSyncSaveDataMemory: unknown option " + std::to_string(sync.option));
+    {
+        std::lock_guard<std::mutex> lk(g_mem_mutex);
+        replay_memory_journal(sync.user_id, sync.slot_id);
+        std::size_t size = 0;
+        if (!file_size_of(mem_path(sync.user_id, sync.slot_id, "bin"), &size)) {
+            return SAVE_DATA_ERROR_MEMORY_NOT_READY;
+        }
     }
+    if (sync.option == SAVE_DATA_MEMORY_SYNC_BLOCKING) return SAVE_DATA_OK;
+    SaveDataEvent event{};
+    event.type = SAVE_DATA_EVENT_TYPE_MEMORY_SYNC;
+    event.error_code = SAVE_DATA_OK;
+    event.user_id = sync.user_id;
+    NameTitle(event);
+    const std::string dirName = memory_dir_name(sync.slot_id);
+    std::memcpy(event.dir_name.data, dirName.data(), dirName.size());
+    PostEvent(event);
     return SAVE_DATA_OK;
 }
 
@@ -2304,6 +2349,22 @@ int APS5_VABI sceSaveDataTransferringMount(const SaveDataTransferringMount* moun
     return rc;
 }
 
+static SaveDataEvent backup_mount(std::uint32_t type, const MountSlot& mounted) {
+    SaveDataEvent event{};
+    event.type = type;
+    event.error_code = SAVE_DATA_OK;
+    event.user_id = mounted.user_id;
+    NameTitle(event);
+    const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
+    std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
+    try {
+        backupSave(dirName);
+    } catch (const std::exception&) {
+        event.error_code = SAVE_DATA_ERROR_INTERNAL;
+    }
+    return event;
+}
+
 static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string* tracePoint, bool backup, bool invalidate = false) {
     SaveDataMountPoint localPoint{};
     if (!copy_mount_point(mount_point, &localPoint)) {
@@ -2311,10 +2372,6 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
     }
     if (tracePoint != nullptr) *tracePoint = localPoint.data;
     SaveDataEvent event{};
-    if (backup) {
-        event.type = SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP;
-        event.error_code = SAVE_DATA_OK;
-    }
     {
         std::lock_guard lock(g_slots_mutex);
         const int slot = find_slot_by_mount_point(localPoint.data);
@@ -2337,26 +2394,9 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
         }
         RemovePathAlias_nid_no_patch(mounted.mount_point.c_str());
         g_slots[slot] = MountSlot{};
-        if (backup) {
-            const AppTitleId title = GetAppTitleId_nid_postfix();
-            const std::string dirName = std::filesystem::path(mounted.real_path).filename().string();
-            event.user_id = mounted.user_id;
-            std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
-            std::memcpy(event.dir_name.data, dirName.data(), std::min(dirName.size(), sizeof(event.dir_name.data) - 1));
-            try {
-                backupSave(dirName);
-            } catch (const std::exception&) {
-                event.error_code = SAVE_DATA_ERROR_INTERNAL;
-            }
-        }
+        if (backup) event = backup_mount(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP, mounted);
     }
-    if (backup) {
-        {
-            std::lock_guard lock(g_state_mutex);
-            g_events.push_back(event);
-        }
-        DeliverEvent(event);
-    }
+    if (backup) PostEvent(event);
     return SAVE_DATA_OK;
 }
 
@@ -2434,8 +2474,7 @@ static int convert(const SaveDataConvert* param, std::string* traceDir, int* tra
     event.error_code = SAVE_DATA_OK;
     event.user_id = localConvert.user_id;
     event.dir_name = localDirName;
-    std::lock_guard lock(g_state_mutex);
-    g_events.push_back(event);
+    KeepEvent(event);
     return SAVE_DATA_OK;
 }
 
@@ -2579,11 +2618,7 @@ int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
         } catch (const std::exception&) {
         }
     }
-    {
-        std::lock_guard state(g_state_mutex);
-        g_events.push_back(event);
-    }
-    DeliverEvent(event);
+    PostEvent(event);
     return SAVE_DATA_OK;
 }
 

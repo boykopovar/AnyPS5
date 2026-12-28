@@ -49,7 +49,9 @@ public:
         if (covered && afterArmed) std::exchange(afterArmed, nullptr)();
         return covered;
     }
+    bool ArmingHeld(std::uint64_t, std::size_t) override { return held; }
     bool armable = true;
+    bool held = false;
     void (*duringArm)() = nullptr;
     std::function<void()> afterArmed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> armed;
@@ -170,6 +172,16 @@ void tableWatchTests() {
     Require(token != 0u && watch.Unchanged(address, bytes, token), "an armed table was not vouched for");
     store();
     Require(!watch.Unchanged(address, bytes, token), "a table was vouched for after a store into it");
+    pages.held = true;
+    const auto arms = pages.armed.size();
+    const auto deferred = watch.Watch(address, bytes);
+    Require(deferred == AgcDriver::TablePushWatch::Deferred && !watch.Unchanged(address, bytes, deferred) && pages.armed.size() == arms, "a table whose arming is held was armed, vouched for or not reported as deferred");
+    pages.held = false;
+    const auto released = watch.Watch(address, bytes);
+    Require(released != 0u && released != AgcDriver::TablePushWatch::Deferred && watch.Unchanged(address, bytes, released), "a table was not vouched for once its arming was released");
+    pages.armed.clear();
+    pages.armable = false;
+    Require(watch.Watch(address, bytes) == 0u, "a table that cannot be armed was reported as deferred");
 }
 
 void trackerNoticeTests() {

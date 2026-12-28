@@ -110,6 +110,33 @@ std::uint64_t GuestAliasSerial() {
 #endif
 }
 
+struct ImportFirstUse {
+    std::uint64_t base = 0;
+    std::shared_ptr<ImportArmingHold> hold;
+    std::uint64_t recorder = 0;
+    std::uint64_t serial = 0;
+    std::shared_ptr<std::atomic<bool>> discarded;
+};
+
+class ImportArmingHold {
+public:
+    ImportArmingHold(std::uint64_t address, std::uint64_t bytes) : address(static_cast<std::uintptr_t>(address)), bytes(static_cast<std::size_t>(bytes)) {
+        GuestArena::GuestArenaHoldArming_nid_no_patch(this->address, this->bytes);
+    }
+    ~ImportArmingHold() { Release(); }
+    ImportArmingHold(const ImportArmingHold&) = delete;
+    ImportArmingHold& operator=(const ImportArmingHold&) = delete;
+    bool Released() const { return released.load(std::memory_order_acquire); }
+    void Release() {
+        if (!released.exchange(true, std::memory_order_acq_rel)) GuestArena::GuestArenaReleaseArming_nid_no_patch(address, bytes);
+    }
+
+private:
+    std::uintptr_t address;
+    std::size_t bytes;
+    std::atomic<bool> released{false};
+};
+
 namespace {
 
 using GuestViews = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
@@ -579,6 +606,9 @@ struct HostImports {
     std::map<std::uint64_t, PendingSettle> pendingSettles;
     std::vector<std::uint64_t> settleWanted;
     std::vector<std::uint64_t> settleReady;
+    std::set<std::uint64_t> firstUsesWanted;
+    std::vector<ImportFirstUse> firstUses;
+    std::uint64_t firstUsesRecorded = 0;
     std::chrono::steady_clock::time_point settlePolled{};
     std::uint64_t settlesSubmitted = 0;
     std::uint64_t settlesWaited = 0;
@@ -908,6 +938,7 @@ std::atomic<std::uint64_t> retiredImports{0};
 void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
 #ifdef _WIN32
     auto* reading = forgetSettle(state, it->first);
+    state.firstUsesWanted.erase(it->first);
 #endif
     state.pendingImports.erase(it->first);
     // Results shadowed for the import reach its (old) buffer first where the memory is still a
@@ -1095,7 +1126,11 @@ const char* createHostPointerImport(const Context& context, HostImport& entry, V
     }
     const VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host};
     bool allocated = false;
+#ifdef _WIN32
+    if (entry.alias == nullptr) entry.armingHold = std::make_shared<ImportArmingHold>(entry.base, entry.bytes);
+#endif
     const char* const step = bindImport(context, entry, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, &import, pointer.memoryTypeBits, allocated, failure, true);
+    if (step != nullptr) entry.armingHold.reset();
     if (step != nullptr || context.driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY) entry.writableHold.reset();
     return step;
 }
@@ -1616,7 +1651,10 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         }
     }
     if (alias != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
-    if (step == nullptr) settledImports.fetch_add(1, std::memory_order_relaxed);
+    if (step == nullptr) {
+        if (entry.armingHold != nullptr) entry.armingHold->Release();
+        settledImports.fetch_add(1, std::memory_order_relaxed);
+    }
     return step;
 }
 
@@ -1663,9 +1701,19 @@ const char* prepareSettleBatch(const Context& context, ImportSettle& settle, Set
     return nullptr;
 }
 
+std::atomic<bool> firstUsesDue{false};
+
+void wantFirstUse(HostImports& state, std::uint64_t base) {
+    const auto import = state.imports.find(base);
+    if (import == state.imports.end() || import->second.armingHold == nullptr || import->second.armingHold->Released()) return;
+    state.firstUsesWanted.insert(base);
+    firstUsesDue.store(true, std::memory_order_release);
+}
+
 void forgetFailedSettle(HostImports& state, std::uint64_t base) {
     state.pendingSettles.erase(base);
     if (const auto import = state.imports.find(base); import != state.imports.end() && import->second.unwatched) import->second.settleOnDemand = true;
+    wantFirstUse(state, base);
 }
 
 void dropWantedSettles(HostImports& state) {
@@ -1709,6 +1757,7 @@ void submitSettleBatch(const Context& context, HostImports& state) {
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !import->second.unwatched) {
             state.pendingSettles.erase(settle);
+            wantFirstUse(state, base);
             continue;
         }
         const VkBufferCopy region{0, (VkDeviceSize{index} * settleBatchCopies + batch.bases.size()) * 4u, 4};
@@ -1750,6 +1799,7 @@ void reapSettleBatches(const Context& context, HostImports& state) {
                 continue;
             }
             settle->second.phase = SettlePhase::Settled;
+            if (const auto import = state.imports.find(base); import != state.imports.end() && import->second.armingHold != nullptr) import->second.armingHold->Release();
             state.settleReady.push_back(base);
         }
         for (const auto alias : batch.aliases) deviceSettle.settleDestroyBuffer(context.device, alias, nullptr);
@@ -2011,11 +2061,17 @@ bool writableProtection(std::uint32_t protection) {
     return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_WRITECOPY;
 }
 
+bool committedPages(std::uint64_t address, MEMORY_BASIC_INFORMATION& info) {
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
+    if (info.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(address, &info));
+    return info.State == MEM_COMMIT;
+}
+
 ImportPages importPages(std::uint64_t base, std::uint64_t bytes, bool opening = false) {
     ImportPages pages;
     for (std::uint64_t cursor = base; cursor < base + bytes;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        if (!committedPages(cursor, info) || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
             pages.committed = false;
             return pages;
         }
@@ -2905,7 +2961,7 @@ std::vector<ImportKind> importKinds(const GuestAllocations::Range& range, std::u
     const auto end = range.address + range.bytes;
     for (auto cursor = range.address; cursor < end;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT) return {};
+        if (!committedPages(cursor, info)) return {};
         const auto next = std::min(end, reinterpret_cast<std::uint64_t>(info.BaseAddress) + info.RegionSize);
         const bool shared = info.Type == MEM_MAPPED;
         if (!kinds.empty() && kinds.back().shared == shared) {
@@ -3071,9 +3127,32 @@ void releaseRetiredForWaitingJoins() {
     if ((count & (count - 1)) == 0 || (leaving != 0 && (leaving & (leaving - 1)) == 0)) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) drained the recorder (%zu batches, %.1f ms) in a later GPU hold than the one that retired its %zu direct imports: %zu still alive (after attempt %llu, #%llu)\n", static_cast<unsigned long long>(joinBase), static_cast<unsigned long long>(joinBytes), static_cast<unsigned long long>(joinBytes >> 20u), batches, ms, held, left, static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(count));
 }
 
+bool finishCardWritesBeforeJoin(std::unique_lock<ImportsMutex>& lock, std::uint64_t base, std::uint64_t bytes) {
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Recorder::InCompletion()) return false;
+    auto* recorder = Recorder::Active();
+    const auto size = static_cast<std::size_t>(bytes);
+    if (recorder == nullptr || !recorder->PendingWriteOverlaps(base, size)) return false;
+    const auto started = std::chrono::steady_clock::now();
+    lock.unlock();
+    Recorder::CountSync(4);
+    recorder->SyncThrough(base, size);
+    lock.lock();
+    static std::atomic<std::uint64_t> waits{0};
+    const auto count = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx waited %.2f ms for recorded work that writes into its pages (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(count));
+    return true;
+}
+
+bool joinRefusalRemembered(const Context& context, HostImports& state, const ImportRun& run) {
+    if (state.mirrorsYield) return false;
+    const auto remembered = state.evictingRefusals.find({run.base, run.bytes});
+    return remembered != state.evictingRefusals.end() && remembered->second.joined && evictingRefusalCurrent(state, remembered->second, effectiveBudget(context, state)) && sameRun(remembered->second, run);
+}
 #endif
 
-const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
+const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false, std::unique_lock<ImportsMutex>* lock = nullptr) {
+    const auto requestedBegin = begin;
+    const auto requestedEnd = end;
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
     auto run = joinedRun(lease, begin, end, straddling);
@@ -3082,9 +3161,14 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
 #ifdef _WIN32
+    if (!existed && lock != nullptr && !joinRefusalRemembered(context, state, run) && finishCardWritesBeforeJoin(*lock, run.base, run.bytes)) return importJoined(context, state, requestedBegin, requestedEnd, lease, straddling);
     const auto runBase = run.base;
     const auto runBytes = run.bytes;
     if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end()) waiting->second.waitingNow = false;
+#else
+    static_cast<void>(lock);
+    static_cast<void>(requestedBegin);
+    static_cast<void>(requestedEnd);
 #endif
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
     if (entry != nullptr && !existed) ++state.epoch;
@@ -3529,6 +3613,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         ++state.inserted;
         importSetChanged();
     }
+#ifdef _WIN32
+    if (state.pendingSettles.contains(base)) firstUsesDue.store(true, std::memory_order_release);
+    else wantFirstUse(state, base);
+#endif
     coverGrowth(state, base, bytes);
     owner.armed = false;
     rewatchRetired(state, std::move(unwatched));
@@ -3587,6 +3675,9 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 #endif
         while (!state.imports.empty()) {
             auto node = state.imports.extract(state.imports.begin());
+#ifdef _WIN32
+            state.firstUsesWanted.erase(node.key());
+#endif
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
 #ifdef _WIN32
@@ -6390,7 +6481,7 @@ HostImportSettleCounts HostImportSettles() {
 #ifdef _WIN32
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    return {state.settlesSubmitted, state.settlesWaited, state.settlesRewatched, state.settlesParked, state.settleUnmapWaits, state.settlesKeptCompared};
+    return {state.settlesSubmitted, state.settlesWaited, state.settlesRewatched, state.settlesParked, state.settleUnmapWaits, state.settlesKeptCompared, state.firstUsesRecorded};
 #else
     return {};
 #endif
@@ -6445,7 +6536,7 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
     releaseRetiredForWaitingJoins();
 #endif
     auto& state = Imports();
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.mutex);
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
@@ -6457,8 +6548,61 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
     refreshImports(context, state, lease);
     if (const auto* entry = importAccess(context, state, address, end, lease, ImportRequester::Access)) return entry;
     if (!joinedCovers(lease, address, end)) return nullptr;
-    const auto* entry = importJoined(context, state, address, end, lease, true);
+    const auto* entry = importJoined(context, state, address, end, lease, true, &lock);
     return entry != nullptr && entry->base <= address && entry->base + entry->bytes >= end ? entry : nullptr;
+}
+
+void RecordHeldImportUses(const Context& context, Recorder& recorder) {
+#ifdef _WIN32
+    if (!firstUsesDue.load(std::memory_order_acquire) || !GuestArena::GuestArenaArmsPrivateBlocks_nid_no_patch() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    auto& state = Imports();
+    std::unique_lock lock(state.mutex);
+    settleUnwatchedImports(context, state);
+    std::erase_if(state.firstUses, [&](const ImportFirstUse& use) {
+        if (use.recorder != recorder.Id() && Recorder::Alive(use.recorder)) return false;
+        if (use.recorder != recorder.Id() || use.discarded->load(std::memory_order_acquire)) {
+            const auto import = state.imports.find(use.base);
+            if (import != state.imports.end() && import->second.armingHold == use.hold) wantFirstUse(state, use.base);
+            return true;
+        }
+        if (!recorder.Reached(use.serial)) return false;
+        use.hold->Release();
+        return true;
+    });
+    if (importsStale(context, state) || state.firstUsesWanted.empty()) {
+        firstUsesDue.store(!state.firstUses.empty() || !state.firstUsesWanted.empty() || !state.pendingSettles.empty(), std::memory_order_release);
+        return;
+    }
+    lock.unlock();
+    const auto commands = recorder.Commands();
+    lock.lock();
+    if (importsStale(context, state)) return;
+    std::vector<const HostImport*> held;
+    for (const auto base : state.firstUsesWanted) {
+        const auto import = state.imports.find(base);
+        if (import != state.imports.end() && import->second.armingHold != nullptr && !import->second.armingHold->Released()) held.push_back(&import->second);
+    }
+    if (!held.empty()) {
+        const auto target = std::make_shared<Buffer>(context, held.size() * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+        const auto discarded = std::make_shared<std::atomic<bool>>(false);
+        recorder.OnDiscard([discarded] { discarded->store(true, std::memory_order_release); });
+        recorder.Keep(target, target->Size());
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            const VkBufferCopy region{0, index * 4u, 4};
+            copy(commands, held[index]->buffer, target->Handle(), 1, &region);
+            ++state.firstUsesRecorded;
+            state.firstUses.push_back({held[index]->base, held[index]->armingHold, recorder.Id(), recorder.OpenSerial(), discarded});
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    }
+    state.firstUsesWanted.clear();
+    firstUsesDue.store(!state.firstUses.empty() || !state.pendingSettles.empty(), std::memory_order_release);
+#else
+    static_cast<void>(context);
+    static_cast<void>(recorder);
+#endif
 }
 
 const HostImport* ExistingHostImportFor(const Context& context, std::uint64_t address, std::size_t bytes) {
@@ -7968,7 +8112,7 @@ bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
     space = std::move(current);
     StoreDepthExpandWrites(context);
     completeSpaceWrites();
-    for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+    for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     if (!space->base.empty()) {
         const auto begin = space->base.front().begin;
         StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
@@ -8553,7 +8697,7 @@ void residentStagedWrite(std::uint64_t begin, std::uint64_t end, const std::shar
     std::lock_guard lock(residents.mutex);
     const auto found = residents.ranges.find({begin, end});
     if (found == residents.ranges.end() || found->second.buffer != buffer || found->second.syncGeneration == 0) return;
-    if (!GuestMemory::UnchangedSinceCollected(begin, static_cast<std::size_t>(end - begin), found->second.syncGeneration)) {
+    if (!GuestMemory::CpuUnchangedSinceLastCollect(begin, static_cast<std::size_t>(end - begin), found->second.syncGeneration)) {
         found->second.syncGeneration = 0;
         found->second.shadow.clear();
         found->second.ownNote = 0;
@@ -9230,9 +9374,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     for (const auto& region : regions) static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
     for (const auto& [begin, end] : writes) RequireNoResidentDepthRead_nid_no_patch(begin, static_cast<std::size_t>(end - begin), htileClear);
-    for (const auto& [begin, end] : writes) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+    for (const auto& [begin, end] : writes) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "written buffer range");
     if (addressable) {
-        for (const auto& [begin, end] : reads) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "imported buffer region");
+        for (const auto& [begin, end] : reads) StorageTexture::FlushPendingForGpuAccess(begin, static_cast<std::size_t>(end - begin), "imported buffer region");
     }
     if (context.hostImportAlignment != 0) {
         auto& state = Imports();
@@ -9273,14 +9417,14 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         releaseRetiredForWaitingJoins();
 #endif
         auto& state = Imports();
-        std::lock_guard lock(state.mutex);
+        std::unique_lock lock(state.mutex);
         if (importsStale(context, state)) refreshImports(context, state, importRanges());
         importsRefreshed = true;
         const bool straddleJoins = joinStraddleEnabled();
         for (const auto& region : regions) {
             if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) continue;
             if (findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
-            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable)));
+            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable), &lock));
         }
     }
     if (space != nullptr && context.hostImportAlignment != 0) {
@@ -9422,7 +9566,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // do not read texture memory through pointers); APS5_BDA_FLUSH=1 flushes for them too.
             static const bool bdaFlush = std::getenv("APS5_BDA_FLUSH") != nullptr;
             if (!(addressable && region.hostBacked) || bdaFlush) {
-                StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "imported buffer region");
+                StorageTexture::FlushPendingForGpuAccess(region.begin, static_cast<std::size_t>(bytes), "imported buffer region");
             } else {
                 heapsBegin = std::min(heapsBegin, region.begin);
                 heapsEnd = std::max(heapsEnd, region.end);
@@ -9863,9 +10007,27 @@ void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* r
     for (const auto& [from, to] : topology.views) StorageTexture::FlushPending(from, static_cast<std::size_t>(to - from), nullptr, reason);
 }
 
+GuestViews partsBeside(const GuestViews& views, std::uint64_t begin, std::uint64_t end) {
+    GuestViews parts;
+    for (const auto& [from, to] : views) {
+        if (from < begin) parts.emplace_back(from, std::min(to, begin));
+        if (to > end) parts.emplace_back(std::max(from, end), to);
+    }
+    return parts;
+}
+
+std::optional<std::uint64_t> collectEveryView(std::uint64_t begin, std::uint64_t end) {
+    const auto topology = guestTopology(begin, end);
+    if (topology.listing != ViewListing::Listed) return std::nullopt;
+    auto views = partsBeside(topology.views, begin, end);
+    if (views.empty()) return std::nullopt;
+    views.emplace_back(begin, end);
+    for (const auto& [from, to] : views) static_cast<void>(GuestMemory::CollectWrites(from, static_cast<std::size_t>(to - from)));
+    return GuestMemory::TrackerGeneration();
+}
+
 bool otherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation) {
-    for (const auto& [from, to] : topology.views) {
-        if (from == begin && to == end) continue;
+    for (const auto& [from, to] : partsBeside(topology.views, begin, end)) {
         const auto bytes = static_cast<std::size_t>(to - from);
         static_cast<void>(GuestMemory::CollectWrites(from, bytes));
         if (!GuestMemory::UnchangedSince(from, bytes, generation)) return false;
@@ -9880,11 +10042,8 @@ std::uint64_t newestViewNote(const Recorder& recorder, const GuestViews& views) 
 }
 
 bool writesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written) {
-    for (const auto& [from, to] : views) {
-        for (const auto& [low, high] : {std::pair{from, std::min(to, begin)}, std::pair{std::max(from, end), to}}) {
-            if (low >= high) continue;
-            if (std::any_of(written.begin(), written.end(), [&](const auto& range) { return range.first < high && low < range.second; })) return true;
-        }
+    for (const auto& [from, to] : partsBeside(views, begin, end)) {
+        if (std::ranges::any_of(written, [&](const auto& range) { return range.first < to && from < range.second; })) return true;
     }
     return false;
 }
@@ -10363,7 +10522,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
     }
 }
 
-void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) const {
+void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, bool copyBacksOwed) const {
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
     const auto forget = [&](const Region& region) {
@@ -10376,10 +10535,10 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
     };
     std::uint64_t generation = 0;
     for (const auto& region : regions) {
-        if (!region.gpuCopy || !region.deviceLocal || !region.copiedBack || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0 || region.resident) continue;
+        if (!region.gpuCopy || !region.deviceLocal || !(region.copiedBack || copyBacksOwed) || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0 || region.resident) continue;
         const auto bytes = region.end - region.begin;
         const auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(bytes), false);
-        if (serial == 0) {
+        if (serial == 0 || (region.carriedAliasGeneration && !GuestMemory::UnchangedSinceCollected(region.begin, static_cast<std::size_t>(bytes), *region.carriedAliasGeneration))) {
             forget(region);
             continue;
         }
@@ -10443,7 +10602,9 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
-    std::vector<Recorder::RunAccess> runAccesses;
+    struct RunAccessesStorage {};
+    auto& runAccesses = HostThreadLocal<std::vector<Recorder::RunAccess>, RunAccessesStorage>();
+    runAccesses.clear();
     const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
@@ -10510,8 +10671,11 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             continue;
         }
         CarriedShadow carried;
-        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0 && !region->resident) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
-        region->carriedAliasGeneration = carried.buffer != nullptr ? std::optional{carried.aliasGeneration} : std::nullopt;
+        region->carriedAliasGeneration.reset();
+        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0 && !region->resident) {
+            carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+            region->carriedAliasGeneration = carried.buffer != nullptr ? carried.aliasGeneration : collectEveryView(region->begin, region->end);
+        }
         if (carried.buffer != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried.buffer->Handle() == region->buffer->Handle()) {
@@ -10594,9 +10758,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     // The copied bytes are visible to the shaders bound to the buffers, which may also store into
     // them. Every stage: dispatches and draws share this path, and draws run mesh, task and
     // tessellation shaders too (the batch's own barriers around dispatches are as wide).
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    constexpr VkAccessFlags stagedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, stagedAccess);
     Recorder::CountBarriers(Recorder::CommandClass::StagingIn);
-    recorder->MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    recorder->MarkCovered(stagedAccess);
     recorder->EndGpuTiming(timing, copiedBytes);
 }
 
@@ -11057,7 +11222,7 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
 }
 
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
-    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
+    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), addressStores ? Recorder::RunAccessWritten : 0u});
     const auto add = [&](std::uint64_t begin, std::uint64_t end, std::uint64_t flags) {
         out.push_back({begin, end, flags});
         const auto topology = guestTopology(begin, end);
@@ -11075,15 +11240,20 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {
+    std::uint64_t recordOrder = 0;
     for (const auto& [begin, end] : writes) {
         const auto* found = owner(begin, end);
         if (found == nullptr || !found->gpuCopy || found->direct != nullptr) continue;
-        const auto generation = GuestMemory::MarkWritten(begin, static_cast<std::size_t>(end - begin));
+        if (recordOrder == 0) recordOrder = NextRecordOrder();
+        directWritesOrder = recordOrder;
+        std::uint64_t order = 0;
+        const auto generation = GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order);
+        directWritesGeneration = std::max(directWritesGeneration, order);
         if (found->resident) residentStagedWrite(found->begin, found->end, found->buffer, generation);
     }
 }
 
-void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
+void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed) const {
     std::uint64_t recordOrder = 0;
     struct ResidentMark {
         const Region* region;
@@ -11094,7 +11264,7 @@ void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
     auto& resident = ShaderRecompiler::ThreadOwned(residentSlot);
     resident.clear();
     for (const auto& region : regions) {
-        if (!region.resident || !region.gpuCopy || !region.copiedBack) continue;
+        if (!region.resident || !region.gpuCopy || !(region.copiedBack || copyBacksOwed)) continue;
         auto& residents = Residents();
         std::lock_guard lock(residents.mutex);
         const auto found = residents.ranges.find({region.begin, region.end});
@@ -11123,7 +11293,7 @@ void GuestBufferMemory::MarkDirectWrites(const Recorder& recorder) const {
         const auto found = residents.ranges.find({region->begin, region->end});
         if (found == residents.ranges.end() || found->second.buffer != region->buffer) continue;
         const auto bytes = static_cast<std::size_t>(region->end - region->begin);
-        if (!current || (marked != 0 && found->second.syncGeneration != 0 && !GuestMemory::UnchangedSinceCollected(region->begin, bytes, found->second.syncGeneration))) {
+        if (!current || (marked != 0 && found->second.syncGeneration != 0 && !GuestMemory::CpuUnchangedSinceLastCollect(region->begin, bytes, found->second.syncGeneration))) {
             if (found->second.syncGeneration != 0) ++residents.invalidated;
             found->second.syncGeneration = 0;
             found->second.shadow.clear();

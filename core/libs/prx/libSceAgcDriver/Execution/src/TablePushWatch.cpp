@@ -13,23 +13,26 @@ constexpr std::size_t MaxBlocks = std::size_t{1} << 20u;
 TablePushWatch::TablePushWatch(PushPages& pages) : pages(pages), seenLayout(GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {}
 
 std::uint64_t TablePushWatch::Watch(std::uint64_t address, std::uint64_t bytes) {
+    if (pages.ArmingHeld(address, static_cast<std::size_t>(bytes))) return Deferred;
     const std::lock_guard lock(mutex);
     drain();
     const auto end = address + bytes;
+    const auto refused = [&] { return pages.ArmingHeld(address, static_cast<std::size_t>(bytes)) ? Deferred : 0u; };
     const bool armed = subscription.Cover(pages, address, end) == PushCoverage::Trapped;
     static_cast<void>(subscription.HoldAndArm(pages, address, end));
-    if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return 0;
+    if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return refused();
     if (!armed) {
         const auto first = address & ~(PushSubscription::BlockBytes - 1u);
         const auto last = (end + PushSubscription::BlockBytes - 1u) & ~(PushSubscription::BlockBytes - 1u);
         static_cast<void>(GuestMemory::CollectWritesUncached(first, static_cast<std::size_t>(last - first)));
         drain();
-        if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return 0;
+        if (subscription.Cover(pages, address, end) != PushCoverage::Trapped) return refused();
     }
     return ++epoch;
 }
 
 bool TablePushWatch::Unchanged(std::uint64_t address, std::uint64_t bytes, std::uint64_t token) {
+    if (token == Deferred) return false;
     const std::lock_guard lock(mutex);
     if (!subscription.Live()) return false;
     drain();

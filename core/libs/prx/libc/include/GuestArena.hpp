@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
 struct _EXCEPTION_POINTERS;
+struct _MEMORY_BASIC_INFORMATION;
 #endif
 
 namespace GuestArena {
@@ -78,6 +79,8 @@ void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t add
 #ifdef _WIN32
 bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address);
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address);
+bool GuestArenaQuerySettled_nid_no_patch(std::uintptr_t address, _MEMORY_BASIC_INFORMATION* memory);
+bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
@@ -146,10 +149,14 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
+bool GuestArenaArmsPrivateBlocks_nid_no_patch();
 void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
 bool GuestArenaCanArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaWriteNoticesArmed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaHoldArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 std::uint64_t GuestArenaWriteNoticePages_nid_no_patch();
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;

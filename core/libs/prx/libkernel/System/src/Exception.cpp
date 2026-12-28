@@ -851,6 +851,10 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         const bool replaced = KernelReplacesContext(delivery.context);
         delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        if (thread->_finished.load(std::memory_order_acquire)) {
+            ResumeThread(native);
+            return Attempt::Host;
+        }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);

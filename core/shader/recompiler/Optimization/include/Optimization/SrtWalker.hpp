@@ -64,6 +64,7 @@ using SrtMemoryStamper = SrtWriteStamp (*)(void* userData, std::uint64_t address
 using SrtMemoryUnchanged = bool (*)(void* userData, std::uint64_t address, std::uint64_t bytes, const SrtWriteStamp& stamp);
 using SrtMemorySupplier = bool (*)(void* userData, const std::shared_ptr<const SrtGuestWords>& words);
 using SrtPushWatch = std::uint64_t (*)(void* userData, std::uint64_t address, std::uint64_t bytes);
+inline constexpr std::uint64_t SrtPushDeferred = std::numeric_limits<std::uint64_t>::max();
 using SrtPushUnchanged = bool (*)(void* userData, std::uint64_t address, std::uint64_t bytes, std::uint64_t token);
 inline constexpr std::size_t SrtDescriptorForceSync = std::numeric_limits<std::size_t>::max();
 inline constexpr std::size_t SrtDescriptorEndForceSync = std::numeric_limits<std::size_t>::max() - 1u;

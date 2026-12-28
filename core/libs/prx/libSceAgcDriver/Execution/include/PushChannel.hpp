@@ -20,12 +20,14 @@ public:
     virtual ~PushPages() = default;
     virtual bool Arm(std::uint64_t address, std::size_t bytes) = 0;
     virtual bool Armed(std::uint64_t address, std::size_t bytes) = 0;
+    virtual bool ArmingHeld(std::uint64_t, std::size_t) { return false; }
 };
 
 class GuestPushPages : public PushPages {
 public:
     bool Arm(std::uint64_t address, std::size_t bytes) override;
     bool Armed(std::uint64_t address, std::size_t bytes) override;
+    bool ArmingHeld(std::uint64_t address, std::size_t bytes) override;
 };
 
 enum class PushCoverage : std::uint8_t { None, Trapped };

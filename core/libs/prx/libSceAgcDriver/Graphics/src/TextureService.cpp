@@ -5,7 +5,11 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <bit>
@@ -153,6 +157,7 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
 
 void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
     if (context.textureService == nullptr) return;
+    RecordHeldImportUses(context, recorder);
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
@@ -284,7 +289,7 @@ std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& trac
     std::vector<DeviceImageKeys::Key> keys;
     keys.reserve(tracked.registration.uses.size());
     const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
-    for (const auto& use : tracked.registration.uses) keys.push_back(Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler));
+    for (const auto& use : tracked.registration.uses) keys.push_back(Heap::MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler, ShaderRecompiler::GcnGuestShaders()));
     return keys;
 }
 
@@ -475,7 +480,9 @@ BindlessResolution TextureService::settle(const BindlessPrepared& prepared) {
         settled.value = *prepared.settled;
         return settled;
     }
-    return resolver->Commit(prepared);
+    auto resolution = resolver->Commit(prepared);
+    resolution.armingHeld = prepared.armingHeld;
+    return resolution;
 }
 
 std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent) {
@@ -682,6 +689,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     retiring.erase(key);
     index(placed->first, placed->second);
     countBinding(placed->second, true);
+    noteDeferredArm(placed->first, placed->second);
     if (binding != Binding::Old) unscannedKeys.push_back(placed->first);
     ++(binding == Binding::Old ? surfaceEpoch : victimEpoch);
     if (!stagedPerUse.empty() && binding == Binding::Old && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
@@ -699,6 +707,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     permanentRefusals.erase(key);
     tableSamplerKeys.erase(key);
     missedKeys.erase(key);
+    deferredArms.erase(key);
     ++(old ? surfaceEpoch : victimEpoch);
     if (perUseKeys.erase(key) != 0u) ++perUseEpoch;
     return resolution;
@@ -728,8 +737,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     std::string refusal = producerPending ? "a pending render producer has not published the sampled image" : prepared.refusal;
     const bool permanent = prepared.permanent;
     if (refusal.empty() && !prepared.settled.has_value()) {
-        armFor(prepared.address, prepared.bytes);
-        armFor(prepared.inputAddress, prepared.inputBytes);
+        prepared.armingHeld = armFor(prepared);
     }
     if (refusal.empty()) {
         try {
@@ -767,8 +775,10 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.inputAddress = fresh.inputAddress;
         kept.inputBytes = fresh.inputBytes;
         kept.inputGeneration = fresh.inputGeneration;
+        kept.armingHeld = fresh.armingHeld;
         index(found->first, found->second);
         rebind(found->first, found->second);
+        noteDeferredArm(found->first, found->second);
         const bool refreshed = kept.perUse && found->second.binding == Binding::Old;
         if (!refreshed && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (refreshed && perUseKeys.insert(key).second) ++perUseEpoch;
@@ -868,6 +878,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     retiring.erase(key);
     index(found->first, found->second);
     countBinding(found->second, true);
+    noteDeferredArm(found->first, found->second);
     if (binding != Binding::Old) unscannedKeys.push_back(key);
     ++surfaceEpoch;
     if (!stagedPerUse.empty() && binding == Binding::Old) {
@@ -926,8 +937,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             std::string refusal = item.refusal;
             bool again = false;
             if (refusal.empty() && !item.settled.has_value()) {
-                armFor(item.address, item.bytes);
-                armFor(item.inputAddress, item.inputBytes);
+                item.armingHeld = armFor(item);
             }
             if (refusal.empty()) {
                 try {
@@ -1928,16 +1938,25 @@ TextureService::Binding TextureService::classify(const BindlessResolution& resol
     return binding;
 }
 
-void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
-    if (notices == nullptr || bytes == 0u) return;
+bool TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
+    if (notices == nullptr || bytes == 0u) return false;
     const auto started = std::chrono::steady_clock::now();
+    const bool held = memory->ArmingHeld(address, static_cast<std::size_t>(bytes));
     const bool covered = notices->Cover(*memory, address, address + bytes) == PushCoverage::Trapped;
     const bool armed = notices->HoldAndArm(*memory, address, address + bytes);
     if (armed && !covered) memory->CollectNow(address, static_cast<std::size_t>(bytes));
+    const bool deferred = !armed && (held || memory->ArmingHeld(address, static_cast<std::size_t>(bytes)));
     const auto elapsed = Elapsed(started);
     std::lock_guard lock(mutex);
     if (armed) ++totals.armed;
     totals.armNanoseconds += elapsed;
+    return deferred;
+}
+
+bool TextureService::armFor(const BindlessPrepared& prepared) {
+    const bool surface = armFor(prepared.address, prepared.bytes);
+    const bool input = armFor(prepared.inputAddress, prepared.inputBytes);
+    return surface || input;
 }
 
 void TextureService::index(const DeviceImageKeys::Key& key, const Entry& entry) {
@@ -2024,8 +2043,31 @@ PushSubscription::Counts TextureService::noticeCounts() const {
     return notices != nullptr ? notices->Notices() : PushSubscription::Counts{};
 }
 
+void TextureService::noteDeferredArm(const DeviceImageKeys::Key& key, const Entry& entry) {
+    const auto& resolution = entry.resolution;
+    if (resolution.armingHeld && resolution.owner != nullptr && entry.binding == Binding::Old && (!resolution.perUse || resolution.converted)) deferredArms.insert(key);
+    else deferredArms.erase(key);
+}
+
+void TextureService::retryDeferredArms() {
+    for (auto it = deferredArms.begin(); it != deferredArms.end();) {
+        const auto found = entries.find(*it);
+        if (found != entries.end() && !found->second.dirty) {
+            const auto& resolution = found->second.resolution;
+            if (memory->ArmingHeld(resolution.address, static_cast<std::size_t>(resolution.bytes)) || memory->ArmingHeld(resolution.inputAddress, static_cast<std::size_t>(resolution.inputBytes))) {
+                ++it;
+                continue;
+            }
+            dirtyKeys.push_back(*it);
+            found->second.dirty = true;
+        }
+        it = deferredArms.erase(it);
+    }
+}
+
 void TextureService::drainNotices() {
     if (notices == nullptr || !notices->Live()) return;
+    retryDeferredArms();
     for (const auto& write : notices->TakeProducerWrites()) applyNotice(write.begin, write.end, PushNotice::Device, write.producer);
     const auto blocks = notices->TakeDirtyPages();
     totals.dirtyBlocks += blocks.size();
@@ -2130,6 +2172,10 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     lateLineAt = nowNanoseconds;
     auto now = totals;
     now.notices = noticeCounts();
+    now.composedImages = StorageTexture::GpuComposedImages();
+    now.composedCopies = StorageTexture::ComposedImportCopies();
+    now.composingWaits = StorageTexture::ComposingCpuWaits();
+    now.cpuWriteWaits = PendingCpuWriteWaits();
     const auto& was = lateReported;
     const auto delta = [](std::uint64_t current, std::uint64_t previous) { return static_cast<unsigned long long>(current - std::min(current, previous)); };
     std::string notices;
@@ -2141,8 +2187,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu, old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu, old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu; composed %llu images with %llu copies from imports, waits for writes the CPU stores: %llu in composing of %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported), delta(now.composedImages, was.composedImages), delta(now.composedCopies, was.composedCopies), delta(now.composingWaits, was.composingWaits), delta(now.cpuWriteWaits, was.cpuWriteWaits));
     lateReported = now;
     lateMissesReported = ring.lateMisses;
     totals.maxServeNanoseconds = 0;
