@@ -13,6 +13,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "prx/libSceAgcDriver/tests/MeshGeometryFixture.hpp"
 #include "Recompiler.hpp"
@@ -4678,6 +4680,74 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
     std::puts("image table pixel sampling: implicit LOD and per-pixel textures passed");
 }
 
+void RunLazyAliasWrite(AgcDriver::VulkanDevice& device) {
+    constexpr std::size_t Bytes = 65536;
+    struct Backing {
+        std::int64_t physical = -1;
+        ~Backing() {
+            if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+        }
+    } backing;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, Bytes, 0, &backing.physical) == 0,
+        "lazy alias write: cannot allocate direct memory");
+    void* first = nullptr;
+    void* second = nullptr;
+    Require(sceKernelMapDirectMemory(&first, Bytes, 0x33, 0, backing.physical, Bytes) == 0,
+        "lazy alias write: cannot map the sampled view");
+    Require(sceKernelMapDirectMemory(&second, Bytes, 0x33, 0, backing.physical, Bytes) == 0 && second != first,
+        "lazy alias write: cannot map a second guest view of the same backing");
+    const auto write = [&](void* view, std::uint32_t mark) {
+        const GuestArena::HostWrite notify(view, Bytes);
+        return FillMipMarks(std::span(static_cast<std::uint8_t*>(view), Bytes), mark, "lazy alias write");
+    };
+    alignas(256) static std::array<std::uint32_t, 8> table{};
+    table = write(first, 0u);
+    PixelRegistration registeredTable(table.data(), sizeof(table));
+
+    const auto* service = device.BindlessService();
+    Require(service != nullptr, "lazy alias write: the device has no texture service");
+    const auto draw = [&] {
+        constexpr auto Scale = 1.0f / static_cast<float>(SampleSize);
+        const auto drawn = DrawPixelTable(device, PixelSampleTableCode, table, 0u, SamplePointSampler, Scale, Scale);
+        RequirePixelHeap(drawn, "lazy alias write", device);
+    };
+    const auto check = [&](std::uint32_t mark, const char* what) {
+        RequirePixels([&](std::uint32_t, std::uint32_t) {
+            return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(mark), 7u, 255u};
+        }, what);
+    };
+
+    const auto cold = service->Totals();
+    draw();
+    Require(service->Totals().primedRecords == cold.primedRecords, "lazy alias write: the first draw decoded table records");
+    draw();
+    check(0u, "lazy alias write: warm draw N");
+    const auto warm = service->Totals();
+    Require(warm.serves > cold.serves && warm.missesResolved > cold.missesResolved && warm.created > cold.created,
+        "lazy alias write: draw N did not sample a key resolved from a GPU miss");
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto observed = AgcDriver::GuestMemory::ThreadCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uint64_t>(first), Bytes));
+    static_cast<void>(write(second, 1u));
+    Require(std::memcmp(first, second, Bytes) == 0, "lazy alias write: the write did not reach the sampled guest view");
+    draw();
+    check(0u, "lazy alias write: draw N+1 before present");
+    const auto beforePresent = service->Totals();
+    Require(beforePresent.revalidated == warm.revalidated && beforePresent.created == warm.created &&
+            beforePresent.missesResolved == warm.missesResolved,
+        "lazy alias write: draw N+1 did not reuse the warm key within the frame");
+
+    Require(AgcDriver::GuestMemory::ThreadCollectEpoch() == observed, "lazy alias write: the collection of the sampled view made before the alias write left the presenting thread's collect epoch");
+    device.BindlessPresentWait();
+    Require(service->Totals().stale > beforePresent.stale, "lazy alias write: present did not revalidate the changed texture");
+    draw();
+    check(1u, "lazy alias write: first draw after present");
+    Require(service->Totals().missesResolved == warm.missesResolved,
+        "lazy alias write: the first draw after present resolved a new key");
+    std::puts("lazy alias write: draw N+1 sampled the old data, and the first draw after present sampled the alias write");
+}
+
 void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
     struct alignas(256) BorderTable {
         std::array<float, 4> color;
@@ -4685,7 +4755,7 @@ void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
     static std::array<BorderTable, 2> colors{{{{1.0f, 0.0f, 0.0f, 1.0f}}, {{0.0f, 1.0f, 0.0f, 1.0f}}}};
     PixelRegistration registeredColors(colors.data(), sizeof(colors));
     auto sampler = SamplePointSampler;
-    sampler[0] |= 4u;
+    sampler[0] |= 6u;
     sampler[3] = 3u << 30u;
     for (std::size_t index = 0u; index < colors.size(); ++index) {
         const auto base = reinterpret_cast<std::uintptr_t>(colors[index].color.data());
@@ -4830,6 +4900,28 @@ void RunForcedDegammaTests(AgcDriver::VulkanDevice& device) {
     requireRed(runTable(PointClamp), 0.501961f, "an entry sampled without FORCE_DEGAMMA again");
     SetClassRecords();
     std::puts("image table: a sampler that forces degamma decodes a UNORM entry as sRGB");
+}
+
+void RunPackedGatherTableSamplerTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Format8888UNorm = 56;
+    alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
+    for (std::uint32_t index = 0; index < texels.size(); ++index) texels[index] = 0x80402001u + index;
+    auto code = TableSamplerCode;
+    code[21] = 0xf1888f08u;
+    Table = {};
+    SetRecord(0, PointClamp, {});
+    SetRecord(1, LinearWrap, {});
+    Keys = {};
+    Keys[1] = 1u;
+    std::copy_n(Image(texels.data(), Format8888UNorm).begin(), 4u, Srt.begin() + 16);
+    const auto outcome = Run(device, code, 2, Lanes, 64);
+    Require(!Faulted(outcome), "image table: a packed gather through a table sampler faulted:\n" + outcome.log);
+    for (std::uint32_t word = 0; word < outcome.words.size(); ++word) {
+        const auto column = std::clamp(static_cast<std::int32_t>(word / 4u % Lanes) + static_cast<std::int32_t>(word % 4u) - 1, 0, static_cast<std::int32_t>(Width) - 1);
+        Require(outcome.words[word] == texels[column], "image table: a packed gather through a table sampler read " + Hex(outcome.words[word]) + " in word " + std::to_string(word) + ", expected " + Hex(texels[column]));
+    }
+    SetClassRecords();
+    std::puts("image table: a packed gather through a table sampler reads its four texels");
 }
 
 void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
@@ -5331,6 +5423,14 @@ int main(int argc, char** argv) {
             std::puts("image table: skipped, unproven on CPU Vulkan (llvmpipe) with the bindless heap: it faults on a raw-address load that no invocation takes (issue #29543)");
             return VulkanTestSkipped;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--lazy-alias") == 0) {
+            if (!FragmentHeap(device->Target())) {
+                std::puts("image table: lazy alias coverage needs fragment ballot and quad support");
+                return VulkanTestSkipped;
+            }
+            RunLazyAliasWrite(*device);
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--nested") == 0) {
             RunNestedRecordTests(*device, NestedCase::Basic);
             return 0;
@@ -5480,6 +5580,7 @@ int main(int argc, char** argv) {
             RunSelectedRecordTests(*device);
             RunModeTests(*device);
             RunForcedDegammaTests(*device);
+            RunPackedGatherTableSamplerTests(*device);
             if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
         }
         if (runs(Groups[1])) {

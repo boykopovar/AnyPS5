@@ -88,11 +88,6 @@ def tracks(rows, mode, side="input"):
         if mode == "cases" and key in groups:
             raise ValueError(f"{side} call {i}: duplicate case from call {groups[key][0][0]}")
         groups[key].append((i, {k: v for k, v in row.items() if k not in ("tid", "time_us")}))
-    identities = defaultdict(dict)
-    for key in sorted(groups):
-        if mode == "cases":
-            identities.clear()
-        groups[key] = [(i, normalize(row, identities)) for i, row in groups[key]]
     return groups
 
 
@@ -105,7 +100,7 @@ def first_divergence(a, b, tolerance):
             if right[1]:
                 for j in range(i + 1, len(b)):
                     row = b[j][1]
-                    if (row["function"], row["args"]) != (right[1]["function"], right[1]["args"]):
+                    if row["function"] != right[1]["function"] or any(differences(row["args"], right[1]["args"], 0)):
                         break
                     retry += 1
             return dict(matched=i, reference_line=left[0], actual_line=right[0],
@@ -121,6 +116,13 @@ def compare_behavior(reference, actual, mode="sequence", tolerance=0):
     keys = sorted(a.keys() | b.keys())
     if not keys:
         raise ValueError("no measurements")
+    common = a.keys() & b.keys()
+    for groups in (a, b):
+        identities = defaultdict(dict)
+        for key in sorted(common) + sorted(groups.keys() - common):
+            if mode == "cases":
+                identities.clear()
+            groups[key] = [(i, normalize(row, identities)) for i, row in groups[key]]
     mismatches = {}
     for key in keys:
         result = first_divergence(a[key], b[key], tolerance)

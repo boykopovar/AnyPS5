@@ -1027,10 +1027,10 @@ void remappedEpochTests(Context context) {
             mutation.Add(memory + head, bytes - head, true, true, false);
         }
     };
-    const auto chainWords = [](std::uint64_t address, std::uint64_t keys) {
+    const auto layeredWords = [](std::uint64_t address, std::uint64_t keys) {
         auto words = Descriptor(address, Side, Format32UInt, keys);
-        words[3] |= 1u << 16u;
-        words[5] = 1u << 4u;
+        words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+        words[4] = 1u;
         return words;
     };
     constexpr std::size_t keyHalf = 65536;
@@ -1042,33 +1042,33 @@ void remappedEpochTests(Context context) {
     for (const auto mode : {ViewKeys::None, ViewKeys::Source, ViewKeys::Named}) {
         const char* kind = mode == ViewKeys::None ? "an unkeyed view" : mode == ViewKeys::Source ? "a view naming its image's keys" : "a view naming other keys";
         ClearCachedTextures(context.device);
-        WatchedSurface chain(context, 2 * SurfaceBytes);
+        WatchedSurface layered(context, 2 * SurfaceBytes);
         WatchedSurface tailed(context, 2 * keyHalf);
         WatchedSurface other(context, keyHalf);
         uncompressedKeys(tailed, 2 * keyHalf);
         uncompressedKeys(other, keyHalf);
-        const auto viewBytes = DescribeSurface(DecodeTextureResource(Descriptor(chain.Address()))).guestBytes;
-        const auto sourceBytes = DescribeSurface(DecodeTextureResource(chainWords(chain.Address(), 0))).guestBytes;
-        Require(viewBytes < sourceBytes && sourceBytes <= 2 * SurfaceBytes && DccKeyBytes(viewBytes) < DccKeyBytes(sourceBytes) && DccKeyBytes(sourceBytes) <= keyHalf, "the two-mip chain does not take more keys than its first mip within the fixture");
+        const auto viewBytes = DescribeSurface(DecodeTextureResource(Descriptor(layered.Address()))).guestBytes;
+        const auto sourceBytes = DescribeSurface(DecodeTextureResource(layeredWords(layered.Address(), 0))).guestBytes;
+        Require(viewBytes < sourceBytes && sourceBytes <= 2 * SurfaceBytes && DccKeyBytes(viewBytes) < DccKeyBytes(sourceBytes) && DccKeyBytes(sourceBytes) <= keyHalf, "the two-layer array does not take more keys than its first layer within the fixture");
         const auto edge = tailed.Address() + keyHalf - DccKeyBytes(viewBytes);
         SplitAllocation split(tailed.Address(), 2 * keyHalf, keyHalf);
         ClearHostImports(context.device);
-        const auto stored = CachedStorageSurface(context, DecodeTextureResource(chainWords(chain.Address(), mode == ViewKeys::Named ? other.Address() : edge)));
-        Require(stored != nullptr && stored->GuestBytes() == sourceBytes && stored->UploadedKeys() == DccKeys::Uncompressed, "the mip chain's storage image does not hold the chain under uncompressed keys");
+        const auto stored = CachedStorageSurface(context, DecodeTextureResource(layeredWords(layered.Address(), mode == ViewKeys::Named ? other.Address() : edge)));
+        Require(stored != nullptr && stored->GuestBytes() == sourceBytes && stored->UploadedKeys() == DccKeys::Uncompressed, "the array's storage image does not hold the array under uncompressed keys");
         stored->MarkDirty();
         AgcDriver::GuestMemory::BumpCollectEpoch();
-        const auto viewProgram = ImageProgramAt(chain.Address(), true, mode == ViewKeys::None ? 0 : edge);
+        const auto viewProgram = ImageProgramAt(layered.Address(), true, mode == ViewKeys::None ? 0 : edge);
         const CompiledShader viewShader{ShaderRecompiler::ShaderStage::Compute, &viewProgram, 0};
         auto view = std::make_shared<ShaderResources>(context, viewShader);
-        Require(view->Reusable() && view->SampledTextures().size() == 1 && view->SampledTextures().front()->StorageSource() == stored.get(), std::string(kind) + " of the first mip does not view the pending chain's storage image");
-        Require(settle(*view, viewShader), std::string(kind) + " of a pending chain never took the epoch exit");
+        Require(view->Reusable() && view->SampledTextures().size() == 1 && view->SampledTextures().front()->StorageSource() == stored.get(), std::string(kind) + " of the first layer does not view the pending array's storage image");
+        Require(settle(*view, viewShader), std::string(kind) + " of a pending array never took the epoch exit");
         const auto before = exitInputs();
         split.ReplaceTail();
         const auto moved = movedInputs(before);
         bool proved = false;
         const bool exited = reused(*view, viewShader, proved);
-        std::printf("remapped allocation: %s of the first mip of a pending two-mip chain after the allocation of the chain's last keys was replaced in the same collect epoch (exit inputs moved: %s): the next proof %s the exit and %s\n", kind, moved.empty() ? "none" : moved.c_str(), exited ? "took" : "did not take", proved ? "proved current" : "refused");
-        Require(moved.empty(), std::string("replacing the allocation of a chain's last keys under ") + kind + " moved another epoch exit input, so the case tests nothing");
+        std::printf("remapped allocation: %s of the first layer of a pending two-layer array after the allocation of the array's last keys was replaced in the same collect epoch (exit inputs moved: %s): the next proof %s the exit and %s\n", kind, moved.empty() ? "none" : moved.c_str(), exited ? "took" : "did not take", proved ? "proved current" : "refused");
+        Require(moved.empty(), std::string("replacing the allocation of an array's last keys under ") + kind + " moved another epoch exit input, so the case tests nothing");
         Require(!exited, std::string(kind) + " took the epoch exit over keys of its storage image whose guest allocation was replaced");
         view.reset();
         stored->Flush();
@@ -2170,7 +2170,7 @@ bool TestSampledBudgetPressure(Context context, bool zeroReread) {
     const auto* memoryTypes = context.memory.memoryTypes;
     const auto count = std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES);
     if (std::none_of(memoryTypes, memoryTypes + count, [&](const auto& type) { return type.heapIndex == *heap && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0; })) {
-        std::puts("skipped, sampled pressure reclaim requires a dedicated device heap");
+        std::puts("skipped, the device has no non-host-visible memory type on the largest device-local heap");
         return false;
     }
     const auto findBuffer = [&](std::uint64_t bytes, bool retained = false) {
@@ -2303,6 +2303,14 @@ void requireOnHeap(const std::shared_ptr<StorageTexture>& image, std::uint32_t h
     if (image->MemoryHeap() != heap) throw PlacementSkip{"skipped, the device placed the " + which + " outside the heap the storage budget reads"};
 }
 
+void ReportStoragePlacementSkip(const Context& context) {
+    if (context.memory.memoryHeapCount == 1 && (context.memory.memoryHeaps[0].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+        std::puts("skipped, the device has no separate host heap for storage images");
+    } else {
+        std::puts("skipped, the device placed no storage image in a host heap");
+    }
+}
+
 bool TestStorageBudgetHeap(Context context) {
     const auto heap = LargestDeviceLocalHeap(context.BudgetMemory());
     Require(heap.has_value(), "the storage heap fixture needs a device-local heap");
@@ -2317,7 +2325,7 @@ bool TestStorageBudgetHeap(Context context) {
     Require(host != nullptr && host->Cached(), "the fixture did not cache a storage image while the device-local heap was full");
     const auto hostHeap = host->MemoryHeap();
     if (!hostHeap || *hostHeap == *heap || (context.memory.memoryHeaps[*hostHeap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     storageHeapProbe.full = false;
@@ -2408,7 +2416,7 @@ bool TestStorageBudgetCachedHost(Context context) {
     reportStorageHeapFull(context, true);
     const auto hostAddress = block.Surface(0);
     if (!cachedHostStorage(context, hostAddress, heap)) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     reportStorageHeapFull(context, false);
@@ -2436,7 +2444,7 @@ bool TestStorageBudgetForcedHost(Context context) {
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
     const auto oldest = cachedHostStorage(context, addresses[0], heap);
     if (!oldest) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     const auto each = oldest->lock()->BudgetBytes();
@@ -2498,7 +2506,7 @@ bool TestStorageEntriesHost(Context context) {
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
     const auto oldest = cachedHostStorage(context, addresses[0], heap);
     if (!oldest) {
-        std::puts("skipped, the device placed no storage image in a host heap");
+        ReportStoragePlacementSkip(context);
         return false;
     }
     const auto each = oldest->lock()->BudgetBytes();
@@ -3202,11 +3210,18 @@ void clampedSliceViewTests(Context context) {
     TextureCache textures(context);
     context.textureCache = &textures;
     constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t height = 8065;
     constexpr std::uint32_t layers = 256;
-    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    const auto column = [](std::uint64_t address) {
+        auto words = Descriptor(address);
+        words[1] &= 0x3fffffffu;
+        words[2] = (height - 1u) << 14u;
+        return words;
+    };
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(DecodeTextureResource(column(0x10000))).guestBytes);
     PartialSurface surface(context, sliceBytes * layers, false);
     surface.Commit(0, sliceBytes, 0x5a);
-    auto words = Descriptor(surface.Address(), side);
+    auto words = column(surface.Address());
     words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
     words[4] = layers - 1u;
     auto slice = DecodeTextureResource(words);
@@ -3238,15 +3253,14 @@ void clampedSliceViewTests(Context context) {
         if ((context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max(deviceLocal, context.memory.memoryHeaps[heap].size);
     }
     const bool wholeFits = deviceLocal >= 4 * DescribeSurface(array).guestBytes;
-    if (!wholeFits) {
-        std::puts("device-local memory below four whole arrays: the whole-array cases are not tested");
-    } else {
-        const auto whole = CachedStorageSurface(context, array);
-        Require(whole != nullptr, "no storage image over the whole array");
-        whole->MarkDirty();
-        Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose layers a pending storage image holds was read as its first slice");
-        whole->Flush();
-    }
+    if (!wholeFits) std::puts("device-local memory below four whole arrays: the whole-array case is not tested");
+    auto front = slice;
+    front.depthOrLastArray = 1;
+    const auto frontSlices = CachedStorageSurface(context, front);
+    Require(frontSlices != nullptr, "no storage image over the first two slices");
+    frontSlices->MarkDirty();
+    Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose first layers a pending storage image holds was read as its first slice");
+    frontSlices->Flush();
     Require(UnmappedArrayViewSlice(array).depthOrLastArray == 0u, "an array view was not read as its first slice once no pending image held its layers");
     auto secondSlice = slice;
     secondSlice.baseAddress += sliceBytes;
@@ -3255,10 +3269,11 @@ void clampedSliceViewTests(Context context) {
     second->MarkDirty();
     Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose later slice a pending storage image holds was read as its first slice");
     second->Flush();
+    surface.Commit(sliceBytes, sliceBytes, 0x5a);
+    Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view was read as its first slice after a second slice became readable");
     if (wholeFits) {
-        surface.Commit(sliceBytes, sliceBytes, 0x5a);
         const auto grown = CachedSampledTexture(context, words);
-        Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");
+        Require(grown != clamped && !grown->ViewsStorageImage() && grown->SampledViewRange(false).layers == layers, "an array view kept its one-slice view after a second slice became readable");
     }
     source->Flush();
 }

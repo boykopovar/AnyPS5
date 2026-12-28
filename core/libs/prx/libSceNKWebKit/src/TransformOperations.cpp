@@ -150,8 +150,6 @@ using Lengths::Write;
 using WebCore::FloatSize;
 using WebCore::TransformationMatrix;
 
-constexpr std::size_t StreamSizeBefore6 = 56;
-
 void DumpValues(TextStream& stream, const char* name, const double* values, unsigned count, const char* unit) {
     Write(stream, name);
     Write(stream, "(");
@@ -391,8 +389,8 @@ bool Apply(const TOperation& operation, TransformationMatrix* transform, const c
 
 template<typename TOperation>
 void Dump(const TOperation& operation, TextStream* stream, const char* function) {
-    RequireWebKit610(function);
-    RequireWritableGuest(stream, StreamSizeBefore6, function);
+    RequireWritableGuest(stream, sizeof(*stream), function);
+    RequireWritableGuest(stream, WtfAbi::StreamSize(*stream), function);
     operation.Dump(*stream);
 }
 
