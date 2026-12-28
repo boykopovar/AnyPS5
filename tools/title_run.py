@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import pad_input
 import pad_timeline
 import unwrap_self
-from audit_dump import comparison_path
+from audit_dump import comparison_path, same_reset_directory
 from package_release import native_auxiliary_runtimes, windows_runtime
 OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable", "blank", "rendering")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
@@ -120,11 +120,16 @@ def pad_comparison_path(path, resetting):
     return comparison_path(path, missing=resetting)
 
 
+def pad_in_reset(path, resetting):
+    return resetting is not None and any(same_reset_directory(part, resetting) for part in (path, *path.parents))
+
+
 def pad_paths_match(source, target, resetting=None):
     first, second = pad_comparison_path(source, resetting), pad_comparison_path(target, resetting)
     if first.parts == second.parts:
         return True
-    if resetting is None or not (first.is_relative_to(resetting) or second.is_relative_to(resetting)):
+    target_reset = pad_in_reset(second, resetting)
+    if not target_reset and not pad_in_reset(first, resetting):
         try:
             return first.samefile(second)
         except FileNotFoundError:
@@ -132,21 +137,21 @@ def pad_paths_match(source, target, resetting=None):
     if str(first).casefold() != str(second).casefold():
         return False
     from stubgen import case_insensitive_directory
-    destination = resetting if resetting is not None and second.is_relative_to(resetting) else second
+    destination = resetting if target_reset else second
     return case_insensitive_directory(destination.parent)
 
 
 def pad_directories(work, executable, resetting):
-    directories = {work}
+    directories = {work.parts: work}
     pending = [work]
     while pending:
         image = pending.pop() / executable
         resolved = pad_comparison_path(image, resetting)
-        if (resetting is not None and resolved.is_relative_to(resetting)) or not resolved.is_file():
+        if pad_in_reset(resolved, resetting) or not resolved.is_file():
             continue
         for directory in (pad_comparison_path(image.parent, resetting), resolved.parent):
-            if directory not in directories:
-                directories.add(directory)
+            if directory.parts not in directories:
+                directories[directory.parts] = directory
                 if not executable.is_absolute():
                     pending.append(directory)
     return directories
@@ -169,7 +174,7 @@ def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
         return
     work = work.resolve()
     resetting = work if before_reset else None
-    directories = {work}
+    directories = {work.parts: work}
     targets = [("pad-input.txt", work / "pad-input.txt")]
     for key, value in child.items():
         name = key.upper() if os.name == "nt" else key
@@ -179,9 +184,12 @@ def check_pad_replay(pad, extra_env, child=None, work=None, before_reset=False):
             targets.append((name, Path(value)))
     if not child.get("APS5_PAD_RECORD") and "APS5_TRACE_DIR" in child:
         targets.append(("APS5_PAD_RECORD", pad_record_path(work, child)))
-    sources = {directory / replay for directory in directories}
-    outputs = {(name, directory / target) for name, target in targets for directory in directories}
-    for source in sources:
+
+    def locations(path):
+        return [path] if path.is_absolute() else [directory / path for directory in directories.values()]
+
+    outputs = [(name, path) for name, target in targets for path in locations(target)]
+    for source in locations(Path(replay)):
         for name, path in outputs:
             try:
                 if pad_paths_match(source, path, resetting):

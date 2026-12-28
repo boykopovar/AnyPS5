@@ -185,21 +185,25 @@ def convert(relinker, source, output, extra, windows, flags=()):
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
+def same_reset_directory(path, missing):
+    if path != missing:
+        return False
+    try:
+        return path.parts == missing.parts or path.samefile(missing)
+    except FileNotFoundError:
+        return False
+
+
 def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
-        if prefix == missing:
-            try:
-                resetting = prefix.parts == missing.parts or prefix.samefile(missing)
-            except FileNotFoundError:
-                resetting = False
-            if resetting:
-                current = prefix
-                remaining = iter(path.relative_to(prefix).parts)
-                for part in remaining:
-                    if part == ".." and current == prefix:
-                        return comparison_path(prefix.parent.joinpath(*remaining), links, missing)
-                    current = current.parent if part == ".." else current / part
-                return current
+        if same_reset_directory(prefix, missing):
+            current = prefix
+            remaining = iter(path.relative_to(prefix).parts)
+            for part in remaining:
+                if part == ".." and current == prefix:
+                    return comparison_path(prefix.parent.joinpath(*remaining), links, missing)
+                current = current.parent if part == ".." else current / part
+            return current
         if not prefix.is_symlink():
             continue
         identity = (prefix.parent.resolve() / prefix.name).parts

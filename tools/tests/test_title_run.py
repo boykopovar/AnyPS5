@@ -2368,6 +2368,50 @@ class PadTests(unittest.TestCase):
                 with self.subTest(reset=reset, other=other, replay=replay):
                     self.assertEqual(title_run.pad_paths_match(replay, recording, work), other == external)
 
+    def test_replay_checks_case_distinct_windows_successors(self):
+        from pathlib import PureWindowsPath
+
+        class WindowsPath(PureWindowsPath):
+            def resolve(self):
+                return self
+
+            def is_symlink(self):
+                return False
+
+            def is_file(self):
+                return self.parts == executable.parts
+
+            def local(self):
+                if self.parts in directories:
+                    return directories[self.parts]
+                return directories[self.parent.parts] / self.name
+
+            def samefile(self, other):
+                return self.local().samefile(other.local())
+
+        work = WindowsPath("C:/runs/PPSA00001")
+        sibling = WindowsPath("C:/runs/ppsa00001")
+        executable = sibling / "main.exe"
+        external = self.work.parent / "external"
+        external.mkdir()
+        saved = external / "saved.txt"
+        saved.write_bytes(b"previous")
+        try:
+            os.link(saved, external / "record.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        directories = {work.parts: self.work, sibling.parts: external}
+        child = {"APS5_PAD_REPLAY": "saved.txt", "APS5_EBOOT": str(executable), "APS5_PAD_RECORD": "record.txt"}
+        with patch.object(title_run, "Path", WindowsPath):
+            for reset in (False, True):
+                with self.subTest(reset=reset), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                    title_run.check_pad_replay(True, {}, child.copy(), work, reset)
+                title_run.check_pad_replay(True, {}, dict(child, APS5_PAD_RECORD="separate.txt"), work, reset)
+            directories[work.parts] = external
+            title_run.check_pad_replay(True, {}, child.copy(), work, before_reset=True)
+            with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                title_run.check_pad_replay(True, {}, child, work)
+
     def test_replay_case_variants_follow_the_volume(self):
         replay = self.work / "Pad.txt"
         recording = self.work / "pad.txt"
