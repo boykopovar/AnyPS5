@@ -439,7 +439,7 @@ std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::sh
     {
         std::lock_guard lock(cfg->mutex);
         checkConfig(*cfg);
-        require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[index].Occupied(), "wait buffer is not registered");
+        require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffersEverRegistered.test(index), "wait buffer was never registered");
     }
     return std::make_shared<ReachedFlipsWait>(std::move(cfg), index);
 }

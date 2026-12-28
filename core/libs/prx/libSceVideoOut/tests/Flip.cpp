@@ -630,6 +630,8 @@ void testUnregisteredBuffer() {
     check(sceVideoOutUnregisterBuffers(handle, -1) == VIDEO_OUT_ERROR_INVALID_VALUE, "a negative set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 1) == VIDEO_OUT_ERROR_INVALID_VALUE, "an unused set was unregistered");
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
+    ReachedFlipsWait_nid_no_patch(cfg, 0)->Wait();
+    check(expectFailure([&] { static_cast<void>(ReachedFlipsWait_nid_no_patch(cfg, 1)); }).find("never registered") != std::string::npos, "a wait for the reached flips of a buffer that was never registered was accepted");
     VideoOutBufferAttribute2 changed = attribute;
     changed.width = 32;
     for (const int set : {0, 3, 4, 100, -1}) {
