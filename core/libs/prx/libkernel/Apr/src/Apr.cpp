@@ -2357,8 +2357,8 @@ void _waitSubmitted(std::uint32_t id, bool amm) {
     _submissionStatus(id, amm, true);
 }
 
-std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes) {
-    return *_submit(static_cast<const std::uint8_t*>(base), bytes, reinterpret_cast<std::uintptr_t>(base), true);
+std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes, std::uint32_t* guestId) {
+    return _submit(static_cast<const std::uint8_t*>(base), bytes, reinterpret_cast<std::uintptr_t>(base), true, 0, guestId).value_or(0u);
 }
 
 bool AmmSubmitted_nid_no_patch(std::uint32_t id) {

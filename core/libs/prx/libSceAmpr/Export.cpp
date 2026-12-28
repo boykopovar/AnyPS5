@@ -1193,21 +1193,19 @@ int APS5_VABI sceAmprAmmSubmitCommandBuffer(void* base, std::uint32_t offset, st
 int APS5_VABI sceAmprAmmSubmitCommandBuffer2(void* base, std::uint32_t offset, std::uint32_t priority, AmmSubmitResult* result, std::uint32_t* id) {
     if (priority > 2u) return SCE_KERNEL_ERROR_EINVAL;
     if (!base) return SCE_KERNEL_ERROR_EPERM;
-    const auto submitted = AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset);
     if (result) {
         const AmmSubmitResult value{0, 0};
         if (!CopyGuestOut(result, value)) return SCE_KERNEL_ERROR_EFAULT;
     }
-    if (id && !CopyGuestOut(id, submitted)) return SCE_KERNEL_ERROR_EFAULT;
-    return 0;
+    const ErrnoGuard guard;
+    return AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset, id) != 0u ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceAmprAmmSubmitCommandBuffer3(void* base, std::uint32_t offset, std::uint32_t priority, std::uint32_t* id) {
     if (priority > 2u) return SCE_KERNEL_ERROR_EINVAL;
     if (!base) return SCE_KERNEL_ERROR_EPERM;
-    const auto submitted = AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset);
-    if (id && !CopyGuestOut(id, submitted)) return SCE_KERNEL_ERROR_EFAULT;
-    return 0;
+    const ErrnoGuard guard;
+    return AmmSubmit_nid_no_patch(ResolveBufferBase(base), offset, id) != 0u ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceAmprAmmWaitCommandBufferCompletion(std::uint32_t id) {
