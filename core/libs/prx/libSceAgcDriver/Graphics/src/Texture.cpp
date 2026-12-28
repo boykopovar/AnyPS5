@@ -10582,8 +10582,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
             const auto next = std::min(to, (at & ~(block - 1)) + block);
             const auto offset = static_cast<std::size_t>(at - descriptor.baseAddress);
             const auto length = static_cast<std::size_t>(next - at);
-            if (GuestMemory::WriteChangedCommittedIfCpuUnchanged(at, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), refusesSince)) std::memcpy(original.data() + offset, current.data() + offset, length);
-            else refused.emplace_back(at, next);
+            if (GuestMemory::WriteChangedCommittedIfCpuUnchanged(at, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), refusesSince)) {
+                for (const auto& [begin, end] : GuestMemory::CommittedRanges(at, length, true)) {
+                    const auto stored = static_cast<std::size_t>(begin - descriptor.baseAddress);
+                    std::memcpy(original.data() + stored, current.data() + stored, static_cast<std::size_t>(end - begin));
+                }
+            } else refused.emplace_back(at, next);
             at = next;
         }
         if (writeBackObserver) writeBackObserver->Store(from, current.subspan(static_cast<std::size_t>(from - descriptor.baseAddress), static_cast<std::size_t>(to - from)));
