@@ -1941,6 +1941,13 @@ void TestM4aacNondelay(std::uint32_t context, const std::vector<std::int16_t>& d
     Require(std::equal(delayed.begin(), delayed.end(), whole.begin() + 2 * AAC_FRAME_SAMPLES * 2));
 
     std::vector<std::int16_t> small(1000 * 2);
+    const std::uint32_t fresh = CreateAac(context, M4AAC_STEREO | M4AAC_NONDELAY, 1, 0);
+    const auto firstNoRoom = RunAacFrames(context, fresh, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
+    Require(firstNoRoom.result == 0x10 && firstNoRoom.inputConsumed == 0 && firstNoRoom.outputWritten == 0 && firstNoRoom.totalDecodedSamples == 0);
+    std::vector<std::int16_t> retried(whole.size());
+    const auto retry = RunAacFrames(context, fresh, RUN_MULTIPLE_FRAMES, AAC_STEREO, sizeof(AAC_STEREO), retried.data(), retried.size() * sizeof(std::int16_t));
+    Require(retry.result == 0 && retry.numFrames == AAC_FRAMES && retried == whole);
+    Require(sceAjmInstanceDestroy(context, fresh) == 0);
     const auto noRoom = RunAacFrames(context, adts, 0, AAC_STEREO, sizeof(AAC_STEREO), small.data(), small.size() * sizeof(std::int16_t));
     Require(noRoom.result == 0x10 && noRoom.inputConsumed == 0 && noRoom.outputWritten == 0);
     const auto partial = RunAacFrames(context, adts, 0, AAC_STEREO, offsets[1] - 1, whole.data(), whole.size() * sizeof(std::int16_t));
@@ -2055,6 +2062,36 @@ std::uint32_t CreateOpus(std::uint32_t context, std::uint64_t encoding = 0) {
     Submit(context, info);
     Require(result[0] == 0);
     return instance;
+}
+
+void TestOpusDecodeSingle(std::uint32_t context) {
+    const auto reference = CreateOpus(context);
+    const auto single = CreateOpus(context);
+    constexpr std::size_t packetSamples = 960 * 2;
+    std::array<std::int16_t, 4 * packetSamples> expected{};
+    DecodeSideband whole{};
+    RunDecode(context, reference, OPUS_STEREO, sizeof(OPUS_STEREO), expected.data(), sizeof(expected), whole);
+    Require(whole.result == 0 && whole.inputConsumed == sizeof(OPUS_STEREO) && whole.outputWritten == sizeof(expected));
+
+    std::size_t offset = 0;
+    for (std::size_t packet = 0; packet < 4; ++packet) {
+        Require(offset + 2 <= sizeof(OPUS_STEREO));
+        const std::size_t bytes = 2 + (OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u));
+        Require(offset + bytes <= sizeof(OPUS_STEREO));
+        std::array<std::uint8_t, 0x40> batch{};
+        std::array<std::int16_t, 2 * packetSamples> pcm{};
+        AjmBatchInfo info{};
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, single, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, pcm.data(), sizeof(pcm), &decoded) == 0);
+        Submit(context, info);
+        Require(decoded.result == 0 && decoded.inputConsumed == static_cast<std::int32_t>(bytes));
+        Require(decoded.outputWritten == packetSamples * sizeof(std::int16_t) && decoded.totalDecodedSamples == (packet + 1) * 960);
+        Require(std::equal(pcm.begin(), pcm.begin() + packetSamples, expected.begin() + packet * packetSamples));
+        offset += bytes;
+    }
+    Require(offset == sizeof(OPUS_STEREO));
+    Require(sceAjmInstanceDestroy(context, single) == 0 && sceAjmInstanceDestroy(context, reference) == 0);
 }
 
 void TestOpusIntegerOutput(std::uint32_t context) {
@@ -4033,6 +4070,39 @@ void TestOpusRefusedLaterBufferKeepsUnwritten(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+template <typename Sample, typename Convert>
+void TestPcmOverlap(std::uint32_t context, std::uint32_t encoding, Convert convert) {
+    const std::uint32_t parameters[3] = {0, 2, 48000};
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 23, 0x1002 | (encoding << 7), &instance) == 0);
+    std::vector<std::uint8_t> batch(4096);
+    std::vector<std::int16_t> input(65536);
+    for (int i = 0; i < 65536; ++i) input[i] = static_cast<std::int16_t>(i - 32768);
+    const auto inputBytes = input.size() * sizeof(std::int16_t);
+    const auto outputBytes = input.size() * sizeof(Sample);
+    std::vector<Sample> output(input.size() + 3, 123);
+    PcmResults results;
+    AjmBatchInfo info{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, parameters, sizeof(parameters), results.initialize) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, input.data(), inputBytes, output.data(), outputBytes - 2 * sizeof(Sample), &results.decode) == 0);
+    Require(Refused(context, info));
+    Require(std::all_of(output.begin(), output.end(), [](auto value) { return value == 123; }));
+
+    std::memcpy(output.data(), input.data(), inputBytes);
+    const AjmBuffer source{output.data(), inputBytes};
+    const AjmBuffer destinations[2] = {{output.data() + 2, outputBytes / 2}, {output.data() + 2 + input.size() / 2, outputBytes / 2}};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, parameters, sizeof(parameters), results.initialize) == 0);
+    Require(sceAjmBatchJobDecodeSplit(&info, instance, &source, 1, destinations, 2, &results.decode) == 0);
+    Submit(context, info);
+    Require(results.decode.result == 0 && results.decode.inputConsumed == inputBytes && results.decode.outputWritten == outputBytes);
+    Require(results.decode.totalDecodedSamples == input.size() / 2);
+    for (std::size_t i = 0; i < input.size(); ++i) Require(output[i + 2] == convert(input[i]));
+    Require(output.back() == 123);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestPcmResample(std::uint32_t context) {
     constexpr std::uint64_t flags = 0x1002;
     constexpr std::int16_t untouched = 0x7FFF;
@@ -4299,6 +4369,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, false);
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
+    TestOpusDecodeSingle(context);
     TestOpusIntegerOutput(context);
     TestOpusPacketDuration(context);
     TestDecodeSingle(context);
@@ -4349,6 +4420,9 @@ int main(int argc, char** argv) {
     TestAt9InitializeFromRiff(context);
     TestStrError();
     TestAt9FlagRules(context);
+    TestPcmOverlap<std::int16_t>(context, 0, [](std::int16_t value) { return value; });
+    TestPcmOverlap<std::int32_t>(context, 1, [](std::int16_t value) { return value * 65536; });
+    TestPcmOverlap<float>(context, 2, [](std::int16_t value) { return value / 32768.0f; });
     TestPcmResample(context);
     TestPcmRefusedOutputKeepsInstance(context);
     TestOpusPendingOutput(context);

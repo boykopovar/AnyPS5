@@ -604,8 +604,10 @@ void APS5_VABI DeleteOutputBuffer(LibcxxStreambuf* self) {
 }
 
 void APS5_VABI ImbueOutputBuffer(void*, const void* locale) {
-    const auto* requested = static_cast<const GuestLocale::LibcxxLocale*>(locale);
-    if (requested->imp != _ZNSt3__16locale7classicEv_nid_postfix()->imp)
+    const auto codecvt = [](const GuestLocale::LibcxxLocale* source) {
+        return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(source, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix);
+    };
+    if (codecvt(static_cast<const GuestLocale::LibcxxLocale*>(locale)) != codecvt(_ZNSt3__16locale7classicEv_nid_postfix()))
         NotImplemented_nid_no_patch(__func__);
 }
 
