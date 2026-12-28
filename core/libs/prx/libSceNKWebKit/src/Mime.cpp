@@ -296,10 +296,19 @@ static const char* const kJavaScriptTypes[] = {
     "text/x-javascript"
 };
 
-bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+bool HasJavaScriptTypeLetters(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
         if (EqualLettersIgnoringASCIICase(impl, t)) return true;
+    }
+    return false;
+}
+
+bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
+    if (!HasJavaScriptTypeLetters(impl)) return false;
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return true;
+    for (const char* t : kJavaScriptTypes) {
+        if (EqualIgnoringASCIICase(impl, t)) return true;
     }
     return false;
 }
@@ -944,7 +953,7 @@ bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(co
     if (IsSupportedImageMIMEType(mimeType.impl)) return true;
     if (IsSupportedNonImageMIMEType(mimeType.impl)) return true;
     if (!mimeType.impl || mimeType.impl->length == 0) return false;
-    if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
+    if (HasJavaScriptTypeLetters(mimeType.impl)) return IsSupportedJavaScriptMIMEType(mimeType.impl) || StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/");
     if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
     if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
     if (NormalizeImageMIMEType(mimeType.impl)[0] != '\0' || EqualIgnoringASCIICase(mimeType.impl, "image/webp")) return false;
