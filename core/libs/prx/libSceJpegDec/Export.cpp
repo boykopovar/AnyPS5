@@ -61,6 +61,7 @@ constexpr std::uint16_t COLOR_SPACE_GRAY = 2;
 constexpr std::uint32_t BYTES_PER_PIXEL = 4;
 constexpr std::uint32_t MAX_PACKED_DIMENSION = 32767;
 constexpr std::uint32_t INPUT_BLOCK_SIZE = 0x800;
+constexpr std::uint32_t INPUT_REFILL_REMAINING = 0x3F0;
 
 constexpr std::uint16_t OPERATION_PARSE = 0x10;
 constexpr std::uint16_t OPERATION_DECODE = 0x20;
@@ -413,6 +414,7 @@ void forgetStream(const Context* context) {
 enum class ReadUntil { Scan, End };
 
 bool scanMarkers(InputStream& stream, ReadUntil until);
+bool mayBecomeHeader(InputStream& stream);
 
 void pull(InputStream& stream, std::uint32_t size, ReadUntil until) {
     while (size > 0 && stream.status == 0) {
@@ -439,6 +441,30 @@ void pull(InputStream& stream, std::uint32_t size, ReadUntil until) {
         size -= count;
         scanMarkers(stream, until);
         if (stream.end || (until == ReadUntil::Scan && stream.firstScan == FirstScan::Complete)) return;
+    }
+}
+
+std::size_t unreadInput(const InputStream& stream) {
+    return stream.data.size() > stream.scanOffset ? stream.data.size() - stream.scanOffset : 0;
+}
+
+bool inputComplete(const InputStream& stream, ReadUntil until) {
+    return stream.end.has_value() || (until == ReadUntil::Scan && stream.firstScan == FirstScan::Complete);
+}
+
+void fillInput(InputStream& stream, ReadUntil until) {
+    while (stream.status == 0 && !inputComplete(stream, until)) {
+        scanMarkers(stream, until);
+        if (inputComplete(stream, until) || stream.status != 0) return;
+        if (until == ReadUntil::Scan && !mayBecomeHeader(stream)) return;
+        const std::size_t remaining = unreadInput(stream);
+        const std::size_t before = stream.data.size();
+        if (remaining < INPUT_REFILL_REMAINING) {
+            pull(stream, static_cast<std::uint32_t>(INPUT_BLOCK_SIZE - remaining), until);
+        } else {
+            pull(stream, 1, until);
+        }
+        if (stream.data.size() == before && stream.chunkSize == 0 && stream.status == 0) return;
     }
 }
 
@@ -526,7 +552,7 @@ std::int32_t parseStream(const Context* context, const JpegDecInputControlParam*
     InputStream& stream = *use;
     stream.input = param->input;
     stream.argument = param->input_argument;
-    while (stream.firstScan != FirstScan::Complete && stream.status == 0 && mayBecomeHeader(stream)) pull(stream, INPUT_BLOCK_SIZE, ReadUntil::Scan);
+    while (stream.firstScan != FirstScan::Complete && stream.status == 0 && mayBecomeHeader(stream)) fillInput(stream, ReadUntil::Scan);
     if (stream.status < 0) return stream.status;
     if (stream.firstScan == FirstScan::Pending || stream.firstScan == FirstScan::Rejected) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
     stream.header = Decoder::Jpeg::ParseHeader(stream.data);
@@ -566,7 +592,7 @@ std::int32_t decodeStream(const Context* context, const Context& localContext, c
                               param->down_scale, format, param->alpha_value, param->image_pitch};
     const std::int32_t checked = checkTarget(localContext, *stream.header, target);
     if (checked != 0) return checked;
-    while (!stream.end && !scanMarkers(stream, ReadUntil::End) && stream.status == 0) pull(stream, INPUT_BLOCK_SIZE, ReadUntil::End);
+    while (!stream.end && !scanMarkers(stream, ReadUntil::End) && stream.status == 0) fillInput(stream, ReadUntil::End);
     if (stream.status < 0) return stream.status;
     const std::span<const std::uint8_t> jpeg(stream.data.data(), stream.end.value_or(stream.data.size()));
     return writeImage(*stream.header, jpeg, target, nullptr);
