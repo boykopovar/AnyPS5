@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
@@ -228,9 +229,14 @@ bool RunRequest(KernelAioRwRequest& req, bool write) {
     return true;
 }
 
+int WithErrno(int result) {
+    if (result != 0) *__error_nid_postfix() = result & 0xffff;
+    return result;
+}
+
 int SubmitCommands(const KernelAioRwRequest* req, std::int32_t size, std::int32_t prio, bool write, bool multiple, std::int32_t* id) {
     if (req == nullptr || id == nullptr) return SCE_KERNEL_ERROR_EFAULT;
-    if (size <= 0 || size > AioRequestNumMax || prio < AioPriorityLow || prio > AioPriorityHigh) return SCE_KERNEL_ERROR_EINVAL;
+    if (size <= 0 || size > AioRequestNumMax || prio < AioPriorityLow || prio > AioPriorityHigh) return WithErrno(SCE_KERNEL_ERROR_EINVAL);
     std::array<KernelAioRwRequest, AioRequestNumMax> requests{};
     const auto bytes = static_cast<std::size_t>(size) * sizeof(requests[0]);
     if (!GuestCopyIn_nid_no_patch(requests.data(), req, bytes)) return SCE_KERNEL_ERROR_EFAULT;
@@ -321,33 +327,33 @@ void AioAdvanceIdentityForTest_nid_no_patch(std::int64_t next) {
 #endif
 
 int APS5_VABI sceKernelAioDeleteRequest(int32_t id, int32_t* ret) {
-    if (ret == nullptr) return SCE_KERNEL_ERROR_EFAULT;
+    if (ret == nullptr) return WithErrno(SCE_KERNEL_ERROR_EFAULT);
     std::int32_t result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         RequireFinishedLocked(id, __func__);
         result = DeleteLocked(id);
     }
-    return CopyStateOut(ret, result);
+    return WithErrno(CopyStateOut(ret, result));
 }
 
 int APS5_VABI sceKernelAioDeleteRequests(int32_t* id, int32_t num, int32_t* ret) {
-    return ApplyToIds(id, num, ret, __func__, true, DeleteLocked);
+    return WithErrno(ApplyToIds(id, num, ret, __func__, true, DeleteLocked));
 }
 
 int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state) {
-    if (state == nullptr) return SCE_KERNEL_ERROR_EFAULT;
+    if (state == nullptr) return WithErrno(SCE_KERNEL_ERROR_EFAULT);
     std::int32_t result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         RequireFinishedLocked(id, __func__);
         result = CancelLocked(id);
     }
-    return CopyStateOut(state, result);
+    return WithErrno(CopyStateOut(state, result));
 }
 
 int APS5_VABI sceKernelAioCancelRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, true, CancelLocked);
+    return WithErrno(ApplyToIds(id, num, state, __func__, true, CancelLocked));
 }
 
 int APS5_VABI sceKernelAioInitializeImpl(void* param, int32_t size) {
@@ -357,7 +363,7 @@ int APS5_VABI sceKernelAioInitializeImpl(void* param, int32_t size) {
 }
 
 void APS5_VABI sceKernelAioInitializeParam(void* param) {
-    if (param == nullptr) throw std::invalid_argument("sceKernelAioInitializeParam: param is null");
+    if (param == nullptr) GuestFault_nid_no_patch(__func__);
     constexpr KernelAioSchedulingParam split{AioDefaultSchedulingWindow, AioDefaultDelayedCountLimit, 1u, AioDefaultSplitSize, AioDefaultSplitSize};
     constexpr KernelAioSchedulingParam unsplit{AioDefaultSchedulingWindow, AioDefaultDelayedCountLimit, 0u, 0u, 0u};
     constexpr KernelAioSchedulingParam scheduling[]{split, split, unsplit};
@@ -366,7 +372,7 @@ void APS5_VABI sceKernelAioInitializeParam(void* param) {
 }
 
 int APS5_VABI sceKernelAioSetParam(KernelAioSchedulingParam* param, int32_t schedulingWindowSize, int32_t delayedCountLimit, uint32_t enableSplit, uint32_t splitSize, uint32_t splitChunkSize) {
-    if (param == nullptr) throw std::invalid_argument("sceKernelAioSetParam: param is null");
+    if (param == nullptr) GuestFault_nid_no_patch(__func__);
     if (schedulingWindowSize < 0 || schedulingWindowSize > AioSchedulingWindowMax || delayedCountLimit < 0 || delayedCountLimit > AioDelayedCountMax || enableSplit > 1)
         return SCE_KERNEL_ERROR_EINVAL;
     if (enableSplit == 1 && (splitSize == 0 || splitSize > AioSplitSizeMax || splitChunkSize == 0 || splitChunkSize > AioSplitChunkSizeMax)) return SCE_KERNEL_ERROR_EINVAL;
@@ -391,13 +397,13 @@ int APS5_VABI sceKernelAioSubmitWriteCommandsMultiple(KernelAioRwRequest* req, i
 }
 
 int APS5_VABI sceKernelAioPollRequest(int32_t id, int32_t* state) {
-    if (state == nullptr) return SCE_KERNEL_ERROR_EFAULT;
+    if (state == nullptr) return WithErrno(SCE_KERNEL_ERROR_EFAULT);
     std::int32_t result;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         result = ReportLocked(id);
     }
-    return CopyStateOut(state, result);
+    return WithErrno(CopyStateOut(state, result));
 }
 
 int APS5_VABI sceKernelAioWaitRequests(int32_t* id, int32_t num, int32_t* state, uint32_t mode, uint32_t* usec) {
@@ -470,7 +476,7 @@ int APS5_VABI sceKernelAioWaitRequest(int32_t id, int32_t* state, uint32_t* usec
 }
 
 int APS5_VABI sceKernelAioPollRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, false, ReportLocked);
+    return WithErrno(ApplyToIds(id, num, state, __func__, false, ReportLocked));
 }
 
 }
