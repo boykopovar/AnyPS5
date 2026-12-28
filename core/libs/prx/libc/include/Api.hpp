@@ -1712,6 +1712,12 @@ void* APS5_VABI _ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_s
     void* result, const char* left, const void* right);
 void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm_nid_postfix(
     void* string, std::uint64_t position, std::uint64_t count);
+void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE21__grow_by_and_replaceEmmmmmmPKw_nid_postfix(
+    void* string, std::uint64_t oldCapacity, std::uint64_t deltaCapacity, std::uint64_t oldSize,
+    std::uint64_t copied, std::uint64_t deleted, std::uint64_t added, const std::uint16_t* source);
+void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE7reserveEm_nid_postfix(void* string, std::uint64_t requested);
+void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6resizeEmw_nid_postfix(void* string, std::uint64_t size, std::uint16_t value);
+void* APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEEaSERKS5__nid_postfix(void* string, const void* source);
 void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
     void* self, std::size_t oldCapacity, std::size_t growth, std::size_t oldSize,
     std::size_t prefix, std::size_t erased, std::size_t inserted);
