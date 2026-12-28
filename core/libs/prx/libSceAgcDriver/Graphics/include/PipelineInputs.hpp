@@ -35,6 +35,7 @@ inline constexpr std::uint32_t PipelineInputsFormat = 4u;
 inline constexpr std::uint32_t PipelineInputsMinimumFormat = 3u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 2u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
+inline constexpr std::uint32_t PipelineInputsBaseRecordVersion = 1u;
 
 inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
 

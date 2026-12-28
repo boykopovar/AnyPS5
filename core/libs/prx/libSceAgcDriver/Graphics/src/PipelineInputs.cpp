@@ -1172,7 +1172,7 @@ std::vector<std::byte> EncodePortableComputeInput(const PortableComputeInput& in
         {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
     };
     if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
-    return EncodePipelineInputRecord(PipelineInputKind::PortableCompute, PipelineInputsRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::PortableCompute, PipelineInputsBaseRecordVersion, fields);
 }
 
 bool AppendPortableComputeInput(const std::filesystem::path& path, const PortableComputeInput& input) {
@@ -1293,7 +1293,7 @@ std::vector<std::byte> EncodePortableStageInput(const PortableStageInput& input)
         {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
     };
     if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
-    return EncodePipelineInputRecord(PipelineInputKind::PortableStage, PipelineInputsRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::PortableStage, PipelineInputsBaseRecordVersion, fields);
 }
 
 bool AppendPortableStageInput(const std::filesystem::path& path, const PortableStageInput& input) {
@@ -1480,7 +1480,7 @@ std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& re
         {static_cast<std::uint32_t>(Output), identityBytes(request.output)},
         {static_cast<std::uint32_t>(Build), std::move(build.out)},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Request, PipelineInputsRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Request, PipelineInputsBaseRecordVersion, fields);
 }
 
 std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute) {
@@ -1491,7 +1491,7 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
         {static_cast<std::uint32_t>(PushConstants), rawBytes(static_cast<std::uint8_t>(compute.pushConstants ? 1u : 0u))},
         {static_cast<std::uint32_t>(Output), identityBytes(compute.output)},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsBaseRecordVersion, fields);
 }
 
 std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe) {
@@ -1530,7 +1530,7 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
         {static_cast<std::uint32_t>(RecipeFormat), rawBytes(graphics.recipeFormat)},
         {static_cast<std::uint32_t>(Recipe), graphics.recipe},
     }};
-    return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsRecordVersion, fields);
+    return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsBaseRecordVersion, fields);
 }
 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,

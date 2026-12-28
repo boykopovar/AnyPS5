@@ -2793,7 +2793,8 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return;
         }
         const auto variable = state.program.Resources().stage == IrShaderStage::Mesh ? 0u : OutputVariableForExport(state, exp);
-        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u && merge == merges.end()) {
+        const bool coverageOnly = state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt && exp.index == 0u && AlphaToCoverage(state);
+        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u && merge == merges.end() && !coverageOnly) {
             return;
         }
         const bool uintOutput = MrtOutputMode(state, exp) == 7u;
@@ -2823,6 +2824,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
                     StoreAlphaCoverage(state, exported);
                 }
             }
+            if (variable == 0u && merge == merges.end()) return;
             const auto mode = MrtOutputMode(state, exp);
             if (merge != merges.end()) {
                 if (uintOutput || mode == 5u || mode == 6u) FailEmit(std::string(merge->blend.enabled ? "blending into an unclamped normalized color target" : "a partial write of a packed color target") + " cannot take an integer or 16-bit normalized export");

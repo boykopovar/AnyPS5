@@ -20155,6 +20155,19 @@ void ObjectPrimitiveIdTests() {
     const auto unboundState = AgcDriver::Graphics::DecodeState(unboundTarget);
     Require(!unboundState.objectPrimitiveId && unboundState.colors.size() == 1u && unboundState.colors.front().slot == 0u, "an unbound color target 7 changed the ordinary color target");
 
+    auto packedTarget = queue;
+    packedTarget.context[0x385] = 0x18u;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(packedTarget)); }, "FORMAT 4");
+    auto rect = queue;
+    rect.userConfig[0x242] = 17u;
+    const auto rectState = AgcDriver::Graphics::DecodeState(rect);
+    Require(rectState.rectList && rectState.objectPrimitiveId && rectState.colors.size() == 2u, "a rect list with the object and primitive ID output was rejected");
+    auto quad = queue;
+    quad.userConfig[0x242] = 19u;
+    quad.context[0x1b3] = 2u;
+    quad.context[0x1b4] = 2u;
+    expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(quad)); }, "quad lists");
+
     auto geometry = queue;
     geometry.context[0x2d5] = 0x2020u;
     geometry.userConfig[0x25b] = (64u << 9u) | 21u;
@@ -20208,6 +20221,16 @@ void ObjectPrimitiveIdTests() {
     mismatchedSamples.context[0x2dc] = 0xaa01u;
     for (const auto offset : {0x2feu, 0x302u, 0x306u, 0x30au}) mismatchedSamples.context[offset] = 0u;
     expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(mismatchedSamples)); }, "sample count differs");
+    auto anchoredIdOnly = queue;
+    anchoredIdOnly.context[0x8e] = 0x80000000u;
+    anchoredIdOnly.context[0x2f8] = 0x0020c002u;
+    anchoredIdOnly.context[0x201] = 0x00052202u;
+    anchoredIdOnly.context[0x386] = (2u << 12u) | (2u << 15u);
+    anchoredIdOnly.context[0x292] = 3u;
+    for (std::uint32_t pixel = 0; pixel < 4u; ++pixel) anchoredIdOnly.context[0x2fe + pixel * 4u] = 0x22eea66au;
+    for (const auto [offset, word] : {std::pair{0x010u, 0x80000187u}, std::pair{0x011u, 0x20000181u}, std::pair{0x012u, 0x00001000u}, std::pair{0x014u, 0x00001000u}, std::pair{0x013u, 0x00002000u}, std::pair{0x015u, 0x00002000u}, std::pair{0x007u, 0x003f003fu}, std::pair{0x000u, 0u}, std::pair{0x002u, 0u}, std::pair{0x00au, 0u}, std::pair{0x00bu, 0x3f800000u}, std::pair{0x10bu, 0x30u}, std::pair{0x10cu, 0x01ffff00u}, std::pair{0x10du, 0x01ffff00u}, std::pair{0x200u, 0x007007c1u}, std::pair{0x203u, 0x50u}}) anchoredIdOnly.context[offset] = word;
+    const auto anchoredIdState = AgcDriver::Graphics::DecodeState(anchoredIdOnly);
+    Require(anchoredIdState.objectPrimitiveId && anchoredIdState.samples == 4u && anchoredIdState.depth && anchoredIdState.depth->samples == 2u && anchoredIdState.depthAnchorSamples == 2u && !anchoredIdState.leadingSamples && anchoredIdState.colors.size() == 1u && anchoredIdState.colors.front().samples == 4u, "an ID-only draw over a two-sample depth target did not take the anchored color path");
 
     auto wrongFormat = queue;
     wrongFormat.context[0x385] = 0x28028u;
@@ -20284,6 +20307,31 @@ void ObjectPrimitiveIdTests() {
     idOnlyRequest.context.pixel = idOnlyPixel;
     const auto idOnlyResult = ShaderRecompiler::Recompile(idOnlyRequest);
     Require(idOnlyResult.pushConstants.size() == 4u, "an ID-only draw did not compile with unwritten MRT exports");
+    auto idOnlyAlphaPixel = idOnlyPixel;
+    idOnlyAlphaPixel.alphaToCoverage = true;
+    auto idOnlyAlphaRequest = idOnlyRequest;
+    idOnlyAlphaRequest.context.pixel = idOnlyAlphaPixel;
+    const auto idOnlyAlphaResult = ShaderRecompiler::Recompile(idOnlyAlphaRequest);
+    const auto sampleMaskAccesses = [](std::span<const std::uint32_t> words) {
+        std::set<std::uint32_t> variables;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0;) {
+            const auto count = words[at] >> 16u;
+            if (count > words.size() - at) break;
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            if (op == spv::OpDecorate && count >= 4u && words[at + 2] == spv::DecorationBuiltIn && words[at + 3] == spv::BuiltInSampleMask) variables.insert(words[at + 1]);
+            at += count;
+        }
+        std::size_t accesses = 0;
+        for (std::size_t at = 5; at < words.size();) {
+            const auto count = words[at] >> 16u;
+            if (count == 0u || count > words.size() - at) break;
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            if (op == spv::OpAccessChain && count >= 5u && variables.contains(words[at + 3])) ++accesses;
+            at += count;
+        }
+        return accesses;
+    };
+    Require(sampleMaskAccesses(idOnlyAlphaResult.spirv.Words()) > sampleMaskAccesses(idOnlyResult.spirv.Words()), "a masked MRT0 export did not still compute alpha-to-coverage");
 
     auto spill = request;
     const std::array<std::uint32_t, 4> spillCode{0x7e000200u, 0xf800180fu, 0x00000000u, 0xbf810000u};
@@ -20312,6 +20360,58 @@ void ObjectPrimitiveIdTests() {
     const auto stencilReplayResult = ShaderRecompiler::Recompile(stencilReplay);
     Require(stencilReplayResult.stencilReplaySafe && !stencilReplayResult.stencilReferences.empty() && stencilReplayResult.pushConstants.size() == 8u,
             "stencil replay did not accept the synthetic primitive ID input");
+    {
+        AgcDriver::Graphics::State patchState = state;
+        patchState.objectId = 0x89abcdefu;
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> plainFragment{{{ShaderRecompiler::ShaderStage::Fragment, &result, AgcDriver::Graphics::PipelinePushSlotBytes}}};
+        auto plainBlock = AgcDriver::Graphics::AssemblePushConstants(plainFragment);
+        AgcDriver::Graphics::PatchObjectPrimitiveIdPush(plainBlock, patchState, plainFragment);
+        std::uint32_t plainObject = 0;
+        std::memcpy(&plainObject, plainBlock.data() + AgcDriver::Graphics::PipelinePushSlotBytes + result.pushConstants.size() - sizeof(std::uint32_t), sizeof(plainObject));
+        Require(plainObject == patchState.objectId, "the object ID was not written to the pushed word without a stencil word");
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> replayFragment{{{ShaderRecompiler::ShaderStage::Fragment, &stencilReplayResult, AgcDriver::Graphics::PipelinePushSlotBytes}}};
+        auto replayBlock = AgcDriver::Graphics::AssemblePushConstants(replayFragment);
+        AgcDriver::Graphics::PatchObjectPrimitiveIdPush(replayBlock, patchState, replayFragment, 0x13579bdfu);
+        const auto replayOffset = AgcDriver::Graphics::PipelinePushSlotBytes + stencilReplayResult.pushConstants.size() - 2u * sizeof(std::uint32_t);
+        std::uint32_t replayObject = 0;
+        std::uint32_t stencilWord = 0;
+        std::memcpy(&replayObject, replayBlock.data() + replayOffset, sizeof(replayObject));
+        std::memcpy(&stencilWord, replayBlock.data() + replayOffset + sizeof(std::uint32_t), sizeof(stencilWord));
+        Require(replayObject == 0x13579bdfu && stencilWord == 0u, "the object ID and stencil word were written to the wrong push block offsets");
+    }
+    {
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.graphicsPipelineLibrary = true;
+        context.pipelineLinkTimeOptimization = false;
+        context.tessellationShader = true;
+        context.limits.maxTessellationPatchSize = 4;
+        context.limits.maxColorAttachments = 2;
+        context.limits.maxFramebufferWidth = 64;
+        context.limits.maxFramebufferHeight = 64;
+        context.limits.maxFramebufferLayers = 1;
+        context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        context.limits.maxPushConstantsSize = 256;
+        context.limits.maxVertexInputBindings = 16;
+        context.limits.maxVertexInputAttributes = 16;
+        context.device = makeHandle<VkDevice>();
+        context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+            if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+                return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t count, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
+                    Require(count == 1, "rect list object test expects one graphics pipeline");
+                    *pipeline = makeHandle<VkPipeline>();
+                    ++mock.live;
+                    return VK_SUCCESS;
+                });
+            }
+            return mockProc(device, name);
+        };
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> rectShaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &result, AgcDriver::Graphics::PipelinePushSlotBytes}}};
+        const AgcDriver::Graphics::Pipeline rectPipeline(context, rectState, AgcDriver::Graphics::VertexInputLayout{}, AgcDriver::Graphics::PipelineSetLayouts{}, rectShaders, VK_IMAGE_LAYOUT_GENERAL);
+        static_cast<void>(rectPipeline);
+        mock = MockVulkan{};
+    }
 
     const ShaderRecompiler::RequestSerializer serializer;
     const auto serialized = serializer.Serialize(request);

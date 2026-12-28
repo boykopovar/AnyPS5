@@ -4438,6 +4438,10 @@ bool RecordDraws() {
 
 }
 
+void PatchObjectPrimitiveIdPush(std::array<std::byte, PipelinePushConstantBytes>& block, const State& state, std::span<const CompiledShader> shaders, std::optional<std::uint32_t> value) {
+    patchObjectPrimitiveIdPush(block, state, shaders, value);
+}
+
 std::optional<std::string> KnownValidationFailure(const Context& context, std::span<const CompiledShader> shaders, const State& state) {
     auto& key = validationKeyScratch();
     if (!ValidationKey(context, shaders, state, key)) return std::nullopt;

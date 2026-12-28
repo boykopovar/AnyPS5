@@ -2039,12 +2039,19 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     zero(cx, 0x293, ScanControlMask, "primitive discard or out-of-order rasterization");
     result.perSampleShading = result.samples > 1 && (read(cx, 0x293) & PixelShaderIteratesSamples) != 0;
     requireSampleCoverage(queue, result);
+    result.objectPrimitiveId = ObjectPrimitiveIdTarget(cx, result.objectPrimitiveIdOutput);
+    if (result.objectPrimitiveId) {
+        Require(!result.stages.mesh.has_value() && result.stages.path != ShaderPath::Geometry && result.stages.path != ShaderPath::TessellationGeometry, "object and primitive ID output does not support geometry shaders or mesh shaders");
+        Require(!result.quadList, "object and primitive ID output does not support quad lists");
+        const auto objectId = find(queue.userConfig, 0x248, RegisterBank::UserConfig);
+        result.objectId = objectId == queue.userConfig.end() ? 0u : objectId->second;
+    }
     if (depthKeepsSampleZero && result.samples > 1) {
         Require(rasterizesSampleZeroOnly(cx, result), "the depth target's sample count differs from the rasterizer's");
         rasterizeLeadingSamples(result, 1);
     }
     if (result.depth && result.depth->samples > 1 && result.depth->samples < result.samples && (read(cx, 0x292) & 1u) != 0) {
-        if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0) {
+        if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0 || result.objectPrimitiveId) {
             requireAnchoredDepthSamples(queue, result);
             result.depthAnchorSamples = result.depth->samples;
             result.depthAnchorMap = anchorMapOf(result, result.depth->samples);
@@ -2100,12 +2107,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto exportStorage = ColorExportSlots(shaderMask);
     const auto exportSlots = exportStorage.Span();
     auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
-    result.objectPrimitiveId = ObjectPrimitiveIdTarget(cx, result.objectPrimitiveIdOutput);
-    if (result.objectPrimitiveId) {
-        Require(!result.stages.mesh.has_value() && result.stages.path != ShaderPath::Geometry && result.stages.path != ShaderPath::TessellationGeometry, "object and primitive ID output does not support geometry shaders or mesh shaders");
-        const auto objectId = find(queue.userConfig, 0x248, RegisterBank::UserConfig);
-        result.objectId = objectId == queue.userConfig.end() ? 0u : objectId->second;
-    }
     result.hasColorTarget = exportCount != 0 || result.objectPrimitiveId;
     APS5_LOG_OUT_DEBUG("hasColorTarget=%u exports=%u", result.hasColorTarget ? 1u : 0u, exportCount);
 
@@ -2173,6 +2174,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         addColor(color, slot);
     }
     if (result.objectPrimitiveId) {
+        const auto targetInfo = read(cx, 0x385);
+        Require(((targetInfo >> 2u) & 0x1fu) == 4u && ((targetInfo >> 8u) & 7u) == 4u, "AGC graphics: object and primitive ID output requires a 32-bit unsigned integer R32_UINT color target 7 (CB_COLOR_INFO FORMAT 4, NUMBER_TYPE uint)");
         auto color = DecodeColorBuffer(cx, 7);
         Require(color.format == VK_FORMAT_R32_UINT, "AGC graphics: object and primitive ID output requires an R32_UINT color target 7");
         color.exportIndex = exportCount;
