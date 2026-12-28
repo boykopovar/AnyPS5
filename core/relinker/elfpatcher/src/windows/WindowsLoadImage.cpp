@@ -1,3 +1,4 @@
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
@@ -163,6 +164,40 @@ void WindowsLoadImage::RequireWritable(const std::uint64_t address, const std::u
         if ((pageFlags[page] & SectionWrite) == 0)
             throw Domain::RelinkerException("Runtime import target is not writable", address);
     }
+}
+
+std::vector<Domain::GuestRelroRange> WindowsLoadImage::CollectRelroRanges(const std::vector<Domain::ProgramHeader>& headers) const {
+    std::vector<Domain::GuestRelroRange> ranges;
+    constexpr auto pageMask = static_cast<std::uint64_t>(SectionAlignment - 1);
+    for (const auto& header : headers) {
+        if (header.Type != PT_GNU_RELRO || header.MemorySize == 0) continue;
+        if (header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress)
+            throw Domain::RelinkerException("RELRO virtual range overflowed", header.Offset);
+        if (header.MappedAddress > std::numeric_limits<std::uint64_t>::max() - pageMask) continue;
+        const auto relroStart = (header.MappedAddress + pageMask) & ~pageMask;
+        const auto relroEnd = (header.MappedAddress + header.MemorySize) & ~pageMask;
+        if (relroEnd <= relroStart) continue;
+        bool covered = true;
+        for (auto cursor = relroStart; cursor < relroEnd;) {
+            const auto* match = static_cast<const Domain::ProgramHeader*>(nullptr);
+            for (const auto& segment : segments) {
+                if ((segment.Flags & 2) == 0 || segment.MemorySize == 0) continue;
+                if (cursor >= segment.MappedAddress && cursor - segment.MappedAddress < segment.MemorySize) {
+                    match = &segment;
+                    break;
+                }
+            }
+            if (!match) {
+                covered = false;
+                break;
+            }
+            cursor = match->MappedAddress + match->MemorySize;
+        }
+        if (!covered) continue;
+        const auto rangeSize = relroEnd - relroStart;
+        ranges.push_back({GetRva(relroStart, rangeSize), CheckedRva(rangeSize)});
+    }
+    return ranges;
 }
 
 std::vector<PeSection> WindowsLoadImage::BuildSections() const {
