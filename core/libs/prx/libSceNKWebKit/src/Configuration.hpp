@@ -109,7 +109,7 @@ public:
     std::uint32_t mutedState = 0;
     bool mayStartMediaWhenInWindow = true;
     std::uint32_t mediaState = 0;
-    bool allowsRemoteInspection = false;
+    bool allowsRemoteInspection = true;
     Retained<URL> pendingAPIRequestURL;
     Retained<PageConfiguration> configuration;
     Retained<Object> preferences;

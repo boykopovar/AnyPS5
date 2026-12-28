@@ -55,7 +55,7 @@ int main() {
     Require(!WKPageIsClosed(pageRef));
     Require(WKPageGetEstimatedProgress(pageRef) == 0.0);
     Require(WKPageBackgroundExtendsBeyondPage(pageRef));
-    Require(!WKPageGetAllowsRemoteInspection(pageRef));
+    Require(WKPageGetAllowsRemoteInspection(pageRef));
     Require(WKPageCopyPendingAPIRequestURL(pageRef) == nullptr);
     Require(WKPageCopyPageConfiguration(pageRef) == nullptr);
     Require(WKPageCopyActiveURL(pageRef) == nullptr);
@@ -65,6 +65,11 @@ int main() {
     Require(CopiedStringEquals(WKPageCopyApplicationNameForUserAgent, pageRef, ""));
     Require(CopiedStringEquals(WKPageCopyCustomUserAgent, pageRef, ""));
     Require(CopiedStringEquals(WKPageCopyCustomTextEncodingName, pageRef, ""));
+
+    WKPageSetAllowsRemoteInspection(pageRef, false);
+    Require(!WKPageGetAllowsRemoteInspection(pageRef));
+    WKPageSetAllowsRemoteInspection(pageRef, true);
+    Require(WKPageGetAllowsRemoteInspection(pageRef));
 
     page->isClosed = true;
     page->title = std::u16string(u"Home");
@@ -129,11 +134,6 @@ int main() {
     Require(!WKPageBackgroundExtendsBeyondPage(pageRef));
     WKPageSetBackgroundExtendsBeyondPage(pageRef, true);
     Require(WKPageBackgroundExtendsBeyondPage(pageRef));
-
-    WKPageSetAllowsRemoteInspection(pageRef, true);
-    Require(WKPageGetAllowsRemoteInspection(pageRef));
-    WKPageSetAllowsRemoteInspection(pageRef, false);
-    Require(!WKPageGetAllowsRemoteInspection(pageRef));
 
     RequireInvalidArgument([] { WKPageIsClosed(nullptr); });
     RequireInvalidArgument([] { WKPageCopyTitle(nullptr); });
