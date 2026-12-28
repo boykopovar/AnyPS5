@@ -18,6 +18,7 @@
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Apr/include/AmmPool.hpp"
+#include "prx/libkernel/Apr/include/SubmissionDelivery.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
@@ -2085,8 +2086,10 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::ui
                 return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(command.address)).load(std::memory_order_acquire);
             };
             const std::uint64_t reference = (command.reference & command.mask) << unused;
-            if (defer && !_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) return Deferred{cursor, read, status};
-            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) PreciseSleepUs(50);
+            while (!_waitSatisfied(command.compare, (current() & command.mask) << unused, reference)) {
+                if (defer) return Deferred{cursor, read, status};
+                PreciseSleepUs(50);
+            }
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {
@@ -2203,6 +2206,40 @@ struct AprCompletion {
     std::uint32_t issued = 0;
 };
 
+class CompletionLock {
+public:
+    explicit CompletionLock(AprCompletion& completion) : mutex(completion.mutex) { lock(); }
+    ~CompletionLock() {
+        if (locked) unlock();
+    }
+    CompletionLock(const CompletionLock&) = delete;
+    CompletionLock& operator=(const CompletionLock&) = delete;
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+        locked = true;
+    }
+
+    void unlock() {
+        locked = false;
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+
+private:
+    std::mutex& mutex;
+    bool locked = false;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral;
+#endif
+};
+
 constexpr std::size_t MaxRecordedFailures = 4096;
 
 AprCompletion& _completion(bool amm) {
@@ -2268,6 +2305,7 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
 }
 
 std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+    const SubmissionDelivery delivery;
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -2309,7 +2347,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
 
 int _submissionStatus(std::uint32_t id, bool amm, bool wait) {
     auto& completion = _completion(amm);
-    std::unique_lock lock(completion.mutex);
+    CompletionLock lock(completion);
     if (wait) completion.done.Wait(lock, [&] { return id > completion.issued || !completion.outstanding.contains(id); });
     const auto failure = completion.failures.find(id);
     return failure == completion.failures.end() ? 0 : failure->second;
@@ -2327,7 +2365,7 @@ bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
     if (id == 0) return false;
     {
         auto& completion = _completion(true);
-        std::lock_guard lock(completion.mutex);
+        CompletionLock lock(completion);
         if (id > completion.issued) return false;
     }
     _waitSubmitted(id, true);
