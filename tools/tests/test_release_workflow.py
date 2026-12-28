@@ -35,8 +35,6 @@ class DraftReleaseStepTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
         self.dist = self.root / "dist"
         self.dist.mkdir()
         for name in ("alpha.zip", "beta.zip"):
@@ -47,23 +45,18 @@ class DraftReleaseStepTests(unittest.TestCase):
         step = step.split("      - name: Publish complete release\n", 1)[0]
         run = step.split("        run: |\n", 1)[1]
         self.script = self.root / "step.sh"
-        self.script.write_text('source "$PWD/config.sh"\nexport PATH="$PWD/bin:$PATH"\n' +
+        self.script.write_text('source "$PWD/config.sh"\n' +
+                               'gh() {\n'
+                               '  printf \'%s\\n\' "$*" >> "$PWD/gh-calls.log"\n'
+                               '  if [[ "$1 $2" == \'release list\' ]]; then\n'
+                               '    if [[ "$GH_STATE" == missing ]]; then printf \'[]\\n\'; else printf \'[{"tagName":"%s","isDraft":%s}]\\n\' "$RELEASE_TAG" "$GH_IS_DRAFT"; fi\n'
+                               '  elif [[ "$1 $2" == \'release view\' && "$*" == *\'--json body\'* ]]; then printf \'%s\' "$GH_BODY"\n'
+                               '  elif [[ "$1 $2" == \'release view\' && "$*" == *\'--json assets\'* ]]; then printf \'%s\\n\' "$GH_ASSETS"\n'
+                               '  elif [[ "$1 $2" == \'release create\' || "$1 $2" == \'release edit\' || "$1 $2" == \'release upload\' ]]; then return 0\n'
+                               '  else printf \'unexpected gh call: %s\\n\' "$*" >&2; return 2; fi\n'
+                               '}\npython() { python3 "$@"; }\n' +
                                "\n".join(line[10:] if line.startswith("          ") else line
                                          for line in run.splitlines()) + "\n", newline="\n")
-        (self.bin / "gh").write_text(
-            "#!/usr/bin/env bash\n"
-            "printf '%s\\n' \"$*\" >> \"$PWD/gh-calls.log\"\n"
-            "if [[ \"$1 $2\" == 'release list' ]]; then\n"
-            "  if [[ \"$GH_STATE\" == missing ]]; then printf '[]\\n'; else printf '[{\"tagName\":\"%s\",\"isDraft\":%s}]\\n' \"$RELEASE_TAG\" \"$GH_IS_DRAFT\"; fi\n"
-            "elif [[ \"$1 $2\" == 'release view' && \"$*\" == *'--json body'* ]]; then printf '%s' \"$GH_BODY\"\n"
-            "elif [[ \"$1 $2\" == 'release view' && \"$*\" == *'--json assets'* ]]; then printf '%s\\n' \"$GH_ASSETS\"\n"
-            "elif [[ \"$1 $2\" == 'release create' || \"$1 $2\" == 'release edit' || \"$1 $2\" == 'release upload' ]]; then exit 0\n"
-            "else printf 'unexpected gh call: %s\\n' \"$*\" >&2; exit 2; fi\n",
-            encoding="utf-8", newline="\n",
-        )
-        (self.bin / "python").write_text("#!/usr/bin/env bash\nexec python3 \"$@\"\n",
-                                         encoding="utf-8", newline="\n")
-        subprocess.run([shutil.which("bash"), "-c", "chmod +x bin/gh bin/python"], cwd=self.root, check=True)
 
     def run_step(self, state, assets, body="workflow marker", draft=True):
         calls = self.root / "gh-calls.log"
