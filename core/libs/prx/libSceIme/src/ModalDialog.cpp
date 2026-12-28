@@ -27,6 +27,11 @@ struct Session {
     bool armed = false;
     bool drawn = false;
     std::chrono::steady_clock::time_point openedAt;
+
+    void DisarmPad() {
+        held = 0;
+        armed = false;
+    }
 };
 
 std::mutex g_mutex;
@@ -68,6 +73,11 @@ void Apply(Session& session, ModalDialogInputKind kind) {
     }
 }
 
+}
+
+void DisarmModalPad() {
+    std::lock_guard lock(g_mutex);
+    g_session.DisarmPad();
 }
 
 extern "C" {
@@ -153,8 +163,7 @@ void ModalDialogPublishInput_nid_postfix(ModalDialogInputKind kind) {
 void ModalDialogPublishPad_nid_postfix(const ImeHostPad& pad) {
     std::lock_guard lock(g_mutex);
     if (InputOwnedByIme()) {
-        g_session.held = 0;
-        g_session.armed = false;
+        g_session.DisarmPad();
         return;
     }
     Session& session = g_session;
