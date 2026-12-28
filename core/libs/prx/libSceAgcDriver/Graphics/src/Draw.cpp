@@ -3476,6 +3476,19 @@ void recordDrawCommands(const Context& context, VkCommandBuffer commands, const 
     else NoteGuestWorkIn(context, commands);
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> IndirectRecordViews(const Pm4::DrawParameters::IndirectDraw& args) {
+    auto views = GuestViewsOf(args.arguments, static_cast<std::size_t>(args.RangeBytes()));
+    if (args.countIndirect) {
+        const auto count = GuestViewsOf(args.countAddress, sizeof(std::uint32_t));
+        views.insert(views.end(), count.begin(), count.end());
+    }
+    return views;
+}
+
+bool RecordViewsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> views, std::uint64_t begin, std::uint64_t end) {
+    return std::ranges::any_of(views, [&](const auto& view) { return begin < view.second && view.first < end; });
+}
+
 struct IndirectArgumentsPlan {
     bool snapshot = false;
     bool rewritten = false;
@@ -4052,6 +4065,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     auto& resources = *record.resources;
     const auto* args = record.indirect != nullptr ? record.indirect->args : nullptr;
     const bool gpuIndirect = args != nullptr && record.indirect->path == IndirectDrawPath::Gpu;
+    const auto recordViews = gpuIndirect ? IndirectRecordViews(*args) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     using CommandClass = Recorder::CommandClass;
     const auto countBarrier = [&](std::uint32_t count) { Recorder::CountBarriers(CommandClass::Draw, count); };
     // The pass is named by its attachment views (stable while the kept targets live, so unique
@@ -4065,9 +4079,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     // (VulkanDevice::dispatch); the flush ends an open pass, so it comes before the decision.
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes)) return true;
-        if (!gpuIndirect) return false;
-        return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
+        return resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes) || RecordViewsOverlap(recordViews, begin, end);
     };
     if (recorder->HasQueuedKeyStores() && (resources.HoldsLease() || recorder->AnyQueuedKeyStore(touches))) {
         recorder->FlushKeyStores();
@@ -4087,10 +4099,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     passReads.clear();
     if (!addressBased) resources.DeviceReads(passReads);
     const auto deviceReads = passReads.size();
-    if (gpuIndirect) {
-        passReads.emplace_back(args->arguments, args->arguments + args->RangeBytes());
-        if (args->countIndirect) passReads.emplace_back(args->countAddress, args->countAddress + 4);
-    }
+    passReads.insert(passReads.end(), recordViews.begin(), recordViews.end());
     passReads.insert(passReads.end(), inputs.inPlaceReads.begin(), inputs.inPlaceReads.end());
     for (const auto& entry : record.moved) {
         if (entry.inPlace == VK_NULL_HANDLE) continue;
@@ -5930,11 +5939,10 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     const bool heap = BindlessHeapStages(shaders) != 0u;
     std::shared_ptr<void> heldRing;
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
+    const auto recordViews = gpuIndirect ? IndirectRecordViews(*args) : std::vector<std::pair<std::uint64_t, std::uint64_t>>{};
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
-        if (resources->WritesOverlap(begin, bytes) || resources->ReadsOverlap(begin, bytes)) return true;
-        if (!gpuIndirect) return false;
-        return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
+        return resources->WritesOverlap(begin, bytes) || resources->ReadsOverlap(begin, bytes) || RecordViewsOverlap(recordViews, begin, end);
     };
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return touches(begin, end) || std::any_of(inputs.inPlaceReads.begin(), inputs.inPlaceReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }); }, resources->HoldsLease() || resources->UsesAddressTable() || resources->HasCopiedWrites()));
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
