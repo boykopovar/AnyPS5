@@ -80,6 +80,7 @@ alignas(4096) std::array<std::uint8_t, 4096> Keys{};
 alignas(4096) std::array<std::uint8_t, 4096> Cmask{};
 alignas(4096) std::array<std::uint32_t, HtileBytes / 4u> Htile{};
 
+alignas(4096) std::array<std::byte, 4096> UnrelatedStorage{};
 alignas(4096) std::array<std::byte, 3 * PlaneBytes> OuterBlock{};
 const std::span<std::byte, 2 * PlaneBytes> OuterStorage{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(OuterBlock.data()) + PlaneBytes - 1u) & ~std::uintptr_t{PlaneBytes - 1u}), 2 * PlaneBytes};
 alignas(4096) std::array<std::byte, 2 * PlaneBytes> SourceBlock{};
@@ -1569,6 +1570,42 @@ void descriptorFields() {
     }
 }
 
+void unrelatedAllocationCheck(AgcDriver::VulkanDevice& device, const DrawOptions& options) {
+    const auto color = colorTarget();
+    reset(device, color);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    arm(device, color, options);
+    const auto builds = TargetMemoBuildsForTest();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(UnrelatedStorage.data(), UnrelatedStorage.size(), true, true, true);
+    }
+    const auto afterAdd = lookups();
+    draw(device, color, options);
+    Require(!LookupOutcomes::Profiled() || (lookups() != afterAdd) == memoResolves(), "an unrelated allocation addition between repeated draws looked up its targets");
+    if (memoServes()) Require(TargetMemoBuildsForTest() == builds, "an unrelated allocation addition between repeated draws rebuilt the target memo");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(UnrelatedStorage.data());
+    }
+    const auto afterRemove = lookups();
+    draw(device, color, options);
+    Require(!LookupOutcomes::Profiled() || (lookups() != afterRemove) == memoResolves(), "an unrelated allocation removal between repeated draws looked up its targets");
+    if (memoServes()) Require(TargetMemoBuildsForTest() == builds, "an unrelated allocation removal between repeated draws rebuilt the target memo");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
+    device.WaitIdle();
+}
+
+void unrelatedAllocation(AgcDriver::VulkanDevice& device) {
+    unrelatedAllocationCheck(device, {});
+}
+
+void unrelatedDepthAllocation(AgcDriver::VulkanDevice& device) {
+    const auto depth = depthTarget(false);
+    unrelatedAllocationCheck(device, {.depth = depth, .compare = VK_COMPARE_OP_ALWAYS});
+}
+
 void unchangedMemo(AgcDriver::VulkanDevice& device) {
     descriptorIdentity();
     descriptorFields();
@@ -1772,8 +1809,9 @@ void multisampleRecipe(AgcDriver::VulkanDevice& device) {
             "a live framebuffer owner remained replayable after the target list was cleared");
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 19> R3Scenarios{{
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 20> R3Scenarios{{
     {"memo-order", memoOrder},
+    {"unrelated-depth", unrelatedDepthAllocation},
     {"multisample-recipe", multisampleRecipe},
     {"recipe-views", recipeViews},
     {"untracked-dcc", untrackedDccClear},
@@ -1820,8 +1858,9 @@ void volumeSlicesReuseMemo(AgcDriver::VulkanDevice& device) {
     device.WaitIdle();
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34> Scenarios{{
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 35> Scenarios{{
     {"repeated draws", repeatedDraws},
+    {"unrelated allocation", unrelatedAllocation},
     {"volume slices reuse memo", volumeSlicesReuseMemo},
     {"CPU write", cpuWrite},
     {"driver store", driverStore},
