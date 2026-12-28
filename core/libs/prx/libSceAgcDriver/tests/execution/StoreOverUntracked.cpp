@@ -588,6 +588,10 @@ int main(int argc, char** argv) {
             ~ShutdownGuard() { try { AgcDriverShutdown_nid_postfix(); } catch (...) {} }
         } shutdown;
         if (argc == 2 && std::string_view(argv[1]) == "--written-before-results") {
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("skipped, no guest write watch");
+                return VulkanTestSkipped;
+            }
             auto outcome = Outcome::Missed;
             for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunWrittenBeforeResults();
             Require(outcome != Outcome::Missed, "store over untracked: the result was never held pending");
