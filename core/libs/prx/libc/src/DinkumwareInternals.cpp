@@ -341,11 +341,18 @@ std::string DecimalCoefficient(const HexadecimalParts& subject) {
 
 template<typename TFloat>
 TFloat ScaledHexadecimal(const HexadecimalParts& subject, std::int64_t pten, bool& rangeLost, TFloat (*parse)(const char*, char**)) {
-    std::string number = subject.negative ? "-" : "";
-    number += DecimalCoefficient(subject);
-    number += 'e';
-    number += std::to_string(std::clamp<std::int64_t>(pten, -ExponentLimit, ExponentLimit));
-    const TFloat scaled = parse(number.c_str(), nullptr);
+    TFloat scaled;
+    if constexpr (std::is_same_v<TFloat, float>) {
+        std::int64_t coefficient = 0;
+        for (const char digit : subject.digits) coefficient = coefficient * 16 + HexadecimalDigit(digit);
+        scaled = std::copysign(ScaleDecimalCoefficient(coefficient + subject.carry, pten), subject.negative ? -1.0f : 1.0f);
+    } else {
+        std::string number = subject.negative ? "-" : "";
+        number += DecimalCoefficient(subject);
+        number += 'e';
+        number += std::to_string(std::clamp<std::int64_t>(pten, -ExponentLimit, ExponentLimit));
+        scaled = parse(number.c_str(), nullptr);
+    }
     rangeLost = scaled == 0 || std::isinf(scaled);
     if (rangeLost) return scaled;
     TFloat magnitude = std::fabs(scaled);

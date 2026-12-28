@@ -44,6 +44,7 @@ static bool RepeatBlockData(Ngs2Block& block) {
     if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
     block.numRepeated++;
     block.dataCursor = 0;
+    block.pcmCursor = 0;
     return true;
 }
 
