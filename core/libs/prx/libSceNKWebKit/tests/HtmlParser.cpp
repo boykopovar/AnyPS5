@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <cstddef>
 #include <cstdio>
@@ -790,8 +791,7 @@ void TestParserOnThreads() {
             localName->refCount += 2;
             nameFromThread = WtfAbi::String(localName);
             fromThread = ParseWhole(Input);
-            static thread_local ThreadExitMemory memory;
-            static_cast<void>(memory);
+            static_cast<void>(HostThreadLocal<ThreadExitMemory, ThreadExitMemory>());
             document = Html::ParseDocument(Input, false);
         }).join();
         Require(nameFromThread.impl->refCount == 2);
