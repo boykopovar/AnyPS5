@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/File.hpp"
@@ -43,6 +44,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #else
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -62,6 +64,72 @@ std::FILE* HostStandardOutputFile_nid_no_patch();
 
 static void Require(bool condition, const char* message = "File stream check failed") {
     if (!condition) throw std::runtime_error(message);
+}
+
+static constexpr std::size_t TransferPage = 0x4000;
+static std::uintptr_t g_trappedPage = 0;
+
+static void ProtectTransferPage(void* page, bool open) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, TransferPage, open ? PAGE_READWRITE : PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(page, TransferPage, open ? PROT_READ | PROT_WRITE : PROT_NONE) == 0);
+#endif
+}
+
+static void OpenTrappedPage(std::uintptr_t address, std::size_t) {
+    if (address == g_trappedPage) ProtectTransferPage(reinterpret_cast<void*>(address), true);
+}
+
+static void CheckTransferPages(const std::string& base) {
+    const std::string path = base + ".transfer-pages";
+#ifdef _WIN32
+    auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    void* const mapped = mmap(nullptr, TransferPage * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<char*>(mapped);
+#endif
+    std::memset(pages, 'q', TransferPage);
+    ProtectTransferPage(pages, false);
+    auto* stream = fopen_nid_postfix(path.c_str(), "w+b");
+    Require(stream != nullptr);
+    g_trappedPage = reinterpret_cast<std::uintptr_t>(pages);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&OpenTrappedPage);
+    std::size_t written = 0;
+    try {
+        written = fwrite_nid_postfix(pages, 1, TransferPage, stream);
+    } catch (const std::runtime_error&) {
+    }
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    g_trappedPage = 0;
+    const bool trappedWritten = written == TransferPage;
+    ProtectTransferPage(pages, true);
+    if (!trappedWritten) Require(fwrite_nid_postfix(pages, 1, TransferPage, stream) == TransferPage);
+    bool shortRead = true;
+#ifndef _WIN32
+    std::memset(pages, 0, TransferPage);
+    ProtectTransferPage(pages + TransferPage, false);
+    Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
+    std::size_t taken = 0;
+    try {
+        taken = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+    } catch (const std::runtime_error&) {
+    }
+    shortRead = taken == TransferPage && pages[0] == 'q' && pages[TransferPage - 1] == 'q';
+#endif
+    Require(fclose_nid_postfix(stream) == 0);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, TransferPage * 2);
+#endif
+    std::filesystem::remove(path);
+    if (!trappedWritten) std::cerr << "fwrite: a trapped source page was not prepared before the readable check\n";
+    if (!shortRead) std::cerr << "fread: a request longer than the file faulted\n";
+    Require(trappedWritten && shortRead, "Transfer page check failed");
 }
 
 static void CheckWriteFlushErrno(const std::string& base) {
@@ -2994,6 +3062,7 @@ int main(int argc, char** argv) {
     CheckBufferingChangesAfterPushback(argv[1]);
     CheckStreamWritesAfterReads(argv[1]);
     CheckWriteFlushErrno(argv[1]);
+    CheckTransferPages(argv[1]);
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);
     Require(fputs_nid_postfix("stdout object works\n", &_Stdout_nid_postfix) >= 0);
