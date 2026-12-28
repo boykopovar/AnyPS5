@@ -3243,6 +3243,20 @@ void Capacity(int ssl) {
     Client client(ssl, 1);
     client.Create(server.Url());
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "first capacity slot");
+    for (const bool async : {false, true}) {
+        const int aborted = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
+        Require(sceHttp2AbortRequest(aborted) == 0, "abort before send while the slot is occupied");
+        if (async) {
+            Require(sceHttp2SendRequestAsync(aborted, nullptr, 0, nullptr, nullptr) == 0, "submit aborted send");
+            Http2AsyncResult result{};
+            std::uint32_t timeout = 3000000;
+            Require(sceHttp2WaitAsync(aborted, &result, &timeout, nullptr) == 0, "wait for aborted send");
+            Require(result.req_id == aborted && result.event_type == 0 && result.result == static_cast<int>(0x817b1080), "aborted send completion");
+        } else {
+            Require(sceHttp2SendRequest(aborted, nullptr, 0) == static_cast<int>(0x817b1080), "aborted send needs no slot");
+        }
+        Require(sceHttp2DeleteRequest(aborted) == 0, "delete aborted request");
+    }
     const int second = sceHttp2CreateRequestWithURL(client.tmpl, "GET", server.Url().c_str(), 0);
     Require(Throws([&] { sceHttp2SendRequest(second, nullptr, 0); }), "capacity wait throws before another connection");
     Require(sceHttp2DeleteRequest(client.request) == 0, "release capacity slot");
