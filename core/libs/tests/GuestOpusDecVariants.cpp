@@ -115,6 +115,32 @@ void RequireDecoding(const Api& api) {
     Require(api.terminate(&context) == 0);
 }
 
+void RequireFirstPacketLossAt24KhzMono() {
+    std::uint32_t context = 0;
+    Require(sceOpusDecInitialize(&context) == 0);
+    std::array<std::array<std::uint8_t, 640>, 2> states{};
+    for (auto& state : states) Require(sceOpusDecCreateEx(&context, state.data(), 24000, 1) == 0);
+
+    std::array<float, 62> pcm{};
+    pcm.fill(2.0f);
+    RequireThrows([&] { sceOpusDecDecodeFloat(states[0].data(), nullptr, 0, pcm.data() + 1, 239); });
+    Require(std::all_of(pcm.begin(), pcm.end(), [](float value) { return value == 2.0f; }));
+
+    int opusError = 0;
+    auto* reference = opus_decoder_create(24000, 1, &opusError);
+    Require(reference != nullptr && opusError == OPUS_OK);
+    std::array<float, 60> expected{};
+    Require(opus_decode_float(reference, nullptr, 0, expected.data(), static_cast<int>(expected.size()), 0) ==
+            static_cast<int>(expected.size()));
+    Require(sceOpusDecDecodeFloat(states[1].data(), nullptr, 0, pcm.data() + 1, 240) == 240);
+    Require(std::equal(expected.begin(), expected.end(), pcm.begin() + 1));
+    Require(pcm.front() == 2.0f && pcm.back() == 2.0f);
+
+    opus_decoder_destroy(reference);
+    for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
+    Require(sceOpusDecTerminate(&context) == 0);
+}
+
 void RequireTimeoutVariants() {
     std::uint32_t context = 0;
     Require(sceOpusDecInitialize(&context) == 0);
@@ -171,5 +197,6 @@ int main() {
         RequireValidation(*api);
         RequireDecoding(*api);
     }
+    RequireFirstPacketLossAt24KhzMono();
     RequireTimeoutVariants();
 }
