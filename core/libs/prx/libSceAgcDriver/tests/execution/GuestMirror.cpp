@@ -1034,9 +1034,9 @@ void HeldImportTests(AgcDriver::VulkanDevice& device, LoneBlock& block, const Ou
             block.Map();
             const auto seed = 0xe1000000u + (mapping << 9u) + (byAddress ? 0u : 256u);
             block.Fill(seed);
+            GuestMirror::SetBeforeRecordForTests([&] { held += block.ArmingHeld() ? 1u : 0u; });
             LoadAddress(device, block.Address(), output);
             RequireRead(output, seed, "an address read that imports its block");
-            held += block.ArmingHeld() ? 1u : 0u;
             Require(mirror.StateOf(block.Address()) != State::Refused, "guest mirror: a block was refused for good by the read that imported it");
             const auto reads = ReadsUntilResident(mirror, block, [&] {
                 if (byAddress) LoadAddress(device, block.Address(), output);
@@ -1056,7 +1056,7 @@ void HeldImportTests(AgcDriver::VulkanDevice& device, LoneBlock& block, const Ou
     Require(held != 0u, "guest mirror: no import held its block's arming, so nothing was tested");
     Require(mirror.Counters().heldArms > before.heldArms, "guest mirror: the mirror never met a block whose arming was held");
     Require(ownSettles || after.recorded > settles.recorded, "guest mirror: without the driver's own settle reads no first use was recorded");
-    std::cout << "a block under a new import joins the mirror: " << 2u * mappings << " mappings, " << held << " held after the importing read, by address " << loads << " further reads (at most " << mostLoads << "), by V# " << views << " (at most " << mostViews << "), " << mirror.Counters().heldArms - before.heldArms << " arms held, " << after.recorded - settles.recorded << " first uses recorded\n";
+    std::cout << "a block under a new import joins the mirror: " << 2u * mappings << " mappings, " << held << " held when the importing read is recorded, by address " << loads << " further reads (at most " << mostLoads << "), by V# " << views << " (at most " << mostViews << "), " << mirror.Counters().heldArms - before.heldArms << " arms held, " << after.recorded - settles.recorded << " first uses recorded\n";
 }
 
 void HeldResidentTests(AgcDriver::VulkanDevice& device, const LoneBlock& block, const OutputBlock& output) {
