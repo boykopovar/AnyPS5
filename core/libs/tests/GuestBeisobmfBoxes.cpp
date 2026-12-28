@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -60,11 +61,17 @@ void CheckFlagStorage() {
     Write(payload, externalFlags.data(), externalFlags.size());
     WriteField(member, 0x68, std::uint32_t{4});
 
-    constexpr std::array<std::uint32_t, 2> externalTypes{11u, 19u};
-    for (const auto type : externalTypes) {
+    constexpr std::array<std::pair<std::uint32_t, bool>, 4> flagTypes{{
+        {10u, false}, {11u, true}, {19u, true}, {20u, false},
+    }};
+    for (const auto &[type, external] : flagTypes) {
         WriteField(member, 0x6c, type);
-        Require(isobmf_box_getflags32b_nid_postfix(box) == 0x563412u, "an indirect flags type did not read its three external bytes");
-        Require(isobmf_box_getmember_ptr_nid_postfix(box, flagsName) == payload, "an indirect flags type returned the inline member pointer");
+        const auto expectedFlags = external ? 0x563412u : 0xefcdabu;
+        const auto expectedPointer = external ? payload : member + 0x58;
+        Require(isobmf_box_getflags32b_nid_postfix(box) == expectedFlags,
+                "flags type selected the wrong storage or read beyond three bytes");
+        Require(isobmf_box_getmember_ptr_nid_postfix(box, flagsName) == expectedPointer,
+                "flags type returned the wrong member storage pointer");
     }
 }
 
