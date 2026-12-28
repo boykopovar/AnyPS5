@@ -517,6 +517,40 @@ void testTurboBindings() {
     check((mixedMouse.Compose(PadInputState{}).buttons & cross) == 0, "a turbo key does not toggle the latch of a listed action");
 }
 
+void testTurboPhaseBoundaries() {
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto turboKey = Pad::InputBinding{SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo};
+    for (int rate = 1; rate <= Pad::MaxTurboRateHz; ++rate) {
+        auto configuration = defaults();
+        configuration.settings.turboRateHz = rate;
+        configuration.bindings.push_back(turboKey);
+        Pad::KeyboardMouse keyboardMouse(configuration);
+        keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        for (int elapsedMs = 0; elapsedMs <= 1000; ++elapsedMs) {
+            keyboardMouse.Advance(start + std::chrono::milliseconds(elapsedMs));
+            const auto phase = (elapsedMs * rate) % 1000;
+            const bool expected = phase < 500;
+            check(((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0) == expected,
+                  "turbo phase follows integer cycle boundaries at every supported rate");
+        }
+    }
+
+    auto configuration = defaults();
+    configuration.bindings.push_back(turboKey);
+    Pad::KeyboardMouse keyboardMouse(configuration);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(37));
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start + std::chrono::milliseconds(37));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(38));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0, "re-pressing turbo restarts its phase in the on half");
+    keyboardMouse.Advance(start + std::chrono::milliseconds(87));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "re-pressed turbo turns off at its restarted half-cycle boundary");
+    keyboardMouse.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(90));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(100));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "focus loss stops a turbo pulse");
+}
+
 void testToggleActions() {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     const auto circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
@@ -1033,6 +1067,7 @@ int main() {
             {"toggle latch", testToggleLatch},
             {"toggle actions", testToggleActions},
             {"turbo bindings", testTurboBindings},
+            {"turbo phase boundaries", testTurboPhaseBoundaries},
             {"shake", testShake},
             {"toggle requests", testToggleRequests},
             {"mouse mode shortcut", testMouseModeShortcut},
