@@ -2265,19 +2265,20 @@ public:
         return {target.address + first, target.address + std::max(first, last)};
     }
 
-    void NoteStored(const StorageTexture& mirror, const std::vector<bool>& units, std::uint64_t generation, std::uint64_t mark) {
+    void NoteStored(const StorageTexture& mirror, const std::vector<bool>& units, std::uint64_t generation, std::uint64_t mark, bool owner) {
         const auto& stored = mirror.StoredUnits();
         const bool sameUnits = stored.size() == units.size();
         const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit] && ((sameUnits ? stored[unit] : whole) || mark != depthMark || LeaveUnitToGuest(unit))) unitGeneration[unit] = generation;
+            if (units[unit] && ((sameUnits ? stored[unit] : whole) || mark != depthMark || LeaveUnitToGuest(unit, owner))) unitGeneration[unit] = generation;
         }
     }
 
-    bool LeaveUnitToGuest(std::size_t unit) {
-        if (guestSnapshot->bytes.size() != MirrorBytes() || !awaitGuestSnapshot()) return false;
+    bool LeaveUnitToGuest(std::size_t unit, bool owner) {
+        if (owner && (guestSnapshot->bytes.size() != MirrorBytes() || !awaitGuestSnapshot())) return false;
         unitReload.resize(unitGeneration.size());
         unitReload[unit] = true;
+        if (!owner) return true;
         const auto offset = static_cast<std::size_t>(unit * unitBytes);
         const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, guestSnapshot->bytes.size() - offset));
         GuestMemory::ReadCommittedCheckedUnsynced(target.address + offset, std::span(guestSnapshot->bytes).subspan(offset, length));
@@ -4164,6 +4165,11 @@ bool ownsPlane(const DepthSurface& surface) {
     return owns(depthOwners()) || owns(stencilOwners());
 }
 
+bool ownsDepthPlane(const DepthSurface& surface) {
+    const auto found = depthOwners().find({surface.context.device, surface.target.address});
+    return found != depthOwners().end() && found->second.surface == &surface;
+}
+
 void takePlanes(DepthSurface& surface, bool created, VkImageAspectFlags clearAspects) {
     std::array<DepthSurface*, 2> displaced{};
     const auto previous = [&](PlaneOwners& owners, std::uint64_t address) {
@@ -5553,10 +5559,11 @@ void storeStaleDepth(DepthSurface& surface, void (*release)(DepthSurface&)) {
     if ((surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && anyUnit(written)) units.assign(units.size(), false);
     std::shared_ptr<StorageTexture> mirror;
     if (anyUnit(units) && (!anyUnit(written) || surface.StoresUnits(*surface.Mirror(resource)))) mirror = surface.StoreDepthPlane(resource, units);
+    const bool owner = ownsDepthPlane(surface);
     release(surface);
     if (mirror == nullptr) return;
     const auto [begin, end] = surface.UnitHull(units, planeBytes);
-    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(*mirror, units, GuestMemory::TrackerGeneration(), surface.depthMark);
+    if (StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "depth plane store")) surface.NoteStored(*mirror, units, GuestMemory::TrackerGeneration(), surface.depthMark, owner);
 }
 
 void storePlane(DepthSurface& surface, VkImageAspectFlagBits aspect) {
@@ -6593,7 +6600,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     }
     for (auto& entry : stored) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
-        entry.surface->NoteStored(*entry.mirror, entry.units, generation, entry.mark);
+        entry.surface->NoteStored(*entry.mirror, entry.units, generation, entry.mark, ownsDepthPlane(*entry.surface));
         entry.surface->NoteMemory();
     }
     return ranges;
