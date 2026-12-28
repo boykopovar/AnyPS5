@@ -46,6 +46,28 @@ void *Allocate(std::size_t bytes) {
     return memory;
 }
 
+void CheckFlagStorage() {
+    auto *box = static_cast<std::byte *>(Allocate(0xa0));
+    auto *member = static_cast<std::byte *>(Allocate(0x70));
+    auto *payload = static_cast<std::byte *>(Allocate(8));
+    constexpr char flagsName[] = "flags";
+    const std::array<std::uint8_t, 4> inlineFlags{0xab, 0xcd, 0xef, 0x00};
+    const std::array<std::uint8_t, 4> externalFlags{0x12, 0x34, 0x56, 0xff};
+    WriteField(box, 0x40, member);
+    Write(member + 0x18, flagsName, sizeof(flagsName));
+    Write(member + 0x58, inlineFlags.data(), inlineFlags.size());
+    WriteField(member, 0x60, payload);
+    Write(payload, externalFlags.data(), externalFlags.size());
+    WriteField(member, 0x68, std::uint32_t{4});
+
+    constexpr std::array<std::uint32_t, 2> externalTypes{11u, 19u};
+    for (const auto type : externalTypes) {
+        WriteField(member, 0x6c, type);
+        Require(isobmf_box_getflags32b_nid_postfix(box) == 0x563412u, "an indirect flags type did not read its three external bytes");
+        Require(isobmf_box_getmember_ptr_nid_postfix(box, flagsName) == payload, "an indirect flags type returned the inline member pointer");
+    }
+}
+
 std::uintptr_t ReadCursor(const void *box) {
     std::uintptr_t cursor{};
     std::memcpy(&cursor, static_cast<const std::byte *>(box) + 0x50, sizeof(cursor));
@@ -84,6 +106,8 @@ int main() {
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+
+    CheckFlagStorage();
 
     errno = EAGAIN;
     Require(isobmf_box_getchildbox_nid_postfix(box) == child, "child box offset is wrong");
