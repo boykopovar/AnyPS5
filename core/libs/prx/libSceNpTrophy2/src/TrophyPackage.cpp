@@ -356,10 +356,10 @@ std::optional<std::string> propertyPath(std::string_view input) {
 
 using EnumValues = std::map<std::string, std::uint64_t>;
 
-std::map<std::uint64_t, EnumValues> readEnums(const UcpFiles& files) {
-    std::map<std::uint64_t, EnumValues> enums;
+std::map<std::uint64_t, std::shared_ptr<const EnumValues>> readEnums(const UcpFiles& files) {
+    std::map<std::uint64_t, std::shared_ptr<const EnumValues>> shared;
     const auto found = files.find("enum_definition.json");
-    if (found == files.end()) return enums;
+    if (found == files.end()) return shared;
     Json root;
     try {
         root = ParseJson(found->second);
@@ -367,7 +367,8 @@ std::map<std::uint64_t, EnumValues> readEnums(const UcpFiles& files) {
         throw std::runtime_error(std::string("enum_definition.json is not JSON: ") + error.what());
     }
     const auto* array = root.Find("enumArray");
-    if (array == nullptr || array->kind != Json::Kind::Array) return enums;
+    if (array == nullptr || array->kind != Json::Kind::Array) return shared;
+    std::map<std::uint64_t, EnumValues> enums;
     for (const auto& definition : array->items) {
         const auto* id = definition.Find("enumId");
         const auto* values = definition.Find("enumValueArray");
@@ -381,10 +382,11 @@ std::map<std::uint64_t, EnumValues> readEnums(const UcpFiles& files) {
             if (id && name != nullptr && name->kind == Json::Kind::String) names.emplace(name->text, *id);
         }
     }
-    return enums;
+    for (auto& [enumId, names] : enums) shared.emplace(enumId, std::make_shared<const EnumValues>(std::move(names)));
+    return shared;
 }
 
-void readStat(const Json& definition, std::size_t index, StatRules& rules, const std::map<std::uint64_t, EnumValues>& enums) {
+void readStat(const Json& definition, std::size_t index, StatRules& rules, const std::map<std::uint64_t, std::shared_ptr<const EnumValues>>& enums) {
     const auto* id = definition.Find("statId");
     const auto statId = id != nullptr ? id->Unsigned() : std::nullopt;
     if (!statId) {
@@ -471,7 +473,7 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules, const
         }
         stat.initial = *value;
     }
-    if (!rules.stats.emplace(*statId, stat).second) rules.skipped.push_back(name + " is defined twice; the first definition is used");
+    if (!rules.stats.emplace(*statId, std::move(stat)).second) rules.skipped.push_back(name + " is defined twice; the first definition is used");
 }
 
 std::string quotedMember(std::string_view text) {
@@ -721,6 +723,27 @@ TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language
         for (const auto& [key, field] : {std::pair{"name", &found->second.name}, std::pair{"detail", &found->second.detail}, std::pair{"reward", &found->second.reward}}) {
             if (const auto* value = text.Find(key); value != nullptr && value->kind == Json::Kind::String) *field = value->text;
         }
+    }
+    const auto localized = [&files, &candidates](const std::string& stem) -> std::optional<std::string> {
+        for (const auto candidate : candidates) {
+            if (candidate.empty()) continue;
+            if (const auto found = files.find(stem + "_" + std::string(candidate) + ".png"); found != files.end()) return std::string(found->second);
+        }
+        return std::nullopt;
+    };
+    const auto numbered = [](const char* prefix, std::int32_t id) {
+        char name[24];
+        std::snprintf(name, sizeof(name), "%s%04d", prefix, static_cast<int>(id));
+        return std::string(name);
+    };
+    package.gameIcon = localized("icon0");
+    for (const auto& [id, title] : package.groups) {
+        if (id == BaseGroup) continue;
+        if (auto icon = localized(numbered("gr", id))) package.groupIcons.emplace(id, std::move(*icon));
+    }
+    for (const auto& [id, trophy] : package.trophies) {
+        if (const auto found = files.find(numbered("trop", id) + ".png"); found != files.end()) package.trophyIcons.emplace(id, found->second);
+        if (const auto found = files.find(numbered("reward", id) + ".png"); found != files.end()) package.rewardIcons.emplace(id, found->second);
     }
     return package;
 }

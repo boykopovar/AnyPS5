@@ -12,19 +12,19 @@ FAILED_STATUSES = ("fail", "notrun")
 SKIPPED_STATUSES = ("disabled",)
 CTEST_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 SANITIZERS = ("address", "undefined", "thread")
+NON_TIMESTAMP_PREFIX = (r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+                        r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )")
 REPORT_LINES = (
     re.compile(r"SUMMARY: \w+Sanitizer: .*"),
     re.compile(r"(?:ERROR|WARNING|FATAL): \w+Sanitizer: .*"),
-    re.compile(r"^.*runtime error: .*", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
 )
 SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
 FAILURE_LINES = (
     re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
     re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
-    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
-               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )"
-               r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(NON_TIMESTAMP_PREFIX + r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
     re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
 REPORT_LENGTH = 200
@@ -45,17 +45,19 @@ def results(path, *, root=None):
         skipped, status = case.find("skipped"), case.get("status")
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name}")
-        reason = (skipped.get("message") or "").strip() if skipped is not None else ""
+        ctest_skip = skipped is not None and CTEST_SKIP.fullmatch(skipped.get("message", "").strip())
         if case.find("failure") is not None or case.find("error") is not None:
             outcome = "failed"
-        elif status == "notrun" and not CTEST_SKIP.fullmatch(reason):
+        elif status == "notrun" and not ctest_skip:
             outcome = "notrun"
-        elif status in SKIPPED_STATUSES or (skipped is not None and (CTEST_SKIP.fullmatch(reason) or status not in FAILED_STATUSES)):
+        elif status in SKIPPED_STATUSES:
             outcome = "skipped"
-        elif status in FAILED_STATUSES:
+        elif status in FAILED_STATUSES and not ctest_skip:
             outcome = "failed"
-        elif first_report(case_output(case), FAILURE_LINES):
+        elif (skipped is None or ctest_skip) and first_report(case_output(case), FAILURE_LINES):
             outcome = "failed"
+        elif skipped is not None:
+            outcome = "skipped"
         else:
             outcome = "passed"
         found[name] = outcome
@@ -65,7 +67,7 @@ def results(path, *, root=None):
 
 
 def case_output(case):
-    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+    return (case.findtext("system-out") or "") + "\n" + (case.findtext("system-err") or "")
 
 
 def report_excerpt(text):
@@ -74,6 +76,9 @@ def report_excerpt(text):
 
 
 def first_report(output, patterns=REPORT_LINES):
+    if ((patterns is REPORT_LINES or patterns is FAILURE_LINES) and
+            "Sanitizer:" not in output and "runtime error: " not in output):
+        return ""
     for pattern in patterns:
         if match := pattern.search(output):
             return report_excerpt(match.group(0))
@@ -106,7 +111,11 @@ def reports(path, *, root=None):
 
 def load_known(path, sanitizers):
     known, seen = {}, set()
-    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         location = f"{path}:{number}"
@@ -190,6 +199,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.known and not args.sanitizer:
         parser.error("--known needs at least one --sanitizer")
+    if args.sanitizer and not args.known:
+        parser.error("--sanitizer needs --known")
     try:
         if args.summary:
             for source in (args.junit, args.known):

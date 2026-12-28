@@ -329,6 +329,19 @@ void FreeStackWithElements(LibreSslStack* stack, const char* what) {
     FreeStackShell(stack);
 }
 
+std::atomic<LibreSslReleaseExtraCertificate> extraCertificateRelease{nullptr};
+
+void FreeExtraCertificates(LibreSslStack* stack) {
+    const auto release = extraCertificateRelease.load(std::memory_order_acquire);
+    if (!stack || !stack->data || !release) {
+        FreeStackWithElements(stack, "SSL_CTX_free: extra certificates");
+        return;
+    }
+    for (int index = 0; index < stack->num; ++index)
+        if (stack->data[index]) release(stack->data[index]);
+    FreeStackShell(stack);
+}
+
 bool InheritVerifyParam(LibreSslX509VerifyParam& destination, const LibreSslX509VerifyParam* source) {
     if (!source) return true;
     const std::uint64_t inherited = destination.inheritanceFlags | source->inheritanceFlags;
@@ -410,7 +423,7 @@ void DestroySsl(LibreSslSsl& ssl, bool methodReady, bool releaseExData) {
     if (ssl.rbio != ssl.wbio) LibreSslFreeBioChain_nid_no_patch(static_cast<LibreSsl::Bio*>(ssl.rbio));
     LibreSslFreeBioChain_nid_no_patch(static_cast<LibreSsl::Bio*>(ssl.wbio));
     FreeStackShell(static_cast<LibreSslStack*>(ssl.cipherList));
-    if (ssl.session) NotImplemented_nid_no_patch("SSL_free: SSL_SESSION");
+    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(ssl.session));
     LibreSslClearCipherState_nid_no_patch(ssl, internal, "SSL_free");
     FreeCertificate(static_cast<Certificate*>(ssl.cert));
     free_nid_postfix(ssl.tlsextHostname);
@@ -614,6 +627,10 @@ LibreSslCtx* APS5_VABI SSL_CTX_new_nid_postfix(const LibreSslMethod* method) {
     return static_cast<LibreSslCtx*>(LibreSslNewContext_nid_no_patch(method));
 }
 
+void LibreSslSetExtraCertificateRelease_nid_no_patch(LibreSslReleaseExtraCertificate release) {
+    extraCertificateRelease.store(release, std::memory_order_release);
+}
+
 void APS5_VABI SSL_CTX_free_nid_postfix(LibreSslCtx* ctx) {
     if (!ctx) return;
     LibreSslCtx& context = ValidatedGuest(ctx, __func__);
@@ -627,7 +644,7 @@ void APS5_VABI SSL_CTX_free_nid_postfix(LibreSslCtx* ctx) {
     FreeStackShell(static_cast<LibreSslStack*>(internal.cipherListById));
     FreeCertificate(static_cast<Certificate*>(internal.cert));
     FreeStackWithElements(static_cast<LibreSslStack*>(internal.clientCa), "SSL_CTX_free: client CA list");
-    FreeStackWithElements(static_cast<LibreSslStack*>(context.extraCerts), "SSL_CTX_free: extra certificates");
+    FreeExtraCertificates(static_cast<LibreSslStack*>(context.extraCerts));
     if (internal.srtpProfiles) NotImplemented_nid_no_patch("SSL_CTX_free: SRTP profiles");
     if (internal.clientCertEngine) NotImplemented_nid_no_patch("SSL_CTX_free: client certificate engine");
     free_nid_postfix(internal.tlsextEcpointformatlist);
@@ -687,7 +704,7 @@ void APS5_VABI SSL_free_nid_postfix(LibreSslSsl* ssl) {
 }
 
 LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx* ctx) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     LibreSslSsl& connection = ValidatedGuest(ssl, __func__);
     if (connection.ctx == ctx) return ctx;
     if (!ctx) ctx = static_cast<LibreSslCtx*>(connection.initialCtx);
@@ -710,7 +727,7 @@ LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx
 }
 
 int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     LibreSslSsl& connection = ValidatedGuest(ssl, __func__);
     LibreSsl::Bio* bio = LibreSslNewSocketBio_nid_no_patch(fd);
     if (!bio) {
@@ -722,12 +739,12 @@ int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd) {
 }
 
 void APS5_VABI SSL_set_bio_nid_postfix(LibreSslSsl* ssl, void* rbio, void* wbio) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     SetBio(ValidatedGuest(ssl, __func__), static_cast<LibreSsl::Bio*>(rbio), static_cast<LibreSsl::Bio*>(wbio));
 }
 
 int APS5_VABI SSL_get_fd_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     return LibreSslBioDescriptor_nid_no_patch(static_cast<const LibreSsl::Bio*>(CopyGuestRecord(ssl, __func__).rbio));
 }
 

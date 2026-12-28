@@ -41,6 +41,14 @@ inline void CopyInChecked(void* destination, const void* source, std::size_t byt
         throw std::invalid_argument(message);
 }
 
+inline void CopyOutChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
+    if (!destination)
+        throw std::invalid_argument(message);
+    ErrnoGuard guard;
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
+        throw std::invalid_argument(message);
+}
+
 inline void ProbeReadableChunks(const void* address, std::size_t totalBytes, const char* message) {
     std::array<char, 4096> scratch{};
     const auto* cursor = static_cast<const char*>(address);

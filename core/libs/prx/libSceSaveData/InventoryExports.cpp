@@ -87,7 +87,8 @@ int APS5_VABI sceSaveDataGetRequiredBlocksForCdlg(std::uint64_t* requiredBlocks)
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(requiredBlocks, &stored, sizeof(stored));
     errno = savedErrno;
-    return copied ? 0 : RequiredBlocksNull;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI libSceSaveDataUnknown_KOSXhQAd7Co_nid_no_patch() {

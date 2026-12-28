@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -132,6 +133,9 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
             pitch = (width + pitchAlignment - 1u) / pitchAlignment * pitchAlignment;
             break;
         }
+        case ColorTileMode::GcnLinearGeneral:
+            pitch = width;
+            break;
         case ColorTileMode::S4KBX:
         case ColorTileMode::D4KBX:
         case ColorTileMode::Z64KBX:
@@ -145,7 +149,7 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
             const auto& tables = equationTables(mode, bytesPerElement, blockWidth, blockHeight);
             xOffsets = tables.x.data();
             yOffsets = tables.y.data();
-            if (mode == ColorTileMode::RenderTarget || mode == ColorTileMode::Z64KBX) equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(mode), bytesPerElement);
+            equation = FindTextureSwizzleEquation(static_cast<std::uint32_t>(mode), bytesPerElement);
             break;
         }
         case ColorTileMode::Standard4KB:
@@ -171,13 +175,14 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
         case ColorTileMode::GcnThinPrt:
         case ColorTileMode::GcnThin2DPrt: {
             const auto geometry = GcnTiling(ColorTextureTileMode(mode), bytesPerElement);
-            require((pipeBankXor & ~(geometry.bankMask << geometry.bankShift)) == 0, "AGC graphics: a PS4 color bank XOR applies only to the bank bits of a 2D-tiled mode");
+            require(pipeBankXor == 0 || (geometry.bankMask != 0u && (pipeBankXor & ~GcnSwizzleMask(geometry)) == 0), "AGC graphics: a PS4 color swizzle applies only to the pipe and bank bits of a 2D-tiled mode");
             blockWidth = geometry.blockWidth;
             blockHeight = geometry.blockHeight;
             pitch = (width + blockWidth - 1u) / blockWidth * blockWidth;
             paddedHeight = (height + blockHeight - 1u) / blockHeight * blockHeight;
             gcn = true;
             gcnEquation = geometry.equation;
+            if (geometry.bankMask != 0u) baseAlignment = static_cast<std::size_t>(geometry.bankMask + 1u) << geometry.bankShift;
             break;
         }
         case ColorTileMode::GcnThick1D: {
@@ -193,6 +198,7 @@ ColorTargetLayout::ColorTargetLayout(std::uint32_t width, std::uint32_t height, 
         default: throw std::runtime_error("AGC graphics: unsupported color tile mode");
     }
     blockBytes = gcn ? static_cast<std::size_t>(blockWidth) * blockHeight * bytesPerElement : ColorTileModeBlockBytes(mode);
+    if (baseAlignment == 0u) baseAlignment = gcn ? std::min<std::size_t>(blockBytes, 256u) : blockBytes;
     const auto size = static_cast<std::uint64_t>(pitch) * paddedHeight * bytesPerElement;
     require(size <= std::numeric_limits<std::size_t>::max(), "AGC graphics: color surface size overflow");
     bytes = static_cast<std::size_t>(size);
@@ -216,7 +222,7 @@ std::size_t ColorTargetLayout::offset(std::uint32_t x, std::uint32_t y) const {
             inBlock ^= (parity(coordinates) << bit);
         }
     }
-    return block * Alignment() + (inBlock ^ pipeBankXor);
+    return block * blockBytes + (inBlock ^ pipeBankXor);
 }
 
 std::size_t ColorTargetLayout::Offset(std::uint32_t x, std::uint32_t y) const {
@@ -301,6 +307,48 @@ std::size_t CmaskLayout::Nibble(std::uint32_t tileX, std::uint32_t tileY, std::u
     offset ^= static_cast<std::size_t>(((slice & 1u) << 12u) | ((slice & 2u) << 10u) | ((slice & 4u) << 8u) | ((slice & 8u) << 6u));
     const auto block = static_cast<std::size_t>(y / 512u) * blocksPerRow + x / 1024u;
     return block * Alignment * 2u + offset;
+}
+
+namespace {
+
+constexpr std::uint32_t GcnCmaskPipes = 8u;
+constexpr std::uint32_t GcnCmaskPipeInterleaveBits = 256u * 8u;
+constexpr std::uint32_t GcnCmaskMacroTilesX = 64u;
+constexpr std::uint32_t GcnCmaskMacroTilesY = 32u;
+constexpr std::uint32_t GcnCmaskTilesPerPipe = 256u;
+constexpr std::uint32_t GcnCmaskElementBits = 4u;
+
+std::size_t gcnCmaskSliceBytes(std::uint32_t pitch, std::uint32_t height) {
+    return static_cast<std::size_t>(pitch) * height * GcnCmaskElementBits / 8u / 64u;
+}
+
+std::uint32_t bitOf(std::uint32_t value, std::uint32_t bit) {
+    return (value >> bit) & 1u;
+}
+
+}
+
+GcnCmaskLayout::GcnCmaskLayout(std::uint32_t width, std::uint32_t height) : width(width), height(height), pitch(0), paddedHeight(0), bytes(0) {
+    require(width != 0 && height != 0 && width <= 16384 && height <= 16384, "AGC graphics: invalid GCN CMASK surface extent");
+    const auto macroWidth = GcnCmaskMacroTilesX * 8u;
+    const auto macroHeight = GcnCmaskMacroTilesY * 8u;
+    pitch = (width + macroWidth - 1u) / macroWidth * macroWidth;
+    paddedHeight = (height + macroHeight - 1u) / macroHeight * macroHeight;
+    while (gcnCmaskSliceBytes(pitch, paddedHeight) % (GcnCmaskPipeInterleaveBits / 8u * GcnCmaskPipes) != 0) paddedHeight += macroHeight;
+    bytes = gcnCmaskSliceBytes(pitch, paddedHeight);
+}
+
+std::size_t GcnCmaskLayout::Nibble(std::uint32_t tileX, std::uint32_t tileY) const {
+    require(tileX < TilesX() && tileY < TilesY(), "AGC graphics: GCN CMASK tile out of range");
+    const auto macroNumber = static_cast<std::uint64_t>(tileX / GcnCmaskMacroTilesX) + static_cast<std::uint64_t>(tileY / GcnCmaskMacroTilesY) * (pitch / (GcnCmaskMacroTilesX * 8u));
+    const auto microX = (tileX % GcnCmaskMacroTilesX) / 4u;
+    const auto microY = (tileY % GcnCmaskMacroTilesY) / 4u;
+    const auto element = (bitOf(tileX, 1u) ^ bitOf(tileY, 0u)) | (bitOf(tileX, 1u) << 1u);
+    const auto microNumber = ((static_cast<std::uint64_t>(microX + microY * (GcnCmaskMacroTilesX / 4u)) << 1u) & ~std::uint64_t{3}) + element;
+    const auto offset = microNumber * GcnCmaskElementBits + macroNumber * GcnCmaskTilesPerPipe * GcnCmaskElementBits;
+    const auto pipe = (bitOf(tileX, 0u) ^ bitOf(tileY, 0u) ^ bitOf(tileX, 1u)) | ((bitOf(tileX, 1u) ^ bitOf(tileY, 1u)) << 1u) | ((bitOf(tileX, 2u) ^ bitOf(tileY, 2u)) << 2u);
+    const auto bit = offset % GcnCmaskPipeInterleaveBits + pipe * GcnCmaskPipeInterleaveBits + offset / GcnCmaskPipeInterleaveBits * GcnCmaskPipeInterleaveBits * GcnCmaskPipes;
+    return static_cast<std::size_t>(bit / GcnCmaskElementBits);
 }
 
 }

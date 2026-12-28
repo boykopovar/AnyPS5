@@ -1,5 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -79,6 +80,16 @@ template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
         action();
     } catch (const std::invalid_argument&) {
         return true;
+    }
+    return false;
+}
+
+template<typename TAction> bool Faults(TAction action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -399,12 +410,12 @@ void TestRenderTimeMs() {
 }
 
 void TestNullBuilderThrows() {
-    try {
-        _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(nullptr, 1);
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    Require(false);
+    errno = 71;
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(nullptr, 1); }, "set_timestamp_ms"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(nullptr, 1); }, "set_timestamp_rtp"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(nullptr, 1); }, "set_ntp_time_ms"));
+    Require(Faults([] { _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(nullptr, 1); }, "set_id"));
+    Require(errno == 71);
 }
 
 }
@@ -420,7 +431,7 @@ void TestInaccessibleGuestPointersThrow() {
     void* result = nullptr;
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(hiddenBuilder); }));
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(hiddenBuilder); }));
-    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(hiddenBuilder, 1); }));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(hiddenBuilder, 1); }, "set_timestamp_ms"));
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(hiddenBuilder, &reference); }));
     Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame18video_frame_bufferEv_nid_postfix(&result, hidden.As<WebRtcVideoFrame>()); }));
     Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame14render_time_msEv_nid_postfix(hidden.As<WebRtcVideoFrame>()); }));
@@ -430,10 +441,12 @@ void TestInaccessibleGuestPointersThrow() {
     _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(constant);
     readOnly.Protect(Access::ReadOnly);
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(constant); }));
-    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(constant, 1); }));
-    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(constant, 1); }));
-    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(constant, 1); }));
-    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(constant, 1); }));
+    errno = 71;
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(constant, 1); }, "set_timestamp_ms"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(constant, 1); }, "set_timestamp_rtp"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(constant, 1); }, "set_ntp_time_ms"));
+    Require(Faults([&] { _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(constant, 1); }, "set_id"));
+    Require(errno == 71);
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(constant, &reference); }));
     Require(constant->id == 0 && constant->timestampUs == 0 && constant->videoFrameBuffer == nullptr);
 
@@ -447,6 +460,23 @@ void TestInaccessibleGuestPointersThrow() {
     readOnlyResult.Protect(Access::ReadOnly);
     Require(ThrowsInvalidArgument([&] { _ZNK6webrtc10VideoFrame18video_frame_bufferEv_nid_postfix(readOnlyResult.As<void*>(), &frame); }));
     Require(buffer.addRefs == 0 && buffer.releases == 0 && builder.videoFrameBuffer == nullptr);
+}
+
+void TestBuildRejectsAnInaccessibleResultBeforeTakingReferences() {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+    RefBuffer buffer{g_refVtable};
+    WebRtcRtpPacketInfosData packetInfos{5, nullptr, nullptr, nullptr};
+    WebRtcVideoFrameBuilder builder = BuilderWithEveryField(buffer, &packetInfos);
+    GuardedPages readOnly(sizeof(WebRtcVideoFrame));
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden(sizeof(WebRtcVideoFrame));
+    hidden.Protect(Access::None);
+    errno = 71;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(readOnly.As<WebRtcVideoFrame>(), &builder); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(hidden.As<WebRtcVideoFrame>(), &builder); }));
+    Require(errno == 71);
+    Require(buffer.addRefs == 0 && buffer.releases == 0 && packetInfos.refCount.load() == 5);
 }
 
 int main() {
@@ -468,5 +498,6 @@ int main() {
     TestRenderTimeMs();
     TestNullBuilderThrows();
     TestInaccessibleGuestPointersThrow();
+    TestBuildRejectsAnInaccessibleResultBeforeTakingReferences();
     return 0;
 }

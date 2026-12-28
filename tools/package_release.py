@@ -19,6 +19,8 @@ import package_headers
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
              "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
+MAX_WEB_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_WEB_EXPANDED_BYTES = 128 * 1024 * 1024
 
 
 def resolve_release_path(path):
@@ -152,26 +154,38 @@ def write_tar_archive(target, entries, epoch):
                     archive.addfile(info, content)
 
 
+def stale_prx_files(libraries, expected, intentionally_excluded=()):
+    excluded = set(expected) | set(intentionally_excluded)
+    return sorted(library.name for library in libraries if library.is_file() and library.name not in excluded)
+
+
 def package(platform, build, output, version):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
     expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
+    intentionally_excluded = set()
     if linux_sanitizer_build(platform, build):
+        intentionally_excluded.add("libSceAddressSanitizer.prx")
         expected.discard("libSceAddressSanitizer.prx")
+    stale = stale_prx_files(libraries, expected, intentionally_excluded)
     missing = expected - {library.name for library in libraries}
     if missing:
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
     executable = "relinker.exe" if platform == "windows" else "relinker"
     files = [library for library in libraries if library.name in expected]
-    licenses = []
+    licenses = [(ROOT / "LICENSE", "libs/LICENSE")]
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
+    if "libSceAgcDriver.prx" in expected:
+        licenses.append((ROOT / "3rdparty/glslang/LICENSE.txt", "libs/licenses/glslang.txt"))
     if "libcurl.prx" in expected:
         licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
     if expected & {"libcurl.prx", "libSceHttp2.prx"}:
         licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
+    if expected & {"libcurl.prx", "libSceSsl.prx"}:
+        licenses.append((ROOT / "3rdparty/mbedtls/LICENSE", "libs/licenses/mbedtls.txt"))
     if "libharfbuzz.prx" in expected:
         licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
         licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))
@@ -190,6 +204,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"))
     if "libSceAjm.native.prx" in expected:
         licenses.append((ROOT / "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"))
+    if expected & {"libSceAjm.prx", "libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAudiodec.native.prx"}:
+        licenses.append((ROOT / "3rdparty/LibAtrac9/LICENSE", "libs/licenses/libatrac9.txt"))
     if "libSceVorbisDec.prx" in expected:
         licenses.append((ROOT / "3rdparty/ogg/COPYING", "libs/licenses/ogg.txt"))
         licenses.append((ROOT / "3rdparty/vorbis/COPYING", "libs/licenses/vorbis.txt"))
@@ -197,6 +213,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
     if "libSceNKWebKit.prx" in expected:
         licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
+    if "libSceJxr.prx" in expected:
+        licenses.append((ROOT / "3rdparty/jxrlib/LICENSE", "libs/licenses/jxrlib.txt"))
     needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
                                           "libSceJpegEnc.prx", "libSceJpegParser.prx",
                                           "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
@@ -224,6 +242,8 @@ def package(platform, build, output, version):
         winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
         licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
+    if expected & {"libc.prx", "libSceAgcDriver.prx"}:
+        licenses.append((ROOT / "3rdparty/zstd/LICENSE", "libs/licenses/zstd.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
         if not ffmpeg_manifest.is_file():
@@ -232,21 +252,26 @@ def package(platform, build, output, version):
         if not ffmpeg_notices.is_absolute():
             raise RuntimeError(f"Invalid FFmpeg notice directory in: {ffmpeg_manifest}")
         licenses.extend((ffmpeg_notices / name, "libs/licenses/ffmpeg/" + name) for name in ("copyright", "SOURCE.txt"))
-    files.extend(native_auxiliary_runtimes(platform, build))
+    auxiliary_runtimes = native_auxiliary_runtimes(platform, build)
+    if any(runtime.name.startswith("libTracyClient.") for runtime in auxiliary_runtimes):
+        licenses.append((ROOT / "3rdparty/tracy/LICENSE", "libs/licenses/tracy.txt"))
+    files.extend(auxiliary_runtimes)
     unpatched = [(build / "core/libs/libs/unpatched" / name, "libs/" + name) for name in sorted(expected)]
     unpatched.extend((file, "libs/" + file.name) for file in files if file.suffix != ".prx")
     if platform == "windows":
         manifest = build / "core/libs/release-implibs.txt"
         imports = {}
         directory = (build / "core/libs/libs/implib").resolve()
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            name, separator, value = line.partition("=")
-            if not separator or not value or name in imports:
-                raise RuntimeError(f"Invalid import library manifest: {manifest}")
-            path = Path(value)
-            if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
-                raise RuntimeError(f"Invalid import library path: {value}")
-            imports[name] = path
+        with manifest.open(encoding="utf-8") as records:
+            for record in records:
+                line = record.removesuffix("\n")
+                name, separator, value = line.partition("=")
+                if not separator or not value or name in imports:
+                    raise RuntimeError(f"Invalid import library manifest: {manifest}")
+                path = Path(value)
+                if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
+                    raise RuntimeError(f"Invalid import library path: {value}")
+                imports[name] = path
         if set(imports) != {Path(name).stem for name in expected} or len({path.name for path in imports.values()}) != len(imports):
             raise RuntimeError("Import library manifest does not match release libraries")
         unpatched.extend((imports[name], "libs/implib/" + imports[name].name) for name in sorted(imports))
@@ -303,6 +328,7 @@ def package(platform, build, output, version):
         if needs_jpeg_notices:
             jpeg_attribution.unlink()
         promote_native_assets(staging, output)
+    return stale
 
 
 def release_link_targets(revision):
@@ -383,7 +409,10 @@ def release_document(document, repository, revision, directories, submodule_link
         else:
             name = location.as_posix()
             route = "tree" if name in directories else "blob"
-            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
+            path = f"/{repository}/{route}/{revision}"
+            if name != ".":
+                path += f"/{quote(name)}"
+            absolute = urlunsplit(("https", "github.com", path, url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
         cursor = end
     parts.append(text[cursor:])
@@ -414,11 +443,40 @@ def collect_docs(source, output, revision=None):
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
     if not documents:
         raise RuntimeError(f"No Markdown documents found in {source}")
+    archives = {}
+    if source == ROOT / "docs/user":
+        documents.append(ROOT / "README.md")
+        translations = ROOT / "docs/translations"
+        members = set()
+        for document in sorted(translations.glob("*/*.md"), key=Path.as_posix):
+            member = document.relative_to(translations).as_posix()
+            if member.casefold() in members:
+                raise RuntimeError(f"Duplicate translation: {member}")
+            members.add(member.casefold())
+            guide = "USAGE" if document.name == "run-report.md" else document.stem
+            archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
+    if revision is not None:
+        release_documents = set(documents)
+        release_documents.update(document for entries in archives.values() for _, document in entries)
+        for document in sorted(release_documents):
+            relative = document.relative_to(ROOT).as_posix()
+            try:
+                subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{relative}"],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"Documentation input is not present at requested revision: {relative}") from error
+            result = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", revision, "--", relative],
+                                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 1:
+                raise ValueError(f"Documentation input differs from requested revision: {relative}")
+            if result.returncode != 0:
+                raise ValueError(f"Cannot compare documentation input with requested revision: {relative}")
+    assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
-    for document in documents:
-        if document.name.casefold() in names:
-            raise RuntimeError(f"Duplicate release asset name: {document.name}")
-        names.add(document.name.casefold())
+    for name in assets:
+        if name.casefold() in names:
+            raise RuntimeError(f"Duplicate release asset name: {name}")
+        names.add(name.casefold())
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".docs-", dir=output) as temporary:
         staging = Path(temporary)
@@ -429,16 +487,22 @@ def collect_docs(source, output, revision=None):
             else:
                 target.write_bytes(release_document(document, repository, revision, directories, submodule_links))
                 shutil.copystat(document, target)
+        epoch = package_headers.source_date_epoch() if archives else None
+        for name, entries in archives.items():
+            with zipfile.ZipFile(staging / name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                for member, document in entries:
+                    content = document.read_bytes() if revision is None else release_document(document, repository, revision, directories, submodule_links)
+                    archive.writestr(dated_zip_info(member, epoch or 0), content)
         try:
-            for document in documents:
-                (staging / document.name).replace(output / document.name)
+            for name in assets:
+                (staging / name).replace(output / name)
         except BaseException as error:
             failures = []
-            for document in reversed(documents):
-                staged = staging / document.name
+            for name in reversed(assets):
+                staged = staging / name
                 if staged.exists():
                     continue
-                published = output / document.name
+                published = output / name
                 try:
                     published.replace(staged)
                 except OSError as recovery_error:
@@ -471,6 +535,12 @@ def package_web(build, output, version, revision):
                 add_zip_file(archive, file, member, epoch)
             manifest = "web-release.json" if epoch is None else dated_zip_info("web-release.json", epoch)
             archive.writestr(manifest, json.dumps({"tag": version, "revision": revision}) + "\n")
+        if asset.stat().st_size > MAX_WEB_ARCHIVE_BYTES:
+            raise RuntimeError(f"Compressed web release exceeds {MAX_WEB_ARCHIVE_BYTES} bytes")
+        with zipfile.ZipFile(asset) as archive:
+            expanded_size = sum(entry.file_size for entry in archive.infolist())
+        if expanded_size > MAX_WEB_EXPANDED_BYTES:
+            raise RuntimeError(f"Expanded web release exceeds {MAX_WEB_EXPANDED_BYTES} bytes")
         asset.replace(destination)
 
 
@@ -485,10 +555,14 @@ def main(argv=None):
     parser.add_argument("--version")
     parser.add_argument("--revision", help="full commit SHA for web bundles or standalone documentation links")
     parser.add_argument("--docs", type=Path,
-                        help="collect Markdown files from this directory. With --revision, use a clean checkout of "
+                        help="collect Markdown files from this directory. docs/user also includes the root README and translation archives. With --revision, use a clean checkout of "
                         "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--report-stale", action="store_true",
+                        help="list ignored PRX files after native packaging")
     args = parser.parse_args(argv)
+    if args.report_stale and args.platform not in ("linux", "windows"):
+        parser.error("--report-stale requires --platform linux or --platform windows")
     try:
         output = resolve_release_path(args.output)
         if args.docs is not None:
@@ -510,7 +584,10 @@ def main(argv=None):
             else:
                 if args.revision is not None:
                     parser.error("--revision requires --platform web")
-                package(args.platform, build, output, args.version)
+                stale = package(args.platform, build, output, args.version)
+                if args.report_stale:
+                    print("Ignored PRX files:")
+                    print("\n".join(stale) if stale else "(none)")
     except (RuntimeError, ValueError, OSError) as error:
         parser.error(str(error))
     return 0

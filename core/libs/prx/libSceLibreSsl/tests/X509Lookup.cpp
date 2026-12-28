@@ -62,6 +62,16 @@ void RequireInvalidArgument(TAction action, const char* message) {
     Require(false, message);
 }
 
+template<typename TAction>
+void RequireFault(TAction action, const char* function, const char* message) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::strncmp(error.what(), function, std::strlen(function)) == 0 && std::strstr(error.what(), "faults on")) return;
+    }
+    Require(false, message);
+}
+
 Stack* Lookups(LibreSslX509Store* store) {
     return static_cast<Stack*>(store->lookupMethods);
 }
@@ -105,13 +115,13 @@ void AddLookup() {
 
 void Unsupported() {
     auto* store = X509_STORE_new_nid_postfix();
-    RequireInvalidArgument([] { X509_STORE_add_lookup_nid_postfix(nullptr, X509_LOOKUP_file_nid_postfix()); }, "null store");
-    RequireInvalidArgument([&] { X509_STORE_add_lookup_nid_postfix(store, nullptr); }, "null method");
+    RequireFault([] { X509_STORE_add_lookup_nid_postfix(nullptr, X509_LOOKUP_file_nid_postfix()); }, "X509_STORE_add_lookup_nid_postfix", "null store");
+    RequireFault([&] { X509_STORE_add_lookup_nid_postfix(store, nullptr); }, "X509_STORE_add_lookup_nid_postfix", "null method");
     X509_STORE_free_nid_postfix(store);
 
     store = X509_STORE_new_nid_postfix();
     Lookups(store)->num = 1;
-    RequireInvalidArgument([&] { X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()); }, "a null listed lookup");
+    RequireFault([&] { X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()); }, "X509_STORE_add_lookup_nid_postfix", "a null listed lookup");
     RequireFault([&] { X509_STORE_free_nid_postfix(store); }, "X509_LOOKUP_shutdown dereferences a null listed lookup");
 
     store = X509_STORE_new_nid_postfix();
@@ -317,7 +327,7 @@ void Allocator() {
 
     store = X509_STORE_new_nid_postfix();
     allocations = frees = 0;
-    RequireThrows([&] { X509_STORE_add_lookup_nid_postfix(store, nullptr); }, "null method");
+    RequireFault([&] { X509_STORE_add_lookup_nid_postfix(store, nullptr); }, "X509_STORE_add_lookup_nid_postfix", "null method");
     Require(allocations == 0 && frees == 0 && Lookups(store)->num == 0, "a refused method allocates nothing");
     X509_STORE_free_nid_postfix(store);
 

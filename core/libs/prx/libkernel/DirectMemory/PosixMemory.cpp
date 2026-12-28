@@ -472,8 +472,13 @@ int APS5_VABI mincore_nid_postfix(const void* address, std::size_t length, char*
         const auto chunkEnd = cursor + chunkPages * PS5_PAGE_SIZE;
         for (auto pageCursor = cursor; pageCursor < chunkEnd;) {
             VirtualQueryInfo info{};
-            sceKernelVirtualQuery(reinterpret_cast<const void*>(pageCursor), 0, &info, sizeof(info));
-            const auto extentEnd = std::min<std::uintptr_t>(info.end, chunkEnd);
+            if (sceKernelVirtualQuery(reinterpret_cast<const void*>(pageCursor), 0, &info, sizeof(info)) != 0 || info.end <= pageCursor) {
+                return failed(GuestNoMemory);
+            }
+            const auto alignedEnd = info.end > std::numeric_limits<std::uintptr_t>::max() - mask
+                ? chunkEnd
+                : ((info.end + mask) & ~mask);
+            const auto extentEnd = std::min<std::uintptr_t>(std::max<std::uintptr_t>(alignedEnd, pageCursor + PS5_PAGE_SIZE), chunkEnd);
             std::uintptr_t reservedStart = 0;
             std::uintptr_t reservedEnd = 0;
             std::fill_n(chunk.data() + (pageCursor - cursor) / PS5_PAGE_SIZE,

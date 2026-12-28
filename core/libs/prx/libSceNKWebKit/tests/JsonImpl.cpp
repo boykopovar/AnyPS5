@@ -24,18 +24,17 @@ using NKWebKit::JsonAbi::ValueType;
 using NKWebKit::WtfAbi::String;
 
 static std::string Serialize(const Value* value) {
-    NKWebKit::JsonAbi::StringBuilder output{String(), nullptr, nullptr, false, true, 0, true};
+    NKWebKit::JsonAbi::StringBuilder output{String()};
     if (!value || !value->vptr || !value->vptr->writeJSON) throw std::invalid_argument("invalid JSON value");
     value->vptr->writeJSON(value, output);
     auto* text = output.buffer ? output.buffer : output.string.impl;
     std::string result;
     if (text && output.length) {
-        if (output.is8Bit) {
-            auto* chars = output.buffer ? output.characters8 : static_cast<const unsigned char*>(text->data);
-            result.assign(reinterpret_cast<const char*>(chars), static_cast<unsigned>(output.length));
+        if (text->hashAndFlags & 4) {
+            result.assign(static_cast<const char*>(text->data), output.length);
         } else {
-            auto* chars = output.buffer ? output.characters16 : static_cast<const char16_t*>(text->data);
-            for (unsigned i = 0; i < static_cast<unsigned>(output.length); ++i) {
+            auto* chars = static_cast<const char16_t*>(text->data);
+            for (unsigned i = 0; i < output.length; ++i) {
                 Require(chars[i] <= 0x7f);
                 result.push_back(static_cast<char>(chars[i]));
             }

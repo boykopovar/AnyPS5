@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -93,6 +94,10 @@ struct TrophyPackage {
     std::map<std::int32_t, TrophyDefinition> trophies;
     std::map<std::int32_t, std::string> groups;
     std::vector<std::string> skipped;
+    std::optional<std::string> gameIcon;
+    std::map<std::int32_t, std::string> groupIcons;
+    std::map<std::int32_t, std::string> trophyIcons;
+    std::map<std::int32_t, std::string> rewardIcons;
 };
 
 TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language);
@@ -112,7 +117,7 @@ struct StatDefinition {
     bool enumScalar = false;
     bool enumSet = false;
     bool statusSet = false;
-    std::map<std::string, std::uint64_t> enumValues;
+    std::shared_ptr<const std::map<std::string, std::uint64_t>> enumValues;
 };
 
 struct StatFilter {

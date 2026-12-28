@@ -15,7 +15,8 @@ import performance_bisect
 
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00", "pad_timeline": "none"}
+PERFORMANCE_BISECT_TEST_SHARDS = 4
 
 
 class RecipeTests(unittest.TestCase):
@@ -221,6 +222,19 @@ class MeasurementStabilityTests(unittest.TestCase):
     def test_regression_counts_a_decimal_value_at_the_threshold(self):
         self.assertTrue(performance_bisect.is_regression(43.7, 46.0, 5.0))
         self.assertFalse(performance_bisect.is_regression(43.7000000001, 46.0, 5.0))
+
+    def test_even_sample_median_counts_at_regression_threshold(self):
+        runs = {"good": [57.0] * 4, "middle": [54.0, 54.1, 54.2, 54.3], "bad": [53.0] * 4}
+        measurements = {}
+        for commit, values in runs.items():
+            samples = [{"fps": value, "identity": IDENTITY} for value in values]
+            measurements[commit] = performance_bisect.summarize(samples, 3.0)
+
+        self.assertEqual(measurements["middle"]["median_fps"], 54.15)
+        performance_bisect.validate_regression_endpoints(measurements["good"], measurements["middle"], 5.0)
+        bracket = performance_bisect.find_first_bad_commit(
+            "good", measurements["good"]["median_fps"], ["middle", "bad"], 5.0, measurements.__getitem__)
+        self.assertEqual(bracket, ("middle", "good"))
 
     def test_candidate_identity_must_match_baseline(self):
         with self.assertRaisesRegex(ValueError, "identity changed"):
@@ -889,6 +903,36 @@ class FocusedInputEdgeTests(unittest.TestCase):
                 performance_bisect.sample_summary(path, "PPSA00000", GOOD)
 
 
+    def test_bisect_distinguishes_missed_pad_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = self.sample_fixture()
+            run = summary["titles"]["PPSA00000"]["runs"][0]
+            path = self.write_summary(Path(directory), summary)
+            absent = performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+            samples = []
+            for queued in (8, 8.2, 0, None):
+                run["pad_queued_s"] = queued
+                self.write_summary(Path(directory), summary)
+                samples.append(performance_bisect.sample_summary(path, "PPSA00000", GOOD))
+            missed = samples.pop()
+            baseline = performance_bisect.summarize(samples, 3)
+            self.assertEqual(baseline["identity"]["pad_timeline"], "queued")
+            self.assertEqual(missed["identity"]["pad_timeline"], "missed")
+            self.assertEqual(absent["identity"]["pad_timeline"], "none")
+            invalid = dict(missed, identity=dict(missed["identity"], pad_timeline="unknown"))
+            self.assertFalse(performance_bisect.valid_checkpoint_sample(invalid, GOOD, "PPSA00000"))
+            for pair in ((samples[0], missed), (absent, missed), (absent, samples[0])):
+                with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "identity changed"):
+                    performance_bisect.summarize(pair, 3)
+            endpoint = performance_bisect.summarize([dict(missed, commit="2" * 40, fps=50)] * 3, 3)
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+            for invalid in (True, -1, "8", math.inf, math.nan):
+                run["pad_queued_s"] = invalid
+                self.write_summary(Path(directory), summary)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "pad_queued_s"):
+                    performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
     def test_sample_requires_gpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()
@@ -1215,6 +1259,19 @@ class CheckpointTests(GitHistoryCase):
         self.assertEqual(self.checkpoint.read_bytes(), saved)
         self.assertFalse(self.output.exists())
 
+    def test_resume_rejects_changed_pad_queue_status(self):
+        self.identity = dict(IDENTITY, pad_timeline="queued")
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_bisect()
+        saved = self.checkpoint.read_bytes()
+        self.samples.clear()
+        self.identity = dict(IDENTITY, pad_timeline="missed")
+        with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: .*identity changed"):
+            self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(self.checkpoint.read_bytes(), saved)
+        self.assertFalse(self.output.exists())
+
     def test_resume_refuses_incomplete_or_unknown_checkpoint_measurements(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_bisect()
@@ -1264,5 +1321,48 @@ class CheckpointFileTests(unittest.TestCase):
                 self.assertTrue(path.with_name(path.name + ".lock").exists())
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def performance_bisect_test_shard(shard, shard_count=PERFORMANCE_BISECT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)
+                   for test in iter_test_cases(performance_bisect_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(performance_bisect_test_shard(shard)))) > 0
+                            for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_performance_bisect.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = performance_bisect_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

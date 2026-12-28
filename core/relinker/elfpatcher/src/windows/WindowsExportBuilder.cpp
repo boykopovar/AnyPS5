@@ -64,7 +64,7 @@ PeDirectory WindowsExportBuilder::BuildExecutable(const Domain::SysVDynamicSecti
         if (type == 6) {
             const auto tls = std::find_if(headers.begin(), headers.end(), [](const auto& header) { return header.Type == 7; });
             if (tlsIndex == 0 || tls == headers.end()) throw Domain::RelinkerException("Executable TLS export has no TLS block: " + symbolName);
-            if (symbol.Value >= tls->MemorySize || std::max<std::uint64_t>(symbol.Size, 1) > tls->MemorySize - symbol.Value) throw Domain::RelinkerException("Executable TLS export is outside its TLS block: " + symbolName);
+            if (symbol.Value > tls->MemorySize || symbol.Size > tls->MemorySize - symbol.Value) throw Domain::RelinkerException("Executable TLS export is outside its TLS block: " + symbolName);
             rva = CheckedRva(tlsExports.Rva + tlsExports.Data.size());
             Io::AppendU64(tlsExports.Data, image.GetImageBase() + tlsIndex);
             Io::AppendU64(tlsExports.Data, symbol.Value);

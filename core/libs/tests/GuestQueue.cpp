@@ -281,19 +281,24 @@ static void CheckCircularQueue() {
 }
 
 static void CheckNullPointers() {
-    auto throws = [](auto call) {
-        try { call(); } catch (const std::runtime_error&) { return true; }
+    auto faults = [](auto call, const char* function) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+        }
         return false;
     };
-    Check(throws([] { insque_nid_postfix(nullptr, nullptr); }));
+    Check(faults([] { insque_nid_postfix(nullptr, nullptr); }, "insque_nid_postfix"));
 
     QueueNode dummy{nullptr, nullptr, 99};
-    Check(throws([&] { insque_nid_postfix(nullptr, &dummy); }));
+    Check(faults([&] { insque_nid_postfix(nullptr, &dummy); }, "insque_nid_postfix"));
     Check(dummy.q_forw == nullptr);
     Check(dummy.q_back == nullptr);
     Check(dummy.value == 99);
 
-    Check(throws([] { remque_nid_postfix(nullptr); }));
+    Check(faults([] { remque_nid_postfix(nullptr); }, "remque_nid_postfix"));
 }
 
 static void CheckLargeQueueSequences() {

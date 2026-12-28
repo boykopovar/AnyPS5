@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -23,8 +25,17 @@ static void Require(bool condition) {
     }
 }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 static constexpr unsigned THREAD_COUNT = 16;
-static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
 
 class OnceFaultPages {
@@ -306,18 +317,11 @@ static void APS5_VABI FreezeDuringInit() {
 
 static void TestFaultArguments() {
     OnceFaultPages pages;
-    errno = 71;
-    Require(pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([] { pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit); }));
+    Require(Faults([&] { pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit); }));
 
     auto* const control = static_cast<GuestOnce*>(pages.ReadOnly());
-    errno = 71;
-    Require(pthread_once_nid_postfix(control, FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([&] { pthread_once_nid_postfix(control, FaultInit); }));
     Require(gFaultInitCalls == 0);
 
     pages.ProtectReadWrite();

@@ -583,7 +583,30 @@ void TestUnsupported() {
     bio->initialized = 1;
     Require(bio->method->write(bio, nullptr, 1) == -1, "reject null raw write source");
     RequireError(0x20fff073);
+    Require(bio->method->write(bio, nullptr, -1) == -1, "null source is checked before a negative raw write size");
+    RequireError(0x20fff073);
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -1) == -1 && (bio->flags & 0xf) == 0 && bio->bytesWritten == 0,
+        "negative raw write on an empty BIO fails and clears retry flags");
+    RequireError(0x07fff041);
+    RequireData(bio, "");
+    Require(BIO_puts_nid_postfix(bio, "abc") == 3, "fill before negative raw writes");
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -4) == -1 && (bio->flags & 0xf) == 0, "negative raw write below the buffered length fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(bio->method->write(bio, "a", std::numeric_limits<int>::min()) == -1, "INT_MIN raw write fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(BIO_write_nid_postfix(bio, "a", -1) == 0, "BIO_write returns 0 for a negative size before dispatch");
+    RequireError(0);
+    RequireData(bio, "abc");
     Require(BIO_free_nid_postfix(bio) == 1, "free after method errors");
+    bio = BIO_new_mem_buf_nid_postfix("ab", 2);
+    Require(bio->method->write(bio, "a", -1) == -1, "read-only is checked before a negative raw write size");
+    RequireError(0x20fff07e);
+    RequireData(bio, "ab");
+    Require(BIO_free_nid_postfix(bio) == 1, "free read-only BIO after negative raw write");
 }
 
 #ifndef ANYPS5_BIO_DYNAMIC
@@ -983,7 +1006,7 @@ void TestFileAndSocket() {
     for (const int closeFlag : {0, 1}) {
         Bio* negative = BIO_new_socket_nid_postfix(-1, closeFlag);
         Require(negative && negative->initialized && negative->number == -1, "socket BIO around a negative descriptor");
-        Require(negative->method && negative->method->type == 0x405, "negative descriptor BIO uses the socket method");
+        Require(negative->method && negative->method->type == 0x505, "negative descriptor BIO uses the socket method");
         Require(BIO_ctrl_nid_postfix(negative, 8, 0, nullptr) == closeFlag, "negative descriptor BIO keeps its close flag");
         char byte = 0;
         Require(negative->method->read(negative, &byte, 1) == -1, "read on a negative descriptor fails");
@@ -995,7 +1018,7 @@ void TestFileAndSocket() {
     Require(BIO_free_nid_postfix(lowest) == 1, "free socket BIO around the lowest descriptor");
     Bio* socket = BIO_new_socket_nid_postfix(42, 0);
     Require(socket && socket->initialized && socket->number == 42, "guest socket BIO descriptor");
-    Require(socket->method && socket->method->type == 0x405, "socket BIO method descriptor");
+    Require(socket->method && socket->method->type == 0x505, "socket BIO method descriptor");
     Require(BIO_ctrl_nid_postfix(socket, 8, 0, nullptr) == 0, "socket BIO no-close flag");
     int descriptor = 0;
     Require(BIO_ctrl_nid_postfix(socket, 105, 0, &descriptor) == 42 && descriptor == 42, "get descriptor control");
@@ -1426,7 +1449,7 @@ void TestPrintfShortWrite() {
     method.create = InitShort;
     Bio* bio = BIO_new_nid_postfix(&method);
     Require(bio != nullptr, "new short-write BIO");
-    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 1, "BIO_printf returns what BIO_write returns on a short write");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 3, "BIO_printf returns the formatted length on a short write");
     Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
     Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
 }
@@ -1443,8 +1466,11 @@ void TestPrintf() {
 
     Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
     Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
-    Require(BIO_printf_nid_postfix(readOnly, "y") == -1, "BIO_printf on a read-only BIO fails");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == 1, "BIO_printf returns the formatted length on a read-only BIO");
     RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(readOnly, "%0600d", 7) == 600, "BIO_printf returns the length of long output on a read-only BIO");
+    RequireError(0x20fff07e);
+    Require(BIO_printf_nid_postfix(nullptr, "%s", "abc") == 3, "BIO_printf returns the formatted length for a null BIO");
     Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
 }
 #endif

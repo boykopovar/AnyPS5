@@ -14,7 +14,9 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -49,6 +51,18 @@ void Check(bool ok, int line) {
 }
 
 #define CHECK(expr) Check((expr), __LINE__)
+
+template<typename TCall>
+bool Faults(TCall call, const char* function = nullptr) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        return message.find("faults on") != std::string_view::npos &&
+            (function == nullptr || message.starts_with(std::string(function) + " called with"));
+    }
+    return false;
+}
 
 struct GuardBuffer {
     std::uint8_t* base = nullptr;
@@ -182,6 +196,7 @@ void TestTickAndFormatBounds() {
     char text[64]{};
 
     CHECK(sceRtcSetConf(0, 0, -60, 0) == 0);
+    ResetGuestTimezone_nid_no_patch();
 
     const RtcTick overMax{kMaxTick + 1};
     CHECK(sceRtcConvertUtcToLocalTime(&overMax, &outTick) == kErrInvalidValue);
@@ -237,6 +252,9 @@ void TestTickAndFormatBounds() {
     CHECK(sceRtcCompareTick(&validTick, &validTick) == 0);
     CHECK(sceRtcCompareTick(&zeroTick, &overMax) == -1);
     CHECK(sceRtcCompareTick(&overMax, &zeroTick) == 1);
+    const RtcTick highBit{1ull << 63};
+    const RtcTick hundred{100};
+    CHECK(sceRtcCompareTick(&highBit, &hundred) == 1);
     CHECK(sceRtcCompareTick(nullptr, &validTick) == kErrInvalidPointer);
     CHECK(sceRtcCompareTick(&validTick, nullptr) == kErrInvalidPointer);
 
@@ -329,8 +347,9 @@ void TestGuardPageBoundaries() {
     std::uint64_t outWin32 = 0;
     std::uint32_t outDos = 0;
 
+    CHECK(Faults([&] { sceRtcCheckValid(partialDateRead); }));
+    CHECK(Faults([&] { sceRtcTickAddTicks(partialTickWrite, &validTick, 1); }));
     errno = 79;
-    CHECK(sceRtcCheckValid(partialDateRead) == kErrInvalidPointer);
     CHECK(sceRtcGetTick(partialDateRead, &outTick) == kErrInvalidPointer);
     CHECK(sceRtcGetTick(&validDate, partialTickWrite) == kErrInvalidPointer);
     CHECK(sceRtcSetTick(partialDateWrite, &validTick) == kErrInvalidPointer);
@@ -351,15 +370,15 @@ void TestGuardPageBoundaries() {
     CHECK(sceRtcSetCurrentDebugNetworkTick(partialTickRead) == kErrInvalidPointer);
 
     CHECK(sceRtcGetCurrentClock(partialDateWrite, 0) == kErrInvalidPointer);
-    CHECK(sceRtcGetCurrentClockLocalTime(partialDateWrite) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcGetCurrentClockLocalTime(partialDateWrite); }, "sceRtcGetCurrentClockLocalTime"));
     CHECK(sceRtcGetCurrentClockUtc(partialDateWrite) == kErrInvalidPointer);
 
     CHECK(sceRtcConvertUtcToLocalTime(partialTickRead, &outTick) == kErrInvalidPointer);
     CHECK(sceRtcConvertUtcToLocalTime(&validTick, partialTickWrite) == kErrInvalidPointer);
     CHECK(sceRtcConvertLocalTimeToUtc(partialTickRead, &outTick) == kErrInvalidPointer);
     CHECK(sceRtcConvertLocalTimeToUtc(&validTick, partialTickWrite) == kErrInvalidPointer);
-    CHECK(sceRtcCompareTick(partialTickRead, &validTick) == kErrInvalidPointer);
-    CHECK(sceRtcCompareTick(&validTick, partialTickRead) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcCompareTick(partialTickRead, &validTick); }, "sceRtcCompareTick"));
+    CHECK(Faults([&] { sceRtcCompareTick(&validTick, partialTickRead); }, "sceRtcCompareTick"));
 
     CHECK(sceRtcGetTime_t(partialDateRead, &outSeconds) == kErrInvalidPointer);
     CHECK(sceRtcGetTime_t(&validDate, partialI64Write) == kErrInvalidPointer);
@@ -371,17 +390,21 @@ void TestGuardPageBoundaries() {
     CHECK(sceRtcGetDosTime(&validDate, partialU32Write) == kErrInvalidPointer);
     CHECK(sceRtcSetDosTime(partialDateWrite, 0) == kErrInvalidPointer);
 
-    CHECK(sceRtcFormatRFC3339(partialTextWrite, &validTick, 0) == kErrInvalidPointer);
-    CHECK(sceRtcFormatRFC3339LocalTime(partialTextWrite, &validTick) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcFormatRFC3339(partialTextWrite, &validTick, 0); }, "sceRtcFormatRFC3339"));
+    CHECK(Faults([&] { sceRtcFormatRFC3339LocalTime(partialTextWrite, &validTick); }, "sceRtcFormatRFC3339LocalTime"));
     CHECK(sceRtcFormatRFC3339Precise(partialTextWrite, &validTick, 0, 3) == kErrInvalidPointer);
     CHECK(sceRtcFormatRFC3339PreciseLocalTime(partialTextWrite, &validTick, 3) == kErrInvalidPointer);
-    CHECK(sceRtcFormatRFC2822(partialTextWrite, &validTick, 0) == kErrInvalidPointer);
-    CHECK(sceRtcFormatRFC2822LocalTime(partialTextWrite, &validTick) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcFormatRFC2822(partialTextWrite, &validTick, 0); }, "sceRtcFormatRFC2822"));
+    CHECK(Faults([&] { sceRtcFormatRFC2822LocalTime(partialTextWrite, &validTick); }, "sceRtcFormatRFC2822LocalTime"));
 
     char validText[64]{};
-    CHECK(sceRtcFormatRFC3339(validText, partialTickRead, 0) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcFormatRFC3339(validText, partialTickRead, 0); }, "sceRtcFormatRFC3339"));
+    CHECK(Faults([&] { sceRtcFormatRFC3339(validText, partialTickRead, 1440); }, "sceRtcFormatRFC3339"));
+    CHECK(Faults([&] { sceRtcFormatRFC3339LocalTime(validText, partialTickRead); }, "sceRtcFormatRFC3339LocalTime"));
     CHECK(sceRtcFormatRFC3339Precise(validText, partialTickRead, 0, 3) == kErrInvalidPointer);
-    CHECK(sceRtcFormatRFC2822(validText, partialTickRead, 0) == kErrInvalidPointer);
+    CHECK(Faults([&] { sceRtcFormatRFC2822(validText, partialTickRead, 0); }, "sceRtcFormatRFC2822"));
+    CHECK(sceRtcFormatRFC2822(validText, partialTickRead, 1440) == kErrInvalidValue);
+    CHECK(Faults([&] { sceRtcFormatRFC2822LocalTime(validText, partialTickRead); }, "sceRtcFormatRFC2822LocalTime"));
 
     outTick.tick = 555;
     CHECK(sceRtcParseRFC3339(&outTick, unterminatedText) == kErrInvalidPointer);
@@ -392,7 +415,6 @@ void TestGuardPageBoundaries() {
     CHECK(sceRtcParseDateTime(partialTickWrite, "Thu, 29 Feb 2024 12:34:56 +0000") == kErrInvalidPointer);
     CHECK(outTick.tick == 555);
 
-    CHECK(sceRtcTickAddTicks(partialTickWrite, &validTick, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddTicks(&outTick, partialTickRead, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddMicroseconds(partialTickWrite, &validTick, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddSeconds(partialTickWrite, &validTick, 1) == kErrInvalidPointer);

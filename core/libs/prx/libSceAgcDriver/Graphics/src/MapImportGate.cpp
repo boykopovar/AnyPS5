@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,7 +18,7 @@ namespace AgcDriver::Graphics::MapImportGate {
 namespace {
 
 struct alignas(64) Stripe {
-    std::shared_mutex mutex;
+    PrimedSharedMutex mutex;
 };
 
 std::array<Stripe, StripeCount>& StripeLocks() {

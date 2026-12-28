@@ -78,6 +78,10 @@ static std::uint64_t APS5_VABI Unlabeled(std::uint64_t value) {
 static std::uint64_t CurrentThread() {
 #ifdef _WIN32
     return GetCurrentThreadId();
+#elif defined(__APPLE__)
+    std::uint64_t thread = 0;
+    pthread_threadid_np(nullptr, &thread);
+    return thread;
 #else
     return static_cast<std::uint64_t>(gettid());
 #endif

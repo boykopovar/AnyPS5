@@ -12,8 +12,8 @@ namespace {
 
 constexpr int InvalidPacket = static_cast<int>(0x8a6c000cu);
 
-bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& words, bool requireAlignment) {
-    if (cmd == nullptr || (requireAlignment && (reinterpret_cast<std::uintptr_t>(cmd) & 3u) != 0)) {
+bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& words) {
+    if (cmd == nullptr) {
         return false;
     }
     const int savedErrno = errno;
@@ -33,7 +33,7 @@ bool WriteCondExecWords(std::uint32_t* cmd, std::size_t wordOffset, const std::u
 
 int SetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command) {
     std::array<std::uint32_t, 5> words{};
-    if (!ReadCondExecPacket(cmd, words, true)) {
+    if (!ReadCondExecPacket(cmd, words)) {
         return InvalidPacket;
     }
     const auto address = reinterpret_cast<std::uintptr_t>(command);
@@ -46,7 +46,7 @@ int SetCommandAddress(std::uint32_t* cmd, const volatile std::uint32_t* command)
 
 int SetEnd(std::uint32_t* cmd, const volatile std::uint32_t* buffer) {
     std::array<std::uint32_t, 5> words{};
-    if (!ReadCondExecPacket(cmd, words, false)) {
+    if (!ReadCondExecPacket(cmd, words)) {
         return InvalidPacket;
     }
     const std::uint32_t byteDelta = static_cast<std::uint32_t>(

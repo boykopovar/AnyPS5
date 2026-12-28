@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -286,6 +287,29 @@ void testPackage() {
     check(thrown, "language 31 has a tag");
 }
 
+void testIcons() {
+    using Icons = std::map<std::int32_t, std::string>;
+    Files files{{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMetaEnglish}, {"tropmeta_fr-FR.json", TropMetaFrench}};
+    for (const auto& icon : Files{{"icon0_en-US.png", "game en"}, {"icon0_fr-FR.png", "game fr"}, {"gr0001_en-US.png", "group en"}, {"gr0009_en-US.png", "unused group"},
+                                  {"trop0001.png", "trophy 1"}, {"trop0006.png", "trophy 6"}, {"reward0006.png", "reward 6"}, {"trop0042.png", "not a trophy"},
+                                  {"icon0.png", "no language"}, {"trop1.png", "short name"}, {"TROP0002.PNG", "upper case"}}) {
+        files.push_back(icon);
+    }
+    const auto data = ucp(files);
+    const auto english = NpTrophy2::ParseTrophyPackage(data, "en-US");
+    check(english.gameIcon == std::optional<std::string>("game en") && english.groupIcons == Icons{{1, "group en"}} && english.trophyIcons == Icons{{1, "trophy 1"}, {6, "trophy 6"}} &&
+              english.rewardIcons == Icons{{6, "reward 6"}},
+          "the icons were not read by their names, or a file that is not the icon of the game, a group in use or a trophy was kept");
+    const auto french = NpTrophy2::ParseTrophyPackage(data, "fr-FR");
+    check(french.gameIcon == std::optional<std::string>("game fr") && french.groupIcons == Icons{{1, "group en"}}, "the system language's icon was not preferred, or English was not the fallback");
+    std::string conf = TropConf;
+    conf.replace(conf.find("en-US"), 5, "ja-JP");
+    const auto japanese = NpTrophy2::ParseTrophyPackage(ucp({{"tropconf.json", conf}, {"tropmeta_ja-JP.json", TropMetaEnglish}, {"icon0_ja-JP.png", "game ja"}}), "de-DE");
+    check(japanese.gameIcon == std::optional<std::string>("game ja"), "the default language's icon was not the last fallback");
+    const auto withoutIcons = NpTrophy2::ParseTrophyPackage(ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMetaEnglish}}), "en-US");
+    check(!withoutIcons.gameIcon && withoutIcons.groupIcons.empty() && withoutIcons.trophyIcons.empty() && withoutIcons.rewardIcons.empty(), "a package without icons reported one");
+}
+
 void testProgressAndPlatinum() {
     const auto package = NpTrophy2::ParseTrophyPackage(trophyPackage(), "en-US");
     std::set<std::int32_t> unlocked;
@@ -339,7 +363,7 @@ void testEnumStats() {
         {"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]},
         {"enumId":2,"enumValueArray":[{"id":1,"name":"on"},{"id":2,"name":"off"}]}]})";
     const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
-    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues.at("blue") == 2,
+    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues->at("blue") == 2,
           "enum definitions or enum statistics were not read");
     NpTrophy2::StatStore stats("enum");
     const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "\"blue\"", true, {}, "blue"}}), stats, InitialUser, 0);
@@ -369,6 +393,27 @@ void testEnumStats() {
     bool reverseRejected = false;
     for (const auto& message : reverseRules.skipped) if (message.find("for MOVE has convert \"reverse\" for a stat that is not an enum set") != std::string::npos) reverseRejected = true;
     check(reverseRejected && reverseRules.events.empty(), "a reverse conversion on a numeric statistic was accepted");
+}
+
+void testSharedEnumValues() {
+    constexpr std::size_t Names = 256;
+    constexpr std::size_t Stats = 256;
+    std::string enums = R"({"enumArray":[{"enumId":1,"enumValueArray":[)";
+    for (std::size_t name = 0; name < Names; ++name) enums += (name == 0 ? "" : ",") + std::string(R"({"id":)") + std::to_string(name) + R"(,"name":"value)" + std::to_string(name) + "\"}";
+    enums += R"(]},{"enumId":2,"enumValueArray":[{"id":1,"name":"value1"}]}]})";
+    std::string definitions = R"({"statDefinitionArray":[)";
+    for (std::size_t stat = 0; stat < Stats; ++stat)
+        definitions += (stat == 0 ? "" : ",") + std::string(R"({"statId":)") + std::to_string(stat + 1) + R"(,"dataType":"enum","aggregation":"latest","enumDefinition":{"enumId":1}})";
+    definitions += R"(,{"statId":1000,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":2}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", R"({"statsExtractionRuleArray":[]})"}}));
+    check(rules.skipped.empty() && rules.stats.size() == Stats + 1, "the enum statistics were not read");
+    const auto& first = rules.stats.at(1).enumValues;
+    check(first != nullptr && first->size() == Names && first->at("value255") == 255, "the enum values of a statistic were not read");
+    bool shared = true;
+    for (std::size_t stat = 1; stat <= Stats; ++stat) shared = shared && rules.stats.at(stat).enumValues == first;
+    check(shared && first.use_count() == static_cast<long>(Stats), "statistics that name one enum hold separate copies of its values");
+    const auto& other = rules.stats.at(1000).enumValues;
+    check(other != nullptr && other != first && other->size() == 1 && other->at("value1") == 1, "a statistic shares the values of an enum it does not name");
 }
 
 void testStatRules() {
@@ -667,8 +712,10 @@ int main() {
     testContainer();
     testJson();
     testPackage();
+    testIcons();
     testProgressAndPlatinum();
     testEnumStats();
+    testSharedEnumValues();
     testStatRules();
     testConditions();
     testStatStore();

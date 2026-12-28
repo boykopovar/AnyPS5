@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,21 @@ static void RedirectStderr(int descriptor) {
     Require(::_dup2(descriptor, ::_fileno(stderr)) == 0);
 #else
     Require(::dup2(descriptor, ::fileno(stderr)) == ::fileno(stderr));
+#endif
+}
+static void APS5_VABI CallVsyslog(int priority, const char* format, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, format);
+#else
+    std::va_list args;
+    va_start(args, format);
+#endif
+    vsyslog_nid_postfix(priority, format, reinterpret_cast<VaList*>(args));
+#ifdef _WIN32
+    __builtin_sysv_va_end(args);
+#else
+    va_end(args);
 #endif
 }
 #ifdef SYSLOG_RELOAD_TEST
@@ -122,6 +138,15 @@ int main(int argc, char** argv) {
     syslog_nid_postfix(7, "wide %ls %d %S", u"guest", 5, u"text");
     syslog_nid_postfix(7, "counted %d%n", 7, &count);
     Require(count == 9);
+    *__error_nid_postfix() = 2;
+    CallVsyslog(6, "vsyslog %s at %d kbps", "radio", 128);
+    CallVsyslog(7, nullptr);
+    CallVsyslog(3, "direct %m");
+    int maskedWrite = -1;
+    Require(setlogmask_nid_postfix(0xff & ~(1 << 7)) == 0xff);
+    CallVsyslog(7, "masked vsyslog %n", &maskedWrite);
+    Require(maskedWrite == -1 && *__error_nid_postfix() == 2);
+    Require(setlogmask_nid_postfix(0xff) == (0xff & ~(1 << 7)));
     openlog_nid_postfix("worker", 1, 16 << 3);
     syslog_nid_postfix(6, "configured default facility");
     openlog_nid_postfix(nullptr, 1, 0);
@@ -230,7 +255,10 @@ int main(int argc, char** argv) {
         "[syslog:22] syslog-test: level 6\n"
         "[syslog:15] syslog-test: mask shared across threads\n"
         "[syslog:15] syslog-test: wide guest 5 text\n"
-        "[syslog:15] syslog-test: counted 7\n";
+        "[syslog:15] syslog-test: counted 7\n"
+        "[syslog:14] syslog-test: vsyslog radio at 128 kbps\n"
+        "[syslog:15] syslog-test: \n"
+        "[syslog:11] syslog-test: direct No such file or directory\n";
     const std::string prefix = expected;
     const std::string pid = std::to_string(
 #ifdef _WIN32

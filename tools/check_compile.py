@@ -18,8 +18,10 @@ CPP =(".cpp", ".cc", ".cxx", ".c")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
 DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
         "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
-        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
+        "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj",
+        "-fstack-usage", "-fcallgraph-info")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-aux-info",
+                   "-serialize-diagnostics", "--serialize-diagnostics")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -136,7 +138,7 @@ def compilation_database(text, source, skip_empty_commands=False):
     return commands
 
 
-def ninja_build(build):
+def read_build_cache(build):
     try:
         lines = (build / "CMakeCache.txt").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
@@ -145,8 +147,15 @@ def ninja_build(build):
     for line in lines:
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
-        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES"):
+        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES",
+                                  "CMAKE_EXPORT_COMPILE_COMMANDS"):
             values[name] = value
+    return values
+
+
+def ninja_build(build, values=None):
+    if values is None:
+        values = read_build_cache(build)
     generator = values.get("CMAKE_GENERATOR")
     program = values.get("CMAKE_MAKE_PROGRAM", "")
     executable = None
@@ -177,9 +186,13 @@ def entries(build):
     if not build.is_dir():
         raise ValueError(f"{build} is not a directory; configure the build first")
     manifest = build / "compile_commands.json"
-    if manifest.is_file():
+    values = read_build_cache(build)
+    export = values.get("CMAKE_EXPORT_COMPILE_COMMANDS", "ON").upper()
+    ninja_generator = values.get("CMAKE_GENERATOR") in ("Ninja", "Ninja Multi-Config")
+    export_disabled = export in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND") or export.endswith("-NOTFOUND")
+    if manifest.is_file() and not (ninja_generator and export_disabled):
         return compilation_database(manifest.read_text(encoding="utf-8-sig"), manifest)
-    ninja, manifests = ninja_build(build)
+    ninja, manifests = ninja_build(build, values)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
     encoding = ninja_encoding(ninja)
@@ -533,7 +546,8 @@ def syntax_arguments(arguments, directory, source):
             raise ValueError(f"missing operand for {argument}")
         if not positional and (argument in (*DROP, *PREPROCESSING)
                                or is_joined_output_option(argument, clang=clang)
-                               or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
+                               or argument.startswith(("--output=", "-aux-info=", "-fcallgraph-info=",
+                                                       "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
         if not positional and argument in ("-fdiagnostics-format=json-file", "-fdiagnostics-format=sarif-file"):
@@ -580,7 +594,7 @@ def check_source(task):
         return 0, 0, f"{name}: no compile command in {build}\n"
     failed = False
     diagnostics = []
-    for entry in configurations:
+    for ordinal, entry in enumerate(configurations, 1):
         command = (syntax_arguments(entry["arguments"], Path(entry["directory"]), source)
                    if "arguments" in entry else syntax_only(entry, source))
         result = subprocess.run(command, cwd=entry["directory"],
@@ -589,7 +603,11 @@ def check_source(task):
             continue
         failed = True
         output = (result.stdout or "") + (result.stderr or "")
-        diagnostics.append(output if output.endswith("\n") else output + "\n")
+        object_output = compilation_output(entry)
+        configuration = f"configuration {ordinal} (output {object_output})" if object_output else f"configuration {ordinal}"
+        diagnostics.append(f"{name}: {configuration} failed with exit code {result.returncode}\n")
+        if output:
+            diagnostics.append(output if output.endswith("\n") else output + "\n")
     return 1, int(failed), "".join(diagnostics)
 
 
@@ -716,6 +734,8 @@ def compile_tasks(root, build, files, headers=False):
         source, name = resolve_source(file, root)
         if headers and file.suffix in HEADERS:
             requested_headers.append(source)
+            continue
+        if name in direct:
             continue
         direct.add(name)
         tasks.append((source, name, build, commands.get(name)))

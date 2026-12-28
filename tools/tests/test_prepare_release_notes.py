@@ -215,6 +215,21 @@ class PrepareCheckTests(ReleaseNotesCase):
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
         self.assertFalse((self.root / "missing").exists())
 
+    def test_check_diagnostics_identify_each_missing_size_and_content_mismatch(self):
+        self.write_source(json.dumps({"body": "notes"}))
+        self.body.write_bytes(b"other")
+        diagnostics = []
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "content differs"), (self.full, "missing")])
+
+        self.body.write_bytes(b"n")
+        self.full.write_bytes(b"notes")
+        diagnostics.clear()
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "size differs")])
+
 
 class PrepareDistinctPathTests(ReleaseNotesCase):
     def test_input_and_outputs_must_be_distinct_files_in_both_modes(self):
@@ -423,6 +438,22 @@ class MainTests(ReleaseNotesCase):
         self.assertEqual(self.run_main(self.arguments())[0], 0)
         self.assertEqual(self.run_main(self.arguments("--check")), (0, "", ""))
 
+    def test_check_details_name_stale_outputs_without_showing_note_text(self):
+        self.write_source(json.dumps({"body": "secret release notes"}))
+        self.body.write_bytes(b"secret release texts")
+        code, stdout, stderr = self.run_main(self.arguments("--check", "--check-details"))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(f"{self.body}: content differs", stderr)
+        self.assertIn(f"{self.full}: missing", stderr)
+        self.assertNotIn("secret release", stderr)
+        self.assertEqual(self.body.read_bytes(), b"secret release texts")
+        self.assertFalse(self.full.exists())
+
+    def test_check_details_requires_check_mode(self):
+        code, stdout, stderr = self.run_main(self.arguments("--check-details"))
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("--check-details requires --check", stderr)
+
     def test_input_and_output_errors_exit_two_with_a_message_and_no_traceback(self):
         self.write_source("{")
         code, stdout, stderr = self.run_main(self.arguments("--check"))
@@ -442,6 +473,22 @@ class MainTests(ReleaseNotesCase):
         code, _, stderr = self.run_main(["--input", str(self.source)])
         self.assertEqual(code, 2)
         self.assertIn("--body", stderr)
+
+
+class PrepareOutputPathTests(unittest.TestCase):
+    def test_resolve_output_path_returns_a_regular_file_resolved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'notes.md'
+            path.write_text('x', encoding='utf-8')
+            self.assertEqual(prepare_release_notes.resolve_output_path(path), path.resolve())
+
+    @unittest.skipIf(os.name == 'nt', 'symbolic link loops need POSIX symlinks here')
+    def test_resolve_output_path_refuses_a_symbolic_link_loop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / 'notes.md'
+            os.symlink(loop, loop)
+            with self.assertRaisesRegex(ValueError, 'symbolic link loop'):
+                prepare_release_notes.resolve_output_path(loop)
 
 
 if __name__ == "__main__":

@@ -320,6 +320,24 @@ void RotationChecksFollowingLinesSeparately() {
     Require(Slurp(rig.path) == "next\n", "the following line was not rotated separately");
 }
 
+void RotationPreservesCarriedLinesFromBothStreams() {
+    Rig rig("rotate-both-streams.log", false, false);
+    rig.tee->SetRotation(rig.path.string(), 65536, 1);
+    const std::string earlier = std::string(65530, 'a') + "\n";
+    rig.tee->Note(earlier.data(), earlier.size());
+
+    rig.Write(StandardOutput, "normal");
+    rig.Write(StandardError, "error");
+    Require(rig.tee->Flush(false), "buffer both stream prefixes");
+    rig.Write(StandardError, " completed\n");
+    Require(rig.tee->Flush(false), "complete the error line across rotation");
+    rig.Write(StandardOutput, " completed\n");
+    Require(rig.tee->Flush(false), "complete the output line");
+
+    Require(Slurp(RotatedName(rig.path.string(), 1)) == earlier, "the backup contains part of a carried line");
+    Require(Slurp(rig.path) == "error completed\nnormal completed\n", "rotation lost or mixed the carried lines");
+}
+
 void RotatesNothingWithoutLimit() {
     const auto path = g_directory / "unlimited.log";
     Handle file = NoHandle;
@@ -879,6 +897,7 @@ int main(int argc, char** argv) {
     RotatesWhenFull();
     RotationKeepsCarriedLineWhole();
     RotationChecksFollowingLinesSeparately();
+    RotationPreservesCarriedLinesFromBothStreams();
     RotatesNothingWithoutLimit();
     RotationFailureKeepsAppending();
     InvalidLimitsStopBeforeOpening();

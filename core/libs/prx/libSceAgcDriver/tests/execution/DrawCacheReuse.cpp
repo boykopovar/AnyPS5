@@ -211,6 +211,31 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
     Require(BrightestColorByte() == 255, mode + ": the draw of constant 1.0 wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
 }
 
+void OversizedEntriesAreNotInserted() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.25f;
+    const auto limit = AgcDriver::DriverDetail::Driver::DrawCacheEntryBytes();
+    Require(limit != 0, "the entry limit run did not set APS5_DRAW_CACHE_ENTRY_BYTES");
+    const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto rejected = SubmitConstantDraws(3);
+    const auto counts = std::to_string(rejected.lookups - before.lookups) + " lookups, " + std::to_string(rejected.inserts - before.inserts) + " inserts, " + std::to_string(rejected.hits - before.hits) + " hits, " + std::to_string(rejected.oversized - before.oversized) + " entries over the limit";
+    Require(rejected.lookups - before.lookups == 3 && rejected.oversized - before.oversized == 2, "three draws under a " + std::to_string(limit) + " byte entry limit made " + counts + ", expected 3 lookups and the two insert attempts over the limit");
+    Require(rejected.oversizedBytes - before.oversizedBytes > 2 * limit, "the two entries over the limit were counted as " + std::to_string(rejected.oversizedBytes - before.oversizedBytes) + " bytes, expected more than the limit each");
+    Require(rejected.inserts == before.inserts && rejected.hits == before.hits && AgcDriver::DriverDetail::Driver::Get().DrawCacheSize().entries == 0, "an entry over the limit was cached: " + counts);
+    Require(rejected.stageDataInserts == before.stageDataInserts && rejected.stageDataPositions == before.stageDataPositions, "entries over the limit were counted as " + std::to_string(rejected.stageDataInserts - before.stageDataInserts) + " stage inserts with " + std::to_string(rejected.stageDataPositions - before.stageDataPositions) + " data positions, expected none");
+    Require(BrightestColorByte() == 64, "the draws of constant 0.25 whose entries were not kept wrote " + std::to_string(BrightestColorByte()) + ", expected 64");
+    PixelConstant[0] = 1.0f;
+    const auto next = SubmitConstantDraws(1);
+    Require(next.hits == rejected.hits && next.oversized - rejected.oversized == 1, "a draw after its entry was refused hit the cache or was not refused again");
+    Require(BrightestColorByte() == 255, "the draw of constant 1.0 after its entry was refused wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
+}
+
 void RefreshedStageDataVerifies() {
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
@@ -439,6 +464,43 @@ void CheckUniformIndirectRecords(bool bufferBackedPixelLds) {
     if (bufferBackedPixelLds) CheckIndirectPixelLds();
 }
 
+void CheckMultiDrawStartIndices() {
+    Registered(OffsetTriangleVertexHeader, OffsetTriangleVertexCode.data(), sizeof(OffsetTriangleVertexCode), 2);
+    alignas(256) static std::array<std::uint32_t, 10> records{};
+    alignas(256) static const std::array<std::uint16_t, 8> indices{0, 0, 1, 2, 0, 1, 2, 0};
+    const auto check = [&](std::uint32_t first, std::uint32_t second, bool named, std::uint32_t leftmost, const std::string& what) {
+        ColorMemory.fill(std::byte{0});
+        records = {3, 1, first, 0, 0, 3, 1, second, 0, 0};
+        auto commands = Draws(32.0f, OffsetTriangleVertexCode.data(), 1, PixelCode.data(), 1, {});
+        Append(commands, 0x76, {0x08c, 0});
+        Append(commands, 0x76, {0x00c, std::bit_cast<std::uint32_t>(1.0f)});
+        Append(commands, 0x79, {0x24a, 0});
+        const auto arguments = reinterpret_cast<std::uintptr_t>(records.data());
+        const auto indexBase = reinterpret_cast<std::uintptr_t>(indices.data());
+        Append(commands, 0x11, {1, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u)});
+        Append(commands, 0x2a, {0});
+        Append(commands, 0x26, {static_cast<std::uint32_t>(indexBase), static_cast<std::uint32_t>(indexBase >> 32u)});
+        Append(commands, 0x13, {static_cast<std::uint32_t>(indices.size())});
+        Append(commands, 0x38, {0, named ? 0x008c0280u : 0x280u, 0x280, named ? 0x10000280u : 0x280u, 2, 0, 0, 20, 0});
+        constexpr auto startIndex = static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::StartIndex);
+        const auto before = AgcDriver::Graphics::IndirectDrawCounts();
+        Submit(commands);
+        const auto after = AgcDriver::Graphics::IndirectDrawCounts();
+        Require(after[startIndex] - before[startIndex] == (named ? 1u : 0u), what + ": the draw did not take the expected path");
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        for (std::uint32_t pixel = 0; pixel < ColorMemory.size() / 4; ++pixel) {
+            const bool drawn = ColorMemory[pixel * 4] != std::byte{0};
+            const auto column = pixel % 64u;
+            const auto row = pixel / 64u;
+            Require(drawn == (column >= leftmost && column < leftmost + 16u * row + 8u), what + ": pixel " + std::to_string(column) + "," + std::to_string(row) + (drawn ? " was drawn" : " was not drawn"));
+        }
+    };
+    check(1, 4, true, 32, "start index 1 in the first record");
+    check(4, 1, true, 32, "start index 1 in the second record");
+    check(4, 4, true, 64, "start index 4 in both records");
+    check(1, 4, false, 0, "no start-index register");
+}
+
 void RecordWordsReachTheShader(bool libraries) {
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
     const bool cached = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
@@ -616,8 +678,10 @@ void PlansCameFromTheFinisher(const char* arm, bool on, bool onlyHandedOff = fal
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_NO_GPU_UNFOLDED_INDIRECT", "1");
+    _putenv_s("APS5_NO_DRAW_RELOCATION", "1");
 #else
     setenv("APS5_NO_GPU_UNFOLDED_INDIRECT", "1", 1);
+    setenv("APS5_NO_DRAW_RELOCATION", "1", 1);
 #endif
     try {
         SightingsKeepCollidingKeys();
@@ -635,6 +699,12 @@ int main(int argc, char** argv) {
             std::cout << "uniform indirect record tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "start-indices") {
+            CheckMultiDrawStartIndices();
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "multi draw start index tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]).starts_with("--dump-")) {
             GraphicsRequestDumps(argv[1]);
             std::cout << "graphics shader request dumps passed\n";
@@ -643,6 +713,8 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (std::getenv("APS5_VERIFY_DRAW_ENTRIES") != nullptr) {
             RefreshedStageDataVerifies();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--entry-limit") {
+            OversizedEntriesAreNotInserted();
         } else if (argc == 2 && std::string_view(argv[1]) == "--finisher-prepare-switch") {
             using AgcDriver::Graphics::RuntimeSwitch;
             namespace Switches = AgcDriver::Graphics::RuntimeSwitches;

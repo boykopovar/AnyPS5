@@ -4,6 +4,7 @@
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/PipeTransfer.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -12,6 +13,7 @@
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileLock.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -107,6 +109,9 @@ constexpr std::uint32_t GetOwnerRequest = 0x4004667b;
 constexpr std::uint32_t DeviceTypeRequest = 0x4004667a;
 constexpr std::uint32_t DeviceNameRequest = 0x80106678;
 constexpr std::uint32_t ReadableRequest = 0x4004667f;
+constexpr std::uint32_t SetGroupRequest = 0x80047476;
+constexpr std::uint32_t GetGroupRequest = 0x40047477;
+constexpr int GuestEsrch = 3;
 constexpr std::uint32_t RequestIn = 0x80000000u;
 constexpr std::uint32_t RequestOut = 0x40000000u;
 constexpr std::uint32_t RequestVoid = 0x20000000u;
@@ -131,7 +136,9 @@ struct Entry {
     std::shared_ptr<int> status;
     std::shared_ptr<int> owner;
     bool pipe = false;
+    std::shared_ptr<File::PipeSignal> pipeSignal;
     bool fixedSizeWrites = false;
+    bool nullDevice = false;
 };
 
 std::mutex g_mutex;
@@ -198,6 +205,16 @@ Entry InitialEntry(int fd) {
     return {false, std::make_shared<int>(status)};
 }
 
+const bool g_standardNullDevices = [] {
+    for (int fd = 0; fd <= 2; ++fd) {
+        if (!DescriptorIsOpen_nid_no_patch(fd) || !WindowsHandleIsNullDevice_nid_no_patch(WindowsDescriptorHandle_nid_no_patch(fd))) continue;
+        auto entry = InitialEntry(fd);
+        entry.nullDevice = true;
+        g_entries.emplace(fd, std::move(entry));
+    }
+    return true;
+}();
+
 void SetHostAppend(int fd, bool append, const char* function) {
     const int translation = ::_setmode(fd, _O_BINARY);
     if (translation == -1 || ::_setmode(fd, translation) == -1)
@@ -225,7 +242,7 @@ void ApplyHostStatus(int fd, Kind kind, int changed, int next, const char* funct
         for (const auto& [descriptor, entry] : g_entries)
             if (entry.status == status && DescriptorIsOpen_nid_no_patch(descriptor)) SetHostAppend(descriptor, (next & Append) != 0, function);
     }
-    if ((changed & Nonblocking) && kind == Kind::Device) Unsupported(function, "changing O_NONBLOCK", kind, fd);
+    if ((changed & Nonblocking) && kind == Kind::Device && !g_entries.at(fd).nullDevice) Unsupported(function, "changing O_NONBLOCK", kind, fd);
     if ((changed & Nonblocking) && kind == Kind::Pipe) SetPipeNonblocking(fd, (next & Nonblocking) != 0, function);
 }
 
@@ -266,6 +283,7 @@ std::int64_t LockOffset(int fd, Kind kind) {
 
 std::int64_t LockFileSize(int fd, Kind kind) {
     if (kind == Kind::Directory) Unsupported("fcntl", "a record lock from the end", kind, fd);
+    if (kind == Kind::RandomDevice || File::IsNullDevice(fd)) return 0;
     const auto size = ::_filelengthi64(fd);
     if (size < 0) throw std::runtime_error("fcntl: cannot read the size of descriptor " + std::to_string(fd) + ", errno=" + std::to_string(errno));
     return size;
@@ -445,7 +463,10 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return Fail(GuestEinval);
     const auto kind = Classify(fd, "fcntl");
     if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
-    if (*kind != Kind::File && *kind != Kind::Directory) Unsupported("fcntl", "a record lock", *kind, fd);
+    const bool device = *kind == Kind::RandomDevice || File::IsNullDevice(fd);
+    if (*kind != Kind::File && *kind != Kind::Directory && !device) Unsupported("fcntl", "a record lock", *kind, fd);
+    if (*kind == Kind::RandomDevice && lock.whence == FromCurrent && (current != GetLock || lock.type == ReadLock || lock.type == WriteLock || lock.type == Unlock))
+        Unsupported("fcntl", "a record lock from the current offset", *kind, fd);
 #ifdef _WIN32
     return ProcessRecordLock(fd, *kind, current, lock, pointer, size);
 #else
@@ -493,6 +514,30 @@ int ReadAheadControl(int fd, int command, std::intptr_t argument) {
     return 0;
 }
 
+int& PipeOwner(int fd) {
+    auto& owner = Materialize(fd).owner;
+    if (!owner) owner = std::make_shared<int>(0);
+    return *owner;
+}
+
+}
+
+int File::PipeProcessGroup(int fd) {
+    std::lock_guard lock(g_mutex);
+    return static_cast<int>(0U - static_cast<std::uint32_t>(PipeOwner(fd)));
+}
+
+static int SetPipeOwner(int fd, int owner) {
+    const int process = getpid_nid_postfix();
+    if (owner != 0 && owner != process && owner != -process) return Fail(GuestEsrch);
+    std::lock_guard lock(g_mutex);
+    PipeOwner(fd) = owner;
+    return 0;
+}
+
+int File::SetPipeProcessGroup(int fd, int group) {
+    if (group == std::numeric_limits<int>::min()) return Fail(GuestEsrch);
+    return SetPipeOwner(fd, -group);
 }
 
 namespace File {
@@ -641,6 +686,18 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         if (!GuestCopyOut_nid_no_patch(argument, &type, sizeof(type))) return Fail(GuestEfault);
         return 0;
     }
+    if (*kind == Kind::Pipe && fd > 2) {
+        if (command == SetGroupRequest) {
+            int value = 0;
+            std::memcpy(&value, input.data(), sizeof(value));
+            return File::SetPipeProcessGroup(fd, value);
+        }
+        if (command == GetGroupRequest) {
+            const int value = File::PipeProcessGroup(fd);
+            if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
+            return 0;
+        }
+    }
     if (((command >> 8) & 0xff) == TerminalGroup) return Fail(GuestEnotty);
     if (*kind == Kind::Pipe && fd > 2 && (command == SetOwnerRequest || command == GetOwnerRequest)) {
         int value = 0;
@@ -673,19 +730,34 @@ void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites) {
 #endif
 }
 
-void RememberPipe(int fd, int openFlags) {
-    RememberDescriptor(fd, openFlags);
+void RememberPipe(int reader, int writer, int openFlags) {
+    RememberDescriptor(reader, openFlags);
+    RememberDescriptor(writer, openFlags);
+    const auto signal = std::make_shared<PipeSignal>();
     std::lock_guard lock(g_mutex);
-    g_entries[fd].pipe = true;
+    for (const int fd : {reader, writer}) {
+        g_entries[fd].pipe = true;
+        g_entries[fd].pipeSignal = signal;
+    }
+}
+
+std::shared_ptr<PipeSignal> PipeSignalOf(int fd) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_entries.find(fd);
+    return found == g_entries.end() ? nullptr : found->second.pipeSignal;
 }
 
 void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
-    std::lock_guard lock(g_mutex);
+    const auto replaced = PipeSignalOf(to);
+    std::unique_lock lock(g_mutex);
     auto& source = Materialize(from);
-    if (source.pipe && !source.owner) source.owner = std::make_shared<int>(0);
+    if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
     copy.closeOnExec = false;
+#ifdef _WIN32
+    if (::GetFileType(WindowsDescriptorHandle_nid_no_patch(to)) != FILE_TYPE_PIPE) copy.pipeSignal.reset();
+#endif
     g_entries[to] = std::move(copy);
 #if defined(_WIN32) || defined(__APPLE__)
     File::SharePositionedTransfer(from, to);
@@ -693,6 +765,8 @@ void ShareDescriptor(int from, int to) {
 #ifdef _WIN32
     GuestFileLockShare_nid_no_patch(from, to);
 #endif
+    lock.unlock();
+    if (replaced) replaced->Notify();
 }
 
 void ForgetDescriptor(int fd) {
@@ -709,13 +783,17 @@ bool HasFixedSizeWrites(int fd) {
 
 std::uint64_t g_synchronousWrites = 0;
 
-void SyncWrites(int fd) {
+bool SyncsWrites(int fd) {
     {
         std::lock_guard lock(g_mutex);
         const auto found = g_entries.find(fd);
-        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return;
+        if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return false;
     }
-    if (Classify(fd, "write") != Kind::File || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return;
+    return Classify(fd, "write") == Kind::File && !File::IsSharedMemoryDescriptor_nid_no_patch(fd);
+}
+
+void SyncWrites(int fd) {
+    if (!SyncsWrites(fd)) return;
     if (const int result = sceKernelFsync(fd); result != 0)
         throw std::runtime_error("write: syncing an O_FSYNC file failed, fd=" + std::to_string(fd) + ", error=" + std::to_string(result & 0xffff));
     std::lock_guard lock(g_mutex);
@@ -756,6 +834,21 @@ bool IsVnode(int fd) {
 }
 
 }
+
+#ifdef _WIN32
+namespace {
+
+struct PipeRegistration {
+    PipeRegistration() { LibcRegisterPipes_nid_no_patch([](int fd) { return File::PipeSignalOf(fd) != nullptr; }); }
+    ~PipeRegistration() { LibcRegisterPipes_nid_no_patch(nullptr); }
+    PipeRegistration(const PipeRegistration&) = delete;
+    PipeRegistration& operator=(const PipeRegistration&) = delete;
+};
+
+const PipeRegistration g_pipeRegistration;
+
+}
+#endif
 
 extern "C" bool DescriptorHasNoVnode_nid_no_patch(int fd) {
     return IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || (!File::IsVnode(fd) && !File::IsCharacterDevice(fd) && !File::IsRandomDevice(fd));

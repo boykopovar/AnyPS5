@@ -72,6 +72,8 @@ struct Instance {
     std::size_t minFramePcmBytes = 0;
     std::size_t maxFramePcmBytes = 0;
     Audiodec::CapacityRetry retry;
+    std::vector<std::uint8_t> auBuffer;
+    std::vector<std::uint8_t> pcmBuffer;
 };
 
 std::mutex g_mutex;
@@ -164,6 +166,7 @@ std::int32_t loadCreateCtrl(const AudiodecCtrl* guestCtrl, std::uint32_t codecTy
     if (!copyIn(&param, localCtrl.pParam, paramSize)) return ERROR_INVALID_PARAM_POINTER;
     if (!copyIn(&info, localCtrl.pBsiInfo, infoSize)) return ERROR_INVALID_BSI_INFO_POINTER;
     infoSizeOut = infoSize;
+    if (codecType == TYPE_AT9 && !Audiodec::ValidAt9Config(param.at9.ui_config_data)) return ERROR_AT9_INVALID_CONFIG_DATA;
     return validateWordSize(wordSizeOf(&param), codecType);
 }
 
@@ -359,18 +362,31 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
     std::lock_guard lock(g_mutex);
     Instance* instance = find(handle);
     if (!instance) return ERROR_INVALID_HANDLE;
+    struct BufferCapGuard {
+        Instance* target;
+        ~BufferCapGuard() {
+            constexpr std::size_t MaxRetainedBufferBytes = 64 * 1024;
+            auto shrink = [](std::vector<std::uint8_t>& buf) {
+                if (buf.capacity() > MaxRetainedBufferBytes) std::vector<std::uint8_t>{}.swap(buf);
+            };
+            shrink(target->auBuffer);
+            shrink(target->pcmBuffer);
+        }
+    } capGuard{instance};
     InfoBuffer info{};
     if (const std::int32_t result = loadDecodeInfo(localCtrl, instance->codecType, info); result != 0) return result;
 
     constexpr std::size_t MaxCopyStep = 64 * 1024;
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
-    std::vector<std::uint8_t> auData;
+    auto& auData = instance->auBuffer;
+    auData.clear();
     for (std::size_t wanted; (wanted = instance->decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
         const std::size_t old = auData.size();
         auData.resize(old + std::min(wanted - old, MaxCopyStep));
         if (!copyIn(auData.data() + old, au + old, auData.size() - old)) return ERROR_INVALID_AU_POINTER;
     }
-    std::vector<std::uint8_t> pcmData;
+    auto& pcmData = instance->pcmBuffer;
+    pcmData.clear();
 
     const std::size_t bsiSize = instance->codecType == TYPE_AT9 ? sizeof(info.at9)
         : instance->codecType == TYPE_MP3 ? sizeof(info.mp3) : sizeof(info.m4aac);
@@ -381,10 +397,9 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
         if (!writableGuest(pcmItem.p_pcm_addr, std::min<std::size_t>(pcmItem.ui_pcm_size, instance->maxFramePcmBytes))) return ERROR_INVALID_PCM_POINTER;
     }
 
-    instance->retry.ClearUnlessRetried(auData.data(), auData.size());
     const Audiodec::DecodeResult decoded = instance->codecType == TYPE_AT9
         ? instance->decoder->Decode(auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size)
-        : instance->retry.Decode(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
+        : instance->retry.DecodeReplacing(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
     if (decoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return ERROR_INVALID_PCM_SIZE;
     if (decoded.status != Audiodec::DecodeStatus::Ok) {
         if (instance->codecType == TYPE_M4AAC) {

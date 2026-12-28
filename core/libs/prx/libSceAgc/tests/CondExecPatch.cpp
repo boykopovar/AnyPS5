@@ -237,6 +237,25 @@ void testSetEndPacketAtUnalignedAddress(const Variant& variant) {
     }
 }
 
+void testSetCommandAddressPacketAtUnalignedAddress(const Variant& variant) {
+    for (const std::size_t offset : {std::size_t{1u}, std::size_t{2u}, std::size_t{3u}}) {
+        Storage storage(variant.write);
+        std::array<std::uint8_t, 48> bytes{};
+        bytes.fill(0x5a);
+        std::memcpy(bytes.data() + offset, storage.packet, 5 * sizeof(std::uint32_t));
+        const auto before = bytes;
+        auto* const cmd = reinterpret_cast<std::uint32_t*>(bytes.data() + offset);
+        errno = 71;
+        check(variant.setCommandAddress(cmd, at(0x200014a00u)) == 0, "SetCommandAddress rejected a COND_EXEC packet at an address that is not 4-byte aligned");
+        check(errno == 71, "SetCommandAddress at an unaligned address modified errno");
+        std::uint32_t patched[2]{};
+        std::memcpy(patched, bytes.data() + offset + sizeof(std::uint32_t), sizeof(patched));
+        check(patched[0] == 0x00014a00u && patched[1] == 2u, "SetCommandAddress at an unaligned address wrote the wrong address");
+        check(std::equal(before.begin(), before.begin() + offset + sizeof(std::uint32_t), bytes.begin()), "SetCommandAddress at an unaligned address modified bytes before the address");
+        check(std::equal(before.begin() + offset + 3 * sizeof(std::uint32_t), before.end(), bytes.begin() + offset + 3 * sizeof(std::uint32_t)), "SetCommandAddress at an unaligned address modified following bytes");
+    }
+}
+
 void testInvalidGuestPointers(const Variant& variant) {
     auto* const unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
     errno = 71;
@@ -325,6 +344,7 @@ int main() {
                                        Variant{sceAgcAcbCondExec, sceAgcAsyncCondExecPatchSetEnd, sceAgcAsyncCondExecPatchSetCommandAddress}}) {
             testSetEnd(variant);
             testSetEndPacketAtUnalignedAddress(variant);
+            testSetCommandAddressPacketAtUnalignedAddress(variant);
             testSetCommandAddress(variant);
             testInvalidGuestPointers(variant);
         }

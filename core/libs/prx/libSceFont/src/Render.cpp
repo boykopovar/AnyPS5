@@ -136,7 +136,7 @@ int CachedColumnOffset(FontHandle handle, FontHandleNative* font, float& offset)
     return rc;
 }
 
-void LoadKerning(const FontState& state, float scaleW, float scaleH, std::uint32_t preCode, std::uint32_t code, FontKerning* kerning) {
+void LoadKerning(FontState& state, float scaleW, float scaleH, std::uint32_t preCode, std::uint32_t code, FontKerning* kerning) {
     FT_UInt previousGlyph = 0;
     FT_UInt glyph = 0;
     const FT_Face face = FaceForCode(state, preCode, &previousGlyph);
@@ -144,6 +144,7 @@ void LoadKerning(const FontState& state, float scaleW, float scaleH, std::uint32
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
     FT_Set_Char_Size(face, charW, charH, 72, 72);
+    InvalidateStateFaceSizeCache(state, face);
     FT_Vector delta{};
     FT_Get_Kerning(face, previousGlyph, glyph, FT_KERNING_DEFAULT, &delta);
     kerning->offsetX = static_cast<float>(delta.x) / 64.0f;
@@ -186,9 +187,13 @@ int RenderGlyph(FontGlyph glyph, const FontStyleFrame* styleFrame, FontRenderer 
     if (!surface || !metrics || !result) return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (direction == 2) NotImplemented_nid_no_patch("sceFontGlyphRenderImageVertical");
     const FontHandle owner = generated->owner;
-    auto* font = TryGetState(owner) ? GetNativeFont(owner) : nullptr;
+    auto* font = TryGetGlyphOwner(*generated) ? GetNativeFont(owner) : nullptr;
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    if (!TryGetGlyphOwner(*generated)) {
+        ReleaseFontLock(font, fontLock);
+        return fail(SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    }
     StyleStateBlock glyphStyle{};
     glyphStyle.scale_w = generated->glyph.scale_x;
     glyphStyle.scale_h = generated->glyph.base_scale;
@@ -357,7 +362,7 @@ int APS5_VABI sceFontGetKerning(FontHandle fontHandle, std::uint32_t preCode, st
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     FontKerning localKerning{};
-    const FontState* state = TryGetState(fontHandle);
+    FontState* state = TryGetState(fontHandle);
     if (state) {
         float scaleW = 0.0f;
         float scaleH = 0.0f;
@@ -386,7 +391,7 @@ int APS5_VABI sceFontGetRenderScaledKerning(FontHandle fontHandle, std::uint32_t
         float scaleW = 0.0f;
         float scaleH = 0.0f;
         rc = StyleStateGetScalePixel(&font->cached_style.state, &scaleW, &scaleH);
-        const FontState* state = TryGetState(fontHandle);
+        FontState* state = TryGetState(fontHandle);
         if (rc == SCE_FONT_OK && state) {
             LoadKerning(*state, scaleW, scaleH, preCode, code, &localKerning);
             if (!CopyOutGuest(kerning, localKerning)) rc = SCE_FONT_ERROR_INVALID_PARAMETER;
@@ -585,7 +590,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     if (!pGlyph || !Font::CopyOutGuest(pGlyph, FontGlyph{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!fontHandle) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     if (code == 0) return SCE_FONT_ERROR_NO_SUPPORT_CODE;
-    if (!TryGetState(fontHandle)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
+    std::uint64_t ownerGeneration = 0;
+    if (!TryGetState(fontHandle, &ownerGeneration)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     FontGenerateGlyphDetail request{};
     if (detail && !Font::CopyInGuest(request, detail)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const std::uint8_t glyphForm = request.glyph_form;
@@ -603,6 +609,8 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     float scaleH = 0.0f;
     const int rc = GetCharGlyphMetrics(fontHandle, code, &metrics, false, &scaleW, &scaleH);
     if (rc != SCE_FONT_OK) return rc;
+    std::uint64_t metricsGeneration = 0;
+    if (!TryGetState(fontHandle, &metricsGeneration) || metricsGeneration != ownerGeneration) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     auto* generated = new (std::nothrow) GeneratedGlyph();
     if (!generated) return SCE_FONT_ERROR_ALLOCATION_FAILED;
     generated->codepoint = code;
@@ -620,6 +628,7 @@ int APS5_VABI sceFontGenerateCharGlyph(FontHandle fontHandle, std::uint32_t code
     generated->glyph.base_scale = scaleH;
     generated->glyph.memory = glyphMemory;
     generated->owner = fontHandle;
+    generated->ownerGeneration = ownerGeneration;
     generated->outline.outline_flags = generated->glyph.flags;
     TrackGeneratedGlyph(&generated->glyph);
     if (!Font::CopyOutGuest(pGlyph, static_cast<FontGlyph>(&generated->glyph))) {

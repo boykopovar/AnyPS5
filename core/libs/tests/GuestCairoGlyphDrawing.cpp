@@ -28,6 +28,7 @@ constexpr int Width = 48;
 constexpr int Height = 16;
 
 constexpr std::array<CairoGlyph, 4> glyphs{{{'A', 2, 12}, {'g', 12, 12}, {'#', 22, 12}, {'W', 32, 12}}};
+constexpr std::array<CairoGlyph, 3> wideGlyphs{{{0x100000000ULL + 'A', 2, 12}, {0xffffffffffffffffULL, 18, 12}, {0x80000000f0000067ULL, 34, 12}}};
 
 cairo_t* Backend(CairoContext* context) {
     return reinterpret_cast<cairo_t*>(context);
@@ -37,6 +38,14 @@ std::array<cairo_glyph_t, glyphs.size()> HostGlyphs() {
     std::array<cairo_glyph_t, glyphs.size()> host{};
     for (std::size_t i = 0; i < glyphs.size(); ++i) {
         host[i] = {static_cast<unsigned long>(glyphs[i].index), glyphs[i].x, glyphs[i].y};
+    }
+    return host;
+}
+
+std::array<cairo_glyph_t, wideGlyphs.size()> LowBitGlyphs() {
+    std::array<cairo_glyph_t, wideGlyphs.size()> host{};
+    for (std::size_t i = 0; i < wideGlyphs.size(); ++i) {
+        host[i] = {static_cast<unsigned long>(wideGlyphs[i].index & 0x0fffffff), wideGlyphs[i].x, wideGlyphs[i].y};
     }
     return host;
 }
@@ -68,6 +77,19 @@ void Same(CairoSurface* actual, cairo_surface_t* expected) {
         Stride(actual) * Height) == 0);
 }
 
+template<typename Actual, typename Expected>
+bool SamePath(const Actual* path, const Expected* expected) {
+    if (path->status != CAIRO_STATUS_SUCCESS || expected->status != CAIRO_STATUS_SUCCESS || path->num_data != expected->num_data) return false;
+    for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
+        if (path->data[i].header.type != expected->data[i].header.type) return false;
+        if (path->data[i].header.length != expected->data[i].header.length || path->data[i].header.length <= 0) return false;
+        for (int j = 1; j < path->data[i].header.length; ++j) {
+            if (std::memcmp(&path->data[i + j].point, &expected->data[i + j].point, sizeof(path->data[i + j].point)) != 0) return false;
+        }
+    }
+    return true;
+}
+
 void Show() {
     CairoSurface* target = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Width, Height);
     CairoContext* context = cairo_create(target);
@@ -92,6 +114,21 @@ void Show() {
     assert(first > 0 && first < Covered(target));
     cairo_surface_destroy(single);
 
+    aps5_cairo_surface_destroy(expected);
+    cairo_surface_destroy(target);
+
+    target = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Width, Height);
+    context = cairo_create(target);
+    cairo_show_glyphs(context, wideGlyphs.data(), static_cast<int>(wideGlyphs.size()));
+    assert(aps5_cairo_status(Backend(context)) == CAIRO_STATUS_SUCCESS);
+    cairo_destroy(context);
+    assert(Covered(target) > 40);
+    expected = aps5_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Width, Height);
+    reference = aps5_cairo_create(expected);
+    const auto lowBits = LowBitGlyphs();
+    aps5_cairo_show_glyphs(reference, lowBits.data(), static_cast<int>(lowBits.size()));
+    aps5_cairo_destroy(reference);
+    Same(target, expected);
     aps5_cairo_surface_destroy(expected);
     cairo_surface_destroy(target);
 }
@@ -135,15 +172,7 @@ void Path() {
     const auto host = HostGlyphs();
     aps5_cairo_glyph_path(reference, host.data(), static_cast<int>(host.size()));
     cairo_path_t* expected = aps5_cairo_copy_path(reference);
-    assert(path->status == CAIRO_STATUS_SUCCESS && expected->status == CAIRO_STATUS_SUCCESS);
-    assert(path->num_data == expected->num_data && path->num_data > 20);
-    for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
-        assert(path->data[i].header.type == expected->data[i].header.type);
-        assert(path->data[i].header.length == expected->data[i].header.length && path->data[i].header.length > 0);
-        for (int j = 1; j < path->data[i].header.length; ++j) {
-            assert(std::memcmp(&path->data[i + j].point, &expected->data[i + j].point, sizeof(path->data[i + j].point)) == 0);
-        }
-    }
+    assert(SamePath(path, expected) && path->num_data > 20);
     assert(path->data[0].header.type == CAIRO_PATH_MOVE_TO);
     bool closed = false;
     for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
@@ -154,6 +183,20 @@ void Path() {
     double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
     cairo_path_extents(context, &x1, &y1, &x2, &y2);
     assert(x1 >= 2 && x2 > 32 && x2 < Width && y1 > 0 && y2 <= Height);
+    cairo_path_destroy(path);
+    aps5_cairo_path_destroy(expected);
+    aps5_cairo_destroy(reference);
+    aps5_cairo_surface_destroy(expectedSurface);
+
+    cairo_new_path(context);
+    cairo_glyph_path(context, wideGlyphs.data(), static_cast<int>(wideGlyphs.size()));
+    path = cairo_copy_path(context);
+    expectedSurface = aps5_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, Width, Height);
+    reference = aps5_cairo_create(expectedSurface);
+    const auto lowBits = LowBitGlyphs();
+    aps5_cairo_glyph_path(reference, lowBits.data(), static_cast<int>(lowBits.size()));
+    expected = aps5_cairo_copy_path(reference);
+    assert(SamePath(path, expected) && path->num_data > 20);
     cairo_path_destroy(path);
     aps5_cairo_path_destroy(expected);
     aps5_cairo_destroy(reference);

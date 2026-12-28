@@ -1,10 +1,19 @@
 #include "prx/libSceIcu/ScriptCode.hpp"
+#include "prx/libSceIcu/include/Availability.hpp"
+#include "ucmndata.h"
+#include "udataswp.h"
+#include "unicode/udata.h"
+#include "unicode/uscript.h"
+#include "uresdata.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -30,6 +39,7 @@ constexpr std::int32_t Hangul = 18;
 constexpr std::int32_t Hiragana = 20;
 constexpr std::int32_t Katakana = 22;
 constexpr std::int32_t Bopomofo = 5;
+constexpr std::int32_t Cyrillic = 8;
 constexpr std::int32_t SimplifiedHan = 73;
 
 void Expect(bool condition, const char* what) {
@@ -170,14 +180,77 @@ void CheckArgumentErrors() {
     ExpectThrow<std::invalid_argument>([] { uscript_getCode_nid_postfix("Latn", nullptr, 0, nullptr); }, "null error pointer");
 }
 
-void CheckUnresolvedNames() {
-    std::int32_t buffer[1] = {Sentinel};
+void ExpectNative(const char* name) {
+    for (const std::int32_t capacity : {0, 1, 2, 3, 4}) {
+        std::int32_t guest[4] = {Sentinel, Sentinel, Sentinel, Sentinel};
+        std::int32_t native[4] = {Sentinel, Sentinel, Sentinel, Sentinel};
+        std::int32_t guestStatus = Success;
+        UErrorCode nativeStatus = U_ZERO_ERROR;
+        const auto guestLength = uscript_getCode_nid_postfix(name, capacity ? guest : nullptr, capacity, &guestStatus);
+        const auto nativeLength =
+            uscript_getCode(name, capacity ? reinterpret_cast<UScriptCode*>(native) : nullptr, capacity, &nativeStatus);
+        ExpectInt(guestLength, nativeLength, name);
+        ExpectInt(guestStatus, nativeStatus, name);
+        for (std::int32_t i = 0; i < 4; ++i) ExpectInt(guest[i], native[i], name);
+    }
+}
+
+void CheckAgainstNative() {
+    for (const char* name : {"en_US", "en", "sr", "zh_TW", "Hans_CN", "und", "", "xx_YY", "ar-EG", "Latn_US"}) {
+        ExpectNative(name);
+    }
+}
+
+bool RegisterLanguageInfo(const char* path) {
+    struct SingleResourcePackage {
+        DataHeader header;
+        std::uint32_t count;
+        std::uint32_t reserved;
+        const char* name;
+        const void* resource;
+    };
+    std::ifstream input(path, std::ios::binary);
+    static std::vector<char> resource{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (resource.empty()) return false;
+    const auto length = static_cast<std::int32_t>(resource.size());
+    UErrorCode status = U_ZERO_ERROR;
+    auto* swapper = udata_openSwapperForInputData(resource.data(), length, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &status);
+    if (U_SUCCESS(status)) {
+        ures_swap(swapper, resource.data(), length, resource.data(), &status);
+        udata_closeSwapper(swapper);
+    }
+    if (U_FAILURE(status)) return false;
+    alignas(16) static const SingleResourcePackage package{
+        {{sizeof(DataHeader), 0xda, 0x27}, {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, U_SIZEOF_UCHAR,
+          0, {'T', 'o', 'C', 'P'}, {1, 0, 0, 0}, {}}},
+        1, 0, U_ICUDATA_NAME "/langInfo.res", resource.data()
+    };
+    UErrorCode nativeStatus = U_ZERO_ERROR;
+    udata_setCommonData(&package, &nativeStatus);
+    std::int32_t guestStatus = Success;
+    udata_setCommonData_nid_postfix(&package, &guestStatus);
+    return nativeStatus == U_ZERO_ERROR && guestStatus == Success;
+}
+
+void CheckWithLikelySubtags(const char* path) {
+    Expect(RegisterLanguageInfo(path), "could not register langInfo.res");
+    constexpr std::int32_t latinOnly[] = {Latin};
+    constexpr std::int32_t cyrillicOnly[] = {Cyrillic};
+    constexpr std::int32_t hanBopomofo[] = {Han, Bopomofo};
+    ExpectCodes("en_US", 1, 1, latinOnly, Success, "en_US with likely subtags");
+    ExpectCodes("en", 1, 1, latinOnly, Success, "en with likely subtags");
+    ExpectCodes("sr", 1, 1, cyrillicOnly, Success, "sr with likely subtags");
+    ExpectCodes("zh_TW", 2, 2, hanBopomofo, Success, "zh_TW with likely subtags");
+    std::int32_t buffer[4] = {Sentinel, Sentinel, Sentinel, Sentinel};
     std::int32_t status = Success;
-    ExpectThrow<std::runtime_error>([&] { uscript_getCode_nid_postfix("en_US", buffer, 1, &status); }, "en_US needs likely subtags");
-    ExpectThrow<std::runtime_error>([&] { uscript_getCode_nid_postfix("Garay", buffer, 1, &status); }, "Garay needs data");
-    ExpectThrow<std::runtime_error>([&] { uscript_getCode_nid_postfix("Hans_CN", buffer, 1, &status); }, "Hans_CN needs likely subtags");
-    ExpectInt(status, Success, "unresolved status unchanged");
-    ExpectInt(buffer[0], Sentinel, "unresolved output untouched");
+    ExpectInt(uscript_getCode_nid_postfix("zh_TW", buffer, 1, &status), 2, "zh_TW short capacity");
+    ExpectInt(status, BufferOverflow, "zh_TW short capacity status");
+    ExpectInt(buffer[0], Sentinel, "zh_TW short capacity untouched");
+    ExpectCodes("Old_Italic", 1, 1, latinOnly, Success, "Old_Italic resolves as a locale in ICU 68.2");
+    for (const char* name : {"en_US", "en", "sr", "zh_TW", "Hans_CN", "und", "", "xx_YY", "ar-EG", "mn_MN", "ks", "pa_PK",
+                             "uz_AF", "az_IR"}) {
+        ExpectNative(name);
+    }
 }
 
 struct GuardedPages {
@@ -254,11 +327,15 @@ void CheckGuardedPointers() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        CheckWithLikelySubtags(argv[1]);
+        return 0;
+    }
     CheckScriptNames();
     CheckLocaleNames();
     CheckArgumentErrors();
-    CheckUnresolvedNames();
+    CheckAgainstNative();
     CheckGuardedPointers();
     return 0;
 }

@@ -1,7 +1,14 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -24,7 +31,8 @@ constexpr std::uint32_t Checked = 8;
 constexpr std::uint32_t InputBytes = 256;
 constexpr std::uint32_t ViewBytes = 60;
 constexpr std::uint32_t ResultBytes = Lanes * Slots * 4;
-constexpr std::uint32_t StoredBytes = 8 * 28;
+constexpr std::uint32_t StoreLaneBytes = 16;
+constexpr std::uint32_t StoredBytes = StoreLaneBytes * 28;
 constexpr std::uint32_t Fill = 0xdeadbeefu;
 constexpr std::uint32_t RawBuffers = 2;
 constexpr std::uint32_t TypedBuffers = 2;
@@ -32,7 +40,7 @@ alignas(256) std::array<std::uint8_t, InputBytes> Input{};
 alignas(256) std::array<std::uint32_t, 384> Output{};
 
 alignas(256) constexpr std::array<std::uint32_t, 56> Code{
-    0x34020082, 0x34040085, 0x34100081, 0x4a101082, 0x34140081, 0x4a141500, 0x4a141481, 0x34180083,
+    0x34020082, 0x34040085, 0x34100081, 0x4a101082, 0x34140081, 0x4a141500, 0x4a141481, 0x34180084,
     0x4a1a00ff, 0x5a5abe00, 0x4a1c00ff, 0x7f7f7f91, 0x4a1e00ff, 0xa1b2c300, 0x4a2000bc, 0xe0301000,
     0x80000301, 0xe0301000, 0x80010401, 0xe0341004, 0x80010501, 0xe0281000, 0x80010708, 0xe0201000,
     0x8001090a, 0xe8281002, 0x80011101, 0xf4200402, 0xfa000006, 0xbf8c0000, 0x7e160210, 0xe0701000,
@@ -49,6 +57,16 @@ alignas(256) constexpr std::array<std::uint32_t, 11> PairCode{
 alignas(256) constexpr std::array<std::uint32_t, 10> AtomicCode{
     0x34040082, 0x4a040408, 0x4a020081, 0xe0c85000, 0x80000102, 0xbf8c3f70, 0x34060082, 0xe0701000,
     0x80010103, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 9> QwordAtomicCode{
+    0x34060083, 0x4a020081, 0x7e040280, 0xe1485000, 0x08000103, 0xbf8c3f70, 0xe0741200, 0x80010103,
+    0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreBelowAtomicCode{
+    0x34060083, 0x7e020281, 0x7e040280, 0x7e0802ff, 0x0000005a, 0x7e0a0280, 0xe1481004, 0x80000103,
+    0xdc608003, 0x00040405, 0xbf810000,
 };
 
 constexpr std::array<std::uint32_t, 7> FormattedLoadCode(std::uint32_t format, std::uint32_t offset) {
@@ -182,21 +200,18 @@ ShaderRecompiler::SpirvContentHash Run(AgcDriver::VulkanDevice& device, const Bi
             Require(actual == expected[slot], "buffer unaligned base " + run + ": lane " + std::to_string(lane) + " " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
     }
-    const auto subgroup = device.Target().subgroupSize;
     for (std::size_t offset = ResultBytes; offset < Output.size() * 4u; ++offset) {
         const auto relative = static_cast<std::int64_t>(offset) - static_cast<std::int64_t>(ResultBytes + storeOffset);
         const auto dword = relative + static_cast<std::int64_t>(storeOffset & 3u);
         auto expected = FillByte(offset);
-        if (relative >= 0 && relative < StoredBytes && relative % 8 >= 4) {
-            const auto lane = static_cast<std::uint32_t>(relative / 8);
-            const auto byte = static_cast<std::uint32_t>(relative % 8);
+        if (relative >= 0 && relative < StoredBytes && relative % StoreLaneBytes >= 4 && relative % StoreLaneBytes < 8) {
+            const auto lane = static_cast<std::uint32_t>(relative / StoreLaneBytes);
+            const auto byte = static_cast<std::uint32_t>(relative % StoreLaneBytes);
             if (byte == 4u) expected = static_cast<std::uint8_t>(0x91u + lane);
             else if (byte == 5u) expected = static_cast<std::uint8_t>(0x3cu + lane);
             else expected = static_cast<std::uint8_t>((0xbe00u + lane) >> ((byte - 6u) * 8u));
-        } else if (relative >= 0 && dword < StoredBytes && dword % 8 < 4) expected = static_cast<std::uint8_t>((0xa1b2c300u + static_cast<std::uint32_t>(dword / 8)) >> ((dword % 8) * 8u));
-        const auto unordered = subgroup < Lanes && relative >= 0 && relative < StoredBytes && relative % 8 >= 4 && dword < StoredBytes && dword % 8 < 4;
-        const auto earlier = unordered ? static_cast<std::uint8_t>((0xa1b2c300u + static_cast<std::uint32_t>(dword / 8)) >> ((dword % 8) * 8u)) : expected;
-        Require(output[offset] == expected || output[offset] == earlier, "buffer unaligned base " + run + ": stored byte " + std::to_string(offset - ResultBytes) + " is " + Hex(output[offset]) + ", expected " + Hex(expected));
+        } else if (relative >= 0 && dword < StoredBytes && dword % StoreLaneBytes < 4) expected = static_cast<std::uint8_t>((0xa1b2c300u + static_cast<std::uint32_t>(dword / StoreLaneBytes)) >> ((dword % 8) * 8u));
+        Require(output[offset] == expected, "buffer unaligned base " + run + ": stored byte " + std::to_string(offset - ResultBytes) + " is " + Hex(output[offset]) + ", expected " + Hex(expected));
     }
     return result.spirv.ContentHash();
 }
@@ -322,6 +337,99 @@ void RunAtomicContainingDword(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Require(Output[128u + lane] == Fill, "buffer unaligned base atomic, view +2, offset lane * 4: lane " + std::to_string(lane) + " returned " + Hex(Output[128u + lane]) + ", expected " + Hex(Fill));
 }
 
+struct QwordAtomicBinding {
+    const char* name;
+    std::uint32_t atomicBase;
+    std::uint32_t atomicOffset;
+    std::uint32_t resultBase;
+};
+
+void RunQwordAtomic(AgcDriver::VulkanDevice& device, const QwordAtomicBinding& binding) {
+    constexpr std::uint32_t Marker = 0x1000u;
+    constexpr std::uint32_t FirstQword = 1;
+    constexpr std::uint32_t ResultOffset = 512;
+    constexpr std::uint32_t QwordBytes = Lanes * 8u;
+    if (!TargetHasCapability(device.Target(), spv::CapabilityInt64Atomics)) return;
+    Output.fill(Fill);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output[(FirstQword + lane) * 2u] = Marker + lane;
+    auto* output = reinterpret_cast<std::uint8_t*>(Output.data());
+    std::vector<std::uint32_t> userData;
+    for (const auto& descriptor : {BufferDescriptor(output + binding.atomicBase, binding.atomicOffset + QwordBytes), BufferDescriptor(output + binding.resultBase, ResultOffset + QwordBytes)}) {
+        userData.insert(userData.end(), descriptor.begin(), descriptor.end());
+    }
+    userData.push_back(binding.atomicOffset);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(QwordAtomicCode.data()), std::as_bytes(std::span(QwordAtomicCode))}}};
+    const auto result = ShaderRecompiler::Recompile(Request(QwordAtomicCode, userData, device.Target(), memory));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(QwordAtomicCode.data()));
+    device.WaitIdle();
+    const auto run = std::string("buffer unaligned base 64-bit atomic, ") + binding.name + ": lane ";
+    const auto* results = output + binding.resultBase + ResultOffset;
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const std::array<std::uint32_t, 2> stored{Output[(FirstQword + lane) * 2u], Output[(FirstQword + lane) * 2u + 1u]};
+        std::array<std::uint32_t, 2> returned{};
+        std::memcpy(returned.data(), results + lane * 8u, sizeof(returned));
+        Require(stored == std::array{Marker + 2u * lane + 1u, Fill}, run + std::to_string(lane) + " stored " + Hex(stored[1]) + " " + Hex(stored[0]));
+        Require(returned == std::array{Marker + lane, Fill}, run + std::to_string(lane) + " returned " + Hex(returned[1]) + " " + Hex(returned[0]));
+    }
+}
+
+class GuestBlock {
+public:
+    static constexpr std::size_t Bytes = 65536;
+
+    GuestBlock() {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(Bytes, Bytes));
+#endif
+        Require(block != nullptr, "buffer unaligned base: cannot allocate the guest block");
+        std::memset(block, 0, Bytes);
+        GuestAllocations::Mutation().Add(block, Bytes, true, true, true);
+    }
+
+    ~GuestBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        std::free(block);
+#endif
+    }
+
+    GuestBlock(const GuestBlock&) = delete;
+    GuestBlock& operator=(const GuestBlock&) = delete;
+
+    std::uint8_t* Data() { return block; }
+
+private:
+    std::uint8_t* block = nullptr;
+};
+
+void RunStoreBelowAtomic(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t BaseOffset = 4;
+    constexpr std::uint32_t FirstQword = 1;
+    constexpr std::uint32_t StoredByte = 0x5a000000u;
+    if (!TargetHasCapability(device.Target(), spv::CapabilityInt64Atomics) || !TargetHasCapability(device.Target(), spv::CapabilityPhysicalStorageBufferAddresses)) return;
+    GuestBlock guest;
+    auto* bytes = guest.Data();
+    std::vector<std::uint32_t> userData;
+    const auto descriptor = BufferDescriptor(bytes + BaseOffset, BaseOffset + Lanes * 8u);
+    userData.insert(userData.end(), descriptor.begin(), descriptor.end());
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bytes));
+    userData.insert(userData.end(), {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)});
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(StoreBelowAtomicCode.data()), std::as_bytes(std::span(StoreBelowAtomicCode))}}};
+    const auto result = ShaderRecompiler::Recompile(Request(StoreBelowAtomicCode, userData, device.Target(), memory));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(StoreBelowAtomicCode.data()));
+    device.WaitIdle();
+    std::array<std::uint32_t, (FirstQword + Lanes) * 2u> block{};
+    std::memcpy(block.data(), bytes, sizeof(block));
+    Require(block[0] == StoredByte, "buffer unaligned base: a byte stored by address directly below a buffer with 64-bit atomics is lost: " + Hex(block[0]));
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        Require(block[(FirstQword + lane) * 2u] == 1u, "buffer unaligned base: the 64-bit atomic of lane " + std::to_string(lane) + " next to a store by address stored " + Hex(block[(FirstQword + lane) * 2u]));
+    }
+}
+
 void RunSharedModules(AgcDriver::VulkanDevice& device) {
     const bool readOnly = RuntimeReadOnlyAlignment();
     const bool written = RuntimeWrittenAlignment();
@@ -355,7 +463,7 @@ void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
     const auto module = [&](const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) { return MainModule(device, MainUserData(binding, viewBytes, storedBytes)); };
     const auto base = module({});
     if (readOnly) RequireModule(module({}, ViewBytes - 2u), base, true, "a view two bytes shorter");
-    RequireModule(module({0u, 0u, 0x8010u}), base, stride, "a view with the swizzle flag and a stride of 16");
+    RequireStrideModule(module({0u, 0u, 0x8010u}), base, stride, !ExactRobustLoads(device) && !readOnly, "a view with the swizzle flag and a stride of 16");
     RequireModule(module({0u, 2u}, ViewBytes, StoredBytes - 3u), base, written, "a stored-to buffer at +2 and three bytes shorter");
     if (written) RequireModule(module({}, ViewBytes, StoredBytes - 2u), base, true, "a stored-to buffer two bytes shorter");
     const auto atomic = AtomicModule(device, 0u, (Lanes + 2u) * 4u);
@@ -396,6 +504,9 @@ int main() {
             RunFormattedFault(*device, "tbuffer_load_format_x 16_16_UINT", Load16_16Code, view);
         }
         RunAtomicContainingDword(*device);
+        RunQwordAtomic(*device, {"V# base at 4 modulo 8", 4u, 4u, 512u});
+        RunStoreBelowAtomic(*device);
+        RunQwordAtomic(*device, {"aligned V# base below which another V# starts", 8u, 0u, 4u});
         std::puts("buffer unaligned base tests passed");
         return 0;
     } catch (const std::exception& error) {

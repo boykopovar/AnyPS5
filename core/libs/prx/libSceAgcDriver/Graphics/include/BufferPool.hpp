@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <cstdint>
@@ -37,6 +38,7 @@ struct SlabSlot {
     VkDeviceMemory memory;
     VkDeviceSize offset;
     void* mapping;
+    std::uint32_t memoryType = 0;
 };
 
 // Released buffer allocations kept for reuse, since creating, binding and mapping one costs tens of
@@ -66,13 +68,14 @@ public:
     // The size a buffer for `bytes` is created with: its size class, or `bytes` itself when large.
     static std::size_t Capacity(std::size_t bytes);
     static VkBufferUsageFlags Usage(VkBufferUsageFlags usage, VkMemoryPropertyFlags properties);
-    VkDeviceMemory AllocateMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType = std::nullopt, std::uint32_t* allocatedType = nullptr, bool newImage = false);
+    VkDeviceMemory AllocateMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType = std::nullopt, std::uint32_t* allocatedType = nullptr, bool newImage = false, std::uint32_t spillTypes = 0);
     ImageAllocation AllocateImage(const Context& context, VkImage image, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage, bool budgeted);
     std::size_t ImageSlabBlocks();
     static VkDeviceSize ImageBudget(VkDeviceSize deviceBudget);
-    VkDeviceMemory TakeImageMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType = std::nullopt, std::uint32_t* allocatedType = nullptr, bool newImage = false);
+    VkDeviceMemory TakeImageMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType = std::nullopt, std::uint32_t* allocatedType = nullptr, bool newImage = false, std::uint32_t spillTypes = 0);
     void PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::uint32_t memoryType) noexcept;
     std::size_t RetainedImages();
+    VkDeviceSize ReleaseRetainedImages(VkDeviceSize bytes);
     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
     void Put(const BufferAllocation& allocation) noexcept;
     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
@@ -81,7 +84,7 @@ public:
     VkDeviceSize ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
-    SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable);
+    SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable, std::uint32_t spillTypes = 0);
     VkDeviceSize PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept;
     std::size_t SlabBlocks();
     static constexpr VkDeviceSize ImageQuarantineBytes = VkDeviceSize{256} << 20u;
@@ -94,7 +97,7 @@ public:
 
 private:
     friend class ImageAllocation;
-    VkDeviceMemory allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse);
+    VkDeviceMemory allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse, std::uint32_t spillTypes);
     static constexpr VkDeviceSize imageUnitBytes = 256;
     static constexpr VkDeviceSize imageBlockBytes = VkDeviceSize{4} << 20u;
     static constexpr std::uint32_t imageBlockUnits = static_cast<std::uint32_t>(imageBlockBytes / imageUnitBytes);
@@ -129,15 +132,16 @@ private:
     VkDeviceSize collectImageQuarantine() noexcept;
     bool releaseHeldImageRanges() noexcept;
     VkDeviceSize freeImageBlocks(ImageBlock* freed) noexcept;
-    VkDeviceSize trimImageBlocks();
+    VkDeviceSize trimImageBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         std::byte* mapping = nullptr;
         VkDeviceSize slotBytes = 0;
         std::vector<std::uint32_t> free;
-        std::uint32_t used = 0;
-        std::uint64_t slab = 0;
-    };
+            std::uint32_t used = 0;
+            std::uint64_t slab = 0;
+            std::uint32_t memoryType = 0;
+        };
     struct Slab {
         std::vector<SlabBlock*> available;
         std::size_t blocks = 0;
@@ -149,6 +153,7 @@ private:
         BufferAllocation allocation;
         std::uint64_t lastUse;
         std::list<Slot*>::iterator order;
+        std::chrono::steady_clock::time_point released{};
     };
     struct SlotKey {
         std::size_t bytes;
@@ -183,11 +188,19 @@ private:
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
-    VkDeviceSize trim();
+    VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
+    VkDeviceSize releaseEmptySlabBlock(std::optional<std::uint32_t> heap, bool* kept);
+    VkDeviceSize releaseIdleAllocation();
+    VkDeviceSize releaseCachedImage();
+    bool allocationLimitPaused() const;
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictFront(Tier& tier, decltype(Tier::free)::iterator slots, std::vector<BufferAllocation>& evicted);
+    bool holdOverBudget(Tier& tier, VkDeviceSize bytes, std::uint32_t memoryType, std::chrono::steady_clock::time_point now);
+    static VkDeviceSize RetainedFloor();
+    static std::chrono::milliseconds ReleaseHysteresis();
     void evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted);
     bool evictOldestImage(std::vector<BufferAllocation>& evicted);
     bool imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
@@ -197,6 +210,7 @@ private:
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
+    std::uint32_t allocationLimit;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage);
     VkDevice device;
     PFN_vkUnmapMemory unmap;
@@ -236,6 +250,8 @@ private:
     AgcDriver::Mutex imageMutex;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
+    std::array<std::atomic<std::chrono::steady_clock::rep>, VK_MAX_MEMORY_TYPES> recoveryPausedUntil{};
+    std::atomic<std::chrono::steady_clock::rep> allocationLimitPausedUntil{0};
     std::atomic<VkDeviceSize> retainedImageSlabBytes{0};
     std::deque<QuarantinedRange> imageQuarantine;
     VkDeviceSize quarantinedImageBytes = 0;
@@ -257,6 +273,8 @@ private:
 std::shared_ptr<BufferPool> GetBufferPool(const Context& context);
 VkDeviceMemory AllocateImageMemory(const Context& context, const VkMemoryAllocateInfo& allocation, std::uint32_t mask, const char* operation, std::uint32_t* allocatedType = nullptr, bool newImage = false);
 void ReleaseImageMemory(const Context& context, VkDeviceMemory memory, VkDeviceSize bytes, std::uint32_t memoryType) noexcept;
+
+VkDeviceSize ReleaseRetainedImageMemory(const Context& context, VkDeviceSize bytes);
 
 }
 

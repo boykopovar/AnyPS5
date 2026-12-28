@@ -76,6 +76,7 @@ struct CStringBuffer {
     std::size_t length;
 };
 
+void FreeStringImpl(StringImpl* impl);
 void Release(StringImpl* impl);
 void Release(CStringBuffer* buffer);
 
@@ -102,6 +103,15 @@ static_assert(sizeof(StringViewWithUnderlyingString) == 24);
 static_assert(offsetof(StringViewWithUnderlyingString, view) == 0);
 static_assert(offsetof(StringViewWithUnderlyingString, underlyingString) == 16);
 static_assert(!std::is_trivially_destructible_v<StringViewWithUnderlyingString>);
+
+struct StringViewWithUnderlyingString616 {
+    String underlyingString;
+    StringView view;
+};
+
+static_assert(sizeof(StringViewWithUnderlyingString616) == 24);
+static_assert(offsetof(StringViewWithUnderlyingString616, underlyingString) == 0);
+static_assert(offsetof(StringViewWithUnderlyingString616, view) == 8);
 
 StringImpl* EmptyStringImpl();
 StringImpl* CreateUninitialized(unsigned length, bool is8Bit, void*& characters);

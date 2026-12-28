@@ -1,4 +1,5 @@
 #include "prx/libSceJson2/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -6,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using namespace SceJson2;
@@ -14,6 +17,16 @@ struct Parameter { void* allocator; void* context; std::size_t fileBuffer; };
 using InfoCallback = void (APS5_VABI*)(int, std::int32_t, void*);
 static void Require(bool valid, const char* message) {
     if (!valid) { std::fprintf(stderr, "%s\n", message); std::abort(); }
+}
+template <class F>
+static bool Faults(F call) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find(" called with an input the console module faults on") != std::string_view::npos && NotImplementedCalls_nid_no_patch() == before;
+    }
+    return false;
 }
 struct EntryTrace {
     std::map<void*, std::size_t> live;
@@ -58,6 +71,7 @@ int main() {
     Require(allocatorBytes[0] == first && allocatorBytes[1] == second, "Base allocator destruction must not rewrite the vtable or adjacent bytes");
     _ZN3sce4Json12MemAllocatorD1Ev(allocatorBytes);
     Require(allocatorBytes[0] == first && allocatorBytes[1] == second, "Both non-deleting allocator destructors must leave the complete object unchanged");
+    Require(Faults([] { _ZN3sce4Json12MemAllocatorD0Ev(); }), "The deleting base allocator destructor must fault, as it traps in the reference");
     constexpr int notInitialized = static_cast<int>(0x80848110);
     Require(InfoState() == notInitialized && _ZN3sce4Json6MallocEm(17) == nullptr, "Allocation entry points must expose missing context before initialization");
     _ZN3sce4Json4FreeEPv(nullptr);

@@ -10,7 +10,11 @@
 static constexpr int SCE_OK = 0;
 static constexpr std::uintptr_t GUEST_PAGE = 0x4000;
 static constexpr std::size_t GUARD_SIZE = 3 * GUEST_PAGE;
+#ifdef ANYPS5_ENABLE_ASAN
+static constexpr std::size_t STACK_SIZES[] = {1u << 17, 1u << 20, 16u << 20};
+#else
 static constexpr std::size_t STACK_SIZES[] = {65536, 1u << 20, 16u << 20};
+#endif
 
 static void Require(bool value) { if (!value) std::abort(); }
 

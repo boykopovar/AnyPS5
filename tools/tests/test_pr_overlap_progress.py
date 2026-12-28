@@ -82,12 +82,37 @@ class ProgressTests(unittest.TestCase):
             "pr_overlap: fetched 3/3 pull request heads",
         ])
 
-    def test_fetch_fails_when_an_unmoved_head_cannot_be_fetched(self):
-        prs = {n: {"ref": f"refs/pr/{n}", "sha": f"{n:040x}"} for n in range(1, 4)}
-        git = self.fake_remote({f"{2:040x}"}, {"refs/pull/2/head": f"{2:040x}"}, [])
+    def test_fetch_uses_the_advertised_ref_after_an_unmoved_sha_fetch_fails(self):
+        sha, ref = f"{2:040x}", "refs/pull/2/head"
+        prs = {2: {"ref": "refs/pr/2", "sha": sha}}
+        fetched = []
+        git = self.fake_remote({sha}, {ref: sha}, fetched)
         with patch.object(pr_overlap, "git", side_effect=git), patch.object(pr_overlap, "REPO", "owner/project", create=True), \
-                self.assertRaisesRegex(ValueError, f"cannot fetch the head {2:040x} of pull request #2"):
+                patch.object(pr_overlap, "missing_commits", return_value=[]) as missing:
             self.capture(pr_overlap.fetch, "main", prs)
+        missing.assert_called_once_with([sha])
+        self.assertEqual(fetched, ["f" * 40, ref])
+        self.assertEqual(prs[2]["ref"], sha)
+
+    def test_fetch_fails_when_an_unmoved_head_cannot_be_fetched(self):
+        sha, ref = f"{2:040x}", "refs/pull/2/head"
+        prs = {2: {"ref": "refs/pr/2", "sha": sha}}
+        git = self.fake_remote({sha, ref}, {ref: sha}, [])
+        with patch.object(pr_overlap, "git", side_effect=git), patch.object(pr_overlap, "REPO", "owner/project", create=True), \
+                self.assertRaisesRegex(ValueError, f"cannot fetch the head {sha} of pull request #2"):
+            self.capture(pr_overlap.fetch, "main", prs)
+
+    def test_fetch_fails_when_the_fallback_does_not_supply_the_expected_commit(self):
+        sha, ref = f"{2:040x}", "refs/pull/2/head"
+        prs = {2: {"ref": "refs/pr/2", "sha": sha}}
+        fetched = []
+        git = self.fake_remote({sha}, {ref: sha}, fetched)
+        with patch.object(pr_overlap, "git", side_effect=git), patch.object(pr_overlap, "REPO", "owner/project", create=True), \
+                patch.object(pr_overlap, "missing_commits", return_value=[sha]), \
+                self.assertRaisesRegex(ValueError, f"cannot fetch the head {sha} of pull request #2"):
+            self.capture(pr_overlap.fetch, "main", prs)
+        self.assertIn(ref, fetched)
+        self.assertEqual(prs[2]["ref"], "refs/pr/2")
 
     def test_fetch_still_fails_when_the_base_cannot_be_fetched(self):
         prs = {1: {"ref": "refs/pr/1", "sha": f"{1:040x}"}}
@@ -258,11 +283,12 @@ class ProgressTests(unittest.TestCase):
         prs = {0: {"ref": "branch", "files_on_scan": {"shared.txt"}}}
         prs.update({n: {"ref": f"refs/pr/{n}"} for n in range(1, 251)})
 
-        def fake_probe(pr):
+        def fake_probe(pr, bases=None, prefetched=None):
             number = int(pr["ref"].rsplit("/", 1)[1])
             return ({"shared.txt"} if number % 25 == 0 else {"other.txt"}), (set(), {}), set()
 
         with patch.object(pr_overlap, "scan", side_effect=self.fake_scan), patch.object(pr_overlap, "probe", side_effect=fake_probe), \
+                patch.object(pr_overlap, "diff_many", side_effect=lambda pairs, *options: [""] * len(pairs)), \
                 patch.object(pr_overlap, "git", return_value="shared.txt\0other.txt\0"):
             _, lines = self.capture(pr_overlap.scan_all, prs, 2)
         self.assertEqual(lines, [

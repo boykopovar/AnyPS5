@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_commands_written_after_submit_inline COMMAND agc_driver_commands_written_after_submit_tests)
+    add_test(NAME agc_driver_commands_written_after_submit_unordered_wait COMMAND agc_driver_commands_written_after_submit_tests unordered-wait)
+    add_test(NAME agc_driver_commands_written_after_submit_truncated_wait COMMAND agc_driver_commands_written_after_submit_tests truncated-wait)
+    set_tests_properties(agc_driver_commands_written_after_submit_inline agc_driver_commands_written_after_submit_unordered_wait agc_driver_commands_written_after_submit_truncated_wait PROPERTIES SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_commands_written_after_submit_inline PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0")
+    set_tests_properties(agc_driver_commands_written_after_submit_unordered_wait agc_driver_commands_written_after_submit_truncated_wait PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+    if(WIN32)
+        set_tests_properties(agc_driver_commands_written_after_submit_inline agc_driver_commands_written_after_submit_unordered_wait agc_driver_commands_written_after_submit_truncated_wait PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

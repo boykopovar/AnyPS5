@@ -21,6 +21,7 @@
 
 extern "C" {
 extern FileStream* __stdinp_nid_postfix;
+extern FileStream* __stdoutp_nid_postfix;
 
 }
 
@@ -94,6 +95,13 @@ static int APS5_VABI PrintWideSecureOutput(const char16_t* format, ...) {
     return result;
 }
 
+static int APS5_VABI PrintWideOutput(const char16_t* format, ...) {
+    APS5_VA_BEGIN(format);
+    const int result = vwprintf_nid_postfix(format, reinterpret_cast<VaList*>(args));
+    APS5_VA_END();
+    return result;
+}
+
 static FileStream* SeededStream(const char* text) {
     auto* stream = new FileStream(TemporaryFile::Open(), true);
     Require(std::fputs(text, stream->GetHandle()) >= 0, "seed a stream");
@@ -103,6 +111,39 @@ static FileStream* SeededStream(const char* text) {
 
 static int NextByte(FileStream* stream) {
     return std::fgetc(stream->GetHandle());
+}
+
+static void CheckSkippedStreamFields() {
+#if defined(__GLIBC__)
+    for (const auto scan : {fscanf_nid_postfix, ScanStream}) {
+        const struct {
+            const char* text;
+            const char* format;
+            int assignments;
+            int value;
+            int count;
+        } cases[]{
+            {"12", "%*d%d%n", 0, -7, -7},
+            {"12 ", "%*2d %d%n", 0, -7, -7},
+            {"abc", "%*[a-z]%d%n", 0, -7, -7},
+            {"", "%*d%d%n", EOF, -7, -7},
+            {"12 34", "%*d%d%n", 1, 34, 5},
+            {"%* 34", "%%*%d%n", 1, 34, 5},
+            {"12 34", "%*d%1$d%2$n", 1, 34, 5},
+        };
+        for (const auto& test : cases) {
+            FileStream stream(TemporaryFile::Open());
+            Require(std::fputs(test.text, stream.GetHandle()) >= 0, "seed skipped fields");
+            std::rewind(stream.GetHandle());
+            int value = -7;
+            int count = -7;
+            Require(scan(&stream, test.format, &value, &count) == test.assignments, "skipped fields and EOF assignment count");
+            Require(value == test.value && count == test.count, "skipped fields leave the destination untouched or count consumed characters");
+            Require(NextByte(&stream) == EOF, "scan consumes the record");
+            stream.Close();
+        }
+    }
+#endif
 }
 
 static int APS5_VABI PrintWide(FileStream* stream, const char16_t* format, ...) {
@@ -185,12 +226,11 @@ static void VacopyWriteHook(std::uintptr_t address, std::size_t) {
 }
 
 template <typename TCall>
-static bool VacopyThrowsInvalid(TCall&& call) {
-    errno = 74;
+static bool VacopyFaults(TCall&& call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return errno == 74;
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
     }
     return false;
 }
@@ -231,19 +271,19 @@ static void CheckVacopy() {
         validDst[i] = 0xAA;
     }
 
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(nullptr, validSrc); }), "_Vacopy rejects null destination");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, nullptr); }), "_Vacopy rejects null source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard); }), "_Vacopy rejects guard-page source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(guard, validSrc); }), "_Vacopy rejects guard-page destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(nullptr, validSrc); }), "_Vacopy rejects null destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, nullptr); }), "_Vacopy rejects null source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, guard); }), "_Vacopy rejects guard-page source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(guard, validSrc); }), "_Vacopy rejects guard-page destination");
     const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 8;
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, reinterpret_cast<const unsigned char*>(nearMax)); }), "_Vacopy rejects wrapping source");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(reinterpret_cast<unsigned char*>(nearMax), validSrc); }), "_Vacopy rejects wrapping destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, reinterpret_cast<const unsigned char*>(nearMax)); }), "_Vacopy rejects wrapping source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(reinterpret_cast<unsigned char*>(nearMax), validSrc); }), "_Vacopy rejects wrapping destination");
 
     auto* straddlingDst = guard - 12;
     std::memset(straddlingDst, 0x55, 12);
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(straddlingDst, validSrc); }), "_Vacopy rejects straddling destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(straddlingDst, validSrc); }), "_Vacopy rejects straddling destination");
     for (int i = 0; i < 12; ++i) Require(straddlingDst[i] == 0x55, "_Vacopy leaves straddling destination untouched");
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard - 12); }), "_Vacopy rejects straddling source");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(validDst, guard - 12); }), "_Vacopy rejects straddling source");
 
     std::memcpy(trappedSrc, validSrc, sizeof(validSrc));
     std::memset(watchedDst, 0x33, sizeof(validDst));
@@ -252,7 +292,7 @@ static void CheckVacopy() {
 #else
     Require(mprotect(watchedDst, page, PROT_READ) == 0, "protect readonly vacopy destination");
 #endif
-    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(watchedDst, validSrc); }), "_Vacopy rejects genuinely read-only destination");
+    Require(VacopyFaults([&] { _Vacopy_nid_postfix(watchedDst, validSrc); }), "_Vacopy rejects genuinely read-only destination");
     for (int i = 0; i < 24; ++i) Require(watchedDst[i] == 0x33, "_Vacopy leaves read-only destination untouched");
 
 #ifdef _WIN32
@@ -294,7 +334,76 @@ static std::string Contents(FileStream& stream) {
     return text;
 }
 
+static void CheckVwprintf() {
+    FileStream* const savedOutput = __stdoutp_nid_postfix;
+
+    FileStream reference(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &reference;
+    const int referenceCount = wprintf_nid_postfix(u"%d:%ls|", 7, u"été");
+    const std::string referenceBytes = Contents(reference);
+
+    FileStream variant(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &variant;
+    const int variantCount = PrintWideOutput(u"%d:%ls|", 7, u"été");
+    const std::string variantBytes = Contents(variant);
+    __stdoutp_nid_postfix = savedOutput;
+    reference.Close();
+    variant.Close();
+    Require(referenceCount == 6 && variantCount == 6, "vwprintf counts the wide characters wprintf counts");
+    Require(variantBytes == "7:\xc3\xa9t\xc3\xa9|" && variantBytes == referenceBytes, "vwprintf writes the bytes wprintf writes");
+    Require(variantBytes.size() == 8 && variantCount == 6, "the wide count is not the UTF-8 byte count");
+
+    int position = -5;
+    FileStream counted(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &counted;
+    Require(PrintWideOutput(u"ab%n", &position) == 2 && position == 2, "the non-secure form accepts %n");
+    Require(fwide_nid_postfix(&counted, 0) == 1, "standard output is wide oriented after vwprintf");
+    __stdoutp_nid_postfix = savedOutput;
+    counted.Close();
+
+    FileStream rejected(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &rejected;
+    errno = 0;
+    Require(PrintWideOutput(static_cast<const char16_t*>(nullptr)) == -1 && errno == 22, "vwprintf rejects a null format with EINVAL");
+    Require(fwide_nid_postfix(&rejected, 0) == 0, "a rejected vwprintf leaves standard output unoriented");
+    __stdoutp_nid_postfix = savedOutput;
+    rejected.Close();
+
+    FileStream closed(TemporaryFile::Open());
+    closed.Close();
+    __stdoutp_nid_postfix = &closed;
+    errno = 0;
+    Require(PrintWideOutput(u"x") == -1 && errno == 9, "vwprintf on a closed standard output sets EBADF");
+    __stdoutp_nid_postfix = savedOutput;
+}
+
+static void CheckWprintfOrientation() {
+    FileStream* const savedOutput = __stdoutp_nid_postfix;
+    Require(fwide_nid_postfix(savedOutput, 0) == 0, "the original standard output starts unoriented");
+
+    FileStream rejected(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &rejected;
+    errno = 0;
+    const int rejectedCount = wprintf_nid_postfix(nullptr);
+    const int rejectedError = errno;
+
+    FileStream replacement(TemporaryFile::Open());
+    __stdoutp_nid_postfix = &replacement;
+    const int count = wprintf_nid_postfix(u"%d", 42);
+    __stdoutp_nid_postfix = savedOutput;
+
+    Require(rejectedCount == -1 && rejectedError == 22, "wprintf rejects a null format with EINVAL");
+    Require(count == 2, "wprintf writes to the replaced standard output");
+    Require(fwide_nid_postfix(&replacement, 0) == 1, "wprintf orients the stream it writes to");
+    Require(fwide_nid_postfix(&rejected, 0) == 0, "a rejected wprintf leaves standard output unoriented");
+    Require(fwide_nid_postfix(savedOutput, 0) == 0, "wprintf leaves the original standard output unoriented");
+    rejected.Close();
+    replacement.Close();
+}
+
 int main() {
+    CheckWprintfOrientation();
+    CheckSkippedStreamFields();
     FileStream scanned(TemporaryFile::Open());
     Require(std::fputs("42 answer 7", scanned.GetHandle()) >= 0, "seed the scanned stream");
     std::rewind(scanned.GetHandle());
@@ -429,5 +538,6 @@ int main() {
     Require(ScanWideSized(u"abcdef", u"%3ls", letters, 4u) == 1 && std::u16string(letters) == u"abc", "vswscanf_s %ls with a size");
     Require(ScanWideSized(u"abcdef", u"%ls", letters, 4u) == 0 && letters[0] == 0, "vswscanf_s rejects a too small buffer");
     CheckVacopy();
+    CheckVwprintf();
     return 0;
 }

@@ -262,6 +262,25 @@ void ExpectInvalid(TCall call, const char* text, const std::string& what) {
     Expect(threw && errno == 71, what);
 }
 
+void NullOptionString() {
+    ArgumentVector none("prog");
+    Reset();
+    Expect(getopt_nid_postfix(none.Count(), none.Values(), nullptr) == -1 && optind_nid_postfix == 1, "null option string with no arguments");
+    ArgumentVector operand("prog file -a");
+    Reset();
+    Expect(getopt_nid_postfix(operand.Count(), operand.Values(), nullptr) == -1 && optind_nid_postfix == 1, "null option string before an operand");
+    ArgumentVector end("prog -- -a");
+    Reset();
+    Expect(getopt_nid_postfix(end.Count(), end.Values(), nullptr) == -1 && optind_nid_postfix == 2 && optopt_nid_postfix == '-', "null option string at --");
+    ArgumentVector letter("prog -a");
+    Reset();
+    ExpectInvalid([&] { getopt_nid_postfix(letter.Count(), letter.Values(), nullptr); }, "getopt", "null option string looked up for a letter");
+    ArgumentVector dash("prog -");
+    Reset();
+    ExpectInvalid([&] { getopt_nid_postfix(dash.Count(), dash.Values(), nullptr); }, "getopt", "null option string looked up for a lone dash");
+    Reset();
+}
+
 char* Place(GuardedPages& pages, const char* text, std::size_t length) {
     char* place = pages.Last<char>(length);
     std::memcpy(place, text, length);
@@ -876,4 +895,5 @@ int main() {
     LongOnlyOptions();
     GuestPointerHardening();
     GuardedMemory();
+    NullOptionString();
 }
