@@ -129,6 +129,12 @@ void TestBanner() {
                 emptyBannerLog.find("banner={}") == std::string::npos,
             "a non-null empty banner logs an empty value");
     Require(BannerLog.find(config) != std::string::npos, "a non-null banner configuration is logged verbatim");
+    BannerLog.clear();
+    LogSink().store(&CaptureBannerLine, std::memory_order_release);
+    const int overlongResult = sceNotificationShowPsButtonPersistentBanner(Pointer(overlong));
+    LogSink().store(nullptr, std::memory_order_release);
+    Require(overlongResult == Notification::InvalidMessage && BannerLog.empty(),
+            "an over-capacity banner is rejected without logging");
 #endif
 }
 
