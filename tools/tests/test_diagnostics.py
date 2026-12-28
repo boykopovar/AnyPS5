@@ -617,6 +617,20 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn('width="200.00"', output.read_text(encoding="utf8"))
         self.assertEqual(self.cli("timeline", self.trace, "--thread", "idle", "--output", self.folder / "idle.html")["bars"], 0)
 
+    def test_timeline_reports_recorded_loss(self):
+        marker = dict(name="trace buffer full", ph="i", ts=28500, pid=7, tid=1, s="t", args=dict(events_lost=3))
+        self.trace.write_bytes(gzip.compress(json.dumps({"traceEvents": EVENTS + [marker]}).encode()))
+        output = self.folder / "loss.html"
+        result = self.cli("timeline", self.trace, "--output", output, code=7)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["events_lost"], 3)
+        self.assertGreater(result["bars"], 0)
+        self.assertIn("3 recorded lost events", output.read_text(encoding="utf8"))
+        filtered = self.folder / "presenter.html"
+        result = self.cli("timeline", self.trace, "--thread", "presenter", "--output", filtered)
+        self.assertEqual(result["status"], "complete")
+        self.assertIn("0 recorded lost events", filtered.read_text(encoding="utf8"))
+
     def test_timeline(self):
         output = self.folder / "page.html"
         self.assertGreater(self.cli("timeline", self.trace, "--output", output)["bars"], 0)
