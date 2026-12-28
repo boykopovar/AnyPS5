@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -39,6 +40,23 @@ class ToolScriptModeTests(unittest.TestCase):
     @unittest.skipIf(shutil.which("git") is None, "git is not installed")
     def test_a_tool_with_a_shebang_is_executable(self):
         self.assertEqual(script_mode_problems(tracked_modes()), [])
+
+    def test_index_records_preserve_unusual_paths_and_report_non_executable_scripts(self):
+        unicode_path = "tools/caf\N{LATIN SMALL LETTER E WITH ACUTE}.py"
+        unusual_path = "tools/with\ttab\nand newline.py"
+        records = b"".join(
+            b"100644 " + b"0" * 40 + b" 0\t" + os.fsencode(path) + b"\0"
+            for path in (unicode_path, unusual_path)
+        )
+        modes = parse_index_modes(records)
+        self.assertEqual(modes, {unicode_path: "100644", unusual_path: "100644"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / unusual_path
+            script.parent.mkdir()
+            script.write_bytes(b"#!/usr/bin/env python3\n")
+            self.assertEqual(script_mode_problems(modes, root), [f"{unusual_path} has a shebang but mode 100644"])
 
 
 if __name__ == "__main__":
