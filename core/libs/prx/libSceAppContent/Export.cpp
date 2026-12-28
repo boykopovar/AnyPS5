@@ -167,12 +167,11 @@ static void ClearDirectory(const std::filesystem::path& directory) {
 }
 
 static void RejectHostFailure(const std::filesystem::path& path, const std::error_code& error) {
+    bool vanished = !error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
 #ifdef _WIN32
-    const bool failed = error == std::errc::io_error;
-#else
-    const bool failed = error == std::errc::io_error || error == std::errc::permission_denied;
+    vanished = vanished || error == std::errc::permission_denied || error == std::errc::invalid_argument;
 #endif
-    if (failed) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", path, error);
+    if (!vanished) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", path, error);
 }
 
 static std::uint64_t UsedKb(const std::filesystem::path& root) {
