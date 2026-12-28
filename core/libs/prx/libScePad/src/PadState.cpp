@@ -435,15 +435,19 @@ std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
     return path ? std::filesystem::path(path) : std::filesystem::path{};
 }
 
-void ApplyRecording(PadData& data, std::uint64_t now) {
-    static std::optional<std::uint64_t> recordedAt;
+auto& PadReplay() {
     static std::optional<std::pair<Pad::RecordingPlayer, std::filesystem::path>> replay;
     if (!replay) {
         auto path = EnvironmentPath(L"APS5_PAD_REPLAY", "APS5_PAD_REPLAY");
         if (!path.empty()) path = std::filesystem::absolute(path);
         replay.emplace(Pad::RecordingPlayer(path), std::move(path));
     }
-    auto& [player, replayPath] = *replay;
+    return *replay;
+}
+
+void ApplyRecording(PadData& data, std::uint64_t now) {
+    static std::optional<std::uint64_t> recordedAt;
+    auto& [player, replayPath] = PadReplay();
     static std::optional<Pad::RecordingWriter> writer;
     if (!writer) {
         auto path = EnvironmentPath(L"APS5_PAD_RECORD", "APS5_PAD_RECORD");
@@ -597,12 +601,17 @@ int Pad::Read(PadData* data, int num, int port) {
     if (slot.queue.empty()) {
         if (hasCommands) {
             const auto changes = InjectedCommands().TakeTransitions(now);
-            const std::size_t limit = static_cast<std::size_t>(num) - 1;
+            const bool currentIsLastChange = num > 1 && !changes.empty() && changes.back().second == InjectedCommands().Reported() && !PadReplay().first.Active();
+            const std::size_t limit = static_cast<std::size_t>(num) - (currentIsLastChange ? 0 : 1);
             const std::size_t first = changes.size() > limit ? changes.size() - limit : 0;
             int count = 0;
             for (std::size_t index = first; index < changes.size(); ++index) {
                 FillBufferedSample(data[count], slot, slot.state, changes[index].first, changes[index].second, port);
                 ApplyRecording(data[count++], changes[index].first);
+            }
+            if (count == num) {
+                FuseMotion(slot, slot.state, now);
+                return count;
             }
             FillData(data[count], slot, slot.state, now, now, injected, port);
             ApplyRecording(data[count], now);

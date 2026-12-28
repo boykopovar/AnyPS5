@@ -1620,7 +1620,7 @@ double APS5_VABI _WStod_nid_postfix(const char16_t* str, char16_t** endptr, std:
 }
 
 float APS5_VABI _WStof_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {
-    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return _Stofx_nid_postfix(text, end, pten, nullptr); });
+    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return SonyWideStofHost_nid_no_patch(text, end, pten); });
 }
 
 long double APS5_VABI _WStold_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {
