@@ -122,15 +122,20 @@ def render_recipe(recipe, report_run_id):
         lines.append("  - config files: " + ", ".join(text(item) for item in config_files))
     input_setup = recipe.get("input") or {}
     input_parts = []
-    for key in ("script", "replay", "record"):
+    for key in ("script", "replay", "record", "recording"):
         if isinstance(input_setup.get(key), str) and input_setup[key]:
             input_parts.append(f"{key}={text(input_setup[key])}")
+    loop_ms = input_setup.get("scriptLoopMs")
+    if type(loop_ms) is int and loop_ms > 0:
+        input_parts.append(f"scriptLoopMs={loop_ms}")
     if input_setup.get("live") is True:
         input_parts.append("live=true")
     if input_setup.get("keyboardIgnored") is True:
         input_parts.append("keyboardIgnored=true")
     if input_parts:
         lines.append("  - input: " + ", ".join(input_parts))
+    if input_setup.get("recordingTruncated") is True:
+        lines.append("Warning: input recording was truncated. Replay holds the last recorded state.")
     return lines
 
 
