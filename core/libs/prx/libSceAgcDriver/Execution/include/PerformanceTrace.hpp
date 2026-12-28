@@ -71,6 +71,7 @@ inline Allocations AllocationsSince(const Allocations& now, const Allocations& b
 enum class SubmitCause : std::size_t {
     LabelDeadline,
     BatchCap,
+    GpuIdle,
     GuestWait,
     EndOfSubmission,
     OpenWork,
@@ -78,7 +79,7 @@ enum class SubmitCause : std::size_t {
     Other,
 };
 
-inline constexpr std::array<std::string_view, 7> SubmitCauseNames{"label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other"};
+inline constexpr std::array<std::string_view, 8> SubmitCauseNames{"label_deadline", "batch_cap", "gpu_idle", "guest_wait", "end_of_submission", "open_work", "label_read", "other"};
 
 static_assert(SubmitCauseNames.size() == static_cast<std::size_t>(SubmitCause::Other) + 1);
 
@@ -1239,6 +1240,7 @@ private:
     static thread_local SubmitCause submitCause;
     static std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> transferred;
     static std::atomic<bool> buffering;
+    static void (*windowClosedForTest)();
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;
     static thread_local const char* localName;

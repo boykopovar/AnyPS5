@@ -95,6 +95,7 @@ public:
     Request(const Request&) = delete;
     Request& operator=(const Request&) = delete;
     int Send(const void* data, std::size_t size);
+    int SendOwned(std::vector<std::uint8_t> body);
     int Read(void* data, std::size_t size);
     int Status(int* status);
     int ContentLength(int* kind, std::uint64_t* length);
@@ -103,6 +104,7 @@ public:
     void Cancel();
     void Stop(bool terminated);
 private:
+    int SendImpl(const void* data, std::size_t size, std::vector<std::uint8_t>& nativeBody);
     struct State;
     std::unique_ptr<State> state;
 };

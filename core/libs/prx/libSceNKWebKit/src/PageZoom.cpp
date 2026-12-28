@@ -33,7 +33,7 @@ void APS5_VABI WKPageSetTextZoomFactor(const void* pageRef, double zoomFactor) {
 
 bool APS5_VABI WKPageSupportsTextZoom(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
-    return page->supportsTextZoom;
+    return page->mainFrame && !page->mainFrame->isDisplayingStandaloneImageDocument;
 }
 
 double APS5_VABI WKBundlePageGetPageZoomFactor(const void* pageRef) {

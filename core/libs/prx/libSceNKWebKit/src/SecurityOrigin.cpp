@@ -1,4 +1,6 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOrigin.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.cpp@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.cpp@7dba47c0816064cba98c0aae6bb92ffd683eac85
 /*
  * Copyright (C) 2007-2019 Apple Inc. All rights reserved.
  *
@@ -28,6 +30,8 @@
  */
 
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOrigin.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
 /*
  * Copyright (C) 2007-2018 Apple Inc. All rights reserved.
  *
@@ -57,6 +61,8 @@
  */
 
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOriginData.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.cpp@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.cpp@7dba47c0816064cba98c0aae6bb92ffd683eac85
 /*
  * Copyright (C) 2011, 2015, 2023 Apple Inc. All rights reserved.
  *
@@ -83,6 +89,8 @@
  */
 
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOriginData.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
  /*
  * Copyright (C) 2011, 2015, 2023 Apple Inc. All rights reserved.
  *
@@ -172,9 +180,11 @@
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlHelpers.hpp"
+#include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/WtfObjectIdentifier.hpp"
 
 #include <cstddef>
@@ -185,17 +195,29 @@
 #include <initializer_list>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
+using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::WebKitVersion;
 using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
+using NKWebKit::WebCoreAbi::OptionalBool;
 using NKWebKit::WebCoreAbi::OptionalPort;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
+using NKWebKit::WebCoreAbi::SecurityOrigin610;
 using NKWebKit::WebCoreAbi::SecurityOriginData;
+using NKWebKit::WebCoreAbi::SecurityOriginDataView;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
+using NKWebKit::WebCoreAbi::SecurityOriginView;
+using NKWebKit::WebCoreAbi::StorageBlockingPolicy;
+using NKWebKit::WebCoreAbi::ViewSecurityOrigin;
+using NKWebKit::WebCoreAbi::ViewSecurityOriginData;
+using NKWebKit::WebCoreAbi::WithSecurityOriginLayout;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
@@ -312,29 +334,6 @@ String LowercaseOrEmpty(StringView view) {
     return _ZNK3WTF10StringView23convertToASCIILowercaseEv(&view);
 }
 
-std::uint32_t Kind(const SecurityOriginData& data) {
-    if (data.index == std::numeric_limits<std::uint32_t>::max()) throw std::logic_error("valueless WebCore::SecurityOriginData");
-    if (data.index > kSecurityOriginOpaqueIndex) throw std::logic_error("invalid WebCore::SecurityOriginData index");
-    return data.index;
-}
-
-bool IsOpaque(const SecurityOriginData& data) {
-    return Kind(data) == kSecurityOriginOpaqueIndex;
-}
-
-const String& Protocol(const SecurityOriginData& data) {
-    return IsOpaque(data) ? EmptyString() : data.storage.tuple.protocol;
-}
-
-const String& Host(const SecurityOriginData& data) {
-    return IsOpaque(data) ? EmptyString() : data.storage.tuple.host;
-}
-
-OptionalPort Port(const SecurityOriginData& data) {
-    if (IsOpaque(data) || !data.storage.tuple.port.hasValue) return {0, false};
-    return data.storage.tuple.port;
-}
-
 bool EqualPorts(OptionalPort a, OptionalPort b) {
     return a.hasValue == b.hasValue && (!a.hasValue || a.value == b.value);
 }
@@ -343,84 +342,107 @@ bool EqualIdentifiers(const OpaqueOriginIdentifier& a, const OpaqueOriginIdentif
     return a.object == b.object && a.processIdentifier == b.processIdentifier;
 }
 
-bool SameOpaqueOriginIdentifier(const SecurityOriginData& a, const SecurityOriginData& b) {
-    const bool opaque = IsOpaque(a);
-    if (opaque != IsOpaque(b)) return false;
-    return !opaque || EqualIdentifiers(a.storage.opaque, b.storage.opaque);
+bool SameOpaqueOriginIdentifier(const SecurityOriginDataView& a, const SecurityOriginDataView& b) {
+    return a.opaque && b.opaque && EqualIdentifiers(*a.opaque, *b.opaque);
 }
 
-bool EqualData(const SecurityOriginData& a, const SecurityOriginData& b) {
-    if (&a == &b) return true;
-    if (Kind(a) != Kind(b)) return false;
-    if (IsOpaque(a)) return EqualIdentifiers(a.storage.opaque, b.storage.opaque);
-    const auto& first = a.storage.tuple;
-    const auto& second = b.storage.tuple;
-    return Equal(first.protocol, second.protocol) && Equal(first.host, second.host) && EqualPorts(Port(a), Port(b));
-}
-
-void DestroyData(SecurityOriginData& data) {
-    if (data.index == kSecurityOriginTupleIndex) data.storage.tuple.~SecurityOriginTuple();
-    data.storage.opaque = {};
-    data.index = kSecurityOriginOpaqueIndex;
-}
-
-void SetTuple(SecurityOriginData& data, String&& protocol, String&& host, OptionalPort port) {
-    DestroyData(data);
-    new (&data.storage.tuple) SecurityOriginTuple{std::move(protocol), std::move(host), port};
-    data.index = kSecurityOriginTupleIndex;
-}
-
-void SetOpaque(SecurityOriginData& data, OpaqueOriginIdentifier identifier) {
-    DestroyData(data);
-    data.storage.opaque = identifier;
-    data.index = kSecurityOriginOpaqueIndex;
+bool EqualData(const SecurityOriginDataView& a, const SecurityOriginDataView& b) {
+    if (a.opaque || b.opaque) return SameOpaqueOriginIdentifier(a, b);
+    return Equal(a.protocol, b.protocol) && Equal(a.host, b.host) && EqualPorts(a.port, b.port);
 }
 
 OpaqueOriginIdentifier GenerateOpaqueOriginIdentifier() {
     return {NKWebKit::WtfAbi::GenerateObjectIdentifier(), _ZN7WebCore7Process10identifierEv()};
 }
 
-void IsolatedCopyData(SecurityOriginData& destination, const SecurityOriginData& source) {
-    if (IsOpaque(source)) return SetOpaque(destination, source.storage.opaque);
-    const auto& tuple = source.storage.tuple;
-    SetTuple(destination, IsolatedCopy(tuple.protocol), IsolatedCopy(tuple.host), tuple.port);
-}
-
-void Destroy(SecurityOrigin* origin) {
-    DestroyData(origin->data);
-    origin->domain.~String();
-    origin->filePath.~String();
-    _ZN3WTF8fastFreeEPv(origin);
-}
-
-class PendingOrigin {
-public:
-    PendingOrigin() : origin(new (_ZN3WTF10fastMallocEm(sizeof(SecurityOrigin))) SecurityOrigin{}) {
-        origin->refCount.store(1);
-        origin->data.storage.opaque = {};
-        origin->data.index = kSecurityOriginOpaqueIndex;
-    }
-    PendingOrigin(const PendingOrigin&) = delete;
-    PendingOrigin& operator=(const PendingOrigin&) = delete;
-    ~PendingOrigin() {
-        if (origin) Destroy(origin);
-    }
-    SecurityOrigin* operator->() const { return origin; }
-    SecurityOrigin& operator*() const { return *origin; }
-    OriginRef Release() { return OriginRef(*std::exchange(origin, nullptr)); }
-
-private:
-    SecurityOrigin* origin;
+struct OriginData {
+    std::optional<OpaqueOriginIdentifier> opaque;
+    String protocol;
+    String host;
+    OptionalPort port{};
 };
 
-const SecurityOrigin& Checked(const SecurityOrigin* origin) {
-    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return *origin;
+struct Origin {
+    OriginData data;
+    String domain;
+    String filePath;
+    bool isUnique{};
+    bool universalAccess{};
+    bool domainWasSetInDOM{};
+    bool canLoadLocalResources{};
+    StorageBlockingPolicy storageBlockingPolicy{};
+    bool enforcesFilePathSeparation{};
+    bool needsStorageAccessFromFileURLsQuirk{};
+    OptionalBool isPotentiallyTrustworthy{};
+    bool isLocal{};
+};
+
+template<typename TTuple>
+void StoreData(TTuple* destination, OriginData&& data) {
+    auto* const tuple = new (destination) TTuple{std::move(data.protocol), std::move(data.host), {}};
+    tuple->port.hasValue = data.port.hasValue;
+    tuple->port.value = data.port.value;
 }
 
-const SecurityOriginData& Checked(const SecurityOriginData* data) {
+void StoreData(SecurityOriginData* destination, OriginData&& data) {
+    if (data.opaque) new (&destination->storage.opaque) OpaqueOriginIdentifier(*data.opaque);
+    else StoreData(&destination->storage.tuple, std::move(data));
+    destination->index = data.opaque ? kSecurityOriginOpaqueIndex : kSecurityOriginTupleIndex;
+}
+
+OriginRef Store(Origin&& value) {
+    return WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        auto* const origin = new (_ZN3WTF10fastMallocEm(sizeof(TOrigin))) TOrigin{};
+        origin->refCount.store(1);
+        StoreData(&origin->data, std::move(value.data));
+        origin->domain = std::move(value.domain);
+        origin->filePath = std::move(value.filePath);
+        if constexpr (!std::is_same_v<TOrigin, SecurityOrigin>) {
+            origin->isUnique = value.isUnique;
+            origin->storageBlockingPolicy = static_cast<decltype(origin->storageBlockingPolicy)>(value.storageBlockingPolicy);
+        }
+        origin->universalAccess = value.universalAccess;
+        origin->domainWasSetInDOM = value.domainWasSetInDOM;
+        origin->canLoadLocalResources = value.canLoadLocalResources;
+        origin->enforcesFilePathSeparation = value.enforcesFilePathSeparation;
+        origin->needsStorageAccessFromFileURLsQuirk = value.needsStorageAccessFromFileURLsQuirk;
+        if constexpr (std::is_same_v<TOrigin, SecurityOrigin610>) origin->isPotentiallyTrustworthy = value.isPotentiallyTrustworthy.value;
+        else origin->isPotentiallyTrustworthy = value.isPotentiallyTrustworthy;
+        origin->isLocal = value.isLocal;
+        return OriginRef(reinterpret_cast<SecurityOrigin&>(*origin));
+    });
+}
+
+void Destroy(SecurityOrigin* object) {
+    WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        if constexpr (std::is_same_v<TOrigin, SecurityOrigin>) {
+            if (object->data.index == kSecurityOriginTupleIndex) object->data.storage.tuple.~SecurityOriginTuple();
+        }
+        reinterpret_cast<TOrigin*>(object)->~TOrigin();
+    });
+    _ZN3WTF8fastFreeEPv(object);
+}
+
+SecurityOriginData* StoreResult(SecurityOriginData* result, OriginData&& data) {
+    if (!result) throw std::invalid_argument("null WebCore::SecurityOriginData result");
+    WithSecurityOriginLayout([&]<typename TOrigin>(std::type_identity<TOrigin>) {
+        StoreData(reinterpret_cast<decltype(TOrigin::data)*>(result), std::move(data));
+    });
+    return result;
+}
+
+OriginData IsolatedCopy(const SecurityOriginDataView& data) {
+    return {data.opaque, IsolatedCopy(data.protocol), IsolatedCopy(data.host), data.port};
+}
+
+SecurityOriginView Checked(const SecurityOrigin* origin) {
+    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
+    return ViewSecurityOrigin(*origin);
+}
+
+SecurityOriginDataView Checked(const SecurityOriginData* data) {
     if (!data) throw std::invalid_argument("null WebCore::SecurityOriginData");
-    return *data;
+    return ViewSecurityOriginData(*data);
 }
 
 const URL& Checked(const URL* url) {
@@ -445,78 +467,104 @@ bool ShouldTreatURLSchemeAsLocal(const String& scheme) {
     return _ZN7WebCore20LegacySchemeRegistry27shouldTreatURLSchemeAsLocalERKN3WTF6StringE(scheme);
 }
 
-bool ShouldTreatAsOpaqueOrigin(const URL& url) {
+bool IsLocalHostOrLoopbackIPAddress(StringView host) {
+    if (!host.data) host.length = 0;
+    if (IsLoopbackIPAddress(host)) return true;
+    if (host.length == 9 && MatchesAt(host, 0, "localhost", 9, true)) return true;
+    constexpr std::size_t suffixLength = 10;
+    return ProgramWebKitVersion() != WebKitVersion::V610 && host.length >= suffixLength && MatchesAt(host, host.length - suffixLength, ".localhost", suffixLength, true);
+}
+
+bool ShouldTreatAsPotentiallyTrustworthy(const String& protocol, StringView host) {
+    return NKWebKit::WebCoreAbi::ShouldTreatURLSchemeAsSecure(protocol.impl) || IsLocalHostOrLoopbackIPAddress(host) || ShouldTreatURLSchemeAsLocal(protocol);
+}
+
+bool ShouldTreatAsUniqueOrigin(const URL& url) {
     if (!UrlIsValid(url)) return true;
     const bool schemeRequiresHost = (url.bits & 2) || ProtocolIs(url, "ftp");
     if (schemeRequiresHost && !_ZNK3WTF3URL4hostEv(&url).length) return true;
     const auto protocol = Concatenate({_ZNK3WTF3URL8protocolEv(&url)});
     if (NKWebKit::WebCoreAbi::ShouldTreatURLSchemeAsNoAccess(protocol.impl)) return true;
-    return !HasSpecialScheme(url);
+    return ProgramWebKitVersion() != WebKitVersion::V610 && !HasSpecialScheme(url);
 }
 
-void InitializeShared(SecurityOrigin& origin) {
-    const auto& protocol = Protocol(origin.data);
-    origin.isLocal = ShouldTreatURLSchemeAsLocal(protocol);
-    origin.domain = Host(origin.data);
-    const auto port = Port(origin.data);
-    if (port.hasValue) {
-        const auto view = ViewOf(protocol);
-        if (_ZN3WTF24isDefaultPortForProtocolEtNS_10StringViewE(port.value, {view.data, view.length, view.is8Bit})) origin.data.storage.tuple.port = {0, false};
-    }
+Origin UniqueOrigin() {
+    Origin origin;
+    origin.data = {std::nullopt, EmptyString(), EmptyString(), {0, false}};
+    if (ProgramWebKitVersion() == WebKitVersion::V616) origin.data.opaque = GenerateOpaqueOriginIdentifier();
+    origin.domain = EmptyString();
+    origin.isUnique = true;
+    origin.isPotentiallyTrustworthy = {false, true};
+    return origin;
+}
+
+bool IsDefaultPort(std::uint16_t port, const String& protocol) {
+    const auto view = ViewOf(protocol);
+    return _ZN3WTF24isDefaultPortForProtocolEtNS_10StringViewE(port, {view.data, view.length, view.is8Bit});
+}
+
+void InitializeShared(Origin& origin) {
+    origin.isLocal = ShouldTreatURLSchemeAsLocal(origin.data.protocol);
+    origin.domain = origin.data.host;
+    if (origin.data.port.hasValue && IsDefaultPort(origin.data.port.value, origin.data.protocol)) origin.data.port = {0, false};
     origin.canLoadLocalResources = origin.isLocal;
 }
 
-void InitializeOpaque(SecurityOrigin& origin) {
-    SetOpaque(origin.data, GenerateOpaqueOriginIdentifier());
-    origin.domain = EmptyString();
-    origin.isPotentiallyTrustworthy = {false, true};
-}
-
-OriginRef CreateFromURL(const URL& url, const char* caller) {
-    if (ProtocolIs(url, "blob")) NotImplemented_nid_no_patch(caller);
-    PendingOrigin origin;
-    if (ShouldTreatAsOpaqueOrigin(url)) {
-        InitializeOpaque(*origin);
-        return origin.Release();
-    }
-    const auto protocol = _ZNK3WTF3URL8protocolEv(&url);
+Origin OriginWithPartsOf(const URL& url) {
     const auto host = _ZNK3WTF3URL4hostEv(&url);
     const auto port = NKWebKit::WtfAbi::PortOf(url);
-    if (!url.impl) SetTuple(origin->data, String(), String(), {0, false});
-    else if (!protocol.length && !host.length && !port) SetOpaque(origin->data, GenerateOpaqueOriginIdentifier());
-    else SetTuple(origin->data, LowercaseOrEmpty(protocol), LowercaseOrEmpty(host), {port.value_or(0), port.has_value()});
-    InitializeShared(*origin);
-    if (origin->canLoadLocalResources) origin->filePath = _ZNK3WTF3URL14fileSystemPathEv(&url);
-    return origin.Release();
+    Origin origin;
+    origin.data = {std::nullopt, LowercaseOrEmpty(_ZNK3WTF3URL8protocolEv(&url)), LowercaseOrEmpty(host), {port.value_or(0), port.has_value()}};
+    InitializeShared(origin);
+    if (origin.canLoadLocalResources) origin.filePath = _ZNK3WTF3URL14fileSystemPathEv(&url);
+    if (ProgramWebKitVersion() == WebKitVersion::V610) origin.isPotentiallyTrustworthy = {ShouldTreatAsPotentiallyTrustworthy(origin.data.protocol, host), true};
+    return origin;
 }
 
-String DataToString(const SecurityOriginData& data) {
-    const auto& protocol = Protocol(data);
-    if (EqualsLiteral(protocol, "file", false)) return Concatenate({Literal("file://")});
-    const auto& host = Host(data);
-    if (IsEmpty(protocol) && IsEmpty(host)) return String();
-    const auto port = Port(data);
-    if (!port.hasValue) return Concatenate({ViewOf(protocol), Literal("://"), ViewOf(host)});
-    const auto digits = std::to_string(port.value);
-    return Concatenate({ViewOf(protocol), Literal("://"), ViewOf(host), Literal(":"), Literal(digits.c_str())});
+Origin OriginOfURL(const URL& url, const char* caller) {
+    if (ProtocolIs(url, "blob")) NotImplemented_nid_no_patch(caller);
+    return ShouldTreatAsUniqueOrigin(url) ? UniqueOrigin() : OriginWithPartsOf(url);
 }
 
-OriginRef CreateFromData(const SecurityOriginData& data, const char* caller) {
-    PendingOrigin origin;
-    IsolatedCopyData(origin->data, data);
-    InitializeShared(*origin);
-    if (origin->canLoadLocalResources) {
-        if (!EqualsLiteral(Protocol(origin->data), "file", false)) NotImplemented_nid_no_patch(caller);
-        origin->filePath = Concatenate({Literal("/")});
+Origin OriginOfBlobURLWithHost() {
+    return ProgramWebKitVersion() == WebKitVersion::V610 ? OriginWithPartsOf({}) : UniqueOrigin();
+}
+
+String DataToString(const SecurityOriginDataView& data) {
+    if (EqualsLiteral(data.protocol, "file", false)) return Concatenate({Literal("file://")});
+    if (ProgramWebKitVersion() != WebKitVersion::V610 && IsEmpty(data.protocol) && IsEmpty(data.host)) return String();
+    if (!data.port.hasValue) return Concatenate({ViewOf(data.protocol), Literal("://"), ViewOf(data.host)});
+    const auto digits = std::to_string(data.port.value);
+    return Concatenate({ViewOf(data.protocol), Literal("://"), ViewOf(data.host), Literal(":"), Literal(digits.c_str())});
+}
+
+OriginRef CreateFromData(const SecurityOriginDataView& data, const char* caller) {
+    Origin origin;
+    origin.data = IsolatedCopy(data);
+    InitializeShared(origin);
+    if (origin.canLoadLocalResources) {
+        if (!EqualsLiteral(origin.data.protocol, "file", false)) NotImplemented_nid_no_patch(caller);
+        origin.filePath = Concatenate({Literal("/")});
     }
-    return origin.Release();
+    return Store(std::move(origin));
 }
 
-bool PassesFileCheck(const SecurityOrigin& origin, const SecurityOrigin& other) {
+OriginRef CreateFromParts(const SecurityOriginDataView& data, const char* caller) {
+    const auto text = Concatenate({ViewOf(data.protocol), Literal("://"), ViewOf(data.host), Literal("/")});
+    const URL base{};
+    URL url{};
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &text, nullptr);
+    const String owner(url.impl);
+    auto origin = ProtocolIs(url, "blob") ? OriginOfBlobURLWithHost() : OriginOfURL(url, caller);
+    if (data.port.hasValue && !IsDefaultPort(data.port.value, data.protocol)) origin.data.port = data.port;
+    return Store(std::move(origin));
+}
+
+bool PassesFileCheck(const SecurityOriginView& origin, const SecurityOriginView& other) {
     return !origin.enforcesFilePathSeparation && !other.enforcesFilePathSeparation;
 }
 
-bool IsSameSchemeHostPort(const SecurityOrigin& origin, const SecurityOrigin& other) {
+bool IsSameSchemeHostPort(const SecurityOriginView& origin, const SecurityOriginView& other) {
     if (!EqualData(origin.data, other.data)) return false;
     if (origin.isLocal && !PassesFileCheck(origin, other)) return false;
     return true;
@@ -531,14 +579,14 @@ bool EndsWith(const StringView& view, const StringView& suffix) {
     return true;
 }
 
-bool MatchesOriginAccessEntry(const SecurityOrigin& origin, const String& domainSuffix, bool treatIPAddressAsDomain) {
-    const auto entryProtocol = _ZNK3WTF6String23convertToASCIILowercaseEv(&Protocol(origin.data));
+bool MatchesOriginAccessEntry(const SecurityOriginView& origin, const String& domainSuffix, bool treatIPAddressAsDomain) {
+    const auto entryProtocol = _ZNK3WTF6String23convertToASCIILowercaseEv(&origin.data.protocol);
     const auto entryHost = _ZNK3WTF6String23convertToASCIILowercaseEv(&domainSuffix);
     const auto entryHostView = ViewOf(entryHost);
     const bool entryHostIsIPAddress = _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(entryHostView);
-    if (!Equal(entryProtocol, Protocol(origin.data))) return false;
+    if (!Equal(entryProtocol, origin.data.protocol)) return false;
     if (IsEmpty(entryHost)) return true;
-    const auto& host = Host(origin.data);
+    const auto& host = origin.data.host;
     if (Equal(entryHost, host)) return true;
     const auto hostView = ViewOf(host);
     if (!treatIPAddressAsDomain && (entryHostIsIPAddress || _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(hostView))) return false;
@@ -561,27 +609,21 @@ void SecurityOrigin::deref() const {
 extern "C" {
 
 bool APS5_VABI _ZN7WebCore14SecurityOrigin30isLocalHostOrLoopbackIPAddressEN3WTF10StringViewE(StringView host) {
-    if (!host.data) host.length = 0;
-    if (IsLoopbackIPAddress(host)) return true;
-    if (host.length == 9 && MatchesAt(host, 0, "localhost", 9, true)) return true;
-    constexpr std::size_t suffixLength = 10;
-    return host.length >= suffixLength && MatchesAt(host, host.length - suffixLength, ".localhost", suffixLength, true);
+    return IsLocalHostOrLoopbackIPAddress(host);
 }
 
 OriginRef APS5_VABI _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(const URL* url) {
-    return CreateFromURL(Checked(url), __func__);
+    return Store(OriginOfURL(Checked(url), __func__));
 }
 
 OriginRef APS5_VABI _ZN7WebCore14SecurityOrigin12createUniqueEv() {
-    PendingOrigin origin;
-    InitializeOpaque(*origin);
-    return origin.Release();
+    return Store(UniqueOrigin());
 }
 
 String APS5_VABI _ZNK7WebCore14SecurityOrigin8toStringEv(const SecurityOrigin* self) {
-    const auto& origin = Checked(self);
-    if (IsOpaque(origin.data)) return Concatenate({Literal("null")});
-    if (EqualsLiteral(Protocol(origin.data), "file", false) && origin.enforcesFilePathSeparation) return Concatenate({Literal("null")});
+    const auto origin = Checked(self);
+    if (origin.isUnique) return Concatenate({Literal("null")});
+    if (EqualsLiteral(origin.data.protocol, "file", false) && origin.enforcesFilePathSeparation) return Concatenate({Literal("null")});
     return DataToString(origin.data);
 }
 
@@ -590,26 +632,19 @@ String APS5_VABI _ZNK7WebCore14SecurityOrigin11toRawStringEv(const SecurityOrigi
 }
 
 OriginRef APS5_VABI _ZNK7WebCore14SecurityOrigin12isolatedCopyEv(const SecurityOrigin* self) {
-    const auto& source = Checked(self);
-    PendingOrigin origin;
-    IsolatedCopyData(origin->data, source.data);
-    origin->domain = IsolatedCopy(source.domain);
-    origin->filePath = IsolatedCopy(source.filePath);
-    origin->universalAccess = source.universalAccess;
-    origin->domainWasSetInDOM = source.domainWasSetInDOM;
-    origin->canLoadLocalResources = source.canLoadLocalResources;
-    origin->enforcesFilePathSeparation = source.enforcesFilePathSeparation;
-    origin->needsStorageAccessFromFileURLsQuirk = source.needsStorageAccessFromFileURLsQuirk;
-    origin->isPotentiallyTrustworthy = source.isPotentiallyTrustworthy;
-    origin->isLocal = source.isLocal;
-    return origin.Release();
+    const auto source = Checked(self);
+    return Store({
+        IsolatedCopy(source.data), IsolatedCopy(source.domain), IsolatedCopy(source.filePath), source.isUnique, source.universalAccess,
+        source.domainWasSetInDOM, source.canLoadLocalResources, source.storageBlockingPolicy.value_or(StorageBlockingPolicy::AllowAll),
+        source.enforcesFilePathSeparation, source.needsStorageAccessFromFileURLsQuirk, source.isPotentiallyTrustworthy, source.isLocal,
+    });
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin5equalEPKS0_(const SecurityOrigin* self, const SecurityOrigin* other) {
-    const auto& origin = Checked(self);
-    const auto& second = Checked(other);
-    if (&origin == &second) return true;
-    if (IsOpaque(origin.data) || IsOpaque(second.data)) return SameOpaqueOriginIdentifier(origin.data, second.data);
+    const auto origin = Checked(self);
+    const auto second = Checked(other);
+    if (self == other) return true;
+    if (origin.data.opaque || second.data.opaque) return SameOpaqueOriginIdentifier(origin.data, second.data);
     if (!IsSameSchemeHostPort(origin, second)) return false;
     if (origin.domainWasSetInDOM != second.domainWasSetInDOM) return false;
     if (origin.domainWasSetInDOM && !Equal(origin.domain, second.domain)) return false;
@@ -617,10 +652,10 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin5equalEPKS0_(const SecurityOrigin* se
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin14isSameOriginAsERKS0_(const SecurityOrigin* self, const SecurityOrigin* other) {
-    const auto& origin = Checked(self);
-    const auto& second = Checked(other);
-    if (&origin == &second) return true;
-    if (IsOpaque(origin.data) || IsOpaque(second.data)) return SameOpaqueOriginIdentifier(origin.data, second.data);
+    const auto origin = Checked(self);
+    const auto second = Checked(other);
+    if (self == other) return true;
+    if (origin.isUnique || second.isUnique) return SameOpaqueOriginIdentifier(origin.data, second.data);
     return IsSameSchemeHostPort(origin, second);
 }
 
@@ -629,22 +664,23 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin20isSameSchemeHostPortERKS0_(const Se
 }
 
 String APS5_VABI _ZNK7WebCore14SecurityOrigin23domainForCachePartitionEv(const SecurityOrigin* self) {
-    const auto& origin = Checked(self);
-    const auto& protocol = Protocol(origin.data);
-    if (EqualsLiteral(protocol, "http", false) || EqualsLiteral(protocol, "https", false)) return Host(origin.data);
-    if (NKWebKit::WebCoreAbi::ShouldPartitionCacheForURLScheme(protocol.impl)) return Host(origin.data);
+    const auto origin = Checked(self);
+    if (origin.storageBlockingPolicy && *origin.storageBlockingPolicy != StorageBlockingPolicy::BlockThirdParty) return EmptyString();
+    const auto& protocol = origin.data.protocol;
+    if (EqualsLiteral(protocol, "http", false) || EqualsLiteral(protocol, "https", false)) return origin.data.host;
+    if (NKWebKit::WebCoreAbi::ShouldPartitionCacheForURLScheme(protocol.impl)) return origin.data.host;
     return EmptyString();
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(const SecurityOrigin* self, const String* domainSuffix, bool treatIPAddressAsDomain) {
-    const auto& origin = Checked(self);
+    const auto origin = Checked(self);
     NKWebKit::WtfAbi::StringImpl* impl = nullptr;
     if (!domainSuffix || !GuestCopyIn_nid_no_patch(&impl, domainSuffix, sizeof(impl))) throw std::invalid_argument("null WTF::String");
     ShareGuestStringImpl(impl);
     const String suffix(impl);
     if (IsEmpty(suffix)) return false;
     if (!MatchesOriginAccessEntry(origin, suffix, treatIPAddressAsDomain)) return false;
-    if (suffix.impl->length == ViewOf(Host(origin.data)).length) return true;
+    if (suffix.impl->length == ViewOf(origin.data.host).length) return true;
     return !_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&suffix);
 }
 
@@ -653,33 +689,25 @@ String APS5_VABI _ZNK7WebCore18SecurityOriginData8toStringEv(const SecurityOrigi
 }
 
 String APS5_VABI _ZNK7WebCore18SecurityOriginData18databaseIdentifierEv(const SecurityOriginData* self) {
-    const auto& data = Checked(self);
-    const auto& protocol = Protocol(data);
-    if (EqualsLiteral(protocol, "file", true)) return Concatenate({Literal("file__0")});
-    const auto host = _ZN3WTF14FileSystemImpl17encodeForFileNameERKNS_6StringE(&Host(data));
-    const auto digits = std::to_string(Port(data).value);
-    return Concatenate({ViewOf(protocol), Literal("_"), ViewOf(host), Literal("_"), Literal(digits.c_str())});
+    const auto data = Checked(self);
+    if (EqualsLiteral(data.protocol, "file", true)) return Concatenate({Literal("file__0")});
+    const auto host = _ZN3WTF14FileSystemImpl17encodeForFileNameERKNS_6StringE(&data.host);
+    const auto digits = std::to_string(data.port.value);
+    return Concatenate({ViewOf(data.protocol), Literal("_"), ViewOf(host), Literal("_"), Literal(digits.c_str())});
 }
 
 OriginRef APS5_VABI _ZNK7WebCore18SecurityOriginData14securityOriginEv(const SecurityOriginData* self) {
-    return CreateFromData(Checked(self), __func__);
+    const auto data = Checked(self);
+    return ProgramWebKitVersion() == WebKitVersion::V616 ? CreateFromData(data, __func__) : CreateFromParts(data, __func__);
 }
 
-SecurityOriginData APS5_VABI _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(const SecurityOriginData* self) {
-    SecurityOriginData result;
-    result.index = kSecurityOriginOpaqueIndex;
-    IsolatedCopyData(result, Checked(self));
-    return result;
+SecurityOriginData* APS5_VABI _ZNK7WebCore18SecurityOriginData12isolatedCopyEv(SecurityOriginData* result, const SecurityOriginData* self) {
+    return StoreResult(result, IsolatedCopy(Checked(self)));
 }
 
-SecurityOriginData APS5_VABI _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(void* frame) {
-    if (!frame) {
-        SecurityOriginData result;
-        new (&result.storage.tuple) SecurityOriginTuple{};
-        result.index = kSecurityOriginTupleIndex;
-        return result;
-    }
-    NotImplemented_nid_no_patch(__func__);
+SecurityOriginData* APS5_VABI _ZN7WebCore18SecurityOriginData9fromFrameEPNS_5FrameE(SecurityOriginData* result, void* frame) {
+    if (frame) NotImplemented_nid_no_patch(__func__);
+    return StoreResult(result, {});
 }
 
 }
