@@ -2568,7 +2568,11 @@ std::uint32_t EmitFPMul16x2(SpirvEmitterState& state, std::uint32_t arg0, std::u
 
 std::uint32_t EmitFPFma16x2(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2) {
     const auto f16x2 = TypeF16x2(state);
-    if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityFMAKHR)) == state.supportedCapabilities.end()) FailEmit("packed f16 fma needs FMAKHR");
+    if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityFMAKHR)) == state.supportedCapabilities.end()) {
+        if (!state.float16FusedFma) FailEmit("packed f16 fma needs FMAKHR or a device whose f16 Fma is fused");
+        const auto fused = EmitExt(state, f16x2, GLSLstd450Fma, {Unary(state, spv::OpBitcast, f16x2, arg0), Unary(state, spv::OpBitcast, f16x2, arg1), Unary(state, spv::OpBitcast, f16x2, arg2)});
+        return Unary(state, spv::OpBitcast, TypeU32(state), Exact(state, fused));
+    }
     state.module.EmitCapability(spv::CapabilityFMAKHR);
     state.module.EmitExtension("SPV_KHR_fma");
     const auto result = state.module.AllocateId();
