@@ -2730,7 +2730,41 @@ int APS5_VABI sceAjmDecAt9ParseConfigData(const void* config_data, AjmDecAt9Conf
 }
 
 int APS5_VABI sceAjmDecMp3ParseFrame(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
-    return ParseMp3Header(stream, streamSize, parseOfl, frame);
+    if (!stream || streamSize < 4 || !frame) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    const auto copyIn = [](void* dst, const void* src, std::size_t bytes) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(dst, src, bytes);
+        errno = savedErrno;
+        return copied;
+    };
+    std::array<std::uint8_t, 4> header{};
+    if (!copyIn(header.data(), stream, header.size())) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    AjmDecMp3ParseFrame localFrame{};
+    const int parsed = ParseMp3Header(header.data(), static_cast<std::uint32_t>(header.size()), 0, &localFrame);
+    if (parsed != 0) return parsed;
+    if (parseOfl != 0) {
+        const std::size_t firstBytes = std::min<std::size_t>(streamSize, localFrame.frame_size);
+        std::vector<std::uint8_t> localStream(firstBytes);
+        if (!copyIn(localStream.data(), stream, firstBytes)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+        if (parseOfl == 1 && localFrame.frame_size < streamSize && streamSize - localFrame.frame_size >= 4) {
+            std::array<std::uint8_t, 4> nextHeader{};
+            AjmDecMp3ParseFrame nextFrame{};
+            if (copyIn(nextHeader.data(), stream + localFrame.frame_size, nextHeader.size()) &&
+                ParseMp3Header(nextHeader.data(), static_cast<std::uint32_t>(nextHeader.size()), 0, &nextFrame) == 0) {
+                const std::size_t secondBytes = std::min<std::size_t>(streamSize - localFrame.frame_size, nextFrame.frame_size);
+                localStream.resize(localFrame.frame_size + secondBytes);
+                if (!copyIn(localStream.data() + localFrame.frame_size, stream + localFrame.frame_size, secondBytes)) {
+                    localStream.resize(firstBytes);
+                }
+            }
+        }
+        ParseMp3Header(localStream.data(), static_cast<std::uint32_t>(localStream.size()), parseOfl, &localFrame);
+    }
+    const int savedErrno = errno;
+    const bool copiedOut = GuestCopyOut_nid_no_patch(frame, &localFrame, sizeof(localFrame));
+    errno = savedErrno;
+    if (!copiedOut) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    return 0;
 }
 
 int APS5_VABI sceAjmBatchInitialize(void* buffer, size_t size, AjmBatchInfo* info) {
