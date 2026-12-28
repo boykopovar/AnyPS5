@@ -562,6 +562,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TrophyOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DepthSurface.cpp
@@ -741,6 +742,7 @@ target_include_directories(libSceAgcDriver INTERFACE
 )
 
 target_link_libraries(libSceAgcDriver PRIVATE
+        libSceNpTrophy2
         shader_recompiler_agc_driver
         decoder_png
         SDL2-static

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,10 @@ struct NpTrophy2Unlock {
     std::uint32_t serviceLabel = 0;
     std::int32_t trophyId = 0;
     std::uint64_t tick = 0;
+    std::string_view gameTitle;
+    std::string_view trophyName;
+    std::int32_t grade = 0;
+    std::string_view icon;
 };
 
 using NpTrophy2UnlockListener = void (*)(void* context, const NpTrophy2Unlock& unlock);
