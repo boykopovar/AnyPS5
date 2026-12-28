@@ -317,13 +317,13 @@ def closed_with_label(repo, base="main"):
         connection = page["data"]["repository"]["pullRequests"]
         closed += [node["number"] for node in listed(connection)]
         if not connection["pageInfo"]["hasNextPage"]:
-            return closed
+            return list(dict.fromkeys(closed))
         after = pagination_cursor(connection, seen, "closed pull request")
 
 
 def apply(repo, prs, queue, dry_run, closed=()):
     chosen = {pr["number"] for pr in queue}
-    changes = [(number, "--remove-label") for number in closed]
+    changes = [(number, "--remove-label") for number in dict.fromkeys(closed)]
     for pr in prs:
         if pr["number"] in chosen and QUEUE_LABEL not in pr["labels"]:
             changes.append((pr["number"], "--add-label"))
@@ -368,6 +368,11 @@ def main(argv=None):
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         parser.error(f"cannot read pull requests: {error}")
+    open_numbers = {pr["number"] for pr in prs}
+    inconsistent = sorted(open_numbers & set(closed))
+    if inconsistent:
+        numbers = ", ".join(f"#{number}" for number in inconsistent)
+        parser.error(f"open and closed pull request snapshots disagree for {numbers}; retry the queue update")
     if args.author is not None:
         mine = sorted((pr for pr in prs if pr["author"].casefold() == args.author.casefold()), key=lambda pr: pr["number"])
         for pr in mine:

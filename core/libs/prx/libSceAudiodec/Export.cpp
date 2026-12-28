@@ -166,6 +166,7 @@ std::int32_t loadCreateCtrl(const AudiodecCtrl* guestCtrl, std::uint32_t codecTy
     if (!copyIn(&param, localCtrl.pParam, paramSize)) return ERROR_INVALID_PARAM_POINTER;
     if (!copyIn(&info, localCtrl.pBsiInfo, infoSize)) return ERROR_INVALID_BSI_INFO_POINTER;
     infoSizeOut = infoSize;
+    if (codecType == TYPE_AT9 && !Audiodec::ValidAt9Config(param.at9.ui_config_data)) return ERROR_AT9_INVALID_CONFIG_DATA;
     return validateWordSize(wordSizeOf(&param), codecType);
 }
 
@@ -396,10 +397,9 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
         if (!writableGuest(pcmItem.p_pcm_addr, std::min<std::size_t>(pcmItem.ui_pcm_size, instance->maxFramePcmBytes))) return ERROR_INVALID_PCM_POINTER;
     }
 
-    instance->retry.ClearUnlessRetried(auData.data(), auData.size());
     const Audiodec::DecodeResult decoded = instance->codecType == TYPE_AT9
         ? instance->decoder->Decode(auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size)
-        : instance->retry.Decode(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
+        : instance->retry.DecodeReplacing(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
     if (decoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return ERROR_INVALID_PCM_SIZE;
     if (decoded.status != Audiodec::DecodeStatus::Ok) {
         if (instance->codecType == TYPE_M4AAC) {
