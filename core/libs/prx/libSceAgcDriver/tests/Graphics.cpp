@@ -11380,9 +11380,9 @@ void countTableWalk(int point) {
     tableWalks += point == 1 ? 1u : 0u;
 }
 
-void comparedTableCollectTests() {
+bool comparedTableCollectTests() {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    if (!AgcDriver::GuestMemory::WriteWatched()) return;
+    if (!AgcDriver::GuestMemory::WriteWatched()) return false;
     MixedTable memory;
     {
         ComparedTable table(memory.Addresses());
@@ -11400,6 +11400,7 @@ void comparedTableCollectTests() {
     }
     Require(mock.live == 0, "the collected table leaked Vulkan objects");
     std::puts("compared table collect tests passed");
+    return true;
 }
 
 struct ModuleShape {
@@ -21497,8 +21498,9 @@ int main(int argc, char** argv) {
             return 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--compared-table-collect") {
-            comparedTableCollectTests();
-            return 0;
+            if (comparedTableCollectTests()) return 0;
+            std::puts("skipped, guest writes are not watched: compared table collection not tested");
+            return 77;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
