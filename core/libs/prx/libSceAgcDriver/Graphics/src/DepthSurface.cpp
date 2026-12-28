@@ -6298,7 +6298,13 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
         });
     };
     auto found = match(true);
-    if (found == groups.end()) {
+    const auto requirePlanesFree = [&] {
+        lock.unlock();
+        for (const auto& slice : slices) requireNativePlanesFree(slice);
+        lock.lock();
+    };
+    if (found == groups.end() && !slicesOfOneImage(context, slices).empty()) {
+        requirePlanesFree();
         if (auto shared = slicesOfOneImage(context, slices); !shared.empty()) {
             groups.push_back(std::make_unique<LayeredDepth>(context, target, std::move(shared)));
             found = std::prev(groups.end());
@@ -6307,9 +6313,7 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
     if (found == groups.end()) found = match(false);
     const bool created = found == groups.end();
     if (created) {
-        lock.unlock();
-        for (const auto& slice : slices) requireNativePlanesFree(slice);
-        lock.lock();
+        requirePlanesFree();
         releaseRetired(context);
         std::vector<std::unique_ptr<DepthSurface>> owned;
         std::vector<DepthSurface*> layers;
