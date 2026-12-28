@@ -595,6 +595,30 @@ void TestScripts() {
     RequireNotImplemented([] { ParseWhole(u"<script language=javascript1&#14;6>a</script>", true); }, "WebCore::ScriptElement::prepareScript");
 }
 
+void TestCdataEndings() {
+    const struct {
+        std::u16string_view input;
+        std::string_view before616;
+        std::string_view since616;
+    } cases[] = {
+        {u"<svg><![CDATA[a]]>b", "'ab'", "'ab'"},
+        {u"<svg><![CDATA[a]]]>b", "'a]]]>b'", "'a]b'"},
+        {u"<svg><![CDATA[a]]]]>b", "'a]]b'", "'a]]b'"},
+        {u"<svg><![CDATA[]]]]]>b]]>c", "']]]]]>bc'", "']]]b]]>c'"},
+        {u"<svg><![CDATA[a]]]b]]>c", "'a]]]bc'", "'a]]]bc'"},
+        {u"<svg><![CDATA[a]]]", "'a]]]'", "'a]]]'"},
+    };
+    for (const std::uint32_t sdkVersion : {0u, 0x05500000u, 0x06000000u, 0x08600000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const auto& test : cases) {
+            const std::string_view text = sdkVersion == 0x09000000u ? test.since616 : test.before616;
+            for (const std::size_t pieceLength : {test.input.size() + 1, std::size_t{1}, std::size_t{3}})
+                Require(ParseInPieces(test.input, pieceLength) == "quirks html(head body(svg svg(" + std::string(text) + ")))");
+        }
+    }
+    ProgramSdkVersion::Set(0x06000000u);
+}
+
 int SiblingCount(const Dom::Node& parent) {
     int count = 0;
     for (const Dom::Node* child = Dom::FirstChild(parent); child; child = child->next) ++count;
@@ -789,6 +813,7 @@ int main() {
         TestInputEndingEarly();
         TestScriptingFlag();
         TestScripts();
+        TestCdataEndings();
         TestLimits();
         TestReferenceAtTheEndOfAPiece();
         TestNodeLifetime();
