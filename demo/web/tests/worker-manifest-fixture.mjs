@@ -120,8 +120,58 @@ for (const [revision, expectedRevision, target, toIntel] of [
   assert.equal(archiveOptions.length, 1);
   assert.equal(complete.revision, expectedRevision);
   assert.deepEqual(JSON.parse(JSON.stringify(archiveOptions[0].receipt)), {
-    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel
+    version: 1, release: { tag: release.tag, revision: expectedRevision }, target, toIntel, patchSupplied: false
   });
+}
+for (const patchText of [undefined, "", "private patch text must not enter the receipt"]) {
+  const archiveOptions = [];
+  const nativeInputs = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert(input) { nativeInputs.push(input); return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  const patchFile = patchText === undefined ? undefined : {
+    name: "private patch.toml",
+    size: new TextEncoder().encode(patchText).length,
+    async arrayBuffer() { return new TextEncoder().encode(patchText).buffer; }
+  };
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile } });
+  const complete = conversion.progress.find(item => item.type === "complete");
+  assert.ok(complete, JSON.stringify(conversion.progress));
+  assert.equal(archiveOptions.length, 1);
+  assert.equal(archiveOptions[0].receipt.patchSupplied, patchText !== undefined);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patch"), false);
+  assert.equal(Object.hasOwn(archiveOptions[0].receipt, "patchFile"), false);
+  assert.doesNotMatch(JSON.stringify(archiveOptions[0].receipt), /private patch|private source/u);
+  assert.equal(nativeInputs[0].patch, patchText);
+}
+{
+  const archiveOptions = [];
+  const conversion = await load(valid("linux"), {
+    Archive: class {
+      async inspect() { return { selectedBytes: 0 }; }
+      async conversionInput() { return { outputName: "app.elf" }; }
+      async close() {}
+    },
+    native: { Convert() { return { ok: true }; } },
+    async packageArchive(_archive, _converted, _name, _libraries, _destination, _report, _directory, options) {
+      archiveOptions.push(options);
+    }
+  });
+  await conversion.self.onmessage({ data: { type: "inspect", inputs: [{ name: "private source.zip" }] } });
+  await conversion.self.onmessage({ data: { type: "convert", target: "linux", mode: "memory", patchFile: {
+    name: "private patch.toml", size: 10, async arrayBuffer() { throw new Error("read failed"); }
+  } } });
+  assert.equal(conversion.progress.some(item => item.type === "complete"), false);
+  assert.equal(archiveOptions.length, 0);
 }
 const batchFolders = [];
 const batchResult = await load(valid("linux"), {
