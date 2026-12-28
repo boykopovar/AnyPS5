@@ -17,6 +17,7 @@ EXPORT_TABLE_START = re.compile(
 )
 DLL_NAME = re.compile(r"^\s*DLL Name:\s*(\S+)\s*$", re.IGNORECASE)
 SYMBOL_NAME = re.compile(rf"\b{SYMBOL}\b")
+OBJDUMP_ERROR = re.compile(r"\b(?:fatal\s+)?error\s*:", re.IGNORECASE)
 
 ALLOWED = {
     "libSceAgcDriver.prx",
@@ -98,11 +99,16 @@ def imported_from(text):
 
 
 def module_imports(path, objdump):
-    result = subprocess.run([objdump, "-p", str(path)], capture_output=True)
+    environment = os.environ.copy()
+    environment["LC_ALL"] = "C"
+    result = subprocess.run([objdump, "-p", str(path)], capture_output=True, env=environment)
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace").strip()
     if result.returncode:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"{path}: objdump -p failed: {message}")
-    return imported_from(result.stdout.decode("utf-8", errors="replace"))
+        raise RuntimeError(f"{path}: objdump -p failed: {stderr}")
+    if OBJDUMP_ERROR.search(stderr):
+        raise RuntimeError(f"{path}: objdump -p reported an error: {stderr}")
+    return imported_from(stdout)
 
 
 def pe_modules(directory):
@@ -165,15 +171,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         objdump = find_objdump(args.objdump)
-        importers = {module.name: dll for module in pe_modules(args.directory) if (dll := module_imports(module, objdump))}
+        modules = pe_modules(args.directory)
+        importers = {module.name: dll for module in modules if (dll := module_imports(module, objdump))}
     except (OSError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.print_allowed:
-        write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
+        if not importers:
+            write_stdout("ALLOWED = set()\n")
+        else:
+            write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
         return 0
     new = sorted(set(importers) - ALLOWED)
-    stale = sorted(ALLOWED - set(importers))
+    stale = sorted(ALLOWED & {module.name for module in modules} - set(importers))
     for name in new:
         print(f"{name} imports {SYMBOL} from {importers[name]}", file=sys.stderr)
     if stale:

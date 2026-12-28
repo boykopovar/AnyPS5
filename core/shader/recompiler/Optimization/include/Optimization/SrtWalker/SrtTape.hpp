@@ -28,7 +28,7 @@ private:
     enum class Op : std::uint8_t {
         Fail, Const, UserData, ShaderBase, Read, ReadConstBuffer, ExtractHalf, AddCarry, ConstructU64,
         ConvertF32U32, ConvertU32F32, ConvertS32F32, FPMul32, FPTrunc32, FPIsNan32, FPOrdLessThanEqual32, FPOrdGreaterThanEqual32, FPUnordLessThanEqual32, FPUnordGreaterThanEqual32, NanPropagateF32,
-        IAdd32, IAdd64, ISub32, ISub64, IMul32, IMul64, SMin32, UMin32, BitwiseAnd32, BitwiseAnd64, BitwiseOr32, BitwiseXor32, BitwiseNot32, BitCount32, FindILsb32, FindUMsb32,
+        IAdd32, IAdd64, ISub32, ISub64, IMul32, IMul64, SMin32, UMin32, SMax32, UMax32, BitwiseAnd32, BitwiseAnd64, BitwiseOr32, BitwiseXor32, BitwiseNot32, BitCount32, FindILsb32, FindUMsb32,
         ShiftLeftLogical32, ShiftLeftLogical64, ShiftRightLogical32, ShiftRightLogical64, ShiftRightArithmetic32, ShiftRightArithmetic64,
         BitFieldUExtract, BitFieldSExtract, BitFieldInsert, Select, IEqual32, INotEqual32, SLessThan32, ULessThan32, UGreaterThan32, UGreaterThanEqual32,
         LogicalAnd, LogicalOr, LogicalXor, LogicalNot

@@ -62,6 +62,58 @@ void Begin(std::uint64_t interval = 1000) {
     Pad::ReadState();
 }
 
+void CheckStaleMotionReplay(bool sameTime) {
+    PadInputState idle;
+    idle.sticks[0] = 180;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+        Pad::ReadState(port);
+    }
+    if (sameTime) nowUs += 50000;
+    for (int port : {2, 3}) {
+        PadPublishInputForPort_nid_postfix(port, idle);
+    }
+    if (!sameTime) nowUs += 10000;
+    auto moving = idle;
+    moving.hasMotion = true;
+    moving.gyro[1] = 1.0f;
+    for (int port : {2, 3}) {
+        PadPublishInputForPort_nid_postfix(port, moving);
+        Pad::ReadState(port);
+    }
+    if (!sameTime) nowUs += 50000;
+    const auto before = Pad::ReadState(2);
+    Pad::ReadState(3);
+    for (int capacity : {1, 2}) {
+        const int port = capacity + 1;
+        PadData samples[2]{};
+        const int count = Pad::Read(samples, capacity, port);
+        const auto after = Pad::ReadState(port);
+        if (count != capacity || samples[capacity - 1].angular_velocity_y != 1.0f ||
+            (capacity == 2 && (samples[0].orientation_w != 1.0f || samples[0].orientation_y != 0.0f ||
+                samples[0].angular_velocity_y != 0.0f || samples[0].acceleration_y != 1.0f)) ||
+            before.orientation_y <= 0.0f || after.orientation_y != before.orientation_y || after.orientation_w != before.orientation_w) {
+            ++failures;
+            std::fprintf(stderr, "motion replay with capacity %d: count %d, orientation y %f -> %f\n",
+                capacity, count, before.orientation_y, after.orientation_y);
+        }
+    }
+    if (!sameTime) nowUs += 10000;
+    PadPublishInputForPort_nid_postfix(2, idle);
+    PadData latest{};
+    if (Pad::Read(&latest, 1, 2) != 1 || latest.orientation_y != 0.0f || latest.orientation_w != 1.0f) {
+        ++failures;
+        std::fprintf(stderr, "new idle sample should reset motion when drained\n");
+    }
+    const auto reset = Pad::ReadState(2);
+    nowUs += 10000;
+    if (reset.orientation_y != 0.0f || reset.orientation_w != 1.0f || Pad::ReadState(3).orientation_y <= before.orientation_y) {
+        ++failures;
+        std::fprintf(stderr, "loss of motion should reset only the affected port\n");
+    }
+}
+
 void CheckBoundaries() {
     for (const auto& [interval, expiry] : Cases) {
         for (const std::uint64_t late : {0, 1}) {
@@ -270,6 +322,8 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main() {
     Pad::Initialize();
+    CheckStaleMotionReplay(false);
+    CheckStaleMotionReplay(true);
     CheckInteractions();
     CheckBoundaries();
     CheckTouchpad();

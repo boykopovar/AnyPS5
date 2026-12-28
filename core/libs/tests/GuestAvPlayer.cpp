@@ -868,9 +868,16 @@ int FrameIndex(std::uint64_t timestamp) {
     return static_cast<int>((timestamp * FrameRate + 500) / 1000);
 }
 
+void CheckCroppedSize(const AvPlayerVideoEx& video, std::uint32_t width, std::uint32_t height) {
+    Check(video.width - video.crop_left_offset - video.crop_right_offset == width, "the crop offsets do not trim the reported width to the picture");
+    Check(video.pitch - video.crop_left_offset - video.crop_right_offset == width, "the crop offsets do not trim the pitch to the picture");
+    Check(video.height - video.crop_top_offset - video.crop_bottom_offset == height, "the crop offsets do not trim the reported height to the picture");
+}
+
 void CheckVideoPicture(const AvPlayerFrameInfoEx& info) {
     const auto& video = info.details.video;
-    Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected frame geometry");
+    CheckCroppedSize(video, Width, Height);
+    Check(video.width == Pitch && video.height == 64 && video.pitch == Pitch, "unexpected frame geometry");
     Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected crop offsets");
     Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8, "unexpected bit depth");
     Check(video.aspect_ratio == 0.0f, "unexpected aspect ratio");
@@ -885,6 +892,14 @@ void CheckVideoPicture(const AvPlayerFrameInfoEx& info) {
     }
     for (const int row : {0, 15, 31}) {
         Check(std::abs(chroma[row * Pitch + 20] - 128) <= 6 && std::abs(chroma[row * Pitch + 21] - 128) <= 6, "chroma mismatch");
+    }
+    for (const int row : {0, 31, 63}) {
+        const auto* padding = luma + row * Pitch + Width;
+        Check(std::equal(padding, padding + Pitch - Width, padding - 1), "the luma padding does not repeat the last column");
+    }
+    for (const int row : {0, 15, 31}) {
+        const auto* padding = chroma + row * Pitch + Width;
+        Check(std::equal(padding, padding + Pitch - Width, padding - 2), "the chroma padding does not repeat the last column");
     }
 }
 
@@ -947,7 +962,8 @@ void CheckStreamInfoEx(AvPlayerInternal* player) {
         if (index == VideoStream) {
             const auto& video = info.details.video;
             Check(info.type == 1, "extended video stream type");
-            Check(video.width == 112 && video.height == 64 && video.pitch == Pitch, "unexpected extended video geometry");
+            Check(video.width == Pitch && video.height == 64 && video.pitch == Pitch, "unexpected extended video geometry");
+            CheckCroppedSize(video, Width, Height);
             Check(video.crop_left_offset == 0 && video.crop_top_offset == 0 && video.crop_right_offset == Pitch - Width && video.crop_bottom_offset == 4, "unexpected extended crop offsets");
             Check(video.luma_bit_depth == 8 && video.chroma_bit_depth == 8 && !video.video_full_range_flag, "unexpected extended video format");
             Check(video.aspect_ratio == 0.0f, "unexpected extended aspect ratio");
@@ -1002,6 +1018,7 @@ void TestPs4ResizedFrames() {
             const auto& video = frame.details.video;
             pitches.push_back(video.pitch);
             const auto width = video.pitch - video.crop_right_offset;
+            CheckCroppedSize(video, width, video.height - video.crop_bottom_offset);
             Check(video.pitch == (width + 63) / 64 * 64, "a resized PS4 frame does not have the pitch of its own width");
             const auto* luma = static_cast<const std::uint8_t*>(frame.p_data);
             for (const std::uint32_t row : {1u, 21u, 59u}) {
@@ -1849,6 +1866,28 @@ void TestJumpPastTheLatestTimeReportsTheDuration() {
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
+void TestPausedVideoAfterAudioFirstJump(AvPlayerInternal* player, Events& events) {
+    Check(sceAvPlayerResume(player) == 0, "resume before jump failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerJumpToTime(player, 300) == 0, "jump failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
+    AvPlayerFrameInfo audio{};
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no audio after jump");
+    Check(audio.timestamp >= 300, "audio before jump target");
+    Check(sceAvPlayerPause(player) == 0, "pause after jump failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "paused jump frame blocked after audio");
+    CheckVideoFrame(frame);
+    Check(frame.timestamp >= 300 && frame.timestamp <= 367, "paused jump landed at " + std::to_string(frame.timestamp));
+    const auto preview = frame.timestamp;
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, static_cast<double>(preview + 50));
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "second video frame delivered while paused");
+    Check(!sceAvPlayerGetAudioData(player, &audio), "audio delivered while paused");
+    Check(sceAvPlayerResume(player) == 0, "resume after jump failed");
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "video stalled after resume");
+    Check(frame.timestamp > preview, "video did not advance after resume");
+}
+
 void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Events events;
     auto init = InitData(&events);
@@ -1866,6 +1905,7 @@ void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "first video frame blocked during paused preparation after audio started");
     CheckVideoFrame(frame);
     Check(!sceAvPlayerGetVideoDataEx(player, &frame), "paused preparation delivered more than the initial video frame");
+    TestPausedVideoAfterAudioFirstJump(player, events);
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 

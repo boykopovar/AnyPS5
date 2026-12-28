@@ -63,6 +63,12 @@ constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
 constexpr TargetFormat R32G32SInt{"R32G32_SINT", 0x52cu, VK_FORMAT_R32G32_SINT, 2, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32B32A32SInt{"R32G32B32A32_SINT", 0x538u, VK_FORMAT_R32G32B32A32_SINT, 4, 4, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8SInt{"R8_SINT", 0x504u, VK_FORMAT_R8_SINT, 1, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16SInt{"R16_SINT", 0x508u, VK_FORMAT_R16_SINT, 1, 2, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8G8SInt{"R8G8_SINT", 0x50cu, VK_FORMAT_R8G8_SINT, 2, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16G16SInt{"R16G16_SINT", 0x514u, VK_FORMAT_R16G16_SINT, 2, 2, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R8G8B8A8SInt{"R8G8B8A8_SINT", 0x528u, VK_FORMAT_R8G8B8A8_SINT, 4, 1, ShaderRecompiler::ColorExportPacking::Sint};
+constexpr TargetFormat R16G16B16A16SInt{"R16G16B16A16_SINT", 0x530u, VK_FORMAT_R16G16B16A16_SINT, 4, 2, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
 constexpr TargetFormat R16{"R16_UINT", 0x408u, VK_FORMAT_R16_UINT, 1, 2};
 constexpr TargetFormat R8G8{"R8G8_UINT", 0x40cu, VK_FORMAT_R8G8_UINT, 2, 1};
@@ -84,6 +90,7 @@ constexpr ExportCase Export32R{"32_R", 1, VK_COLOR_COMPONENT_R_BIT};
 constexpr ExportCase Export32GR{"32_GR", 2, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT};
 constexpr ExportCase Export32AR{"32_AR", 3, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT};
 constexpr ExportCase Export32ABGR{"32_ABGR", 9, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
+constexpr ExportCase ExportSInt16ABGR{"SINT16_ABGR", 8, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
 constexpr ExportCase ExportFp16ABGR{"FP16_ABGR", 4, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
@@ -355,11 +362,18 @@ std::array<std::uint32_t, 4> HalfExpected(ShaderRecompiler::ColorExportPacking p
     return expected;
 }
 
+std::array<std::uint32_t, 4> Int16Expected(const TargetFormat& target, const std::array<std::uint32_t, 4>& vgprs) {
+    std::array<std::uint32_t, 4> expected{};
+    for (std::uint32_t channel = 0; channel < expected.size(); ++channel) expected[channel] = (vgprs[channel / 2u] >> (16u * (channel % 2u))) & (target.channelBytes == 1u ? 0xffu : 0xffffu);
+    return expected;
+}
+
 void TargetTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, const ExportCase& exported, std::span<const std::array<std::uint32_t, 4>> values, ColorTileMode mode, const char* kind, ShaderRecompiler::ColorExportPacking packing) {
     const ColorTargetLayout layout(Width, Height, mode, ElementBytes(target));
     Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
     const auto color = DecodeTarget(block, layout.Bytes(), target, mode == ColorTileMode::Linear ? LinearAttrib3 : TiledAttrib3, packing);
-    const bool halves = exported.format == ExportFp16ABGR.format;
+    const bool words = exported.format == ExportSInt16ABGR.format;
+    const bool halves = exported.format == ExportFp16ABGR.format || words;
     auto before = Fill(block);
     std::uint64_t variant = 0;
     for (const auto& vgprs : values) {
@@ -369,7 +383,7 @@ void TargetTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
         variant = drawn;
         char what[192];
         std::snprintf(what, sizeof(what), "a %s export of 0x%08x 0x%08x 0x%08x 0x%08x into a %s %s target with packing %u", exported.name, vgprs[0], vgprs[1], vgprs[2], vgprs[3], kind, target.name, static_cast<unsigned>(packing));
-        ExpectSurface(device, block, target, layout, before, exported, halves ? HalfExpected(packing, vgprs) : Expected(exported, vgprs, packing), what);
+        ExpectSurface(device, block, target, layout, before, exported, words ? Int16Expected(target, vgprs) : halves ? HalfExpected(packing, vgprs) : Expected(exported, vgprs, packing), what);
         before = ReadBack(device, block);
     }
 }
@@ -385,19 +399,21 @@ void XorTest(AgcDriver::VulkanDevice& device, const TargetFormat& target, const 
     const auto color = DecodeTarget(block, layout.Bytes(), target, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
     std::memset(block.data, 0x96, block.bytes);
     const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    const bool words = exported.format == ExportSInt16ABGR.format;
     try {
-        Draw(device, color, exported, WordProgram(vgprs), {}, 0x5au);
+        Draw(device, color, exported, Program(vgprs, words), {}, 0x5au);
     } catch (const std::exception& error) {
         Require(std::string_view(error.what()).find("device does not support color logic operations") != std::string_view::npos, std::string("unexpected rejection: ") + error.what());
         std::printf("skipped an XOR draw into a %s target, the device has no logicOp feature\n", target.name);
         return;
     }
-    auto expected = vgprs;
-    for (auto& value : expected) value ^= 0x96969696u;
+    auto expected = words ? Int16Expected(target, vgprs) : vgprs;
+    const auto mask = target.channelBytes == 4u ? 0xffffffffu : (1u << (8u * target.channelBytes)) - 1u;
+    for (auto& value : expected) value ^= 0x96969696u & mask;
     ExpectSurface(device, block, target, layout, before, exported, expected, std::string("an XOR draw into a ") + target.name + " target");
 }
 
-void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
+void MismatchedSintInvocationTests(AgcDriver::VulkanDevice& device, const TargetFormat& format, std::uint32_t exportFormat, bool compressed) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -414,15 +430,15 @@ void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     vertex.useCache = false;
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
-    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(R32SInt));
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(format));
     Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
-    const auto color = DecodeTarget(block, layout.Bytes(), R32SInt, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    const auto color = DecodeTarget(block, layout.Bytes(), format, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
     AgcDriver::Graphics::State state{};
     state.colors = {color};
     state.color = color;
-    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, true);
+    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, compressed);
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
-    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, Export32R.format}};
+    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, exportFormat}};
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(code)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, code, 0, {}},
@@ -446,16 +462,16 @@ void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("signed integer") != std::string::npos;
     }
-    Require(threw, "a compressed export materialized into an SINT target through a prepared invocation");
+    Require(threw, "an export of the wrong compression materialized into an SINT target through a prepared invocation");
     threw = false;
     try {
         static_cast<void>(invocation.MaterializeIfMemoized(*capture, nullptr));
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("signed integer") != std::string::npos;
     }
-    Require(threw, "a compressed export materialized into an SINT target through the memoized invocation path");
+    Require(threw, "an export of the wrong compression materialized into an SINT target through the memoized invocation path");
     const auto floatInvocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
-    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a compressed float export did not materialize through a prepared invocation");
+    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a float export did not materialize through a prepared invocation");
 }
 
 }
@@ -513,11 +529,17 @@ int main() {
         FormatTests(*device, R32G32SInt, Export32GR, wide, ColorExportPacking::Sint);
         FormatTests(*device, R32G32B32A32SInt, Export32AR, wide, ColorExportPacking::Sint);
         FormatTests(*device, R32G32B32A32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        constexpr std::array<std::array<std::uint32_t, 4>, 3> int8Range{{{0xff80007fu, 0x0001ffffu}, {0x00000042u, 0xffc0003fu}, {0x007f0000u, 0xfffeff81u}}};
+        constexpr std::array<std::array<std::uint32_t, 4>, 3> int16Range{{{0x80007fffu, 0x0001ffffu}, {0x1234fedcu, 0x00800100u}, {0x00000000u, 0xff7f8001u}}};
+        for (const auto& target : {R8SInt, R8G8SInt, R8G8B8A8SInt}) FormatTests(*device, target, ExportSInt16ABGR, int8Range, ColorExportPacking::Sint);
+        for (const auto& target : {R16SInt, R16G16SInt, R16G16B16A16SInt}) FormatTests(*device, target, ExportSInt16ABGR, int16Range, ColorExportPacking::Sint);
         constexpr std::array<std::uint32_t, 4> signedWords{0x80000001u, 0x7ffffffeu, 0xffffffffu, 0x12345678u};
         XorTest(*device, R32SInt, Export32R, signedWords);
         XorTest(*device, R32G32SInt, Export32GR, signedWords);
         XorTest(*device, R32G32B32A32SInt, Export32ABGR, signedWords);
-        CompressedSintInvocationTests(*device);
+        for (const auto& target : {R8SInt, R16SInt, R8G8SInt, R16G16SInt, R8G8B8A8SInt, R16G16B16A16SInt}) XorTest(*device, target, ExportSInt16ABGR, {0x0042ffc0u, 0xff81007fu});
+        MismatchedSintInvocationTests(*device, R32SInt, Export32R.format, true);
+        MismatchedSintInvocationTests(*device, R16SInt, 8u, false);
         std::puts("UINT and SINT color target tests passed");
         return 0;
     } catch (const std::exception& error) {
