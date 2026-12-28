@@ -14,6 +14,8 @@
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
@@ -105,6 +107,10 @@ std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t by
     return GuestMemory::CollectWrites(address, bytes);
 }
 
+bool GuestBindlessMemory::CollectForPresent(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::CollectWritesUncached(address, bytes) != 0u;
+}
+
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
 }
@@ -128,6 +134,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     ShaderRecompiler::DescriptorValue descriptor;
     descriptor.dwordCount = Abi::DescriptorWords;
     std::copy_n(key.begin(), Abi::DescriptorWords, descriptor.dwords.begin());
+    if (ShaderRecompiler::GcnGuestShaders()) descriptor.dwords = ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(descriptor.dwords.data(), 8u));
     if (!found->image.r128) {
         ShaderRecompiler::SrtImageViewIdentity identity;
         ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
@@ -178,6 +185,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     std::copy_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, state->sampler.begin());
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (const auto entry = BorderColorTableIndex(state->sampler); entry.has_value()) throw BindlessKeyRefusal("AGC graphics: a sampler that reads border color table entry " + std::to_string(*entry) + " through the bindless heap is not implemented, because its key holds neither the table base nor the entry's color");
+        if (state->samplerClass == Heap::DirectSamplerClass) state->sampler[0] = ShaderRecompiler::BorderKeepingSamplerWord(state->sampler[0]);
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
