@@ -171,6 +171,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Relinker::GuestArtifact> guestArtifacts;
     if (!input.Modules.empty() || !input.UnavailableModules.empty()) {
         guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
+        for (auto& entry : result.RegistryEntries) {
+            if (!entry.Library.empty()) continue;
+            const auto module = result.DynamicSection.ImportModules.find(entry.TargetOffset);
+            if (module != result.DynamicSection.ImportModules.end()) entry.Library = module->second;
+        }
     } else {
         for (const auto& name : options.ExecutableModules) inputProgress.Message("Warning: --executable-module " + name + " matches no needed module");
     }
