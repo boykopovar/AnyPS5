@@ -31,6 +31,10 @@ void CheckWindowPolicy() {
     Require(HandoffSpinWindowFor("400", 2) == 400us, "APS5_HANDOFF_SPIN_US=400 does not set 400 us on 2 logical processors");
     Require(HandoffSpinWindowFor("-5", 20) == 0ns, "a negative window spins");
     Require(HandoffSpinWindowFor("text", 20) == 0ns, "a window that is no number spins");
+    Require(HandoffSpinWindowFor("400ms", 20) == 0ns, "a suffixed window accepts a numeric prefix");
+    Require(HandoffSpinWindowFor("1.5", 20) == 0ns, "a fractional window accepts an integer prefix");
+    Require(HandoffSpinWindowFor("20 30", 20) == 0ns, "a window with a second number accepts its first prefix");
+    Require(HandoffSpinWindowFor(" \t400 \n", 2) == 400us, "surrounding whitespace rejects a valid integer window");
     Require(HandoffSpinWindowFor("99999999999", 20) == 10000us, "a huge window is not limited to 10000 us");
 }
 
