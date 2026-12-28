@@ -2748,6 +2748,41 @@ test("worker messageerror fails cleanly and restores selection", async t => {
   assert.equal(get("archive-name").textContent, "next.zip");
 });
 
+test("cleanup failures in an expanded report follow repeated language changes", async t => {
+  const parent = {
+    async getDirectoryHandle(name, options) {
+      if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+      return {
+        async getFileHandle() {
+          return { async createWritable() { return { async abort() { throw new Error("file busy"); } }; } };
+        }
+      };
+    },
+    async removeEntry() { throw new Error("folder busy"); }
+  };
+  const { get, workers } = await setup(t, "locale-cleanup-failures", { showDirectoryPicker: async () => parent });
+  const worker = await selected(get, workers, "app.zip");
+  get("save").value = "disk";
+  get("save").listeners.get("change")();
+  await get("convert").onclick();
+  await worker.onmessage({ data: { type: "open-file", name: "eboot.elf" } });
+  await worker.onerror({ message: "conversion failed" });
+
+  const error = get("error");
+  const details = error.children[1];
+  details.open = true;
+  const text = details.children[1];
+  for (const locale of ["de", "fr", "en"]) {
+    selectLanguage(get, locale);
+    const fileWarning = translate(locale, "discardFileFailed", { message: "file busy" });
+    const folderWarning = translate(locale, "discardFolderFailed", { name: "app-linux", message: "folder busy" });
+    assert.equal(error.children[0].textContent, ["conversion failed", fileWarning, folderWarning].join("\n"));
+    assert.ok(text.textContent.includes(fileWarning));
+    assert.ok(text.textContent.includes(folderWarning));
+    assert.equal(details.open, true);
+  }
+});
+
 test("beforeunload warns only while inspection, conversion or cleanup is active", async t => {
   const windowListeners = new Map();
   const cleanup = deferred();

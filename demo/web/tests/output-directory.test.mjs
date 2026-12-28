@@ -174,8 +174,8 @@ test("returns sink and folder cleanup failures without hiding either", async () 
   const sink = { async abort() { throw new Error("file is busy"); } };
 
   assert.deepEqual(await abortAndDiscardOutput(transaction, sink), [
-    "Could not discard the output file: file is busy",
-    "Could not remove incomplete output folder partial-linux/: directory permission denied"
+    { key: "discardFileFailed", values: { message: "file is busy" } },
+    { key: "discardFolderFailed", values: { name: "partial-linux", message: "directory permission denied" } }
   ]);
 });
 
