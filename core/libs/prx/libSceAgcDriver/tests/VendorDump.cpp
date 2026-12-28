@@ -138,19 +138,28 @@ void DumpWrites() {
 }
 
 void DumpZeroReturn() {
-    dumpCalls = 0;
+    const std::string path = TempFile();
+    const std::byte previous[] = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}};
     dumpFails = false;
     dumpContents = {std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
     dumpSize = static_cast<VkDeviceSize>(dumpContents.size());
-    dumpReportedSize = 0;
-    dumpResult = VK_SUCCESS;
-    const std::string path = TempFile();
-    const std::byte previous[] = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}};
-    Require(AgcDriver::WriteDeviceFaultVendorBinary(path.c_str(), previous, sizeof(previous)), "the prior dump was not seeded");
+    for (const auto result : {VK_SUCCESS, VK_INCOMPLETE}) {
+        dumpCalls = 0;
+        dumpReportedSize = 0;
+        dumpResult = result;
+        Require(AgcDriver::WriteDeviceFaultVendorBinary(path.c_str(), previous, sizeof(previous)), "the prior dump was not seeded");
+        AgcDriver::DumpDeviceFaultVendorBinary(FakeDevice(), MockDumpInfo, path.c_str());
+        Require(dumpCalls == 2, "the zero-byte fill was not queried after the size query");
+        const auto read = ReadFile(path);
+        Require(read.size() == sizeof(previous) && std::memcmp(read.data(), previous, sizeof(previous)) == 0, "a successful or incomplete zero-byte fill truncated the prior dump");
+    }
+    dumpCalls = 0;
+    dumpReportedSize = 2;
+    dumpResult = VK_INCOMPLETE;
+    Require(AgcDriver::WriteDeviceFaultVendorBinary(path.c_str(), previous, sizeof(previous)), "the prior dump was not seeded before the short fill");
     AgcDriver::DumpDeviceFaultVendorBinary(FakeDevice(), MockDumpInfo, path.c_str());
-    Require(dumpCalls == 2, "the zero-byte fill was not queried after the size query");
-    const auto read = ReadFile(path);
-    Require(read.size() == sizeof(previous) && std::memcmp(read.data(), previous, sizeof(previous)) == 0, "a successful zero-byte fill truncated the prior dump");
+    const auto shortRead = ReadFile(path);
+    Require(shortRead.size() == 2 && shortRead[0] == dumpContents[0] && shortRead[1] == dumpContents[1], "a shorter incomplete response did not replace the dump with exactly its returned bytes");
     std::filesystem::remove(path);
 }
 
