@@ -4275,10 +4275,18 @@ int lookup_ipv4(int rid, const char* hostname, const char* func, LookupGeneratio
     return 0;
 }
 
-int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+static bool valid_lookup_arguments(int timeout, int retry, int flags) {
     constexpr int minimumTimeout = 1000000;
-    if (timeout < 0 || (timeout != 0 && timeout < minimumTimeout) || retry < 0 || (static_cast<unsigned>(flags) & 0xfffefffeu) != 0)
-        return fail(NET_EINVAL);
+    return timeout >= 0 && (timeout == 0 || timeout >= minimumTimeout) && retry >= 0 && (static_cast<unsigned>(flags) & 0xfffefffeu) == 0;
+}
+
+static bool resolver_exists(int rid) {
+    std::lock_guard lk(g_mutex);
+    return g_resolvers.find(rid) != g_resolvers.end();
+}
+
+int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
+    if (!valid_lookup_arguments(timeout, retry, flags)) return fail(NET_EINVAL);
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::uint32_t> addresses;
     LookupGeneration generation;
@@ -4288,8 +4296,8 @@ int APS5_VABI sceNetResolverStartNtoa(int rid, const char* hostname, void* addr,
 }
 
 int APS5_VABI sceNetResolverStartNtoa6(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
-    (void)timeout;
-    (void)retry;
+    if (!valid_lookup_arguments(timeout, retry, flags)) return fail(NET_EINVAL);
+    if (!resolver_exists(rid)) return fail(NET_EBADF);
     if (flags != 0) throw std::runtime_error("sceNetResolverStartNtoa6: flags " + std::to_string(flags) + " are not supported");
     if (!hostname || !addr) return fail(NET_EINVAL);
     std::vector<std::array<std::uint8_t, 16>> addresses;
