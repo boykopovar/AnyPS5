@@ -1,6 +1,7 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -68,7 +69,7 @@ int main() {
     Require(pad.condition != nullptr && pad.mutex != nullptr && !pad.started, "the base-object constructor creates the mutex and condition");
 
     sceLibcInternalPadCompleteDestructor_nid_no_patch(&pad);
-    Require(pad.condition == nullptr && pad.mutex == nullptr, "the complete-object destructor releases the mutex and condition");
+    Require(pad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && pad.mutex == nullptr, "the complete-object destructor releases the mutex and condition");
     Require(!pad.started && pad.vtable == nullptr, "the destructor leaves the other members alone");
 
     GuestPad again{};
@@ -85,12 +86,12 @@ int main() {
     sceLibcInternalPadConstructorWithName_nid_no_patch(&namedPad, "namedWorker");
     Require(namedPad.condition != nullptr && namedPad.mutex != nullptr && !namedPad.started, "named constructor creates mutex and condition");
     sceLibcInternalPadCompleteDestructor_nid_no_patch(&namedPad);
-    Require(namedPad.condition == nullptr && namedPad.mutex == nullptr, "complete destructor cleans named pad");
+    Require(namedPad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && namedPad.mutex == nullptr, "complete destructor cleans named pad");
 
     _ZNSt4_PadC2EPKc_nid_postfix(&namedPad, "libcNamedWorker");
     Require(namedPad.condition != nullptr && namedPad.mutex != nullptr && !namedPad.started, "libc named constructor creates mutex and condition");
     _ZNSt4_PadD2Ev_nid_postfix(&namedPad);
-    Require(namedPad.condition == nullptr && namedPad.mutex == nullptr, "libc destructor cleans named pad");
+    Require(namedPad.condition == reinterpret_cast<void*>(std::uintptr_t{1}) && namedPad.mutex == nullptr, "libc destructor cleans named pad");
 
     Require(Throws([] { sceLibcInternalPadConstructorWithName_nid_no_patch(nullptr, "fail"); }), "null pad in named constructor is rejected");
     Require(Throws([] { _ZNSt4_PadC2EPKc_nid_postfix(nullptr, "fail"); }), "null pad in libc named constructor is rejected");

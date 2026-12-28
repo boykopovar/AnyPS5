@@ -2981,7 +2981,18 @@ int main(int argc, char** argv) {
     Require(std::strcmp(buffer.data(), payload) == 0);
     Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0);
     ExpectFault([&] { fputs_nid_postfix(nullptr, stream); }, "fputs_nid_postfix");
-    ExpectException([&] { fwrite_nid_postfix(nullptr, 1, sizeof(payload), stream); });
+    for (const std::size_t bytes : {std::size_t{4}, std::size_t{0x20000}}) {
+        Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectFault([&] { fread_nid_postfix(nullptr, 1, bytes, stream); }, "fread_nid_postfix");
+        Require(fseek_nid_postfix(stream, 0, SEEK_END) == 0);
+        ExpectFault([&] { fwrite_nid_postfix(nullptr, 1, bytes, stream); }, "fwrite_nid_postfix");
+    }
+    errno = 777;
+    Require(fread_nid_postfix(nullptr, 0, 4, stream) == 0 && fread_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
+    Require(fwrite_nid_postfix(nullptr, 0, 4, stream) == 0 && fwrite_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
+    Require(ftell_nid_postfix(stream) == static_cast<long>(expectedSize) && ferror_nid_postfix(stream) == 0);
+    ExpectFault([&] { fread_nid_postfix(buffer.data(), 1, 4, nullptr); }, "fread_nid_postfix");
+    ExpectFault([&] { fwrite_nid_postfix(buffer.data(), 1, 4, nullptr); }, "fwrite_nid_postfix");
     errno = 0;
     Require(fread_nid_postfix(buffer.data(), 2, SIZE_MAX / 2 + 1, stream) == 0 && errno == EINVAL && ferror_nid_postfix(stream) == 0);
     errno = 0;
@@ -2994,7 +3005,10 @@ int main(int argc, char** argv) {
     ExpectException([] { fputs_nid_postfix("invalid stream", nullptr); });
     errno = 777;
     Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
-    ExpectException([] { fopen_nid_postfix("file", nullptr); });
+    ExpectFault([] { fopen_nid_postfix("file", nullptr); }, "fopen_nid_postfix");
+    ExpectFault([] { fopen_nid_postfix(nullptr, nullptr); }, "fopen_nid_postfix");
+    errno = 777;
+    Require(fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})) == nullptr && errno == 14);
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);
