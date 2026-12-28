@@ -86,7 +86,24 @@ public:
             }
         }
         if (events.empty() || now < started) return {};
-        return InputAt(now - started);
+        return InputAt(now - started, true);
+    }
+
+    void Capture(std::uint64_t now) {
+        if (events.empty() || now < started) return;
+        const auto elapsed = now - started;
+        auto event = std::upper_bound(events.begin(), events.end(), elapsed,
+            [](std::uint64_t time, const Event& candidate) { return time < candidate.end; });
+        std::uint32_t held = ~0u;
+        for (auto through = elapsed; event != events.end() && event->start <= through; ++event) {
+            held &= event->input.buttons;
+            if ((held & ~event->captured) == 0) break;
+            event->captured |= held;
+            through = event->end;
+        }
+        history.clear();
+        reportedAt = now;
+        reported = InputAt(elapsed);
     }
 
     std::vector<std::pair<std::uint64_t, Input>> PendingTransitions(std::uint64_t now) const {
@@ -140,6 +157,7 @@ private:
         std::uint64_t start = 0;
         std::uint64_t end = 0;
         Input input;
+        std::uint32_t captured = 0;
     };
 
     struct Command {
@@ -171,12 +189,15 @@ private:
         changes.resize(kept);
     }
 
-    Input InputAt(std::uint64_t elapsed) const {
+    Input InputAt(std::uint64_t elapsed, bool raw = false) const {
         const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
             [](std::uint64_t time, const Event& event) { return time < event.start; });
         if (next == events.begin()) return {};
         const auto& event = *std::prev(next);
-        return elapsed < event.end ? event.input : Input{};
+        if (elapsed >= event.end) return {};
+        auto input = event.input;
+        if (!raw) input.buttons &= ~event.captured;
+        return input;
     }
 
     Command read() const {

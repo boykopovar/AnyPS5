@@ -1869,6 +1869,28 @@ static void CheckCaptureHidesEarlierInjectedInput(const std::filesystem::path& p
     Pad::Read(samples, 64);
 }
 
+static void CheckBufferedDialogPress(const std::filesystem::path& path) {
+    constexpr std::uint32_t cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    PadData samples[64]{};
+    Pad::Read(samples, 64);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 100 16384\n100 100 24576\n250 40 16384\n";
+    WaitForInjectedButton(cross);
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    Require((dialog.buttons & cross) != 0);
+    PadInputState captured{};
+    captured.intercepted = true;
+    PadPublishInput_nid_postfix(captured);
+    Pad::Read(samples, 64);
+    PadPublishInput_nid_postfix(PadInputState{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    const int count = Pad::Read(samples, 64);
+    Require(count >= 5 && samples[0].buttons == 0);
+    Require(CountPresses(samples, count, cross) == 1);
+    Require(CountPresses(samples, count, 0x2000) == 1);
+    Require(samples[count - 2].buttons == cross && samples[count - 1].buttons == 0);
+}
+
 static std::vector<std::pair<std::uint64_t, std::uint32_t>> RecordedButtons(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     std::vector<std::pair<std::uint64_t, std::uint32_t>> samples;
@@ -2312,6 +2334,7 @@ int main() {
     CheckInjectedRecordingKeepsChangeTimes(commandPath, recordingPath);
     CheckInjectedTimelineWithQueuedPhysicalInput(commandPath);
     CheckCaptureHidesEarlierInjectedInput(commandPath);
+    CheckBufferedDialogPress(commandPath);
     PadLightBarParam lightBar{255, 128, 64};
     Require(scePadSetLightBar(handle, &lightBar) == PAD_OK);
     Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG);
