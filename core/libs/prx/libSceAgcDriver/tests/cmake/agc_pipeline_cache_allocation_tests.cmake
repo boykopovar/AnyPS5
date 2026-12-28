@@ -52,6 +52,8 @@ if(BUILD_TESTING)
     set_tests_properties(agc_pipeline_cache_setting PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     add_test(NAME agc_pipeline_cache_put_off COMMAND agc_pipeline_cache_allocation_tests put-off)
     set_tests_properties(agc_pipeline_cache_put_off PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
+    add_test(NAME agc_pipeline_cache_periodic_gate COMMAND agc_pipeline_cache_allocation_tests periodic-gate)
+    set_tests_properties(agc_pipeline_cache_periodic_gate PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     add_test(NAME agc_pipeline_cache_unloadable_data COMMAND agc_pipeline_cache_allocation_tests unloadable-data)
     set_tests_properties(agc_pipeline_cache_unloadable_data PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     set(pipeline_cache_seed_modes seed-housekeeping own-file seed-missing-root seed-merge seed-once seed-newest seed-invalid seed-foreign seed-driver-uuid seed-truncated seed-header-size seed-optout seed-alloc seed-driver-alloc seed-unloaded seed-read-only seed-concurrent-writer seed-lost seed-save-alloc seed-damaged seed-no-load seed-no-save)
@@ -69,7 +71,7 @@ if(BUILD_TESTING)
         endif()
     endforeach()
     if(WIN32)
-        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_stale_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off agc_pipeline_cache_unloadable_data PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_stale_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off agc_pipeline_cache_periodic_gate agc_pipeline_cache_unloadable_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
         set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
