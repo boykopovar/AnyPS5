@@ -15,7 +15,7 @@ import performance_bisect
 
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00", "pad_timeline": "none"}
 PERFORMANCE_BISECT_TEST_SHARDS = 4
 
 
@@ -903,6 +903,36 @@ class FocusedInputEdgeTests(unittest.TestCase):
                 performance_bisect.sample_summary(path, "PPSA00000", GOOD)
 
 
+    def test_bisect_distinguishes_missed_pad_timeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = self.sample_fixture()
+            run = summary["titles"]["PPSA00000"]["runs"][0]
+            path = self.write_summary(Path(directory), summary)
+            absent = performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+            samples = []
+            for queued in (8, 8.2, 0, None):
+                run["pad_queued_s"] = queued
+                self.write_summary(Path(directory), summary)
+                samples.append(performance_bisect.sample_summary(path, "PPSA00000", GOOD))
+            missed = samples.pop()
+            baseline = performance_bisect.summarize(samples, 3)
+            self.assertEqual(baseline["identity"]["pad_timeline"], "queued")
+            self.assertEqual(missed["identity"]["pad_timeline"], "missed")
+            self.assertEqual(absent["identity"]["pad_timeline"], "none")
+            invalid = dict(missed, identity=dict(missed["identity"], pad_timeline="unknown"))
+            self.assertFalse(performance_bisect.valid_checkpoint_sample(invalid, GOOD, "PPSA00000"))
+            for pair in ((samples[0], missed), (absent, missed), (absent, samples[0])):
+                with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, "identity changed"):
+                    performance_bisect.summarize(pair, 3)
+            endpoint = performance_bisect.summarize([dict(missed, commit="2" * 40, fps=50)] * 3, 3)
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                performance_bisect.validate_regression_endpoints(baseline, endpoint, 5)
+            for invalid in (True, -1, "8", math.inf, math.nan):
+                run["pad_queued_s"] = invalid
+                self.write_summary(Path(directory), summary)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "pad_queued_s"):
+                    performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+
     def test_sample_requires_gpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()
@@ -1224,6 +1254,19 @@ class CheckpointTests(GitHistoryCase):
         self.identity = IDENTITY
         self.good_fps = 50.0
         with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: measurement spread"):
+            self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(self.checkpoint.read_bytes(), saved)
+        self.assertFalse(self.output.exists())
+
+    def test_resume_rejects_changed_pad_queue_status(self):
+        self.identity = dict(IDENTITY, pad_timeline="queued")
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_bisect()
+        saved = self.checkpoint.read_bytes()
+        self.samples.clear()
+        self.identity = dict(IDENTITY, pad_timeline="missed")
+        with self.assertRaisesRegex(ValueError, "cannot resume checkpoint: .*identity changed"):
             self.run_bisect(resume=True)
         self.assertEqual(self.samples, [self.good])
         self.assertEqual(self.checkpoint.read_bytes(), saved)
