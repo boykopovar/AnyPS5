@@ -44,6 +44,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/DispatchArguments_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include "BdaAbi.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include <algorithm>
 #include <array>
@@ -3060,7 +3061,15 @@ void reportBarriers() {
         std::snprintf(text, sizeof(text), " %s %llu", CommandClassNames[i], static_cast<unsigned long long>(mergedCount));
         mergedLine += text;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str());
+    static std::uint64_t lastOverlapDeferred = 0, lastOverlapJoined = 0, lastOverlapFlushed = 0;
+    const auto overlap = Recorder::OverlapCounts();
+    const auto deferredDelta = overlap.deferred - lastOverlapDeferred;
+    const auto joinedDelta = overlap.overlapped - lastOverlapJoined;
+    const auto flushedDelta = overlap.flushed - lastOverlapFlushed;
+    lastOverlapDeferred = overlap.deferred;
+    lastOverlapJoined = overlap.overlapped;
+    lastOverlapFlushed = overlap.flushed;
+    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s; overlap: deferred %llu joined %llu flushed %llu", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str(), static_cast<unsigned long long>(deferredDelta), static_cast<unsigned long long>(joinedDelta), static_cast<unsigned long long>(flushedDelta));
     if (Recorder::BarrierValidate()) {
         std::uint64_t emitted = 0, skipped = 0;
         std::string classes, kinds;
@@ -6334,6 +6343,7 @@ void Recorder::Submit() {
                 VkResult idle;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
                 }
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -7008,6 +7018,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 VkResult idle;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
                 }
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -7081,6 +7092,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             VkResult idle;
             {
                 const QueueAccess access(context.queue);
+                std::lock_guard headsetLock(HeadsetQueueMutex());
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");

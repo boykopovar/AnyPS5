@@ -40,6 +40,7 @@ struct TranslateOptions {
     bool fragmentShaderBarycentricEnabled = false;
     std::uint32_t hostInterpolatedInputs = 0;
     bool interpolationFunctions = false;
+    bool hostInterpolationOffsets = false;
     bool nativeFloat16 = false;
     bool float32FlushToZero = false;
     bool float32FlushDeclared = false;

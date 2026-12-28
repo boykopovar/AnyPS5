@@ -10,6 +10,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -447,14 +448,14 @@ void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
             bool finished = false;
         };
         auto finishing = std::make_shared<Finishing>();
-        std::thread([finishing, error] {
+        Libc::StartDetachedHostThread([finishing, error] {
             finishAfterFailure(error);
             {
                 std::lock_guard lock(finishing->mutex);
                 finishing->finished = true;
             }
             finishing->done.notify_all();
-        }).detach();
+        });
         std::unique_lock lock(finishing->mutex);
         if (!finishing->done.wait_for(lock, FailFinishLimit, [&] { return finishing->finished; })) {
             std::fprintf(stderr, "[frame-capture] the capture was left unfinished: finishing it took more than %lld s after the failure\n", static_cast<long long>(FailFinishLimit.count()));
