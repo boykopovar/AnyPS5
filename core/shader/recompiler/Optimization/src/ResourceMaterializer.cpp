@@ -428,7 +428,11 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             }
         }
     }
-    if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
+    if (IsConvertedScaledTextureFormat(format)) {
+        if (base.written || base.packed) return rejectImage(PoisonReason::Conversion, "writes or packs a converted scaled image, which is not implemented");
+        if (table) return rejectImage(PoisonReason::Conversion, "selects a converted scaled image through an image table, which is not implemented");
+    }
+    if (IsConvertedSampleTextureFormat(format) || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
         if (!base.srgbDecodeCompatible) {
@@ -440,7 +444,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             if (!base.depthBitsCompatible) return rejectImage(PoisonReason::Conversion, "samples a converted image with 16-bit data, which is not implemented");
         }
         for (std::uint32_t component = 0; component < 4u; ++component) {
-            if (format != IrBufferFormat::Format2_10_10_10UNorm && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && shaderSwizzle == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((shaderSwizzle >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            if (format != IrBufferFormat::Format2_10_10_10UNorm && !IsConvertedScaledTextureFormat(format) && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && shaderSwizzle == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((shaderSwizzle >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
         }
     }
     if (decoded.fmask && format != IrBufferFormat::Fmask32_S8_F8) decoded.conversionFormat = FmaskExpansion;
@@ -2136,12 +2140,16 @@ void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snap
 
 std::uint32_t colorCompareReference(IrBufferFormat format) {
     const auto value = static_cast<std::uint32_t>(format);
-    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedUnormTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
+    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedSampleTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
     throw std::runtime_error("comparison sampling of a color texture is implemented only for floating-point, UNORM and SNORM formats (format " + std::to_string(value) + ")");
 }
 
 bool convertedSampleCompatible(const ImageResource& image) {
     return image.resourceClass != ImageResourceClass::Storage && !image.depthCompare && !image.atomic && !image.packed && image.table == NoTable && image.depthBitsCompatible && (image.emulatedCompare & EmulatedCompare::ConvertedSampleUnsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray);
+}
+
+bool scaledLoadCompatible(const ImageResource& image) {
+    return image.resourceClass != ImageResourceClass::Storage && !image.depthCompare && !image.written && !image.packed && image.table == NoTable;
 }
 
 std::uint32_t convertedSampleState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
@@ -2306,8 +2314,11 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
         }
         const auto& descriptor = snapshot.images.at(i);
-        if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
-            if (IsConvertedSampleTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
+        if (!image.convertedSamples && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
+            const auto format = rawImageFormat(descriptor);
+            const bool sample = IsConvertedSampleTextureFormat(format) && !image.srgbDecodeCompatible && convertedSampleCompatible(image);
+            const bool scaledLoad = IsConvertedScaledTextureFormat(format) && image.srgbDecodeCompatible && scaledLoadCompatible(image);
+            if (sample || scaledLoad) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
         }
         if (image.maxArrayLayers == 0u && plan.maxImageArrayLayers != 0u && layerRowsCandidate(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             auto rows = image;
@@ -3629,6 +3640,9 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format2_10_10_10UInt, IrBufferFormat::Invalid, false, false);
+            if (image.convertedSamples && (image.srgbDecodeCompatible ? scaledLoadCompatible(image) : convertedSampleCompatible(image))) {
+                for (const auto format : {IrBufferFormat::Format11_11_10UScaled, IrBufferFormat::Format11_11_10SScaled, IrBufferFormat::Format10_11_11UScaled, IrBufferFormat::Format10_11_11SScaled, IrBufferFormat::Format2_10_10_10UScaled, IrBufferFormat::Format2_10_10_10SScaled}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+            }
             if (image.srgbDecodeCompatible || (image.convertedSamples && convertedSampleCompatible(image))) {
                 for (const auto format : {IrBufferFormat::Format11_11_10UNorm, IrBufferFormat::Format10_11_11UNorm, IrBufferFormat::Format2_10_10_10UNorm}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
             }

@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -7263,6 +7264,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             try {
                 action();
             } catch (const BdaUnalignedAccess& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 static std::mutex failuresMutex;
                 static std::unordered_map<std::uint32_t, std::uint64_t> failures;
                 constexpr std::uint64_t kDeferredFailureFirst = 8, kDeferredFailureEvery = 1024;
@@ -7273,6 +7275,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 if (count <= kDeferredFailureFirst) std::fprintf(stderr, "[gpu] deferred write-back failed: %s\n", error.what());
                 else if (count % kDeferredFailureEvery == 0) std::fprintf(stderr, "[gpu] deferred write-back failed with an unaligned BDA access at pc 0x%x %llu times so far; latest: %s\n", error.instruction, static_cast<unsigned long long>(count), error.what());
             } catch (const std::exception& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 AgcDriver::LogCoalescedStderr_nid_no_patch("[gpu] deferred write-back failed: %s\n", error.what());
             }
         }
@@ -7319,6 +7322,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
         pendingSamples.insert(pendingSamples.begin(), std::make_move_iterator(batch->foldedSamples.begin()), std::make_move_iterator(batch->foldedSamples.end()));
     } else {
+        NoteResultWarning(ResultWarning::OcclusionSamplesLost);
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
     for (auto& action : batch->discards) {

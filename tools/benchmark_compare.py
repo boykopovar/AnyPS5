@@ -397,7 +397,10 @@ def compare_benchmark_runs(path, require_matching_context=False):
             total_frames += sum(len(interval["frame_us"]) for interval in loaded["data"]["intervals"])
             if total_frames > MAX_TOTAL_FRAMES:
                 raise ValueError(f"series exceeds {MAX_TOTAL_FRAMES} supplied frames")
-            summary = summarize_benchmark(loaded, attempt.get("intervals"))
+            try:
+                summary = summarize_benchmark(loaded, attempt.get("intervals"))
+            except ValueError as error:
+                raise ValueError(f"{attempt['id']}: {error}") from error
             summary["source"]["path"] = attempt["capture"]
             row["summary"] = summary
             warnings.extend(f"{row['id']}: {warning}" for warning in summary["warnings"])

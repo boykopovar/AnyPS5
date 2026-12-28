@@ -10,7 +10,7 @@ import re
 import sys
 
 METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)')
-FLIP = re.compile(r' flip_complete_at_ms=([0-9.]+)')
+FLIP = re.compile(r' flip_complete_at_ms=(\S*)')
 FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')
 
@@ -66,6 +66,8 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         flip = FLIP.search(line)
         if flip is None:
             continue
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+', flip.group(1)):
+            raise ValueError(f'line {line_number}: invalid flip_complete_at_ms')
         at = Decimal(flip.group(1))
         if first is None:
             first = at
