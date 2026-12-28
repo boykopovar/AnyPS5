@@ -451,6 +451,16 @@ void testWheelTriggerExpiresAtDeadline() {
     repeated.Advance(start + std::chrono::milliseconds(100));
     check(byteDistance(repeated.Compose(PadInputState{}).analogButtonsR2, 153) <= 2, "a second scroll extends the pulse deadline");
 
+    auto horizontalConfiguration = defaults();
+    horizontalConfiguration.bindings.clear();
+    horizontalConfiguration.settings.triggerRampMs = 100.0;
+    horizontalConfiguration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2, 0, 1});
+    auto horizontal = Pad::KeyboardMouse(horizontalConfiguration);
+    horizontal.Advance(start);
+    horizontal.HandleEvent(PadSimulation::TiltEvent(1), start);
+    horizontal.Advance(start + std::chrono::milliseconds(160));
+    check(horizontal.Compose(PadInputState{}).analogButtonsR2 == 0, "a horizontal wheel pulse releases its trigger at the deadline");
+
     configuration.bindings.push_back({SDL_SCANCODE_W, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2});
     auto held = Pad::KeyboardMouse(configuration);
     held.Advance(start);
@@ -458,6 +468,9 @@ void testWheelTriggerExpiresAtDeadline() {
     held.HandleEvent(PadSimulation::WheelEvent(1), start);
     held.Advance(start + std::chrono::milliseconds(160));
     check(held.Compose(PadInputState{}).analogButtonsR2 == 255, "a held key keeps the trigger pressed after its wheel pulse expires");
+    PadInputState physical;
+    physical.analogButtonsR2 = 200;
+    check(coarse.Compose(physical).analogButtonsR2 == 200, "a physical controller trigger remains visible after the wheel pulse expires");
 }
 
 
