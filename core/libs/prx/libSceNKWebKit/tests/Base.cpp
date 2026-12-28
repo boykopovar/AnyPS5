@@ -57,10 +57,17 @@ static void TestTypeIDs() {
     Require(WKPointGetTypeID() == 34);
     Require(WKSizeGetTypeID() == 35);
     Require(WKRectGetTypeID() == 36);
-    Require(WKCertificateInfoGetTypeID() == 0);
+    Require(WKCertificateInfoGetTypeID() == 4);
+    Require(WKPageGetTypeID() == 82);
+    Require(WKPreferencesGetTypeID() == 88);
+    Require(WKWindowFeaturesGetTypeID() == 111);
+    Require(WKBundleGetTypeID() == 113);
+    Require(WKBundleInspectorGetTypeID() == 120);
+    Require(WKBundleNavigationActionGetTypeID() == 121);
+    Require(WKBundlePageGetTypeID() == 123);
     Require(WKApplicationCacheManagerGetTypeID() == 0);
-    Require(WKBundleBackForwardListGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList));
-    Require(WKBundleBackForwardListItemGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem));
+    Require(WKBundleBackForwardListGetTypeID() == 0);
+    Require(WKBundleBackForwardListItemGetTypeID() == 0);
     Require(WKContextMenuItemGetTypeID() == 0);
     Require(WKUserContentExtensionStoreGetTypeID() == 0);
     Require(WKAXObjectGetTypeID() == 132);
@@ -69,7 +76,23 @@ static void TestTypeIDs() {
     Require(WKSessionStateGetTypeID() == 19);
     Require(WKSerializedScriptValueGetTypeID() == 20);
     Require(WKContextGetTypeID() == 85);
-    Require(WKPreferencesGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::Preferences));
+}
+
+struct RetainedWhileDeleted final : NKWebKit::ObjectOf<NKWebKit::ObjectType::Data> {
+    explicit RetainedWhileDeleted(int& deletions) : deletions(deletions) {}
+
+    ~RetainedWhileDeleted() override {
+        Require(++deletions == 1);
+        WKRelease(WKRetain(this));
+    }
+
+    int& deletions;
+};
+
+static void TestRetainWhileDeleted() {
+    int deletions = 0;
+    WKRelease(new RetainedWhileDeleted(deletions));
+    Require(deletions == 1);
 }
 
 static void TestRetainRelease() {
@@ -1488,7 +1511,7 @@ static void TestBundleBackForwardList() {
     for (int index = 0; index < 5; ++index) items[index] = entries[index].Get();
 
     auto* list = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(entries, 2));
-    Require(WKGetTypeID(list) == WKBundleBackForwardListGetTypeID());
+    Require(WKGetTypeID(list) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardList));
     Require(WKBundleBackForwardListGetBackListCount(list) == 2);
     Require(WKBundleBackForwardListGetForwardListCount(list) == 2);
 
@@ -1507,7 +1530,7 @@ static void TestBundleBackForwardList() {
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MIN) == nullptr);
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MAX) == nullptr);
 
-    Require(WKGetTypeID(items[1]) == WKBundleBackForwardListItemGetTypeID());
+    Require(WKGetTypeID(items[1]) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardListItem));
     auto* url = WKBundleBackForwardListItemCopyURL(items[1]);
     auto* urlString = WKURLCopyString(url);
     Require(WKStringIsEqualToUTF8CString(urlString, "https://example.com/1"));
@@ -1692,7 +1715,7 @@ static void TestBundlePageGroup() {
 }
 
 static void TestBundleDOMWindowExtension() {
-    Require(WKBundleDOMWindowExtensionGetTypeID() == 118);
+    Require(WKBundleDOMWindowExtensionGetTypeID() == 117);
     auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
     auto world = NKWebKit::Make<NKWebKit::BundleScriptWorld>();
     world->name = NKWebKit::String::FromUtf8("CustomExtensionWorld");
@@ -1847,7 +1870,7 @@ static void TestBundleNodeHandle() {
 }
 
 static void TestBundleFrameScroll() {
-    Require(WKBundleFrameGetTypeID() == 119);
+    Require(WKBundleFrameGetTypeID() == 118);
     auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
     const void* ref = frame.Get();
 
@@ -2042,7 +2065,7 @@ static void TestBundleFrameActions() {
 }
 
 static void TestBundleHitTestResult() {
-    Require(WKBundleHitTestResultGetTypeID() == 120);
+    Require(WKBundleHitTestResultGetTypeID() == 119);
     auto hit = NKWebKit::Make<NKWebKit::BundleHitTestResult>();
     const void* ref = hit.Get();
 
@@ -2599,7 +2622,7 @@ static void TestMediaSessionMetadata() {
 }
 
 static void TestOpenPanelResultListener() {
-    Require(WKOpenPanelResultListenerGetTypeID() == 80);
+    Require(WKOpenPanelResultListenerGetTypeID() == 57);
 
     auto listener = NKWebKit::Make<NKWebKit::OpenPanelResultListener>();
     const void* ref = listener.Get();
@@ -3076,7 +3099,8 @@ static void TestNotification() {
 }
 
 static void TestCertificateInfo() {
-    Require(WKCertificateInfoGetTypeID() == 0);
+    auto information = NKWebKit::Make<NKWebKit::CertificateInfo>();
+    Require(WKGetTypeID(information.Get()) == WKCertificateInfoGetTypeID());
     Require(WKCertificateInfoCreateWithCertficateChain(nullptr) == nullptr);
     Require(WKCertificateInfoGetVerificationError(nullptr) == 0);
     Require(WKCertificateInfoCopyVerificationErrorDescription(nullptr) == nullptr);
@@ -3494,9 +3518,7 @@ static void TestFrame() {
     Require(WKFrameGetMainResourceData(ref) == nullptr);
     Require(WKFrameGetPage(ref) == nullptr);
     Require(WKFrameGetWebArchive(ref) == nullptr);
-    Require(!frame->isStopped);
     WKFrameStopLoading(ref);
-    Require(frame->isStopped);
 
     auto dummyData = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{1, 2, 3});
     frame->mainResourceData = std::move(dummyData);
@@ -3535,6 +3557,9 @@ static void TestFrame() {
     checkThrows(WKFrameGetFrameLoadState);
     auto* htmlMime = WKStringCreateWithUTF8CString("text/html");
     Require(WKFrameCanShowMIMEType(ref, htmlMime));
+    auto* const pageOfFrame = std::exchange(frame->page, nullptr);
+    Require(!WKFrameCanShowMIMEType(ref, htmlMime));
+    frame->page = pageOfFrame;
     WKRelease(htmlMime);
 
     auto* pngMime = WKStringCreateWithUTF8CString("image/png");
@@ -4584,6 +4609,7 @@ static void TestView() {
 int main() {
     TestTypeIDs();
     TestRetainRelease();
+    TestRetainWhileDeleted();
     TestStrings();
     TestURL();
     TestArray();

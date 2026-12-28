@@ -842,29 +842,32 @@ int APS5_VABI sceSslLoadCert(int sslCtxId, int caCertNum, SceSsl::Data** caList,
         }
         authorities.push_back(std::move(chain));
     }
-    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
-    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
-    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
-    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    std::shared_ptr<Identity> identity = context.identity;
+    bool replaceIdentity = false;
     if (cert) {
         SceSsl::Data localCert{};
         if (!CopyGuestIn(localCert, cert)) return ErrorInvalidValue;
         if (!localCert.ptr) return static_cast<int>(0x80951771);
-        context.identity = std::make_shared<Identity>();
-        context.identity->chain = ParseCertificate(localCert);
+        identity = std::make_shared<Identity>();
+        identity->chain = ParseCertificate(localCert);
+        replaceIdentity = true;
     }
     if (privateKey) {
         SceSsl::Data localKey{};
         if (!CopyGuestIn(localKey, privateKey)) return ErrorInvalidValue;
         if (!localKey.ptr) return static_cast<int>(0x80951771);
-        if (!context.identity) context.identity = std::make_shared<Identity>();
-        auto identity = std::make_shared<Identity>(*context.identity);
-        context.identity = identity;
-        identity->key.reset();
         auto bytes = Allocate(localKey.size);
         if (localKey.size != 0 && !CopyGuestInBytes(bytes.get(), localKey.ptr, localKey.size)) return ErrorInvalidValue;
-        identity->key = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        auto encoded = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        if (!replaceIdentity) identity = identity ? std::make_shared<Identity>(*identity) : std::make_shared<Identity>();
+        identity->key = std::move(encoded);
+        replaceIdentity = true;
     }
+    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
+    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
+    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
+    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    if (replaceIdentity) context.identity = std::move(identity);
     return 0;
 }
 
