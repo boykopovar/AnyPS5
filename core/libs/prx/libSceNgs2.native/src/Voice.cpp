@@ -789,7 +789,7 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         return CopyParam(param);
     }
     if (voice.IsSampler() && (param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP || param.id == SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_EXIT_LOOP) && (param.id >> 16) == voice.rack->rackId)
-        return CopyParam(param);
+        return CopyParam(Ngs2VoiceParamHeader{sizeof(Ngs2VoiceParamHeader), 0, param.id});
     if (IsMasteringEffect(voice, param.id)) {
         CheckMasteringEffect(param);
         return CopyParam(param);
@@ -909,7 +909,9 @@ void Ngs2Voice::ApplyPendingControls() {
     std::uint32_t stopEvent = 0;
     std::uint32_t pause = 0;
     const auto reduceEvent = [&](std::uint32_t event) {
-        if (event == SCE_NGS2_VOICE_EVENT_PLAY) {
+        if (IsReverb()) {
+            if (event != 0) SetEvent(event);
+        } else if (event == SCE_NGS2_VOICE_EVENT_PLAY) {
             restart = true;
             stop = kill = false;
             stopEvent = 0;
@@ -921,13 +923,13 @@ void Ngs2Voice::ApplyPendingControls() {
             pause = 0;
         } else if (event == SCE_NGS2_VOICE_EVENT_STOP || event == SCE_NGS2_VOICE_EVENT_STOP_IMM) {
             stop = true;
-            if (PS4_LIBRARY || IsReverb()) stopEvent = event;
+            if (PS4_LIBRARY) stopEvent = event;
         } else if (event != 0) pause = event;
     };
     const auto applyEvents = [&] {
         if (kill) {
             SetEvent(SCE_NGS2_VOICE_EVENT_KILL);
-            if (!IsReverb()) outputTransition = Ngs2VoiceTransition::Kill;
+            outputTransition = Ngs2VoiceTransition::Kill;
         } else {
             if (restart) {
                 if (state != Ngs2PlayState::Empty) state = Ngs2PlayState::Stopped;

@@ -1148,15 +1148,39 @@ static void TestBufferedReverbControls() {
                 case 24: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
                 case 36: Event(reverb, SCE_NGS2_VOICE_EVENT_STOP); break;
                 case 38: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 46:
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY);
+                    break;
+                case 54:
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP_IMM);
+                    Event(reverb, SCE_NGS2_VOICE_EVENT_STOP);
+                    break;
+                case 58: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 66: Event(reverb, SCE_NGS2_VOICE_EVENT_PAUSE); break;
+                case 68: Event(reverb, SCE_NGS2_VOICE_EVENT_PLAY); break;
+                case 70: Event(reverb, SCE_NGS2_VOICE_EVENT_RESUME); break;
                 default: break;
             }
         };
         return std::pair{reverb, control};
     };
-    const auto between = RunControls(false, 50, build);
-    const auto during = RunControls(true, 50, build);
+    const auto between = RunControls(false, 76, build);
+    const auto during = RunControls(true, 76, build);
     Require(std::any_of(between.samples.begin(), between.samples.end(), [](float sample) { return sample != 0.0f; }));
     Require(during.samples == between.samples);
+    const auto killAndPlay = [&](const PeerSystem& setup) {
+        const auto [voice, control] = build(setup);
+        return std::pair{voice, [voice, control](unsigned tick) {
+            if (tick == 0) control(tick);
+            if (tick != 20) return;
+            Event(voice, SCE_NGS2_VOICE_EVENT_KILL);
+            Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        }};
+    };
+    const auto killedBetween = RunControls(false, 40, killAndPlay);
+    const auto killedDuring = RunControls(true, 40, killAndPlay);
+    Require(std::equal(killedDuring.samples.begin() + 21 * 64, killedDuring.samples.end(), killedBetween.samples.begin() + 21 * 64));
     const auto killed = RunControls(true, 6, [&](const PeerSystem& setup) {
         const auto [voice, control] = build(setup);
         return std::pair{voice, [voice, control](unsigned tick) {
