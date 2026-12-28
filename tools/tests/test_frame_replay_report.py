@@ -722,6 +722,16 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(mixed.returncode, 2)
         self.assertIn("baseline settings differ", mixed.stderr)
 
+    def test_refuses_case_aliases_of_one_bundle(self):
+        first = self.bundle("passed")
+        other = first.with_name("PASSED")
+        if not other.exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        result = self.sweep(("First", first), ("Second", other))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("supply distinct comparison bundles", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")
         result = self.sweep(("Case A", first), ("Case  A", second))
@@ -833,6 +843,26 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         case = self.root / "case"
         self.assertIn("supply distinct comparison bundles",
                       self.parse_error(("First", case), ("Second", case / ".." / "case")))
+
+        case.mkdir()
+        with patch.object(Path, "stat", return_value=case.stat()):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", case), ("Second", self.root / "alias")))
+
+    def test_refuses_a_repeated_bundle_when_one_stat_fails(self):
+        stat = Path.stat
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if path == self.root and not failed:
+                failed = True
+                raise OSError("temporary lookup failure")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", fail_once):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", self.root), ("Second", self.root)))
 
     def test_reports_a_missing_bundle_with_its_case_label(self):
         output, errors = io.StringIO(), io.StringIO()
