@@ -296,6 +296,10 @@ static const char* const kJavaScriptTypes[] = {
     "text/x-javascript"
 };
 
+bool EqualsListedType(const NKWebKit::WtfAbi::StringImpl* impl, std::string_view type) {
+    return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? EqualIgnoringASCIICase(impl, type) : EqualLettersIgnoringASCIICase(impl, type);
+}
+
 bool HasJavaScriptTypeLetters(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
@@ -305,10 +309,9 @@ bool HasJavaScriptTypeLetters(const NKWebKit::WtfAbi::StringImpl* impl) {
 }
 
 bool IsSupportedJavaScriptMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
-    if (!HasJavaScriptTypeLetters(impl)) return false;
-    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return true;
+    if (!impl) return false;
     for (const char* t : kJavaScriptTypes) {
-        if (EqualIgnoringASCIICase(impl, t)) return true;
+        if (EqualsListedType(impl, t)) return true;
     }
     return false;
 }
@@ -408,7 +411,7 @@ static const char* const kUnsupportedTextTypes[] = {
 bool IsUnsupportedTextMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     for (const char* t : kUnsupportedTextTypes) {
-        if (EqualLettersIgnoringASCIICase(impl, t)) return true;
+        if (EqualsListedType(impl, t)) return true;
     }
     return false;
 }
@@ -602,7 +605,7 @@ constexpr std::string_view kSystemPreviewMIMETypes[] = {
 
 bool IsSystemPreviewMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     for (std::string_view literal : kSystemPreviewMIMETypes) {
-        if (EqualLettersIgnoringASCIICase(impl, literal)) return true;
+        if (EqualsListedType(impl, literal)) return true;
     }
     return false;
 }
@@ -835,8 +838,8 @@ NKWebKit::WtfAbi::FixedVector<NKWebKit::WtfAbi::ASCIILiteral> APS5_VABI _ZN7WebC
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry25isPDFOrPostScriptMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl) return false;
-    return EqualLettersIgnoringASCIICase(mimeType.impl, "application/pdf")
-        || EqualLettersIgnoringASCIICase(mimeType.impl, "text/pdf")
+    return EqualsListedType(mimeType.impl, "application/pdf")
+        || EqualsListedType(mimeType.impl, "text/pdf")
         || IsPostScriptMIMEType(mimeType.impl);
 }
 
