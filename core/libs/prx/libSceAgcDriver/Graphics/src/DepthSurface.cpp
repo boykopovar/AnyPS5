@@ -2270,16 +2270,14 @@ public:
         const bool sameUnits = stored.size() == units.size();
         const bool whole = std::find(stored.begin(), stored.end(), false) == stored.end();
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit] && ((sameUnits ? stored[unit] : whole) || LeaveUnitToGuest(unit, mark == depthMark))) unitGeneration[unit] = generation;
+            if (units[unit] && ((sameUnits ? stored[unit] : whole) || mark != depthMark || LeaveUnitToGuest(unit))) unitGeneration[unit] = generation;
         }
     }
 
-    bool LeaveUnitToGuest(std::size_t unit, bool newest) {
-        if (guestSnapshot->bytes.size() != MirrorBytes() || !awaitGuestSnapshot()) return !newest;
-        if (newest) {
-            unitReload.resize(unitGeneration.size());
-            unitReload[unit] = true;
-        }
+    bool LeaveUnitToGuest(std::size_t unit) {
+        if (guestSnapshot->bytes.size() != MirrorBytes() || !awaitGuestSnapshot()) return false;
+        unitReload.resize(unitGeneration.size());
+        unitReload[unit] = true;
         const auto offset = static_cast<std::size_t>(unit * unitBytes);
         const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, guestSnapshot->bytes.size() - offset));
         GuestMemory::ReadCommittedCheckedUnsynced(target.address + offset, std::span(guestSnapshot->bytes).subspan(offset, length));

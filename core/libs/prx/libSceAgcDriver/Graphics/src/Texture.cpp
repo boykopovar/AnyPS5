@@ -10557,6 +10557,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         }
         if (writeBackObserver) writeBackObserver->Store(from, current.subspan(static_cast<std::size_t>(from - descriptor.baseAddress), static_cast<std::size_t>(to - from)));
     }
+    if (writeBackObserver) {
+        std::vector<std::byte> seen;
+        for (const auto& [from, to] : refused) {
+            seen.resize(static_cast<std::size_t>(to - from));
+            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
+            writeBackObserver->Store(from, seen);
+        }
+    }
     cutStores(refused, stores, skippedLayer);
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
