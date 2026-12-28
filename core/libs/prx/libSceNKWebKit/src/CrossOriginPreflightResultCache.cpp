@@ -179,6 +179,7 @@
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceIcu/Properties.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -637,7 +638,8 @@ bool IsFormContentType(std::u16string_view value) {
     const std::u16string_view type = value.substr(0, slash);
     std::u16string_view subtype = value.substr(slash + 1);
     subtype = subtype.substr(0, subtype.find(u';'));
-    while (!subtype.empty() && subtype.back() == u' ') subtype.remove_suffix(1);
+    const bool dropsEveryHTTPSpace = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610;
+    while (!subtype.empty() && (subtype.back() == u' ' || (dropsEveryHTTPSpace && IsHTTPSpace(subtype.back())))) subtype.remove_suffix(1);
     const std::u16string mimeType = LowerASCII(std::u16string(type) + u'/' + std::u16string(subtype));
     return mimeType == u"application/x-www-form-urlencoded" || mimeType == u"multipart/form-data" || mimeType == u"text/plain";
 }

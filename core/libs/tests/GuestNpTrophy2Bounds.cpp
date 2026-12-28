@@ -82,6 +82,13 @@ struct GuardSpan {
     void FillWritable(unsigned char byte = 0xA5) const {
         std::memset(base, byte, pageSize);
     }
+
+    bool WritableIsFilled(unsigned char byte = 0xA5) const {
+        for (std::size_t i = 0; i < pageSize; ++i) {
+            if (static_cast<unsigned char>(base[i]) != byte) return false;
+        }
+        return true;
+    }
 };
 
 struct ReadOnlySpan {
@@ -174,13 +181,31 @@ void TestGameInfoBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
     Require(sceNpTrophy2GetGameInfo(1, 1, nullptr, exactData) == SCE_NP_TROPHY2_OK);
     Require(exactData->progress_percentage <= 100);
 
+    guard.FillWritable();
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGameInfo(1, 1, guard.CrossingGuard<NpTrophy2GameDetails>(), nullptr);
     }));
+    Require(guard.WritableIsFilled());
     NpTrophy2GameDetails scratchDetails{};
+    std::memset(&scratchDetails, 0xA5, sizeof(scratchDetails));
+    const NpTrophy2GameDetails untouchedDetails = scratchDetails;
+    guard.FillWritable();
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGameInfo(1, 1, &scratchDetails, guard.CrossingGuard<NpTrophy2GameData>());
     }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    Require(guard.WritableIsFilled());
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetGameInfo(1, 1, &scratchDetails, ro.As<NpTrophy2GameData>());
+    }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    NpTrophy2GameData scratchData{};
+    std::memset(&scratchData, 0xA5, sizeof(scratchData));
+    const NpTrophy2GameData untouchedData = scratchData;
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetGameInfo(1, 1, ro.As<NpTrophy2GameDetails>(), &scratchData);
+    }));
+    Require(std::memcmp(&scratchData, &untouchedData, sizeof(scratchData)) == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGameInfo(1, 1, ro.As<NpTrophy2GameDetails>(), nullptr);
     }));
@@ -200,9 +225,31 @@ void TestGroupInfoBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
     Require(sceNpTrophy2GetGroupInfo(1, 1, 2, nullptr, exactData) == SCE_NP_TROPHY2_OK);
     Require(exactData->group_id == 2);
 
+    guard.FillWritable();
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGroupInfo(1, 1, 2, guard.CrossingGuard<NpTrophy2GroupDetails>(), nullptr);
     }));
+    Require(guard.WritableIsFilled());
+    NpTrophy2GroupDetails scratchDetails{};
+    std::memset(&scratchDetails, 0xA5, sizeof(scratchDetails));
+    const NpTrophy2GroupDetails untouchedDetails = scratchDetails;
+    guard.FillWritable();
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetGroupInfo(1, 1, 2, &scratchDetails, guard.CrossingGuard<NpTrophy2GroupData>());
+    }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    Require(guard.WritableIsFilled());
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetGroupInfo(1, 1, 2, &scratchDetails, ro.As<NpTrophy2GroupData>());
+    }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    NpTrophy2GroupData scratchData{};
+    std::memset(&scratchData, 0xA5, sizeof(scratchData));
+    const NpTrophy2GroupData untouchedData = scratchData;
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetGroupInfo(1, 1, 2, ro.As<NpTrophy2GroupDetails>(), &scratchData);
+    }));
+    Require(std::memcmp(&scratchData, &untouchedData, sizeof(scratchData)) == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetGroupInfo(1, 1, 2, nullptr, guard.CrossingGuard<NpTrophy2GroupData>());
     }));
@@ -243,9 +290,31 @@ void TestTrophyInfoBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
     Require(sceNpTrophy2GetTrophyInfo(1, 1, 3, nullptr, exactData) == SCE_NP_TROPHY2_OK);
     Require(exactData->trophy_id == 3);
 
+    guard.FillWritable();
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetTrophyInfo(1, 1, 3, guard.CrossingGuard<NpTrophy2Details>(), nullptr);
     }));
+    Require(guard.WritableIsFilled());
+    NpTrophy2Details scratchDetails{};
+    std::memset(&scratchDetails, 0xA5, sizeof(scratchDetails));
+    const NpTrophy2Details untouchedDetails = scratchDetails;
+    guard.FillWritable();
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetTrophyInfo(1, 1, 3, &scratchDetails, guard.CrossingGuard<NpTrophy2Data>());
+    }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    Require(guard.WritableIsFilled());
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetTrophyInfo(1, 1, 3, &scratchDetails, ro.As<NpTrophy2Data>());
+    }));
+    Require(std::memcmp(&scratchDetails, &untouchedDetails, sizeof(scratchDetails)) == 0);
+    NpTrophy2Data scratchData{};
+    std::memset(&scratchData, 0xA5, sizeof(scratchData));
+    const NpTrophy2Data untouchedData = scratchData;
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2GetTrophyInfo(1, 1, 3, ro.As<NpTrophy2Details>(), &scratchData);
+    }));
+    Require(std::memcmp(&scratchData, &untouchedData, sizeof(scratchData)) == 0);
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2GetTrophyInfo(1, 1, 3, nullptr, guard.CrossingGuard<NpTrophy2Data>());
     }));

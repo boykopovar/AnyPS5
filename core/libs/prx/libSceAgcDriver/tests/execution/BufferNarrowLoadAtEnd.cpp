@@ -31,6 +31,8 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xe0701000, 0x80020201, 0xe0701004, 0x80020301, 0xe0701008, 0x80020401, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 5> StoreCode{0x4a0200ff, 0x00000080, 0xe0601000, 0x80000100, 0xbf810000};
+
 constexpr const char* Names[Checked] = {"buffer_load_ubyte", "buffer_load_ushort", "buffer_load_format_x"};
 
 std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t stride, std::uint32_t records, std::uint32_t word3) {
@@ -45,27 +47,48 @@ std::uint32_t Element(const std::uint8_t* view, std::uint32_t bytes, std::uint32
     return value;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t bytes, std::uint32_t size) {
-    for (std::uint32_t index = 0; index < Input.size(); ++index) Input[index] = static_cast<std::uint8_t>((index * 38u + 11u) | 1u);
+std::uint8_t Initial(std::size_t index) {
+    return static_cast<std::uint8_t>((index * 38u + 11u) | 1u);
+}
+
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData) {
+    for (std::size_t index = 0; index < Input.size(); ++index) Input[index] = Initial(index);
     Output.fill(Fill);
-    const auto* view = Input.data() + 128u + misalignment;
-    const auto format = size == 2u ? Format16UInt : Format8UInt;
-    std::vector<std::uint32_t> userData;
-    for (const auto& descriptor : {Descriptor(view, 0u, bytes, RawWord3), Descriptor(view, size, bytes / size, (format << 12u) | 4u), Descriptor(Output.data(), 0u, sizeof(Output), RawWord3)}) {
-        userData.insert(userData.end(), descriptor.begin(), descriptor.end());
-    }
-    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
-        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), Code, 0, {}},
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(),
         {0, 0, 0, 128}
     };
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+void Store(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t bytes) {
+    const std::size_t first = 128u + misalignment;
+    const auto descriptor = Descriptor(Input.data() + first, 0u, bytes, RawWord3);
+    Dispatch(device, StoreCode, descriptor);
+    for (std::size_t index = 0; index < Input.size(); ++index) {
+        const auto expected = index >= first && index < first + bytes ? static_cast<std::uint8_t>(0x80u + index - first) : Initial(index);
+        if (Input[index] == expected) continue;
+        char text[160];
+        std::snprintf(text, sizeof(text), "buffer_store_byte into a view of %u bytes at +%u left 0x%02x in byte %d of the view, expected 0x%02x", bytes, misalignment, Input[index], static_cast<int>(index) - static_cast<int>(first), expected);
+        throw std::runtime_error(std::string("buffer narrow store at end: ") + text);
+    }
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t bytes, std::uint32_t size) {
+    const auto* view = Input.data() + 128u + misalignment;
+    const auto format = size == 2u ? Format16UInt : Format8UInt;
+    std::vector<std::uint32_t> userData;
+    for (const auto& descriptor : {Descriptor(view, 0u, bytes, RawWord3), Descriptor(view, size, bytes / size, (format << 12u) | 4u), Descriptor(Output.data(), 0u, sizeof(Output), RawWord3)}) {
+        userData.insert(userData.end(), descriptor.begin(), descriptor.end());
+    }
+    Dispatch(device, Code, userData);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const std::array<std::uint32_t, Checked> expected{Element(view, bytes, lane, 1u), Element(view, bytes, lane, 2u), Element(view, bytes, lane * size, size)};
         for (std::uint32_t slot = 0; slot < Checked; ++slot) {
@@ -86,8 +109,8 @@ int main() {
         if (!device) return VulkanTestSkipped;
         for (std::uint32_t misalignment = 0; misalignment < 4u; ++misalignment) {
             for (std::uint32_t bytes = 1; bytes <= 9u; ++bytes) {
-                if (misalignment == 0u && bytes % 4u != 0u) continue;
                 Run(*device, misalignment, bytes, 1u);
+                Store(*device, misalignment, bytes);
                 if (misalignment % 2u == 0u && bytes % 2u == 0u) Run(*device, misalignment, bytes, 2u);
             }
         }

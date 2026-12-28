@@ -31,6 +31,7 @@ LOCAL = {family: HERE / f"{family}.golden.tsv" for family in ("agcargs", "agccmd
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
+RETRY_DELAYS = (2, 5)
 UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
@@ -72,6 +73,21 @@ def store(family, path, data):
         partial.unlink(missing_ok=True)
 
 
+def continuous_integration():
+    return os.environ.get("CI") == "true"
+
+
+def download(url, opener):
+    for delay in (*(RETRY_DELAYS if continuous_integration() else ()), None):
+        try:
+            with opener(url, timeout=12) as response:
+                return response.read()
+        except UNAVAILABLE:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 def fetch(family, cache, opener=urllib.request.urlopen):
     if family in LOCAL:
         return LOCAL[family]
@@ -79,8 +95,7 @@ def fetch(family, cache, opener=urllib.request.urlopen):
     if cached(family, path):
         return path
     try:
-        with opener(SOURCE.format(family), timeout=20) as response:
-            data = response.read()
+        data = download(SOURCE.format(family), opener)
     except UNAVAILABLE as error:
         if cached(family, path):
             return path
@@ -285,7 +300,7 @@ def main(argv=None):
     parser.add_argument("--replay", type=Path, help="the library_oracle_replay executable (default: found under BUILD)")
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
-    parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded")
+    parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded, except when CI=true")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - {*FAMILIES, *LOCAL})
@@ -305,7 +320,7 @@ def main(argv=None):
         try:
             golden = fetch(family, cache)
         except UNAVAILABLE as error:
-            if not args.skip_offline:
+            if not args.skip_offline or continuous_integration():
                 raise
             print(f"skipped, the {family} measurements are not cached and could not be downloaded: {error}")
             offline.append(family)
