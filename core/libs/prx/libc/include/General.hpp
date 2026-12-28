@@ -33,6 +33,7 @@ extern "C" const char* NanSubjectEnd_nid_no_patch(const char* text);
 extern "C" bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bool setError);
 double SonyStrtodHost_nid_no_patch(const char* str, char** end);
 float SonyStrtofHost_nid_no_patch(const char* str, char** end);
+float SonyWideStofHost_nid_no_patch(const char* text, char** end, std::int64_t pten);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);

@@ -24,6 +24,7 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 
 namespace {
 
@@ -149,18 +150,20 @@ int ConfiguredFlipRate(int requested) {
 extern "C" {
 
 int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* param) try {
-    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) return VIDEO_OUT_ERROR_INVALID_VALUE;
     validateOpenParam(param);
     if (userId != 255 && userId != 0) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    if (busType != VIDEO_OUT_BUS_TYPE_MAIN && busType != VIDEO_OUT_BUS_TYPE_OVERLAY && busType != VIDEO_OUT_BUS_TYPE_SUB) {
+    if (busType != VIDEO_OUT_BUS_TYPE_MAIN && busType != VIDEO_OUT_BUS_TYPE_OVERLAY && busType != VIDEO_OUT_BUS_TYPE_SUB && busType != VIDEO_OUT_BUS_TYPE_HMD2_MAIN) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
     if (index != 0) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    const int handle = VideoOutDriver::Get().Open(busType);
+    auto& driver = VideoOutDriver::Get();
+    if (busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN && !AgcDriverOpenXrSessionActive_nid_no_patch()) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    const int handle = driver.Open(busType);
     if (handle < 0) return VIDEO_OUT_ERROR_RESOURCE_BUSY;
     return handle;
 } catch (const ProcessShutdown&) {
