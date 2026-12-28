@@ -420,15 +420,14 @@ std::vector<std::uint8_t> Encode(std::span<const std::uint8_t> pixels, std::uint
         0,
     };
 
+    constexpr std::array<std::uint8_t, 4> bt2100Pq{9, 16, 0, 1};
+    const std::size_t cicpSize = options.bt2100Pq ? CHUNK_OVERHEAD + bt2100Pq.size() : 0u;
     const std::size_t bkgdSize = options.whiteBackground ? (CHUNK_OVERHEAD + (channels < 3 ? 2u : 6u)) : 0u;
     std::vector<std::uint8_t> output;
-    output.reserve(SIGNATURE.size() + 3 * CHUNK_OVERHEAD + IHDR_SIZE + bkgdSize + static_cast<std::size_t>(compressedSize));
+    output.reserve(SIGNATURE.size() + 3 * CHUNK_OVERHEAD + IHDR_SIZE + cicpSize + bkgdSize + static_cast<std::size_t>(compressedSize));
     output.insert(output.end(), SIGNATURE.begin(), SIGNATURE.end());
     appendChunk(output, "IHDR", header);
-    if (options.bt2100Pq) {
-        constexpr std::array<std::uint8_t, 4> bt2100Pq{9, 16, 0, 1};
-        appendChunk(output, "cICP", bt2100Pq);
-    }
+    if (options.bt2100Pq) appendChunk(output, "cICP", bt2100Pq);
     if (options.whiteBackground) {
         const auto high = static_cast<std::uint8_t>(options.bitDepth == 16 ? 255 : 0);
         const std::array<std::uint8_t, 6> background{high, 255, high, 255, high, 255};
