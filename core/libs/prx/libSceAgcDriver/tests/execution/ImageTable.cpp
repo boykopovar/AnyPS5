@@ -2897,7 +2897,8 @@ void RunNestedSamplerTests(AgcDriver::VulkanDevice& device) {
     extra.assign(320u * 4u, 0u);
     for (std::uint32_t entry = 0; entry < 320u; ++entry) {
         std::copy(PointWrap.begin(), PointWrap.end(), extra.begin() + entry * 4u);
-        extra[entry * 4u + 2u] |= entry;
+        extra[entry * 4u + 1u] |= entry;
+        extra[entry * 4u + 2u] |= 1u << 26u;
     }
     const auto many = Buffer(extra.data(), static_cast<std::uint32_t>(extra.size() * sizeof(std::uint32_t)));
     std::copy(many.begin(), many.end(), records[0].begin() + 40u);
