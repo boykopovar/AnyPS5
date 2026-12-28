@@ -129,6 +129,38 @@ static void CheckTransferPages(const std::string& base) {
     Require(trappedWritten && shortRead, "Transfer page check failed");
 }
 
+#ifdef _WIN32
+static void CheckUpdateShortRead(const std::string& base) {
+    const std::string path = base + ".update-short-read";
+    const std::array<char, 10> original = {'0','1','2','3','4','5','6','7','8','9'};
+    const std::array<char, 2> overwrite = {'x','y'};
+    const auto run = [&](bool trapTail) {
+        {
+            auto* writer = fopen_nid_postfix(path.c_str(), "wb");
+            Require(writer != nullptr);
+            Require(fwrite_nid_postfix(original.data(), 1, original.size(), writer) == original.size());
+            Require(fclose_nid_postfix(writer) == 0);
+        }
+        auto* const pages = static_cast<char*>(VirtualAlloc(nullptr, TransferPage * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(pages != nullptr);
+        auto* stream = fopen_nid_postfix(path.c_str(), "r+b");
+        Require(stream != nullptr);
+        if (trapTail) ProtectTransferPage(pages + TransferPage, false);
+        Require(fwrite_nid_postfix(overwrite.data(), 1, overwrite.size(), stream) == overwrite.size());
+        errno = 0;
+        const auto count = fread_nid_postfix(pages, 1, TransferPage * 2, stream);
+        Require(count == original.size() - overwrite.size() && errno == 0, "update-stream short read");
+        Require(std::memcmp(pages, original.data() + overwrite.size(), count) == 0, "update-stream short read content");
+        Require(fclose_nid_postfix(stream) == 0);
+        if (trapTail) ProtectTransferPage(pages + TransferPage, true);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    };
+    run(false);
+    run(true);
+    std::filesystem::remove(path);
+}
+#endif
+
 static void CheckWriteFlushErrno(const std::string& base) {
     const std::string path = base + ".write-flush-errno";
     {
@@ -3060,6 +3092,9 @@ int main(int argc, char** argv) {
     CheckStreamWritesAfterReads(argv[1]);
     CheckWriteFlushErrno(argv[1]);
     CheckTransferPages(argv[1]);
+#ifdef _WIN32
+    CheckUpdateShortRead(argv[1]);
+#endif
     Require(_Stdout_nid_postfix.GetHandle() == stdout);
     Require(_Stderr_nid_postfix.GetHandle() == stderr);
     Require(fputs_nid_postfix("stdout object works\n", &_Stdout_nid_postfix) >= 0);

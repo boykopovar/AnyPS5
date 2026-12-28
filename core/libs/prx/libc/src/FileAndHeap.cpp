@@ -1403,6 +1403,7 @@ static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, std::s
 
 #ifdef _WIN32
 static bool WritingStream(std::FILE* native);
+static std::optional<std::int64_t> RegularFileSize(std::FILE* native);
 
 static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes) {
     constexpr std::uintptr_t PageBytes = 0x1000;
@@ -1479,8 +1480,18 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         GuestFault_nid_no_patch("fread_nid_postfix");
     }
     if (!wholeWritable && WritingStream(handle)) {
-        errno = previousError;
-        GuestFault_nid_no_patch("fread_nid_postfix");
+        const auto fileSize = RegularFileSize(handle);
+        const auto position = stream->TellSeekable();
+        if (!fileSize || position < 0) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+        const auto remaining = *fileSize > position ? static_cast<std::size_t>(*fileSize - position) : std::size_t{0};
+        const auto deliverable = std::min(bytes, remaining);
+        if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
     }
 #endif
     std::optional<GuestArena::HostWrite> destination;
