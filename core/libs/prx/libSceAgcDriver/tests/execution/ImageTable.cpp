@@ -5414,6 +5414,7 @@ void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
 }
 
 void RunMaskedSetBitTests(AgcDriver::VulkanDevice& device) {
+    Fill();
     std::fill(Root.begin(), Root.end(), 0u);
     SetEntry(31, Image(FloatTexels.data(), Format32Float));
     SetEntry(255, Image(UintTexels.data(), Format32UInt));
