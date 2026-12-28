@@ -1133,6 +1133,7 @@ struct VulkanDevice::State {
     Graphics::StorageImageFormatCache storageImageFormats;
     Graphics::Context context;
     bool contextReady = false;
+    std::atomic<bool> handoverClosed{false};
     std::unique_ptr<Graphics::TextureDetiler> detiler;
     std::unique_ptr<Graphics::Recorder> recorder;
     std::vector<std::pair<std::array<std::uint32_t, 4>, std::shared_ptr<Graphics::DeviceBuffer>>> patternBuffers;
@@ -4119,7 +4120,7 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay->Wait();
         state->journalReplay.reset();
     }
-    state->prebuildStop.request_stop();
+    CloseHandoverRequests();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
@@ -4132,6 +4133,12 @@ void VulkanDevice::PrepareForReplacement() {
     state->computeFirstUses.keys.clear();
     state->computeFirstUses.full = false;
     state->computeReplayJoins.clear();
+}
+
+void VulkanDevice::CloseHandoverRequests() {
+    state->handoverClosed.store(true, std::memory_order_release);
+    state->prebuildStop.request_stop();
+    if (state->device != VK_NULL_HANDLE) Graphics::RetireHandoverRequests(state->device);
 }
 
 void VulkanDevice::DropGraphicsPipelines() {
@@ -6555,6 +6562,20 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     }
     settle();
     return built;
+}
+
+bool VulkanDevice::RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
+    static const bool enabled = [] { const char* text = std::getenv("APS5_HANDOVER_PIPELINES"); return text != nullptr && std::strcmp(text, "1") == 0; }();
+    if (!enabled) return false;
+    if (state->handoverClosed.load(std::memory_order_acquire)) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Retired);
+        return false;
+    }
+    if (!state->contextReady) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Unready);
+        return false;
+    }
+    return Graphics::RequestDrawPipeline(graphicsContext(), graphics, shaders, &DriverDetail::SubmitPipelinePrebuild);
 }
 
 std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
