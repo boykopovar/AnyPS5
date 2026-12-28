@@ -442,7 +442,11 @@ int Run(const int argc, char* argv[]) {
             std::filesystem::path resolved;
             for (const auto& component : outputParent) {
                 resolved /= component;
-                if (component == "..") resolved = Io::CanonicalPath(resolved);
+                if (component == "..") {
+                    resolved = Io::WeaklyCanonicalPath(resolved);
+                } else if (std::filesystem::exists(std::filesystem::symlink_status(resolved)) && !std::filesystem::is_directory(resolved)) {
+                    throw Domain::RelinkerException("Output parent is not a directory: " + Io::Utf8Path(resolved));
+                }
             }
             absoluteOutput = resolved / absoluteOutput.filename();
         }
