@@ -465,7 +465,7 @@ void testCompletedWorkStartsAtOnce() {
     auto* const block = allocate();
     const std::array<std::uint32_t, 2> nop{0xc0001000u, 0u};
     AgcDriverWaitIdle_nid_postfix();
-    for (int round = 0; round < 2000; ++round) {
+    for (int round = 0; round < 20000; ++round) {
         submitWords(nop, block);
         check(driver.WaitSettledFor(std::chrono::seconds(5)), "the driver did not settle behind a NOP");
         std::vector<ParkedSubmission> parked;

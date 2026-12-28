@@ -1344,6 +1344,7 @@ void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
+    std::filesystem::remove_all(capture);
     const auto layout = allocate();
     const auto planes = allocate();
     auto* const target = reinterpret_cast<float*>(layout.source);
