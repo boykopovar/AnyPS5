@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
@@ -50,6 +51,17 @@ static constexpr int POSIX_EDEADLK = 11;
 
 static void Require(bool value, std::source_location where = std::source_location::current()) {
     if (!value) Fail("check", where);
+}
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected, std::source_location where = std::source_location::current()) {
@@ -148,12 +160,21 @@ static void CheckMutexInitDestroyFaults() {
     void* const badSlots[] = {reinterpret_cast<void*>(0x10), pages.ReadOnly(), pages.Unreadable()};
     for (void* pointer : badSlots) {
         auto* slot = static_cast<PthreadMutex*>(pointer);
+        const bool readable = pointer == pages.ReadOnly();
         PthreadMutexattr attr = nullptr;
-        Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
-        if (pointer != pages.ReadOnly()) Require(pthread_mutex_destroy_nid_postfix(slot) == posixEfault);
-        Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        errno = 71;
+        if (readable) {
+            Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
+            Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        } else {
+            Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, nullptr); }, "pthread_mutex_init_nid_postfix"));
+            Require(Faults([&] { pthread_mutex_destroy_nid_postfix(slot); }, "pthread_mutex_destroy_nid_postfix"));
+            Require(Faults([&] { scePthreadMutexDestroy(slot); }, "scePthreadMutexDestroy"));
+        }
+        Require(errno == 71);
         Require(pthread_mutexattr_init_nid_postfix(&attr) == 0);
-        Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        if (readable) Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        else Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, &attr); }, "pthread_mutex_init_nid_postfix"));
         Require(pthread_mutexattr_setkind_np_nid_postfix(&attr, 9) == 0);
         Require(pthread_mutex_init_nid_postfix(slot, &attr) == 22);
         Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
@@ -163,8 +184,9 @@ static void CheckMutexInitDestroyFaults() {
     void* const badAttributes[] = {reinterpret_cast<void*>(0x10), pages.Unreadable()};
     for (void* pointer : badAttributes) {
         PthreadMutex mutex = nullptr;
-        Require(pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)) == posixEfault);
-        Require(mutex == nullptr);
+        errno = 71;
+        Require(Faults([&] { pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)); }, "pthread_mutex_init_nid_postfix"));
+        Require(mutex == nullptr && errno == 71);
     }
 
     PthreadMutex mutex = nullptr;

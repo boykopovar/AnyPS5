@@ -24,6 +24,7 @@
 #include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceImeDialog/include/PadKeyboard.hpp"
 
 static_assert(sizeof(ImeEditText) == 64);
@@ -1018,7 +1019,12 @@ bool ImeCapturesPad_nid_postfix() {
 }
 
 void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
-    if (const ImeHostPadSink sink = g_padSink.load()) sink(pad);
+    if (const ImeHostPadSink sink = g_padSink.load()) {
+#ifdef libSceIme_EXPORTS
+        DisarmModalPad(pad);
+#endif
+        sink(pad);
+    }
 }
 
 void ImeSetHostPadSink_nid_no_patch(ImeHostPadSink sink) {
@@ -1118,6 +1124,10 @@ int APS5_VABI sceImeGetPanelSize(const Param* param, uint32_t* width, uint32_t* 
     uint32_t localWidth = 0;
     uint32_t localHeight = 0;
     PanelSize(localParam, &localWidth, &localHeight);
+    if (!GuestWritable_nid_no_patch(width, sizeof(localWidth)) ||
+        !GuestWritable_nid_no_patch(height, sizeof(localHeight))) {
+        return ErrorInvalidAddress;
+    }
     if (!GuestCopyOut_nid_no_patch(width, &localWidth, sizeof(localWidth))) return ErrorInvalidAddress;
     if (!GuestCopyOut_nid_no_patch(height, &localHeight, sizeof(localHeight))) return ErrorInvalidAddress;
     return 0;

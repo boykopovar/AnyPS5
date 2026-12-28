@@ -2001,6 +2001,22 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["samples"], 4)
         self.assertEqual(report["self"], [{"symbol": "WORK", "count": 3}])
         self.assertEqual(report["modules"], [])
+
+    def test_top_sample_report_exposes_omitted_self_symbol_coverage(self):
+        samples = symbolize_samples.Samples()
+        samples.total["samples"] = 100
+        samples.self_counts = collections.Counter({("a.dll", "0x10"): 50,
+                                                   ("b.dll", "0x20"): 25,
+                                                   ("c.dll", "0x30"): 5})
+        samples.inclusive = samples.self_counts.copy()
+
+        lines = symbolize_samples.summarize(FakeSymbolizer(), samples, top=1)
+        report = symbolize_samples.json_report(FakeSymbolizer(), samples, top=1)
+
+        self.assertIn("self ranking omitted: 2 symbols (30 samples)", lines)
+        self.assertEqual(report["samples"], 100)
+        self.assertEqual(report["self_omitted"], {"symbols": 2, "samples": 30})
+        self.assertEqual(sum(row["count"] for row in report["self"]) + report["self_omitted"]["samples"], 80)
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
         for repeated in (

@@ -368,6 +368,7 @@ function(add_shader_recompiler target runtimeTarget)
             RuntimeAbi::UintStorageImageBinding
             SampledTextureNumericClass
             IsConvertedSignedTextureFormat
+            IsConvertedScaledTextureFormat
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory

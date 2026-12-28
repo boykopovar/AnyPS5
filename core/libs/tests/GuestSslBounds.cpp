@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -33,6 +34,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "Ssl bounds check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 std::size_t PageSize() {
@@ -330,15 +342,15 @@ void TestAlpnAndModuleIdBounds(int context) {
     Require(errno == 71);
 
     errno = 71;
-    Require(sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(modSpan.Guard())) == kErrorInvalidArg);
+    Require(Faults([&] { sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(modSpan.Guard())); }, "sceSslGetNanoSSLModuleId"));
     Require(errno == 71);
 
     errno = 71;
-    Require(sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(modSpan.Guard() - sizeof(int) + 1)) == kErrorInvalidArg);
+    Require(Faults([&] { sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(modSpan.Guard() - sizeof(int) + 1)); }, "sceSslGetNanoSSLModuleId"));
     Require(errno == 71);
 
     errno = 71;
-    Require(sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(roPage.base)) == kErrorInvalidArg);
+    Require(Faults([&] { sceSslGetNanoSSLModuleId(context, reinterpret_cast<int*>(roPage.base)); }, "sceSslGetNanoSSLModuleId"));
     Require(errno == 71);
     Require(roPage.base[0] == std::byte{kSentinel});
 
