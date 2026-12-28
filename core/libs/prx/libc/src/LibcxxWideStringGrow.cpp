@@ -62,8 +62,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     if (heapBacked && !GuestReadable_nid_no_patch(source, oldSize * sizeof(WideCharacter)))
         throw std::invalid_argument("libc++ wide string growth: unreadable source range");
 
-    const GuestArena::HostWrite output(self, sizeof(storage));
-    if (!output.Open() || !GuestWritable_nid_no_patch(self, sizeof(storage)))
+    if (!GuestWritable_nid_no_patch(self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unwritable string");
 
     const auto bytes = allocation * sizeof(WideCharacter);
@@ -91,6 +90,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
     if (heapBacked)
         _ZdlPv_nid_postfix(oldData);
-    std::memcpy(self, &storage, sizeof(storage));
+    if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
+        throw std::invalid_argument("libc++ wide string growth: unwritable string");
     data.release();
 }
