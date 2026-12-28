@@ -153,6 +153,18 @@ void TestCleanContentType() {
     Require(!absent->platformRequestUpdated);
 }
 
+void TestCleanWithoutFetchMetadata() {
+    ProgramSdkVersion::Set(0x08000000u);
+    auto* request = NewRequest();
+    const String name = _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>("Sec-Fetch-Dest"), 14);
+    const String value = dest.Value();
+    _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(request, &name, &value);
+    Set(*request, HTTPHeaderName::UserAgent, agent);
+    Clean(request, 0);
+    Require(!Headers(*request).common.size && Headers(*request).uncommon.size == 1);
+    ProgramSdkVersion::Set(0x09000000u);
+}
+
 void TestCleanRejects() {
     Require(Throws([] { Clean(nullptr, 0); }));
     for (const std::uint8_t keep : {std::uint8_t(0), std::uint8_t(0x3F), std::uint8_t(0xFF)}) {
@@ -236,6 +248,7 @@ int main() {
     ProgramSdkVersion::Set(0x09000000u);
     TestClean();
     TestCleanContentType();
+    TestCleanWithoutFetchMetadata();
     TestCleanRejects();
     TestUpdate();
     TestUpdateForOlderPrograms();
