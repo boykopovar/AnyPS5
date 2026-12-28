@@ -33,6 +33,7 @@ extern char** environ;
 namespace AgcDriver {
 
 std::atomic<bool> PerformanceTrace::buffering{false};
+void (*PerformanceTrace::windowClosedForTest)() = nullptr;
 std::atomic<bool> traceFailed{false};
 std::mutex PerformanceTrace::gpuMutex;
 std::vector<TraceGpuRange> PerformanceTrace::gpuRanges;
