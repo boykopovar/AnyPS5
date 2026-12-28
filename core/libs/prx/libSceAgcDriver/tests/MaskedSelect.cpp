@@ -1219,6 +1219,51 @@ int main() {
         return values.size() == 256u && values.front() == 0u && values.back() == 255u;
     });
 
+    passed &= run("stencil value limits apply after extracting the exported byte", [] {
+        Builder b;
+        b.program.Resources().stage = IrShaderStage::Pixel;
+        auto* reference = &b.constant(7u << 8u);
+        for (std::uint32_t index = 1u; index < 17u; ++index) {
+            auto& condition = b.emit(IrOpcode::UndefU1, IrType::Bool, {});
+            reference = &b.select(condition, *reference, b.constant((index << 16u) | (7u << 8u)));
+        }
+        auto& zero = b.constant(0u);
+        auto& value = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, reference, &zero, &zero});
+        ExportInfo info{};
+        info.kind = ExportTargetKind::MrtZ;
+        info.en = 2u;
+        info.vm = true;
+        b.program.Metadata().exportInfo.push_back(info);
+        ExportFlags flags{0u};
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &flags, sizeof(flags));
+        b.emit(IrOpcode::SetAttribute, IrType::Void, {&value, &b.truth()}, bits);
+        return StencilReferenceValues(b.program, 8u) == std::vector<std::uint32_t>{7u};
+    });
+
+    passed &= run("more than sixteen extracted stencil bytes retain the conservative fallback", [] {
+        Builder b;
+        b.program.Resources().stage = IrShaderStage::Pixel;
+        auto* reference = &b.constant(0u);
+        for (std::uint32_t index = 1u; index < 17u; ++index) {
+            auto& condition = b.emit(IrOpcode::UndefU1, IrType::Bool, {});
+            reference = &b.select(condition, *reference, b.constant((index << 16u) | (index << 8u)));
+        }
+        auto& zero = b.constant(0u);
+        auto& value = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, reference, &zero, &zero});
+        ExportInfo info{};
+        info.kind = ExportTargetKind::MrtZ;
+        info.en = 2u;
+        info.vm = true;
+        b.program.Metadata().exportInfo.push_back(info);
+        ExportFlags flags{0u};
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &flags, sizeof(flags));
+        b.emit(IrOpcode::SetAttribute, IrType::Void, {&value, &b.truth()}, bits);
+        const auto values = StencilReferenceValues(b.program, 8u);
+        return values.size() == 256u && values.front() == 0u && values.back() == 255u;
+    });
+
     passed &= run("stencil replay admits own-lane masks and their whole-quad expansion as export guards", [&] {
         Builder b;
         b.program.Resources().stage = IrShaderStage::Pixel;
