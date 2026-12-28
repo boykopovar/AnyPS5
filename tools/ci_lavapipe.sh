@@ -13,7 +13,8 @@ if [[ ${1:-} == --build ]]; then
   echo "b9436b3e1a8be76fbd4823dc884f90596ab7c6ac5e1867a305e66ffccfb31a92  $archive" | sha256sum -c -
   tar -xf "$archive"
   /usr/bin/python3 -m venv --system-site-packages mesa-env
-  mesa-env/bin/pip install meson==1.8.5
+  echo 'meson==1.8.5 --hash=sha256:15ab2cca08271bc055bc33a4929b7c58f15ad67df4c1fa65dc223e822b882bef' > mesa-requirements.txt
+  mesa-env/bin/pip install --ignore-installed --only-binary=:all: --require-hashes -r mesa-requirements.txt
   export PATH="$PWD/mesa-env/bin:/usr/lib/llvm-20/bin:/usr/bin:$PATH"
   meson setup mesa-build "mesa-$version" --prefix "$PWD/lavapipe" --buildtype release \
     -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dplatforms=x11 \
