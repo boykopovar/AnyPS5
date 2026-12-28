@@ -142,6 +142,16 @@ void TestDecimalFloat() {
     _mm_setcsr(0x1f80);
     Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("1e-34", nullptr, -6)) == 0x116c3, "_Stof applies the external decimal scale");
     Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"1e-34", nullptr, -6)) == 0x116c3, "_WStof applies the external decimal scale");
+    const char16_t* below = u"100000004.499!";
+    char16_t* end = nullptr;
+    *__error_nid_postfix() = 25;
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(below, &end, 0)) == 0x4cbebc20, "_WStof keeps a tail below half");
+    Require(end == below + 13 && *__error_nid_postfix() == 25, "_WStof consumes the entire tail and keeps errno");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"100000004.500", nullptr, 0)) == 0x4cbebc21, "_WStof rounds half up");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"-100000004.499", nullptr, 0)) == 0xccbebc20, "_WStof rounds a magnitude");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000449e-2", nullptr, 0)) == 0x4cbebc20, "_WStof keeps the first discarded integer digit");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"10000000451", nullptr, -2)) == 0x4cbebc21, "_WStof rounds before scaling");
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("100000004.001", nullptr, 0)) == 0x4cbebc21, "_Stof still rounds a nonzero tail up");
     _mm_setcsr(saved);
 }
 

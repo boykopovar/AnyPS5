@@ -293,6 +293,7 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, std::unordered_map<std::uint32_t, std::uint32_t>> flattenedSrtLoads;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
+    std::uint32_t pointSampleSnapFunction = 0;
     bool integerInterpolation = false;
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;

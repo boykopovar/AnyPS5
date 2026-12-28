@@ -492,12 +492,16 @@ def frame_is_uniform(path, tolerance=8):
     stride = (width * channels + 3) & ~3
     if len(data) < offset + stride * abs(height) - (stride - width * channels):
         return None
-    first = data[offset:offset + 3]
+    minimum, maximum = [255] * 3, [0] * 3
     for row in range(abs(height)):
         pixels = data[offset + row * stride:offset + row * stride + width * channels]
         for index in range(0, len(pixels), channels):
-            if max(abs(pixels[index + channel] - first[channel]) for channel in range(3)) > tolerance:
-                return False
+            for channel in range(3):
+                value = pixels[index + channel]
+                minimum[channel] = min(minimum[channel], value)
+                maximum[channel] = max(maximum[channel], value)
+                if maximum[channel] - minimum[channel] > tolerance:
+                    return False
     return True
 
 
