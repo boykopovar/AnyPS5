@@ -110,6 +110,7 @@ Module Parse(std::span<const std::uint32_t> words) {
         const auto count = InstructionWordCount(words, cursor);
         const Instruction instruction(words.data() + cursor, count);
         cursor += count;
+        const auto result = known(Result(instruction));
         switch (Opcode(instruction)) {
         case spv::OpExtInstImport:
             module.extInstImports.Add(instruction);
@@ -119,29 +120,29 @@ Module Parse(std::span<const std::uint32_t> words) {
             if (instruction.size() >= 3u && instruction[2] == spv::DecorationNonWritable) module.nonWritable.Set(known(instruction[1]), true);
             break;
         case spv::OpTypePointer:
-            if (instruction.size() >= 4u) module.pointerClasses.Set(known(instruction[1]), instruction[2]);
+            if (instruction.size() >= 4u) module.pointerClasses.Set(result, instruction[2]);
             break;
         case spv::OpConstant:
-            if (instruction.size() >= 4u) module.constants.Set(known(instruction[2]), instruction[3]);
+            if (instruction.size() >= 4u) module.constants.Set(result, instruction[3]);
             break;
         case spv::OpSpecConstant:
-            if (instruction.size() >= 3u) module.specConstants.Set(known(instruction[2]), true);
+            module.specConstants.Set(result, true);
             break;
         case spv::OpVariable:
-            if (instruction.size() >= 4u) module.storageClasses.Set(known(instruction[2]), instruction[3]);
+            if (instruction.size() >= 4u) module.storageClasses.Set(result, instruction[3]);
             if (inBlock) function->Append(instruction);
             break;
         case spv::OpFunction:
             function = &module.functions.emplace_back();
-            function->id = known(instruction.at(2));
+            function->id = result;
             inBlock = false;
             break;
         case spv::OpFunctionParameter:
-            if (function != nullptr) function->parameters.push_back(known(instruction.at(2)));
+            if (function != nullptr) function->parameters.push_back(result);
             break;
         case spv::OpLabel:
             if (function == nullptr) throw std::runtime_error("SPIR-V label outside a function");
-            function->StartBlock(known(instruction.at(1)));
+            function->StartBlock(result);
             inBlock = true;
             break;
         case spv::OpFunctionEnd:
@@ -149,9 +150,7 @@ Module Parse(std::span<const std::uint32_t> words) {
             inBlock = false;
             break;
         default:
-            if (!inBlock) break;
-            known(Result(instruction));
-            function->Append(instruction);
+            if (inBlock) function->Append(instruction);
             break;
         }
     }

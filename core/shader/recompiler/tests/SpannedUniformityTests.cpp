@@ -120,9 +120,7 @@ void expectMalformedInstruction(std::uint32_t count) {
     failed = true;
 }
 
-void expectIdPastBound() {
-    Module module;
-    module.words[3] = First;
+void expectIdPastBound(Module& module, const char* name) {
     module.function(Main);
     module.emit(spv::OpLabel, {First});
     module.barrier();
@@ -132,7 +130,7 @@ void expectIdPastBound() {
     } catch (const std::runtime_error&) {
         return;
     }
-    std::fprintf(stderr, "expected a module that defines an id past its bound to be rejected\n");
+    std::fprintf(stderr, "expected %s defining an id outside the module bound to be rejected\n", name);
     failed = true;
 }
 
@@ -395,7 +393,16 @@ void expectOutlined(const std::string& name, bool perLane, Region kind, After af
 int main() {
     expectMalformedInstruction(0u);
     expectMalformedInstruction(2u);
-    expectIdPastBound();
+    Module label;
+    label.words[3] = First;
+    expectIdPastBound(label, "OpLabel");
+    ++label.words[3];
+    expect("a label at the last valid id", label, false);
+    Module constant;
+    constant.emit(spv::OpConstantFalse, {Bool, constant.words[3]});
+    expectIdPastBound(constant, "OpConstantFalse");
+    ++constant.words[3];
+    expect("a global constant at the last valid id", constant, false);
     expect("a barrier under a lane comparison", selection(true), true);
     expectReason("a barrier under a lane comparison names the built-in", selection(true), "the branch at the end of block %100 on %102 decides it, and %102 comes from a load of the LocalInvocationIndex built-in");
     expectReason("a barrier under a phi joining a per-lane selection names the phi", joined([](Module& module) {
