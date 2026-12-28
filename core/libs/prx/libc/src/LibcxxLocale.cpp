@@ -144,6 +144,8 @@ const LibcxxLocale& Classic() {
     return classic;
 }
 
+constexpr int NameTooLong = 63;
+
 std::mutex globalMutex;
 
 LibcxxLocale& Global() {
@@ -220,7 +222,13 @@ void APS5_VABI _ZNSt3__16localeC1EPKc_nid_postfix(LibcxxLocale* self, const char
     if (self == nullptr) APS5_INVALID_ARG_EX;
     if (name == nullptr) _ZSt15_Xruntime_errorPKc_nid_postfix("locale constructed with null");
     std::string text;
-    if (CopyGuestString_nid_no_patch(name, 65536, text) != 0) APS5_INVALID_ARG_EX;
+    int error = 0;
+    std::size_t maximum = 1024;
+    do {
+        error = CopyGuestString_nid_no_patch(name, maximum, text);
+        maximum *= 2;
+    } while (error == NameTooLong);
+    if (error != 0) APS5_INVALID_ARG_EX;
     self->imp = MakeNamed(text);
 }
 

@@ -104,9 +104,13 @@ void TestNames() {
 
     RequireThrows<std::runtime_error>([] { const Locale locale(static_cast<const char*>(nullptr)); }, "locale constructed with null");
     RequireThrows<std::runtime_error>([] { const Locale locale("en_US.UTF-8"); }, "collate_byname<char>::collate_byname failed to construct for en_US.UTF-8");
-    const std::string longName(5000, 'x');
-    const String longString(longName);
-    RequireThrows<std::runtime_error>([&] { FromString(&longString); }, "collate_byname<char>::collate_byname failed to construct for " + longName);
+    for (const std::size_t length : {5000u, 65535u, 65536u, 200000u}) {
+        const std::string longName(length, 'x');
+        const String longString(longName);
+        const auto message = "collate_byname<char>::collate_byname failed to construct for " + longName;
+        RequireThrows<std::runtime_error>([&] { FromString(&longString); }, message);
+        RequireThrows<std::runtime_error>([&] { const Locale locale(longName.c_str()); }, message);
+    }
     RequireThrows<std::runtime_error>([] { FromString(String("POSIX").bytes.data()); });
     const String embedded(std::string_view("C\0x", 3));
     const auto notImplemented = NotImplementedCalls_nid_no_patch();
