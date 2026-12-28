@@ -710,11 +710,10 @@ void TestRepublishedShortString() {
 #else
         static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
 #endif
+    constexpr std::array<Character, 10> initial{0x41, 0, 0x20ac, 0x61, 0x62, 0xd834, 0xdd1e, 0xfd, 0x2d, 0x5a};
     Representation storage{};
     storage[0] = 20;
-    storage[1] = 0x4142;
-    storage[2] = 0x4344;
-    storage[3] = 0x4546;
+    std::copy(initial.begin(), initial.end(), storage.begin() + 1);
 #ifdef _WIN32
     void* const pages = VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(pages != nullptr);
@@ -724,7 +723,7 @@ void TestRepublishedShortString() {
     void* const pages = mapped;
 #endif
     auto* const bytes = static_cast<unsigned char*>(pages);
-    auto* const descriptor = bytes + pageSize - 8;
+    auto* const descriptor = bytes + pageSize - 16;
     std::memcpy(descriptor, storage.data(), sizeof(storage));
     gapDescriptor = reinterpret_cast<std::uintptr_t>(descriptor);
     gapFlagPage = bytes;
@@ -750,6 +749,9 @@ void TestRepublishedShortString() {
     std::uint64_t flag = 0;
     std::memcpy(&flag, descriptor, sizeof(flag));
     Require(flag == (56 | 1));
+    std::uint64_t sizeWord = 0;
+    std::memcpy(&sizeWord, descriptor + 8, sizeof(sizeWord));
+    Require(sizeWord == 10);
     std::uintptr_t pointerField = 0;
     std::memcpy(&pointerField, descriptor + 16, sizeof(pointerField));
     Require(pointerField == snapshotDataAddress);
