@@ -5380,7 +5380,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     std::memcpy(binding.transfer->Bytes().data(), binding.original.data(), bandBytes);
                 } else {
                     binding.transfer = std::make_unique<Buffer>(context, colorLayout.LinearBytes(), copies);
-                    ReadColorTarget(color, binding.transfer->Bytes());
+                    binding.original = ReadColorTarget(color, binding.transfer->Bytes());
                 }
             }
             PerformanceTrace::Transferred(TransferReason::ColorTargetUpload, binding.gpuTiling ? binding.original.size() : binding.transfer->Bytes().size());
@@ -5397,7 +5397,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
-                        else ReadColorTarget(color, pixels);
+                        else binding.original = ReadColorTarget(color, pixels);
                     }
                 }
             }
@@ -6235,7 +6235,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         }
         if (binding.gpuTiling) GuestMemory::WriteChanged(binding.color.address, binding.tiled->Bytes(), binding.original);
         else if (binding.banded) GuestMemory::WriteChanged(binding.color.address + binding.bandOffset, binding.transfer->Bytes(), binding.original);
-        else WriteColorTarget(binding.color, binding.transfer->Bytes());
+        else WriteColorTarget(binding.color, binding.transfer->Bytes(), binding.original);
         PerformanceTrace::Transferred(TransferReason::ColorTargetWriteBack, binding.gpuTiling ? binding.tiled->Bytes().size() : binding.transfer->Bytes().size());
         // The stored texels are the whole target now, so later reads must see them rather than a fast clear.
         const auto targetBytes = ColorTargetLayout(binding.color.extent.width, binding.color.extent.height, binding.color.tileMode, binding.color.elementBytes).Bytes();

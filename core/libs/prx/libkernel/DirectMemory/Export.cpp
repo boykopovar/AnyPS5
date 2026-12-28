@@ -847,7 +847,7 @@ int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end) {
 }
 
 int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
- if (!size) return SCE_KERNEL_ERROR_EINVAL;
+ if (!size) GuestFault_nid_no_patch(__func__);
  const size_t configured = _configuredFlexibleSize();
  const size_t images = GuestImageSegmentBytes_nid_no_patch();
  std::lock_guard lock(g_flexibleLock);
@@ -857,9 +857,9 @@ int APS5_VABI sceKernelAvailableFlexibleMemorySize(size_t* size) {
 }
 
 int APS5_VABI sceKernelConfiguredFlexibleMemorySize(size_t* size) {
- if (!size) return SCE_KERNEL_ERROR_EINVAL;
+ if (!size) GuestFault_nid_no_patch(__func__);
  const size_t configured = _configuredFlexibleSize();
- if (!GuestCopyOut_nid_no_patch(size, &configured, sizeof(configured))) return SCE_KERNEL_ERROR_EFAULT;
+ if (!GuestCopyOut_nid_no_patch(size, &configured, sizeof(configured))) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
@@ -929,11 +929,14 @@ int APS5_VABI sceKernelGetTraceMemoryStats(std::uint64_t* first, std::uint64_t* 
 }
 
 int APS5_VABI sceKernelGetPrtAperture(int index, void** addr, size_t* len) {
- if (index < 0 || index >= PRT_APERTURE_COUNT || !addr || !len) return SCE_KERNEL_ERROR_EINVAL;
+ if (index < 0 || index >= PRT_APERTURE_COUNT) {
+  *__error_nid_postfix() = EINVAL;
+  return SCE_KERNEL_ERROR_EINVAL;
+ }
  std::lock_guard lock(g_prtLock);
  if (!GuestCopyOut_nid_no_patch(addr, &g_prtApertures[index].address, sizeof(void*)) ||
      !GuestCopyOut_nid_no_patch(len, &g_prtApertures[index].length, sizeof(size_t)))
-  return SCE_KERNEL_ERROR_EFAULT;
+  GuestFault_nid_no_patch(__func__);
  return 0;
 }
 

@@ -12,6 +12,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <list>
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <memory>
+#include <new>
 #include <optional>
 #include <limits>
 #include <stdexcept>
@@ -280,9 +282,19 @@ static int Read(int id, TRead read) {
     return read(handle->settings);
 }
 
-static bool IsConnectionHeader(const char* name) {
+static bool CopyHeaderString(const char* source, std::string& destination) {
+    constexpr std::size_t maxHeaderStringBytes = 65536;
+    const int savedErrno = errno;
+    const int result = CopyGuestString_nid_no_patch(source, maxHeaderStringBytes, destination);
+    errno = savedErrno;
+    if (result == 12) throw std::bad_alloc();
+    return result == 0;
+}
+
+static bool IsConnectionHeader(const std::string& name) {
     static constexpr char Connection[] = "connection";
-    for (std::size_t i = 0; i < sizeof(Connection); ++i) {
+    if (name.size() != sizeof(Connection) - 1) return false;
+    for (std::size_t i = 0; i < sizeof(Connection) - 1; ++i) {
         const char c = name[i] >= 'A' && name[i] <= 'Z' ? static_cast<char>(name[i] - 'A' + 'a') : name[i];
         if (c != Connection[i]) return false;
     }
@@ -320,8 +332,22 @@ extern "C" {
 
 int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* value, uint32_t mode) {
     if (mode > 1) return ERROR_INVALID_VALUE;
-    if (name && IsConnectionHeader(name)) return ERROR_HTTP_INVALID_VALUE;
-    return Update(id, __func__, [&](auto& settings) { return Http2::AddHeader(settings, name, value, mode); }, true);
+    std::string copiedName;
+    if (name) {
+        if (!CopyHeaderString(name, copiedName)) return ERROR_INVALID_VALUE;
+        if (IsConnectionHeader(copiedName)) return ERROR_HTTP_INVALID_VALUE;
+    }
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* handle = FindAnyHandle(id);
+        if (!handle || !HasSettings(*handle)) return ERROR_INVALID_ID;
+        if (handle->transport) NotImplemented_nid_no_patch(__func__);
+    }
+    std::string copiedValue;
+    if (name && value && !CopyHeaderString(value, copiedValue)) return ERROR_INVALID_VALUE;
+    return Update(id, __func__, [&](auto& settings) {
+        return Http2::AddHeader(settings, name ? copiedName.c_str() : nullptr, (name && value) ? copiedValue.c_str() : nullptr, mode);
+    }, true);
 }
 
 int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, const char* url, uint64_t content_length) {

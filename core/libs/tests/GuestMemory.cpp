@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -51,7 +52,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #elif defined(__APPLE__)
 #include <unistd.h>
@@ -138,27 +138,60 @@ static void CheckReleaseFlexibleMemory() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), length) == 0);
 }
 
+template <typename Fn>
+static void RequireGuestFault(Fn&& operation, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try { operation(); }
+    catch (const GuestFaultError&) { faulted = true; }
+    Require(faulted, location);
+}
+
 static void CheckPrtApertures() {
-    void* address = reinterpret_cast<void*>(0x5a5a);
-    std::size_t length = 0x5a5a;
+    void* const addressSentinel = reinterpret_cast<void*>(std::uintptr_t{0x5a5a});
+    constexpr std::size_t lengthSentinel = 0xa5a5;
+    void* const base0 = reinterpret_cast<void*>(std::uintptr_t{0x1000000000});
+    constexpr std::size_t size0 = 0x10000;
+    void* address = addressSentinel;
+    std::size_t length = lengthSentinel;
     for (const int index : {-1, 3}) {
-        Require(sceKernelSetPrtAperture(index, reinterpret_cast<void*>(0x1000000000), 0x10000) == SCE_KERNEL_ERROR_EINVAL);
+        Require(sceKernelSetPrtAperture(index, base0, size0) == SCE_KERNEL_ERROR_EINVAL);
+        address = addressSentinel;
+        length = lengthSentinel;
+        *__error_nid_postfix() = 0;
         Require(sceKernelGetPrtAperture(index, &address, &length) == SCE_KERNEL_ERROR_EINVAL);
+        Require(*__error_nid_postfix() == 22);
+        Require(address == addressSentinel && length == lengthSentinel);
     }
-    Require(address == reinterpret_cast<void*>(0x5a5a) && length == 0x5a5a);
-    Require(sceKernelGetPrtAperture(0, nullptr, &length) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelGetPrtAperture(0, &address, nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelGetPrtAperture(0, reinterpret_cast<void**>(0x10), &length) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetPrtAperture(0, &address, reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     for (int index = 0; index < 3; ++index) {
         void* const base = reinterpret_cast<void*>(0x1000000000 + 0x100000000 * index);
         const std::size_t size = 0x10000 << index;
+        address = addressSentinel;
+        length = lengthSentinel;
         Require(sceKernelSetPrtAperture(index, base, size) == 0);
         Require(sceKernelGetPrtAperture(index, &address, &length) == 0 && address == base && length == size);
     }
+    address = addressSentinel;
+    length = lengthSentinel;
     Require(sceKernelSetPrtAperture(1, nullptr, 0) == 0);
     Require(sceKernelGetPrtAperture(1, &address, &length) == 0 && address == nullptr && length == 0);
-    Require(sceKernelGetPrtAperture(0, &address, &length) == 0 && address == reinterpret_cast<void*>(0x1000000000) && length == 0x10000);
+    address = addressSentinel;
+    length = lengthSentinel;
+    Require(sceKernelGetPrtAperture(0, &address, &length) == 0 && address == base0 && length == size0);
+    for (const std::uintptr_t bad : {0u, 1u, 0x10u}) {
+        auto** badAddress = reinterpret_cast<void**>(bad);
+        auto* badLength = reinterpret_cast<std::size_t*>(bad);
+        *__error_nid_postfix() = 0;
+        length = lengthSentinel;
+        RequireGuestFault([&] { sceKernelGetPrtAperture(0, badAddress, &length); });
+        Require(length == lengthSentinel && *__error_nid_postfix() == 0);
+
+        address = addressSentinel;
+        RequireGuestFault([&] { sceKernelGetPrtAperture(0, &address, badLength); });
+        Require(address == base0 && *__error_nid_postfix() == 0);
+
+        RequireGuestFault([&] { sceKernelGetPrtAperture(0, badAddress, badLength); });
+        Require(*__error_nid_postfix() == 0);
+    }
 }
 
 static void CheckFlexibleMappingIgnoresFlag8000() {
@@ -176,12 +209,12 @@ static void CheckFlexibleMappingIgnoresFlag8000() {
     Require(static_cast<volatile unsigned char*>(again)[length - 1] == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), length) == 0);
     Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == before);
-    Require(sceKernelAvailableFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    RequireGuestFault([] { sceKernelAvailableFlexibleMemorySize(nullptr); });
     Require(sceKernelAvailableFlexibleMemorySize(reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     std::size_t configured = 0;
     Require(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured > 0);
-    Require(sceKernelConfiguredFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelConfiguredFlexibleMemorySize(reinterpret_cast<std::size_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(nullptr); });
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(reinterpret_cast<std::size_t*>(0x10)); });
 }
 
 static void CheckFlexibleMappingRefusesMeasuredFlags() {
