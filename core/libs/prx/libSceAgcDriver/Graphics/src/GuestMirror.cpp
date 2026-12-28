@@ -420,6 +420,10 @@ bool GuestMirror::Armable(std::uint64_t address) {
     return GuestArena::GuestArenaCanArmWriteNotices_nid_no_patch(static_cast<std::uintptr_t>(address / Block * Block), static_cast<std::size_t>(Block));
 }
 
+bool GuestMirror::ArmingHeld(std::uint64_t address) {
+    return GuestPushPages().ArmingHeld(address / Block * Block, static_cast<std::size_t>(Block));
+}
+
 std::shared_ptr<GuestMirror> GuestMirror::Existing(VkDevice device) {
     if (liveMirrors.load(std::memory_order_acquire) == 0u) return nullptr;
     auto& held = registry();
@@ -773,8 +777,17 @@ bool GuestMirror::FirstRefusal(std::uint64_t key) {
     return refusedKeys.emplace(key, true).second;
 }
 
-bool GuestMirror::arm(std::uint64_t begin, std::uint64_t end) {
+GuestMirror::Arming GuestMirror::arm(std::uint64_t begin, std::uint64_t end) {
     GuestPushPages pages;
+    const auto held = [&] { return pages.ArmingHeld(begin, static_cast<std::size_t>(end - begin)); };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (held()) return Arming::Held;
+        if (armNow(pages, begin, end)) return Arming::Armed;
+    }
+    return held() ? Arming::Held : Arming::Refused;
+}
+
+bool GuestMirror::armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end) {
     if (subscription == nullptr) {
         if (!pages.Arm(begin, static_cast<std::size_t>(end - begin))) return false;
         subscription = std::make_unique<PushSubscription>();
@@ -835,9 +848,14 @@ void GuestMirror::uploadPages(Work& work, Recorder& recorder) {
             const auto begin = blockAddress + page * Page;
             const auto end = blockAddress + (last + 1u) * Page;
             page = last + 1u;
-            if (!arm(begin, end)) {
-                const std::array run{std::pair{blockAddress, blockAddress + Block}};
-                refuseRuns(run, recorder);
+            if (const auto arming = arm(begin, end); arming != Arming::Armed) {
+                if (arming == Arming::Held) {
+                    ++statistics.heldArms;
+                    retire(block, recorder);
+                } else {
+                    const std::array run{std::pair{blockAddress, blockAddress + Block}};
+                    refuseRuns(run, recorder);
+                }
                 break;
             }
             const auto at = work.staged.size();
@@ -928,13 +946,22 @@ void GuestMirror::schedule(Recorder& recorder) {
             static_cast<void>(state.Retire(block, 0));
             continue;
         }
+        const auto begin = base + block * Block;
+        if (ArmingHeld(begin)) {
+            ++statistics.heldArms;
+            continue;
+        }
         if (state.FreeSlots() == 0 || !TakeGuestMirrorBytes(Block)) {
             ++unserved;
             continue;
         }
-        const auto begin = base + block * Block;
-        if (RegisteredReadableCovers(begin, static_cast<std::size_t>(Block)) && !arm(begin, begin + Block)) {
+        const auto arming = RegisteredReadableCovers(begin, static_cast<std::size_t>(Block)) ? arm(begin, begin + Block) : Arming::Armed;
+        if (arming != Arming::Armed) {
             ReturnGuestMirrorBytes(Block);
+            if (arming == Arming::Held) {
+                ++statistics.heldArms;
+                continue;
+            }
             const std::array run{std::pair{begin, begin + Block}};
             refuseRuns(run, recorder);
             continue;
@@ -979,7 +1006,12 @@ void GuestMirror::fillBound(Work& work, Recorder& recorder) {
             retire(block, recorder);
             continue;
         }
-        if (!arm(begin, end)) {
+        const auto arming = arm(begin, end);
+        if (arming == Arming::Held) {
+            ++statistics.heldArms;
+            continue;
+        }
+        if (arming == Arming::Refused) {
             const std::array run{std::pair{begin, end}};
             refuseRuns(run, recorder);
             continue;
@@ -1066,6 +1098,7 @@ void GuestMirror::recordAll(Work& work, Recorder& recorder, bool service) {
 
 void GuestMirror::Service(Recorder& recorder) {
     GuestMemory::AssertGpuLockHeld("guest mirror service");
+    RecordHeldImportUses(context, recorder);
     {
         std::lock_guard lock(mutex);
         if (closed) return;
@@ -1319,10 +1352,10 @@ void GuestMirror::report() {
     if (now - reportedAt < 10u) return;
     reportedAt = now;
     const auto counts = state.Totals();
-    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu views served, %llu views missed, %llu shader misses\n",
+    ProfilePrint_nid_no_patch("[guest-mirror] (cumulative) %zu blocks resident of %u slots, %llu requested, %llu filled (%.1f MiB), %llu pages uploaded (%.1f MiB), %llu retired, %llu evicted, %llu blocks refused, %llu arms held, %llu views served, %llu views missed, %llu shader misses\n",
         state.ResidentBlocks(), state.Slots(), static_cast<unsigned long long>(counts.requested), static_cast<unsigned long long>(counts.filled), statistics.fillBytes / 1048576.0,
         static_cast<unsigned long long>(statistics.pageUploads), statistics.pageBytes / 1048576.0, static_cast<unsigned long long>(counts.retired), static_cast<unsigned long long>(statistics.evicted),
-        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
+        static_cast<unsigned long long>(counts.refused), static_cast<unsigned long long>(statistics.heldArms), static_cast<unsigned long long>(statistics.served), static_cast<unsigned long long>(statistics.missedViews), static_cast<unsigned long long>(statistics.shaderMisses));
 }
 
 }

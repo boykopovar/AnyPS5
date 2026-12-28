@@ -9298,7 +9298,15 @@ bool GuestBufferMemory::guestMirrorReachable(bool addressable) const {
     if (!addressable || space == nullptr || !context.bufferDeviceAddress) return false;
     static std::atomic<std::uint64_t> probed{0};
     if (space->serial != 0 && probed.exchange(space->serial, std::memory_order_relaxed) == space->serial) return false;
-    return std::ranges::any_of(space->ranges, [](const auto& range) { return (range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u && GuestMirror::Armable(range.begin); });
+    bool held = false;
+    for (const auto& range : space->ranges) {
+        if ((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u) continue;
+        const bool heldBefore = GuestMirror::ArmingHeld(range.begin);
+        if (GuestMirror::Armable(range.begin)) return true;
+        held = held || heldBefore || GuestMirror::ArmingHeld(range.begin);
+    }
+    if (held) probed.store(0, std::memory_order_relaxed);
+    return false;
 }
 
 void GuestBufferMemory::refuseMirrorWrites(GuestMirror& mirror, Recorder& recorder, bool addressable) const {
@@ -9363,7 +9371,10 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     auto* mirrorRecorder = Recorder::Active();
     if (mirrorRecorder != nullptr && mirrorRecorder->Device() == context.device && GuestMirror::Enabled()) {
         guestMirror = GuestMirror::Existing(context.device);
-        if (guestMirror == nullptr && guestMirrorReachable(addressable)) guestMirror = GuestMirror::For(context);
+        if (guestMirror == nullptr && GuestMirror::Possible(context)) {
+            RecordHeldImportUses(context, *mirrorRecorder);
+            if (guestMirrorReachable(addressable)) guestMirror = GuestMirror::For(context);
+        }
     }
     if (guestMirror != nullptr) {
         for (const auto& region : regions) {

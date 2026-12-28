@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -896,6 +897,166 @@ void UnarmedTests(AgcDriver::VulkanDevice& device, const GuestHeap& heap, const 
     std::cout << "with no guest page to arm there is no mirror and no push channel subscriber, and reads see every title write\n";
 }
 
+#ifdef _WIN32
+class LoneBlock {
+public:
+    LoneBlock() {
+        raw = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(3u * Block, Block));
+        Require(raw != nullptr, "guest mirror: cannot allocate a block with unmapped neighbours");
+        block = raw + Block;
+        Map();
+    }
+
+    ~LoneBlock() {
+        Unmap();
+        GuestArena::GuestArenaRelease_nid_postfix(raw, 3u * Block);
+    }
+
+    LoneBlock(const LoneBlock&) = delete;
+    LoneBlock& operator=(const LoneBlock&) = delete;
+
+    void Map() {
+        GuestArena::GuestArenaCommit_nid_postfix(block, Block, PAGE_READWRITE, Block);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, Block);
+        GuestAllocations::Mutation().Add(block, Block, true, false, true);
+    }
+
+    void Unmap() {
+        GuestAllocations::Mutation().Remove(block);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, Block);
+        GuestArena::GuestArenaReset_nid_postfix(block, Block);
+    }
+
+    void Fill(std::uint32_t seed) const {
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto value = seed + thread;
+            std::memcpy(block + ViewOffset + thread * sizeof(value), &value, sizeof(value));
+        }
+    }
+
+    std::uintptr_t Base() const { return reinterpret_cast<std::uintptr_t>(block); }
+    std::uint64_t Address() const { return Base() + ViewOffset; }
+    bool ArmingHeld() const { return GuestArena::GuestArenaArmingHeld_nid_no_patch(Base(), Block); }
+
+private:
+    std::uint8_t* raw = nullptr;
+    std::uint8_t* block = nullptr;
+};
+
+class ArmingHold {
+public:
+    explicit ArmingHold(const LoneBlock& block) : base(block.Base()) {
+        GuestArena::GuestArenaHoldArming_nid_no_patch(base, Block);
+    }
+    ~ArmingHold() { Release(); }
+    ArmingHold(const ArmingHold&) = delete;
+    ArmingHold& operator=(const ArmingHold&) = delete;
+    void Release() {
+        if (const auto held = std::exchange(base, 0u); held != 0u) GuestArena::GuestArenaReleaseArming_nid_no_patch(held, Block);
+    }
+
+private:
+    std::uintptr_t base = 0;
+};
+
+void HeldFirstMirrorTests(AgcDriver::VulkanDevice& device, const LoneBlock& block, const OutputBlock& output) {
+    const auto existing = [&] { return GuestMirror::Existing(device.graphicsContext().device); };
+    block.Fill(0xe0000000u);
+    ArmingHold hold(block);
+    for (int read = 0; read < 3; ++read) {
+        LoadAddress(device, block.Address(), output);
+        RequireRead(output, 0xe0000000u, "an address read while the only armable block may not be armed yet");
+        Require(existing() == nullptr, "guest mirror: a mirror was made although its only block may not be armed yet");
+    }
+    hold.Release();
+    int reads = 0;
+    for (; reads < 3 * Attempts && (existing() == nullptr || existing()->StateForTests(block.Address()) != State::Resident); ++reads) {
+        LoadAddress(device, block.Address(), output);
+        RequireRead(output, 0xe0000000u, "an address read after its block may be armed");
+        if (existing() != nullptr) existing()->WaitIdleForTests();
+    }
+    Require(existing() != nullptr, "guest mirror: no mirror was made after the only armable block's hold ended");
+    Require(existing()->StateForTests(block.Address()) == State::Resident, "guest mirror: the only armable block is " + StateName(existing()->StateForTests(block.Address())) + " after its hold ended");
+    std::cout << "a mirror whose only block was held is made " << reads << " address reads after the hold ends\n";
+}
+
+int ReadsUntilResident(const Mirror& mirror, const LoneBlock& block, const std::function<void()>& read) {
+    for (int reads = 1; reads <= 3 * Attempts; ++reads) {
+        read();
+        mirror.Settle();
+        Require(mirror.StateOf(block.Address()) != State::Refused, "guest mirror: a block under a new import was refused for good at read " + std::to_string(reads));
+        if (mirror.StateOf(block.Address()) == State::Resident) return reads;
+    }
+    Require(false, "guest mirror: a block under a new import is " + StateName(mirror.StateOf(block.Address())) + " after " + std::to_string(3 * Attempts) + " reads");
+    return 0;
+}
+
+void HeldImportTests(AgcDriver::VulkanDevice& device, LoneBlock& block, const OutputBlock& output, std::uint32_t mappings) {
+    const Mirror mirror(device);
+    const bool ownSettles = std::getenv("APS5_NO_DEFERRED_SETTLES") == nullptr;
+    int mostLoads = 0;
+    int mostViews = 0;
+    std::uint64_t loads = 0;
+    std::uint64_t views = 0;
+    std::uint64_t held = 0;
+    const auto before = mirror.Counters();
+    const auto settles = AgcDriver::Graphics::HostImportSettles();
+    for (std::uint32_t mapping = 0; mapping < mappings; ++mapping) {
+        for (const bool byAddress : {true, false}) {
+            block.Unmap();
+            block.Map();
+            const auto seed = 0xe1000000u + (mapping << 9u) + (byAddress ? 0u : 256u);
+            block.Fill(seed);
+            LoadAddress(device, block.Address(), output);
+            RequireRead(output, seed, "an address read that imports its block");
+            held += block.ArmingHeld() ? 1u : 0u;
+            Require(mirror.StateOf(block.Address()) != State::Refused, "guest mirror: a block was refused for good by the read that imported it");
+            const auto reads = ReadsUntilResident(mirror, block, [&] {
+                if (byAddress) LoadAddress(device, block.Address(), output);
+                else CopyView(device, block.Address(), output);
+                RequireRead(output, seed, "a read of a block under a new import");
+            });
+            (byAddress ? loads : views) += static_cast<std::uint64_t>(reads);
+            (byAddress ? mostLoads : mostViews) = std::max(byAddress ? mostLoads : mostViews, reads);
+            const auto resident = mirror.Counters();
+            block.Fill(seed + 0x80u);
+            CopyView(device, block.Address(), output);
+            RequireRead(output, seed + 0x80u, "a V# read after a title write into a block that joined late");
+            Require(mirror.Counters().served > resident.served, "guest mirror: a block that joined late is not what its V# range reads");
+        }
+    }
+    const auto after = AgcDriver::Graphics::HostImportSettles();
+    Require(held != 0u, "guest mirror: no import held its block's arming, so nothing was tested");
+    Require(mirror.Counters().heldArms > before.heldArms, "guest mirror: the mirror never met a block whose arming was held");
+    Require(ownSettles || after.recorded > settles.recorded, "guest mirror: without the driver's own settle reads no first use was recorded");
+    std::cout << "a block under a new import joins the mirror: " << 2u * mappings << " mappings, " << held << " held after the importing read, by address " << loads << " further reads (at most " << mostLoads << "), by V# " << views << " (at most " << mostViews << "), " << mirror.Counters().heldArms - before.heldArms << " arms held, " << after.recorded - settles.recorded << " first uses recorded\n";
+}
+
+void HeldResidentTests(AgcDriver::VulkanDevice& device, const LoneBlock& block, const OutputBlock& output) {
+    const Mirror mirror(device);
+    block.Fill(0xe8000000u);
+    static_cast<void>(ReadsUntilResident(mirror, block, [&] { CopyView(device, block.Address(), output); }));
+    RequireRead(output, 0xe8000000u, "a V# read of a resident block before its arming is held");
+    ArmingHold hold(block);
+    for (std::uint32_t round = 0; round < 3; ++round) {
+        const auto seed = 0xe9000000u + (round << 12u);
+        block.Fill(seed);
+        CopyView(device, block.Address(), output);
+        RequireRead(output, seed, "a V# read of a block that was resident when its arming was held");
+        block.Fill(seed + 0x100u);
+        LoadAddress(device, block.Address(), output);
+        RequireRead(output, seed + 0x100u, "an address read of a block that was resident when its arming was held");
+        mirror.Settle();
+        const auto state = mirror.StateOf(block.Address());
+        Require(state != State::Resident && state != State::Refused, "guest mirror: a resident block whose arming is held is " + StateName(state));
+    }
+    hold.Release();
+    const auto reads = ReadsUntilResident(mirror, block, [&] { CopyView(device, block.Address(), output); });
+    RequireRead(output, 0xe9002100u, "a V# read of a block resident again after its arming was held");
+    std::cout << "a resident block whose arming is held leaves the mirror, reads see every title write, and it returns " << reads << " V# reads after the hold ends\n";
+}
+#endif
+
 void DiscardBatch(const std::function<void()>& read) {
     AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
     bool discarded = false;
@@ -1005,9 +1166,19 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         ArmBlocks();
+        const OutputBlock output;
+#ifdef _WIN32
+        if (argc > 1 && std::string_view(argv[1]) == "--held-import") {
+            LoneBlock block;
+            HeldFirstMirrorTests(*device, block, output);
+            HeldImportTests(*device, block, output, argc > 2 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 16u);
+            HeldResidentTests(*device, block, output);
+            std::puts("guest mirror held import tests passed");
+            return 0;
+        }
+#endif
         const GuestHeap heap(false);
         GuestHeap written(true);
-        const OutputBlock output;
         if (binderThread) {
             BinderThreadTests(*device, heap, output);
             std::puts("guest mirror binder thread tests passed");

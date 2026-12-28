@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace AgcDriver {
+class GuestPushPages;
 class PushSubscription;
 }
 
@@ -139,6 +140,7 @@ public:
         std::uint64_t sparseQueueSubmits = 0;
         std::uint64_t graphicsQueueSubmits = 0;
         std::uint64_t firstUses = 0;
+        std::uint64_t heldArms = 0;
         std::uint64_t reused = 0;
         std::uint64_t reclaimed = 0;
         std::uint64_t residentBlocks = 0;
@@ -157,6 +159,7 @@ public:
     static void RunBeforeRecordForTests();
     static bool Possible(const Context& context);
     static bool Armable(std::uint64_t address);
+    static bool ArmingHeld(std::uint64_t address);
 
     ~GuestMirror();
     GuestMirror(const GuestMirror&) = delete;
@@ -210,7 +213,9 @@ private:
     bool submit(const Job& job);
     void retire(std::uint64_t block, Recorder& recorder);
     void refuseRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, Recorder& recorder);
-    bool arm(std::uint64_t begin, std::uint64_t end);
+    enum class Arming : std::uint8_t { Armed, Held, Refused };
+    Arming arm(std::uint64_t begin, std::uint64_t end);
+    bool armNow(GuestPushPages& pages, std::uint64_t begin, std::uint64_t end);
     void uploadPages(Work& work, Recorder& recorder);
     void dropUnreadable(Recorder& recorder);
     void dropAliased(Recorder& recorder);
