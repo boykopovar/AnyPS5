@@ -104,6 +104,7 @@
 
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
@@ -168,12 +169,15 @@ bool HasAttribute(const Element& element, NodeName attributeName) {
 String CrossOriginOf(const Element& element) {
     const StringImpl* value = AttributeValue(element, NodeName::crossoriginAttr);
     if (!value) return String();
-    return WtfAbi::MakeString(WtfAbi::EqualsLettersIgnoringAsciiCase(value, "use-credentials") ? u"use-credentials" : u"anonymous");
+    return WtfAbi::MakeString(WtfAbi::EqualsIgnoringAsciiCase(value, "use-credentials") ? u"use-credentials" : u"anonymous");
 }
 
+struct Directions {
+    std::array<WtfAbi::AtomString, 3> values{WtfAbi::AtomString{WtfAbi::AtomFrom("ltr")}, WtfAbi::AtomString{WtfAbi::AtomFrom("rtl")}, WtfAbi::AtomString{WtfAbi::AtomFrom("auto")}};
+};
+
 const WtfAbi::AtomString& ValidDirectionValue(const WtfAbi::StringImpl* value) {
-    static const std::array<WtfAbi::AtomString, 3> directions{WtfAbi::AtomString{WtfAbi::AtomFrom("ltr")}, WtfAbi::AtomString{WtfAbi::AtomFrom("rtl")}, WtfAbi::AtomString{WtfAbi::AtomFrom("auto")}};
-    for (const WtfAbi::AtomString& direction : directions) {
+    for (const WtfAbi::AtomString& direction : HostThreadLocal<Directions, Directions>().values) {
         const auto view = WtfAbi::ViewOf(direction.string.impl);
         if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, {static_cast<const char*>(view.data), view.length})) return direction;
     }

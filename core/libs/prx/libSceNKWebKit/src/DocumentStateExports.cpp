@@ -30,7 +30,6 @@
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
 
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
