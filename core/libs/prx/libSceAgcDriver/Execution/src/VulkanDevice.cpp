@@ -3862,7 +3862,7 @@ void VulkanDevice::CancelPipelineWarm() {
 namespace {
 
 bool NeedsLivePipelineAddress(const ShaderRecompiler::RecompileResult& shader) {
-    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id); });
+    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsPipelineAddress(constant.id); });
 }
 
 }
@@ -3889,7 +3889,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
     if (stop.stop_requested()) return cancelled();
     if (NeedsLivePipelineAddress(shader)) {
         counters.skipped.fetch_add(1, std::memory_order_relaxed);
-        report("skipped-atomic-lock-table", 0);
+        report("skipped-pipeline-address", 0);
         return Outcome::Skipped;
     }
     const bool dryRun = state->warm == CompileOnly::Warm::DryRun;
@@ -3951,7 +3951,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     if (stop.stop_requested()) return {Outcome::Cancelled, {}};
     if (NeedsLivePipelineAddress(shader)) {
         Graphics::RecordComputePipeline(shader, pushConstants);
-        return {Outcome::Journaled, "the atomic lock table address is provided by the live device"};
+        return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device"};
     }
     const auto start = std::chrono::steady_clock::now();
     const auto replay = warmComputePipeline(shader, pushConstants, stop);
