@@ -423,6 +423,22 @@ int main() {
         return b.Folds(scaledBelow, true) && b.Keeps(scaledEdge) && b.Folds(maskedBelow, true) && b.Keeps(maskedEdge) && b.Folds(raisedAbove, false) && b.Keeps(raisedEdge) && b.Keeps(lane);
     });
 
+    passed &= run("unsigned maximum preserves finite alternatives and bounded high-end values", [] {
+        Builder b;
+        auto& condition = b.Emit(IrOpcode::ULessThan32, IrType::Bool, {&b.Unknown(), &b.Constant(16u)});
+        auto& selected = b.Emit(IrOpcode::SelectU32, IrType::U32, {&condition, &b.Constant(2u), &b.Constant(9u)});
+        auto& finiteMaximum = b.Binary(IrOpcode::UMax32, selected, 5u);
+        auto& highMaximum = b.Binary(IrOpcode::UMax32, b.Unknown(), 0xfffffffeu);
+        auto& absoluteMaximum = b.Binary(IrOpcode::UMax32, b.Unknown(), 0xffffffffu);
+        const auto absent = b.Equal(finiteMaximum, 3u);
+        const auto present = b.Equal(finiteMaximum, 5u);
+        const auto belowHighRange = b.Equal(highMaximum, 0xfffffffdu);
+        const auto highEdge = b.Equal(highMaximum, 0xffffffffu);
+        const auto noWrap = b.Equal(absoluteMaximum, 0xffffffffu);
+        b.Fold();
+        return b.Folds(absent, false) && b.Keeps(present) && b.Folds(belowHighRange, false) && b.Keeps(highEdge) && b.Folds(noWrap, true);
+    });
+
     passed &= run("relative indexing compares fold for an offset of 4 * i + 1", [] {
         Builder b;
         auto& index = b.Emit(IrOpcode::ReadFirstLane, IrType::U32, {&b.Shifted(2u), &b.Emit(IrOpcode::IEqual32, IrType::Bool, {&b.Unknown(), &b.Constant(0u)})});
