@@ -3520,6 +3520,25 @@ void storeRunTests(const Device& device, Recorder& recorder) {
     Require(recorder.Recording(), "a store did not open a batch");
     Require(recorder.HasQueuedStores() == perBatch, "per-batch runs do not queue (or inline runs do)");
     Require(recorder.QueuedStoreOverlaps(address, 8) == perBatch && recorder.QueuedStoreOverlaps(address + 16, 4) == perBatch && !recorder.QueuedStoreOverlaps(address + 8, 8), "queued store ranges are wrong");
+    auto indirect = context;
+    indirect.recorder = &recorder;
+    const auto pendingWhileLocked = [&](std::size_t word) {
+        const bool held = GpuMutex().HeldByThisThread();
+        if (!held) GpuMutex().lock();
+        auto pending = std::async(std::launch::async, [&] { return IndirectRecordsPending(indirect, std::array{std::pair<std::uint64_t, std::uint64_t>{address + word * 4, address + word * 4 + 4}}); });
+        const bool answered = pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        GpuMutex().unlock();
+        const bool found = pending.get();
+        if (held) GpuMutex().lock();
+        return std::pair{found, answered};
+    };
+    Require(pendingWhileLocked(1024) == std::pair{false, true}, "indirect arguments no GPU work writes were checked under the GPU mutex");
+    if (perBatch) Require(pendingWhileLocked(4) == std::pair{true, false}, "indirect arguments a queued store writes were read before the store");
+    std::vector<std::shared_ptr<ShaderResources>> writers;
+    AddCopiedWriter(writers, nullptr);
+    Require(pendingWhileLocked(1024) == std::pair{false, false}, "indirect arguments were checked without the GPU mutex while a copied writer was listed");
+    DropCopiedWriter(writers, nullptr);
+    Require(writers.empty() && pendingWhileLocked(1024) == std::pair{false, true}, "a dropped copied writer still counts");
     const auto before = Recorder::StoreCounts();
     // A reader or writer of untouched bytes forces nothing; one over a queued store records the run.
     recorder.FlushStoresOverlapping(address + 8, 8);

@@ -1686,7 +1686,7 @@ struct VulkanDevice::State {
                 computePipelinesQueued.clear();
                 computePipelinesFailed.clear();
             }
-            copiedWriters->clear();
+            Graphics::DropCopiedWriters(*copiedWriters);
             resourceCache.Clear();
             Graphics::ClearRetainedSpaces(device);
             Graphics::ClearCachedTextures(device);
@@ -8277,12 +8277,11 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         auto writers = state->copiedWriters;
         auto kept = record.resources;
         recorder.OnComplete([kept, writers, htileClear = record.htileClear, htileDispatch] {
-            writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end());
-            kept->WriteBackBuffers();
+            Graphics::FinishCopiedWriter(*writers, kept);
             if (htileClear.has_value()) Graphics::CompleteHtileDepthClear(*htileDispatch, htileClear->first, htileClear->second);
         });
-        recorder.OnDiscard([kept, writers] { writers->erase(std::remove(writers->begin(), writers->end(), kept), writers->end()); });
-        if (resources.HasCopiedWrites()) writers->push_back(kept);
+        recorder.OnDiscard([kept, writers] { Graphics::DropCopiedWriter(*writers, kept); });
+        if (resources.HasCopiedWrites()) Graphics::AddCopiedWriter(*writers, kept);
     }
     recordStep(PhaseRecordCompletion);
 }
