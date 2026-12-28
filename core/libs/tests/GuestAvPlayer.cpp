@@ -2294,6 +2294,38 @@ void TestLoopWarningWaitsForPlayback() {
     Check(sceAvPlayerClose(player) == 0, "loop warning close failed");
 }
 
+void TestVideoEndWithQueuedAudio(bool takeAudio) {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "video eof init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "video eof source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "video eof ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "video eof video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "video eof audio failed");
+    Check(sceAvPlayerStart(player) == 0, "video eof start failed");
+    Check(WaitFor([&] { return events.Seen(EventPlay); }), "video eof play missing");
+    AvPlayerFrameInfoEx frame{};
+    std::uint64_t last = 0;
+    if (takeAudio) {
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) && frame.timestamp >= 200; }), "video did not start");
+        AvPlayerFrameInfo sound{};
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "late first audio missing");
+        CheckEnglishAudio(sound);
+    }
+    const bool stopped = WaitFor([&] {
+        if (sceAvPlayerGetVideoDataEx(player, &frame)) last = frame.timestamp;
+        return events.Seen(EventStop) || (takeAudio && sceAvPlayerCurrentTime(player) >= 1000 && last >= 950);
+    }, 3000);
+    Check(stopped, "playback did not reach the expected end state");
+    if (takeAudio) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool active = sceAvPlayerIsActive(player);
+    Check(sceAvPlayerClose(player) == 0, "video eof close failed");
+    Check(last >= 950, "video stopped before the final picture");
+    Check(active == takeAudio, "unexpected activity with audio pending at eof");
+    Check(events.Seen(EventStop) != takeAudio, "unexpected stop event with audio pending at eof");
+}
+
 void TestEofStopLatency() {
     constexpr int Rounds = 9;
     std::array<std::chrono::steady_clock::duration, Rounds> elapsed{};
@@ -3577,6 +3609,8 @@ int main(int argc, char** argv) {
         }
         Check(argc == 1, "unknown AvPlayer test arguments");
         WriteMovie();
+        TestVideoEndWithQueuedAudio(false);
+        TestVideoEndWithQueuedAudio(true);
         TestSourceTypePaths();
         TestEnableLoopAfterPausedEnd();
         TestLoopWarningAtPlayback();

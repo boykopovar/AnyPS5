@@ -580,6 +580,8 @@ private:
         if (!started || reposition || demuxBusy) return false;
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
+            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && demuxState == DemuxState::End &&
+                !looping && followsClockLocked() && duration != 0 && clockMillis() >= duration) continue;
             if (!drained(*decoder)) return false;
             for (const auto& frame : decoder->frames) {
                 if (frame.epoch >= minEpoch && !cancelledLoop(frame.epoch)) return false;
