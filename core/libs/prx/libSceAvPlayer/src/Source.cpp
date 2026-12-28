@@ -369,6 +369,7 @@ public:
             loopEpochs.clear();
             loopWarning.reset();
             audioDriving = false;
+            audioTaken = false;
             audioSkipped = false;
             presented = false;
             lastPresented = 0;
@@ -646,11 +647,11 @@ private:
     }
 
     bool staleLocked(const Decoder& decoder, std::uint64_t epoch) const {
-        return epoch < minEpoch || (!decoder.video && !audioDriving && epoch < clockEpoch);
+        return epoch < minEpoch || (!decoder.video && !audioTaken && epoch < clockEpoch);
     }
 
     void skipUnheardAudioLocked() {
-        if (audio.stream < 0 || audioDriving) return;
+        if (audio.stream < 0 || audioTaken) return;
         audioSkipped = true;
         while (!audio.frames.empty() && staleLocked(audio, audio.frames.front().epoch)) recycleFront(audio);
         std::erase_if(audio.packets, [&](PacketItem& item) {
@@ -721,7 +722,7 @@ private:
         if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
         while (!frames.empty() && staleLocked(audio, frames.front().epoch)) recycleFront(audio);
-        if (audioSkipped && !audioDriving) {
+        if (audioSkipped) {
             const auto now = presentationClock.Now();
             while (!frames.empty() && frames.front().epoch == clockEpoch && static_cast<double>(frames.front().info.timestamp) <= now) recycleFront(audio);
         }
@@ -742,6 +743,7 @@ private:
         const bool exhausted = audioExhausted() && !audioClockReconciled();
         const bool shouldRebase = !audioDriving || epoch > clockEpoch || drifted || exhausted;
         audioDriving = true;
+        audioTaken = true;
         audioSkipped = false;
         clockEpoch = std::max(clockEpoch, epoch);
         if (shouldRebase) presentationClock.Rebase(timestamp);
@@ -1067,6 +1069,7 @@ private:
                     pushAll(PacketKind::Flush, demuxEpoch, requested->target);
                     demuxState = DemuxState::Reading;
                     audioDriving = false;
+                    audioTaken = false;
                     audioSkipped = false;
                     reconciledAudioClock = false;
                 }
@@ -1439,6 +1442,7 @@ private:
     std::deque<std::uint64_t> loopEpochs;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> loopWarning;
     bool audioDriving = false;
+    bool audioTaken = false;
     bool audioSkipped = false;
     bool audioHasTimestamp = false;
     double lastAudioTimestamp = 0.0;
