@@ -14,7 +14,7 @@ async function load(release, options = {}) {
   const requests = [];
   const progress = [];
   let cancelled = false;
-  const context = vm.createContext({ console, Uint8Array, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
+  const context = vm.createContext({ console, Uint8Array, TextDecoder, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
     self: { postMessage(event) { progress.push(event); } }, fetch: async url => {
       requests.push(url);
       if (url === "./release.json") return { ok: true, json: async () => release };
