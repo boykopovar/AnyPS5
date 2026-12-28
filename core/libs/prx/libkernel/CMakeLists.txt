@@ -742,6 +742,12 @@ if(BUILD_TESTING)
         set_tests_properties(guest_aio_completion_writes PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test(NAME guest_aio_errno COMMAND guest_aio_tests errno)
+    set_tests_properties(guest_aio_errno PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_aio_errno PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_aio_registry_tests
             ${LIBS_INCLUDE_DIR}/tests/GuestAioRegistry.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Aio/src/Aio.cpp)
@@ -1578,6 +1584,10 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_pthread_mutex_contention PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    elseif(APPLE)
+        add_test(NAME guest_pthread_mutex_contention_guard_malloc COMMAND guest_pthread_mutex_contention_tests)
+        set_tests_properties(guest_pthread_mutex_contention_guard_malloc PROPERTIES TIMEOUT 30
+            ENVIRONMENT "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib")
     endif()
     add_test_executable(guest_sync_wakeups_tests ${LIBS_INCLUDE_DIR}/tests/GuestSyncWakeups.cpp)
     target_include_directories(guest_sync_wakeups_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -2844,6 +2854,8 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     set_tests_properties(guest_kqueue PROPERTIES TIMEOUT 20)
     add_test(NAME guest_kqueue_cleared_race COMMAND guest_kqueue_tests cleared-race)
     set_tests_properties(guest_kqueue_cleared_race PROPERTIES TIMEOUT 30)
+    add_test(NAME guest_kqueue_watched COMMAND guest_kqueue_tests watched)
+    set_tests_properties(guest_kqueue_watched PROPERTIES TIMEOUT 20)
     add_test(NAME guest_kqueue_edges COMMAND guest_kqueue_tests edges)
     set_tests_properties(guest_kqueue_edges PROPERTIES TIMEOUT 60)
     if(WIN32)

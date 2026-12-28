@@ -76,6 +76,7 @@ RecompileResult RecompileSplit(const SplitTableCallProgram& part, std::span<cons
     request.context.userData = userData;
     request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
     request.context.splitState = part.plan;
+    request.context.splitTargetLiterals = part.targetLiterals;
     request.useCache = false;
     return Recompile(request);
 }
@@ -123,6 +124,7 @@ std::vector<std::uint32_t> ContinuedCaller() {
 void CheckSamePart(const SplitTableCallProgram& lazy, const SplitTableCallProgram& eager, const std::string& name) {
     Check(lazy.code == eager.code, name + ": the lazily built code differs from the eager build");
     Check(lazy.plan == eager.plan, name + ": the lazily built state plan differs from the eager build");
+    Check(lazy.targetLiterals == eager.targetLiterals, name + ": the lazily built target literals differ from the eager build");
 }
 
 void CheckLazyContinuationMatches() {

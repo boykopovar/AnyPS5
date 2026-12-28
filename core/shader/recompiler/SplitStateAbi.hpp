@@ -68,9 +68,9 @@ struct Plan {
     std::uint32_t targetRegister = 0;
     std::uint64_t selectedTarget = 0;
     std::span<const std::uint32_t> assumed;
-    std::span<const std::uint32_t> targetLiterals;
     std::uint32_t pickRegister = 0;
     std::uint32_t markerSlot = 0;
+    std::span<const std::uint32_t> targetLiterals;
 };
 
 [[nodiscard]] constexpr std::uint32_t AreaSlots(std::uint32_t vectorCount) {
@@ -107,8 +107,6 @@ inline constexpr std::uint32_t PointWords = 4u;
     words.insert(words.end(), plan.registers.begin(), plan.registers.end());
     words.push_back(static_cast<std::uint32_t>(plan.assumed.size()));
     words.insert(words.end(), plan.assumed.begin(), plan.assumed.end());
-    words.push_back(static_cast<std::uint32_t>(plan.targetLiterals.size()));
-    words.insert(words.end(), plan.targetLiterals.begin(), plan.targetLiterals.end());
     for (const auto& point : plan.points) words.insert(words.end(), {point.programCounter, point.afterInstruction ? 1u : 0u, static_cast<std::uint32_t>(point.action), static_cast<std::uint32_t>(point.area)});
     return words;
 }
@@ -117,24 +115,20 @@ struct DecodedPlan {
     std::vector<Point> points;
     std::vector<std::uint32_t> registers;
     std::vector<std::uint32_t> assumed;
-    std::vector<std::uint32_t> targetLiterals;
     Plan plan;
 };
 
 [[nodiscard]] inline DecodedPlan Decode(std::span<const std::uint32_t> words) {
     if (words.size() < HeaderWords + 1u || words.size() - HeaderWords - 1u < words[0]) throw std::invalid_argument("split state plan has " + std::to_string(words.size()) + " words");
     const std::size_t assumedAt = HeaderWords + words[0];
-    const std::size_t literalsAt = assumedAt + 1u + words[assumedAt];
-    if (literalsAt >= words.size()) throw std::invalid_argument("split state plan has " + std::to_string(words.size()) + " words");
-    const std::size_t pointsAt = literalsAt + 1u + words[literalsAt];
+    const std::size_t pointsAt = assumedAt + 1u + words[assumedAt];
     if (pointsAt > words.size() || (words.size() - pointsAt) % PointWords != 0u) throw std::invalid_argument("split state plan has " + std::to_string(words.size()) + " words");
     DecodedPlan decoded;
     decoded.registers.assign(words.begin() + HeaderWords, words.begin() + assumedAt);
     for (const auto reg : decoded.registers) {
         if (!ValidRegister(reg)) throw std::invalid_argument("split state plan saves register " + std::to_string(reg));
     }
-    decoded.assumed.assign(words.begin() + assumedAt + 1u, words.begin() + literalsAt);
-    decoded.targetLiterals.assign(words.begin() + literalsAt + 1u, words.begin() + pointsAt);
+    decoded.assumed.assign(words.begin() + assumedAt + 1u, words.begin() + pointsAt);
     for (const auto reg : decoded.assumed) {
         if (reg < ScalarBase || reg >= ScalarBase + ScalarRegisters || std::find(decoded.registers.begin(), decoded.registers.end(), reg) == decoded.registers.end()) throw std::invalid_argument("split state plan assumes register " + std::to_string(reg));
     }

@@ -366,6 +366,7 @@ struct GuestContext {
     std::optional<ShaderFloatMode> floatMode;
     std::span<const std::uint32_t> linkedCallFallbacks;
     std::span<const std::uint32_t> splitState;
+    std::span<const std::uint32_t> splitTargetLiterals;
     std::span<const std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;

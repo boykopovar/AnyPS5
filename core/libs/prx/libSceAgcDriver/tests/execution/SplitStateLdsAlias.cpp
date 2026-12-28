@@ -94,6 +94,7 @@ ShaderRecompiler::RecompileResult CompilePart(const ShaderRecompiler::SplitTable
         {0, 0, 0, 128}
     };
     request.context.splitState = part.plan;
+    request.context.splitTargetLiterals = part.targetLiterals;
     request.useCache = false;
     return ShaderRecompiler::Recompile(request);
 }

@@ -1682,7 +1682,7 @@ namespace {
 constexpr std::uint64_t CanonicalSplitTarget = 0x00007ffea5a50000ull;
 
 std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplitTarget(const ShaderRecompiler::SplitTableCallProgram& program, std::uint64_t target) {
-    if (target == 0u || program.plan.size() < 4u || (static_cast<std::uint64_t>(program.plan[3]) << 32u | program.plan[2]) != target) return nullptr;
+    if (program.targetLiterals.empty() || target == 0u || program.plan.size() < 4u || (static_cast<std::uint64_t>(program.plan[3]) << 32u | program.plan[2]) != target) return nullptr;
     auto copy = std::make_shared<ShaderRecompiler::SplitTableCallProgram>(program);
     auto& plan = copy->plan;
     const auto targetRegister = plan[1];
@@ -1691,10 +1691,8 @@ std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplit
     const auto canonicalLow = static_cast<std::uint32_t>(CanonicalSplitTarget);
     const auto canonicalHigh = static_cast<std::uint32_t>(CanonicalSplitTarget >> 32u);
     auto& code = copy->code;
-    const auto decoded = ShaderRecompiler::SplitStateAbi::Decode(plan);
-    if (decoded.targetLiterals.empty()) return nullptr;
     std::uint32_t offset = 0;
-    for (const auto literal : decoded.targetLiterals) {
+    for (const auto literal : program.targetLiterals) {
         const auto first = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u;
         require(first < code.size(), "a split part's target literal lies outside its code");
         const bool entry = code[first] == 0xd4d2007eu;
@@ -1745,6 +1743,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     auto source = request;
     source.shader.code = program->code;
     source.context.splitState = program->plan;
+    source.context.splitTargetLiterals = program->targetLiterals;
     source.context.linkedCallFallbacks = {};
     if (program->shared && source.context.compute.has_value()) source.context.compute->ldsSizeDwords = 0;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;

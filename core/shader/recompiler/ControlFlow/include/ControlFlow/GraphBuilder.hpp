@@ -83,6 +83,7 @@ struct TableCallSplit {
 struct SplitTableCallProgram {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> plan;
+    std::vector<std::uint32_t> targetLiterals;
     bool shared = false;
 };
 

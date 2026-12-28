@@ -1,5 +1,4 @@
 #include "ControlFlow/RequestSerializer.hpp"
-#include "SplitStateAbi.hpp"
 #include "PipelineSpecialization.hpp"
 
 #include <algorithm>
@@ -205,7 +204,7 @@ void VerifyTessellationInstancePatches() {
 }
 
 std::vector<std::uint8_t> Version69Bytes(std::vector<std::uint8_t> bytes) {
-    Require(bytes.size() > 4u && bytes[4] == ShaderRecompiler::SplitTargetLiteralsRequestVersion);
+    Require(bytes.size() > 4u && bytes[4] == 95u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::ptrdiff_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1 : 0;
     bytes.erase(bytes.end() - 5 - barycentrics, bytes.end() - barycentrics);
@@ -1458,22 +1457,16 @@ void VerifySplitState() {
     request.target.meshInlineFunctions = true;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == ShaderRecompiler::SplitTargetLiteralsRequestVersion && bytes[bytes.size() - 6u] == 0u && bytes[bytes.size() - 5u] == 0u && bytes[bytes.size() - 4u] == 1u && bytes[bytes.size() - 3u] == 0u && bytes[bytes.size() - 2u] == 0u && bytes.back() == 0u);
+    Require(bytes[4] == 95u && bytes[bytes.size() - 6u] == 0u && bytes[bytes.size() - 5u] == 0u && bytes[bytes.size() - 4u] == 1u && bytes[bytes.size() - 3u] == 0u && bytes[bytes.size() - 2u] == 0u && bytes.back() == 0u);
     ShaderRecompiler::RecompileRequest fourWordHeader{};
-    const std::vector<std::uint32_t> version64State{1u, 14u, 0x20000u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u};
+    const std::vector<std::uint32_t> version64State{3u, 7u, 11u, 13u, 17u};
     fourWordHeader.context.splitState = version64State;
     const auto version69 = Version69Bytes(DecodeBase64(serializer.Serialize(fourWordHeader)));
     const auto version68 = Version68Bytes(version69);
     const auto version67 = Version67Bytes(version68);
     const auto version66 = Version66Bytes(version67);
-    const std::vector<std::uint32_t> upgraded{1u, 14u, 0x20000u, 0u, 0u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u, 0u};
+    const std::vector<std::uint32_t> upgraded{3u, 7u, 11u, 13u, 0u, 0u, 17u};
     for (const auto& legacy : {Version64Bytes(version68), Version65Bytes(version68), version66, version67, version68, version69}) Require(std::ranges::equal(serializer.Deserialize(EncodeBase64(legacy)).request.context.splitState, upgraded));
-    const std::vector<std::uint32_t> version95State{1u, 14u, 0x20000u, 0u, 0u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u};
-    fourWordHeader.context.splitState = version95State;
-    auto version95 = DecodeBase64(serializer.Serialize(fourWordHeader));
-    version95[4] = 95u;
-    Require(std::ranges::equal(serializer.Deserialize(EncodeBase64(version95)).request.context.splitState, upgraded));
-    fourWordHeader.context.splitState = version64State;
     fourWordHeader.gcnGuestShaders = true;
     fourWordHeader.target.bindlessImages = true;
     const auto both = serializer.Serialize(fourWordHeader);
@@ -1500,19 +1493,19 @@ void VerifySplitState() {
     }
     request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u << 20u, 1u << 19u};
     const auto limited = serializer.Serialize(request);
-    Require(ShaderRecompiler::RequestSerializer::Version(limited) == ShaderRecompiler::SplitTargetLiteralsRequestVersion && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
+    Require(ShaderRecompiler::RequestSerializer::Version(limited) == 95u && serializer.Deserialize(limited).request.target.descriptorLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true));
     Require(serializer.Serialize(serializer.Deserialize(limited).request) == limited);
     request.target.sharedInt64Atomics = true;
     const auto shared = serializer.Serialize(request);
     const auto sharedReplay = serializer.Deserialize(shared);
-    Require(ShaderRecompiler::RequestSerializer::Version(shared) == ShaderRecompiler::SplitTargetLiteralsRequestVersion && sharedReplay.request.target.sharedInt64Atomics && std::ranges::equal(sharedReplay.request.context.splitState, state));
+    Require(ShaderRecompiler::RequestSerializer::Version(shared) == 95u && sharedReplay.request.target.sharedInt64Atomics && std::ranges::equal(sharedReplay.request.context.splitState, state));
     Require(!serializer.Deserialize(limited).request.target.sharedInt64Atomics && serializer.Serialize(sharedReplay.request) == shared);
     for (const bool sharedAtomics : {false, true}) {
         request.target.sharedInt64Atomics = sharedAtomics;
         request.target.coupledF16F64Denorms = true;
         const auto coupled = serializer.Serialize(request);
         const auto coupledReplay = serializer.Deserialize(coupled);
-        Require(ShaderRecompiler::RequestSerializer::Version(coupled) == ShaderRecompiler::SplitTargetLiteralsRequestVersion && coupledReplay.request.target.coupledF16F64Denorms && coupledReplay.request.target.sharedInt64Atomics == sharedAtomics && std::ranges::equal(coupledReplay.request.context.splitState, state));
+        Require(ShaderRecompiler::RequestSerializer::Version(coupled) == 95u && coupledReplay.request.target.coupledF16F64Denorms && coupledReplay.request.target.sharedInt64Atomics == sharedAtomics && std::ranges::equal(coupledReplay.request.context.splitState, state));
         Require(serializer.Serialize(coupledReplay.request) == coupled);
     }
     Require(!sharedReplay.request.target.coupledF16F64Denorms);
@@ -1623,14 +1616,14 @@ void VerifyLiftedOffsetsWithSplitState() {
                 request.target.coupledF16F64Denorms = coupled;
                 request.target.sharedInt64Atomics = sharedAtomics;
                 const auto encoded = serializer.Serialize(request);
-                Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::LiftedSplitTargetLiteralsRequestVersion);
+                Require(ShaderRecompiler::RequestSerializer::Version(encoded) == ShaderRecompiler::LiftedOffsetsRequestVersion);
                 const auto replay = serializer.Deserialize(encoded);
                 Require(std::ranges::equal(replay.request.context.splitState, state));
                 Require(std::ranges::equal(replay.request.context.liftedOffsets, lifted));
                 Require(replay.request.target.coupledF16F64Denorms == coupled && replay.request.target.sharedInt64Atomics == sharedAtomics);
                 Require(serializer.Serialize(replay.request) == encoded);
                 request.context.liftedOffsets = {};
-                Require(ShaderRecompiler::RequestSerializer::Version(serializer.Serialize(request)) == ShaderRecompiler::SplitTargetLiteralsRequestVersion);
+                Require(ShaderRecompiler::RequestSerializer::Version(serializer.Serialize(request)) == 95u);
             }
         }
     }
@@ -2026,18 +2019,6 @@ void VerifyGraphicsFields() {
     Require(RequestSerializer::Version(liftedText) == GraphicsFieldsRequestVersion && std::ranges::equal(liftedReplay.request.context.splitState, state));
     Require(std::ranges::equal(liftedReplay.request.context.liftedOffsets, lifted) && liftedReplay.request.graphics->emulateBarycentrics);
     Require(serializer.Serialize(liftedReplay.request) == liftedText && replay.request.context.liftedOffsets.empty());
-    const std::vector<std::uint32_t> withoutLiterals{1u, 14u, 0x20000u, 0u, 0u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u};
-    const std::vector<std::uint32_t> withLiterals{1u, 14u, 0x20000u, 0u, 0u, 0u, 0x100u, 1u, 0x100u, 0u, 0u, 0u, 0u, 0u};
-    split.context.liftedOffsets = {};
-    split.graphics->emulateBarycentrics = false;
-    split.context.splitState = withLiterals;
-    const auto literalsText = serializer.Serialize(split);
-    Require(std::ranges::equal(serializer.Deserialize(literalsText).request.context.splitState, withLiterals));
-    split.context.splitState = withoutLiterals;
-    auto older = DecodeBase64(serializer.Serialize(split));
-    Require((older[older.size() - 3u] & 0x40u) != 0u);
-    older[older.size() - 3u] &= 0xbfu;
-    Require(std::ranges::equal(serializer.Deserialize(EncodeBase64(older)).request.context.splitState, withLiterals));
 }
 
 bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
@@ -2049,7 +2030,7 @@ bool Refused(const std::vector<std::uint8_t>& bytes, std::string_view reason) {
     return false;
 }
 
-constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 99u, 112u, 113u};
+constexpr std::array WrittenVersions{74u, 82u, 83u, 89u, 92u, 93u, 95u, 106u, 112u};
 
 void VerifyRequestLayouts() {
     using namespace ShaderRecompiler;
@@ -2128,7 +2109,7 @@ void VerifyRequestLayouts() {
                 Require(Refused(unused, "unsupported recompile request serialization version"));
             }
             if (!graphics) continue;
-            for (std::uint32_t bit = 2u; bit < 30u; ++bit) {
+            for (std::uint32_t bit = 2u; bit < 31u; ++bit) {
                 if (std::ranges::find(GraphicsFieldsTargetFlags, 1u << bit, &RequestTargetFlag::bit) != GraphicsFieldsTargetFlags.end()) continue;
                 auto unknown = expected;
                 unknown[modeOffset + bit / 8u] |= static_cast<std::uint8_t>(1u << (bit % 8u));
@@ -2172,6 +2153,31 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifySplitTargetLiterals() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u};
+    const std::vector<std::uint32_t> literals{0u, 13u, 34u, 43u};
+    const std::vector<std::uint32_t> offsets{4u, 12u};
+    for (const bool selectors : {false, true}) {
+        for (const bool lifted : {false, true}) {
+            RecompileRequest request{};
+            request.graphics.emplace();
+            request.graphics->specializedImageSelectors = selectors;
+            request.context.splitState = state;
+            if (lifted) request.context.liftedOffsets = offsets;
+            const auto without = serializer.Serialize(request);
+            Require(RequestSerializer::Version(without) != FieldListRequestVersion && serializer.Deserialize(without).request.context.splitTargetLiterals.empty());
+            request.context.splitTargetLiterals = literals;
+            const auto encoded = serializer.Serialize(request);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(RequestSerializer::Version(encoded) == FieldListRequestVersion && std::ranges::equal(replay.request.context.splitTargetLiterals, literals));
+            Require(std::ranges::equal(replay.request.context.splitState, state) && std::ranges::equal(replay.request.context.liftedOffsets, request.context.liftedOffsets) && replay.request.graphics->specializedImageSelectors == selectors);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
@@ -2179,6 +2185,7 @@ int main(int argc, char** argv) {
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifySplitTargetLiterals();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();

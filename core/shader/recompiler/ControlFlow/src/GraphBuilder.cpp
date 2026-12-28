@@ -2959,13 +2959,12 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     return shared;
 }
 
-SplitTableCallProgram splitProgram(std::vector<std::uint32_t> code, const TableCall& call, std::span<const std::uint32_t> vectors, std::uint64_t selectedTarget, std::initializer_list<SplitStateAbi::Point> points, std::uint32_t pickRegister = 0u, std::uint32_t markerSlot = 0u, std::span<const std::uint32_t> literals = {}) {
+SplitTableCallProgram splitProgram(std::vector<std::uint32_t> code, const TableCall& call, std::span<const std::uint32_t> vectors, std::uint64_t selectedTarget, std::initializer_list<SplitStateAbi::Point> points, std::uint32_t pickRegister = 0u, std::uint32_t markerSlot = 0u, std::vector<std::uint32_t> literals = {}) {
     const std::vector<SplitStateAbi::Point> stored(points);
     SplitStateAbi::Plan plan{stored, vectors, static_cast<std::uint32_t>(vectors.size()), call.targetRegister, selectedTarget};
     plan.pickRegister = pickRegister;
     plan.markerSlot = markerSlot;
-    plan.targetLiterals = literals;
-    return {std::move(code), SplitStateAbi::Encode(plan)};
+    return {std::move(code), SplitStateAbi::Encode(plan), std::move(literals)};
 }
 
 }
@@ -3039,7 +3038,7 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
                 {shared[index]->loadProgramCounter, false, Action::Load, Area::Exit},
                 {shared[index]->loadProgramCounter, false, Action::LoadPick, Area::Exit},
                 {shared[index]->saveProgramCounter, false, Action::SaveSelected, Area::Exit},
-            }, shared[index]->vectors, 0u, shared[index]->literals));
+            }, shared[index]->vectors, 0u, std::move(shared[index]->literals)));
             programs.callees.back().shared = !shared[index]->lds;
             continue;
         }
@@ -3048,7 +3047,7 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = NopWord;
         programs.callees.push_back(splitProgram(std::move(linked.code), call, vectors, callee.target, {
             {split.exitProgramCounter, false, Action::SaveSelected, Area::Exit},
-        }, 0u, 0u, linked.targetLiterals));
+        }, 0u, 0u, std::move(linked.targetLiterals)));
     }
     if (marker) {
         TableCall anyCall = call;
@@ -3232,9 +3231,9 @@ void leaveBeforeCallees(std::vector<std::uint32_t>& code, std::uint32_t linkedWo
 
 namespace {
 
-SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}, std::span<const std::uint32_t> literals = {}) {
+SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}, std::vector<std::uint32_t> literals = {}) {
     const std::vector<SplitStateAbi::Point> stored(points);
-    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed, literals})};
+    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed}), std::move(literals)};
 }
 
 }
@@ -3310,7 +3309,7 @@ SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuati
         {frame.startStub * 4u, false, Action::LoadTarget, Area::Exit},
         {frame.go * 4u, false, Action::LoadState, Area::Exit},
         {frame.returnProgramCounter, false, Action::SaveState, Area::Exit},
-    }, frame.continuation.assumed, linked.targetLiterals);
+    }, frame.continuation.assumed, std::move(linked.targetLiterals));
 }
 
 SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {
