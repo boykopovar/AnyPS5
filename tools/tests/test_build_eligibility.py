@@ -268,6 +268,44 @@ class EligibilityJobConditionTests(unittest.TestCase):
         self.assertFalse(self.eligibility_runs("push", "refs/heads/fix/some-branch"))
 
 
+class EligibilityRunnerTests(unittest.TestCase):
+    HOSTED = ["ubuntu-latest"]
+    SELF_HOSTED = ["self-hosted", "linux", "x64", "anyps5"]
+
+    def runner(self, event_name, ref, fork=False):
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        job = lines.index("  eligibility:")
+        value = next(line.split("runs-on:", 1)[1].strip() for line in lines[job + 1:] if line.strip().startswith("runs-on:"))
+        self.assertTrue(value.startswith("${{ ") and value.endswith(" }}"), value)
+        expression = value[4:-3]
+        for name, known in (("github.event_name", event_name), ("github.event.repository.fork", fork), ("github.ref", ref)):
+            expression = expression.replace(name, repr(known))
+        return eval(expression.replace("||", " or ").replace("&&", " and ").replace("!", " not "), {"fromJSON": json.loads})
+
+    def test_main_push_uses_the_self_hosted_linux_runners(self):
+        self.assertEqual(self.runner("push", "refs/heads/main"), self.SELF_HOSTED)
+
+    def test_main_push_and_the_linux_job_use_the_same_runners(self):
+        lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+        job = lines.index("  linux:")
+        labels = next(line.split("runs-on:", 1)[1].strip() for line in lines[job + 1:] if line.strip().startswith("runs-on:"))
+        self.assertEqual(labels, "[" + ", ".join(self.SELF_HOSTED) + "]")
+
+    def test_main_push_in_a_fork_uses_a_hosted_runner(self):
+        self.assertEqual(self.runner("push", "refs/heads/main", fork=True), self.HOSTED)
+
+    def test_every_other_event_uses_a_hosted_runner(self):
+        for event_name, ref in (
+            ("push", "refs/heads/fix/some-branch"),
+            ("pull_request", "refs/pull/7/merge"),
+            ("workflow_dispatch", "refs/heads/main"),
+            ("workflow_dispatch", "refs/heads/fix/some-branch"),
+        ):
+            for fork in (False, True):
+                with self.subTest(event_name=event_name, ref=ref, fork=fork):
+                    self.assertEqual(self.runner(event_name, ref, fork), self.HOSTED)
+
+
 class ConcurrencyGroupTests(unittest.TestCase):
     def workflow_line(self, prefix):
         lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
