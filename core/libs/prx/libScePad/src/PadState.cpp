@@ -861,8 +861,13 @@ void Pad::SetConnected(int port, bool connected) {
     auto& slot = slots[port];
     if (slot.connected == connected) return;
     slot.connected = connected;
-    if (connected) return;
+    if (connected) {
+        if (port != 0) slot.queue.clear();
+        return;
+    }
+    const bool intercepted = port != 0 && slot.state.intercepted;
     slot.state = PadInputState{};
+    slot.state.intercepted = intercepted;
     slot.queue.clear();
     slot.timestamp = sceKernelGetProcessTime();
     slot.pressedSinceRead = 0;
