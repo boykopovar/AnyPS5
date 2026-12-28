@@ -26,8 +26,9 @@ void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std
 #endif
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable = false);
+enum class Protection : std::uint8_t { Host, Logical };
 // CheckRange without throwing: whether the whole range is mapped with the requested access.
-bool Accessible(const void* pointer, std::size_t bytes, bool writable = false);
+bool Accessible(const void* pointer, std::size_t bytes, bool writable = false, Protection protection = Protection::Host);
 #ifdef _WIN32
 bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes);
 #endif
@@ -41,7 +42,7 @@ struct Commitment {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     bool whole = false;
 };
-Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false);
+Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writable = false, Protection protection = Protection::Host);
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes);
 void Read(std::uint64_t address, std::span<std::byte> destination, std::size_t alignment = 1);
 std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);

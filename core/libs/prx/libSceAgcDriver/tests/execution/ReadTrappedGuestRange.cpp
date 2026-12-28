@@ -7,6 +7,8 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -26,6 +28,8 @@ void Require(bool condition, const char* message) {
 #if defined(__linux__) || defined(_WIN32)
 constexpr std::size_t Bytes = 64u * 1024u;
 constexpr std::uint32_t ReadWrite = 0x04u;
+
+using Runs = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 
 std::atomic<unsigned> resolves{0};
 
@@ -56,6 +60,9 @@ void InaccessiblePagesBesideATrapStayRejected(std::size_t page) {
     Require(RangeRejected(memory + 2u * page, page), "an inaccessible page beside a trapped one passed");
     Require(RangeRejected(memory + Bytes / 2u, page), "a page that is not committed passed");
     Require(RangeRejected(memory + Bytes / 2u - page, 2u * page), "a range running into pages that are not committed passed");
+    const auto begin = reinterpret_cast<std::uint64_t>(memory);
+    const Runs logical{{begin, begin + 2u * page}, {begin + 3u * page, begin + Bytes / 2u}};
+    Require(AgcDriver::GuestMemory::DescribeCommitted(begin, Bytes, true, AgcDriver::GuestMemory::Protection::Logical).ranges == logical, "the logically committed runs around a trapped page and an inaccessible one are wrong");
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, page);
     Require(VirtualProtect(memory + 2u * page, page, PAGE_READWRITE, &previous) != 0, "cannot make the test page accessible again");
     GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
@@ -102,6 +109,10 @@ int TrappedPagesPassTheDriverChecks() {
     Require(!AgcDriver::GuestMemory::Accessible(trappedPointer, trappedBytes, true), "a trapped range passes the gate of host imports and pins");
     AgcDriver::GuestMemory::CheckRange(memory, Bytes, page, true);
     Require(!AgcDriver::GuestMemory::Accessible(memory, Bytes, true), "a range around trapped pages passes the gate of host imports and pins");
+    const Runs around{{begin, trapped}, {trapped + trappedBytes, begin + Bytes}};
+    Require(AgcDriver::GuestMemory::DescribeCommitted(begin, Bytes, true).ranges == around, "a trapped range counts as committed for host imports");
+    Require(AgcDriver::GuestMemory::Accessible(memory, Bytes, true, AgcDriver::GuestMemory::Protection::Logical), "a range around trapped pages is not logically accessible");
+    Require(AgcDriver::GuestMemory::DescribeCommitted(begin, Bytes, true, AgcDriver::GuestMemory::Protection::Logical).whole, "a range around trapped pages is not logically committed");
     Require(resolves.load(std::memory_order_acquire) == 0u, "checking a trapped range ran its resolver");
 
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, trappedBytes);
