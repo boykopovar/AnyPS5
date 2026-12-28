@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,16 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -194,12 +205,105 @@ void TestGrowAndReplace() {
     Require(string.Text() == Sample(10));
 }
 
+class PagePair {
+    std::byte* allocation;
+    std::size_t size;
+
+public:
+    PagePair() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = 2 * std::size_t{info.dwPageSize};
+        allocation = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr);
+#else
+        size = 2 * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* const mapping = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        allocation = static_cast<std::byte*>(mapping);
+#endif
+    }
+    ~PagePair() {
+#ifdef _WIN32
+        VirtualFree(allocation, 0, MEM_RELEASE);
+#else
+        munmap(allocation, 2 * size);
+#endif
+    }
+    PagePair(const PagePair&) = delete;
+    PagePair& operator=(const PagePair&) = delete;
+
+    std::byte* Boundary() const { return allocation + size; }
+    std::size_t Before() const { return size; }
+    void ProtectAfter(bool readable) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(Boundary(), size, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(Boundary(), size, readable ? PROT_READ : PROT_NONE) == 0);
+#endif
+    }
+};
+
+void TestInvalidRepresentation() {
+    char16_t text[8] = u"abcde";
+    const auto address = reinterpret_cast<std::uintptr_t>(text);
+    for (const std::uint64_t allocation : {std::uint64_t{0}, std::uint64_t{4}, MaximumSize + 1, (UINT64_MAX - address) / 2 + 3, UINT64_MAX}) {
+        const Fields fields{allocation | 1, 5, text};
+        auto words = std::array<std::uint64_t, 3>{};
+        std::memcpy(words.data(), &fields, sizeof(fields));
+        const auto before = words;
+        RequireThrows<std::invalid_argument>([&] { resize(words.data(), 6, u'x'); });
+        RequireThrows<std::invalid_argument>([&] { reserve(words.data(), 1); });
+        Require(words == before && std::u16string(text) == u"abcde");
+    }
+}
+
+void TestPartlyWritableHeader() {
+    const WideString original(Sample(10));
+    const WideString other(std::u16string(10, u'z'));
+    const WideString large(Sample(40));
+    for (const std::size_t before : {8u, 16u}) {
+        PagePair pages;
+        auto* const string = pages.Boundary() - before;
+        std::memcpy(string, original.words.data(), sizeof(original.words));
+        pages.ProtectAfter(true);
+        const auto unchanged = [&] { return std::memcmp(string, original.words.data(), sizeof(original.words)) == 0; };
+        const auto used = BytesInUse();
+        RequireThrows<std::invalid_argument>([&] { reserve(string, 20); });
+        Require(unchanged());
+        RequireThrows<std::invalid_argument>([&] { resize(string, 30, u'x'); });
+        Require(unchanged());
+        RequireThrows<std::invalid_argument>([&] { assign(string, other.words.data()); });
+        Require(unchanged());
+        RequireThrows<std::invalid_argument>([&] { assign(string, large.words.data()); });
+        Require(unchanged() && BytesInUse() == used);
+    }
+}
+
+void TestPartlyReadableSource() {
+    PagePair pages;
+    const auto readable = pages.Before() / sizeof(char16_t);
+    auto* const data = reinterpret_cast<char16_t*>(pages.Boundary() - pages.Before());
+    std::fill_n(data, readable, u'z');
+    pages.ProtectAfter(false);
+    const Fields source{(readable + 16) | 1, readable + 1, data};
+    WideString target(Sample(readable + 20));
+    const auto before = target.words;
+    RequireThrows<std::invalid_argument>([&] { assign(target.words.data(), &source); });
+    Require(target.words == before && target.Text() == Sample(readable + 20));
+    WideString small(Sample(3));
+    RequireThrows<std::invalid_argument>([&] { assign(small.words.data(), &source); });
+    Require(!small.IsLong() && small.Text() == Sample(3));
+}
+
 }
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     const auto before = BytesInUse();
-    for (const auto test : {TestResize, TestReserve, TestAssignment, TestGrowAndReplace}) {
+    for (const auto test : {TestResize, TestReserve, TestAssignment, TestGrowAndReplace, TestInvalidRepresentation, TestPartlyWritableHeader, TestPartlyReadableSource}) {
         test();
         Require(BytesInUse() == before);
     }

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -65,7 +66,7 @@ WideString ReadString(const void* string) {
     }
     const auto fields = std::bit_cast<LongString>(result.representation);
     const auto allocation = fields.taggedAllocation & ~LongFlag;
-    if (allocation <= fields.size || fields.address == 0 || fields.size >= (UINT64_MAX - fields.address) / sizeof(Character))
+    if (allocation <= fields.size || allocation > MaximumSize || fields.address == 0 || allocation > (UINT64_MAX - fields.address) / sizeof(Character))
         _ZSt18_Xinvalid_argumentPKc_nid_postfix("basic_string: invalid long representation");
     result.size = fields.size;
     result.capacity = allocation - 1;
@@ -83,6 +84,23 @@ void Copy(Character* destination, const Character* source, std::uint64_t count) 
         }
         copied += step;
     }
+}
+
+std::vector<Character> ReadText(const WideString& string) {
+    std::vector<Character> text;
+    std::array<Character, 2048> block{};
+    while (text.size() < string.size) {
+        const auto step = std::min<std::uint64_t>(block.size(), string.size - text.size());
+        if (!GuestCopyIn_nid_no_patch(block.data(), string.data + text.size(), step * sizeof(Character))) Inaccessible();
+        text.insert(text.end(), block.begin(), block.begin() + static_cast<std::ptrdiff_t>(step));
+    }
+    return text;
+}
+
+void WriteRepresentation(void* string, const WideString& current, const Representation& representation) {
+    if (GuestCopyOut_nid_no_patch(string, representation.data(), sizeof(representation))) return;
+    GuestCopyOut_nid_no_patch(string, current.representation.data(), sizeof(current.representation));
+    Inaccessible();
 }
 
 void Fill(Character* destination, std::uint64_t count, Character value) {
@@ -122,7 +140,7 @@ void Reallocate(void* string, const WideString& current, std::uint64_t capacity,
     Copy(data + copied + payload.count, current.data + copied + deleted, tail);
     Fill(data + size, 1, 0);
     const LongString fields{(capacity + 1) | LongFlag, size, reinterpret_cast<std::uintptr_t>(data)};
-    if (!GuestCopyOut_nid_no_patch(string, &fields, sizeof(fields))) Inaccessible();
+    WriteRepresentation(string, current, std::bit_cast<Representation>(fields));
     allocation.release();
     if (current.isLong) _ZdlPv_nid_postfix(current.data);
 }
@@ -181,9 +199,10 @@ void* APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEEa
     const auto current = ReadString(string);
     const auto from = ReadString(source);
     if (!current.isLong && !from.isLong) {
-        if (!GuestCopyOut_nid_no_patch(string, from.representation.data(), sizeof(from.representation))) Inaccessible();
+        WriteRepresentation(string, current, from.representation);
     } else if (from.size <= current.capacity) {
-        Copy(current.data, from.data, from.size);
+        const auto text = ReadText(from);
+        Copy(current.data, text.data(), text.size());
         SetSize(string, current, from.size);
     } else {
         GrowAndReplace(string, current, from.size - current.capacity, current.size, 0, current.size, {from.data, from.size, 0});
