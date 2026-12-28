@@ -10377,7 +10377,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
     original.resize(static_cast<std::size_t>(guestBytes));
     const auto guestBytesOf = [&](std::uint32_t layer) { return std::span(original).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))); };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (layers[layer] && !layerOriginal[layer]) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), guestBytesOf(layer));
+        if (layers[layer] && !layerOriginal[layer] && !holdsKeyClear) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), guestBytesOf(layer));
     }
     // A surface whose memory is no longer registered (freed, or re-registered under another
     // allocation: no readable registered range contains it) has nothing to receive its results;
@@ -10425,7 +10425,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         const auto begin = layerBegin(layer);
         const auto held = guestBytesOf(layer);
         const std::vector<std::byte> before(again ? held.begin() : held.end(), held.end());
-        if (again) GuestMemory::ReadCommittedUnsynced(begin, held);
+        if (again || (holdsKeyClear && !layerOriginal[layer])) GuestMemory::ReadCommittedUnsynced(begin, held);
         if (holdsKeyClear && !again) return;
         GuestMemory::CollectWrittenBlocks(begin, held.size(), decidedAt, guestWritten);
         for (const auto& [from, to] : guestWritten) {
