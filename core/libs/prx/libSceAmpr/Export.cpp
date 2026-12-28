@@ -86,14 +86,19 @@ static std::unordered_map<Apr::CommandBufferObject*, ExpandedCommandBuffer> g_ex
 static constexpr std::uint32_t MAX_EXPANDED_BUFFER_CAPACITY = 32u * 1024u * 1024u;
 
 static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t bytes) {
-    RemainingCommandBytes(*buffer);
-    const std::uint64_t required = static_cast<std::uint64_t>(buffer->offset) + bytes;
-    if (required <= buffer->size) return 0;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    RemainingCommandBytes(local);
+    const std::uint64_t required = static_cast<std::uint64_t>(local.offset) + bytes;
+    if (required <= local.size) return 0;
     if (required > MAX_EXPANDED_BUFFER_CAPACITY) return SCE_KERNEL_ERROR_EBUSY;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const std::uint64_t capacity = std::min<std::uint64_t>(
         MAX_EXPANDED_BUFFER_CAPACITY,
-        std::max(static_cast<std::uint64_t>(buffer->size) * 2u, required + 256u));
+        std::max(static_cast<std::uint64_t>(local.size) * 2u, required + 256u));
     if (required > capacity) return SCE_KERNEL_ERROR_EBUSY;
     const auto newSize = static_cast<std::uint32_t>(capacity);
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
@@ -109,12 +114,20 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
         std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
             static_cast<std::uint8_t*>(raw),
             GuestHeap::GuestHeapFree_nid_postfix);
-        std::memcpy(allocation.get(), buffer->base, buffer->offset);
+        if (local.offset != 0u) {
+            const ErrnoGuard guard;
+            if (!GuestCopyIn_nid_no_patch(allocation.get(), local.base, local.offset)) return SCE_KERNEL_ERROR_EFAULT;
+        }
         const auto [inserted, created] = g_expandedCommandBuffers.emplace(
-            buffer, ExpandedCommandBuffer{buffer->base, buffer->size, allocation.get()});
+            buffer, ExpandedCommandBuffer{local.base, local.size, allocation.get()});
         if (!created) throw std::logic_error("AMPR: command buffer expansion state already exists");
-        buffer->base = inserted->second.allocation;
-        buffer->size = newSize;
+        local.base = inserted->second.allocation;
+        local.size = newSize;
+        const ErrnoGuard guard;
+        if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) {
+            g_expandedCommandBuffers.erase(inserted);
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
         allocation.release();
         return 0;
     }
@@ -127,9 +140,10 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
     if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
     auto* allocation = static_cast<std::uint8_t*>(raw);
     expanded->second.allocation = allocation;
-    buffer->base = allocation;
-    buffer->size = newSize;
-    return 0;
+    local.base = allocation;
+    local.size = newSize;
+    const ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
@@ -137,10 +151,15 @@ static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
     const auto expanded = g_expandedCommandBuffers.find(buffer);
     if (expanded == g_expandedCommandBuffers.end()) return false;
     GuestHeap::GuestHeapFree_nid_postfix(expanded->second.allocation);
-    buffer->base = expanded->second.originalBase;
-    buffer->size = expanded->second.originalSize;
-    buffer->offset = 0;
-    buffer->numCommands = 0;
+    Apr::CommandBufferObject local{};
+    const ErrnoGuard guard;
+    if (GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) {
+        local.base = expanded->second.originalBase;
+        local.size = expanded->second.originalSize;
+        local.offset = 0;
+        local.numCommands = 0;
+        GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local));
+    }
     g_expandedCommandBuffers.erase(expanded);
     return true;
 }
@@ -180,14 +199,21 @@ static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* ba
 }
 
 static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes, std::uint16_t clearFlags = 0) {
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const int capacity = EnsureCommandCapacity(buffer, bytes);
     if (capacity != 0) return capacity;
-    std::memcpy(buffer->base + buffer->offset, command, bytes);
-    buffer->offset += bytes;
-    ++buffer->numCommands;
-    buffer->recording = static_cast<std::uint16_t>((buffer->recording | Apr::HostEncoded) & ~clearFlags);
-    return 0;
+    const ErrnoGuard guard;
+    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(local.base + local.offset, command, bytes)) return SCE_KERNEL_ERROR_EFAULT;
+    local.offset += bytes;
+    ++local.numCommands;
+    local.recording = static_cast<std::uint16_t>((local.recording | Apr::HostEncoded) & ~clearFlags);
+    return GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 template<class TCommand>
@@ -263,7 +289,12 @@ static int RequireRecordable(Apr::CommandBufferObject* buffer, std::optional<Gue
 static int AppendScatterRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const void* destination, std::uint64_t size, std::uint64_t offset, std::uint32_t bytes, const char* function) {
     std::optional<GuestArena::HostWrite> objectGuard;
     if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
-    if ((buffer->recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if ((local.recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
     const auto address = reinterpret_cast<std::uint64_t>(destination);
     const Apr::CompactReadFileScatterCommand command{
         static_cast<std::uint32_t>(opcode) | static_cast<std::uint32_t>(address >> 32u) << 8u | (bytes == sizeof(command) ? Apr::CompactWideOffset : 0u),
@@ -311,20 +342,27 @@ static int AppendMarker(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, co
     if (!CopyGuestCString(staged, text, MAX_EXPANDED_BUFFER_CAPACITY)) return SCE_KERNEL_ERROR_EFAULT;
     std::optional<GuestArena::HostWrite> objectGuard;
     if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
     const std::uint64_t bytes = MarkerBytesFromLength(staged.size());
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (bytes > std::numeric_limits<std::uint32_t>::max()) return SCE_KERNEL_ERROR_EBUSY;
     const int capacity = EnsureCommandCapacity(buffer, static_cast<std::uint32_t>(bytes));
     if (capacity != 0) return capacity;
+    const ErrnoGuard guard;
+    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
     const Apr::MarkerCommand command{{opcode, static_cast<std::uint32_t>(bytes)}};
-    std::uint8_t* destination = buffer->base + buffer->offset;
-    std::memset(destination, 0, bytes);
-    std::memcpy(destination, &command, sizeof(command));
-    std::memcpy(destination + sizeof(command), staged.c_str(), staged.size());
-    buffer->offset += static_cast<std::uint32_t>(bytes);
-    ++buffer->numCommands;
-    buffer->recording |= Apr::HostEncoded;
-    return 0;
+    std::string packet(static_cast<std::size_t>(bytes), '\0');
+    std::memcpy(packet.data(), &command, sizeof(command));
+    std::memcpy(packet.data() + sizeof(command), staged.c_str(), staged.size());
+    if (!GuestCopyOut_nid_no_patch(local.base + local.offset, packet.data(), packet.size())) return SCE_KERNEL_ERROR_EFAULT;
+    local.offset += static_cast<std::uint32_t>(bytes);
+    ++local.numCommands;
+    local.recording |= Apr::HostEncoded;
+    return GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local)) ? 0 : SCE_KERNEL_ERROR_EFAULT;
 }
 
 static int AppendPopMarker(Apr::CommandBufferObject* buffer, const char* function) {
@@ -334,7 +372,10 @@ static int AppendPopMarker(Apr::CommandBufferObject* buffer, const char* functio
 }
 
 static bool InMap(const Apr::CommandBufferObject* buffer) {
-    return buffer && (buffer->recording & Apr::MapActive) != 0u;
+    if (!buffer) return false;
+    Apr::CommandBufferObject local{};
+    const ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local)) && (local.recording & Apr::MapActive) != 0u;
 }
 
 using Apr::ValidMapRange;
@@ -351,7 +392,12 @@ static int AppendAmm(Apr::CommandBufferObject* buffer, const void* command, std:
 
 static int RecordAmmMap(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::int32_t type, std::int32_t protection) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const auto command = Apr::EncodeAmmMap(opcode, address, directOffset, size, type, protection);
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
     return AppendAmm(buffer, &*command, sizeof(*command));
@@ -359,7 +405,12 @@ static int RecordAmmMap(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, st
 
 static int RecordAmmRemap(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t source, std::uint64_t size, std::int32_t protection) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const auto command = Apr::EncodeAmmRemap(opcode, address, source, size, protection);
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
     return AppendAmm(buffer, &*command, sizeof(*command));
@@ -367,7 +418,12 @@ static int RecordAmmRemap(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, 
 
 static int RecordAmmProtect(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std::uint64_t address, std::uint64_t size, std::int32_t type, std::int32_t protection, std::int32_t mask) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const auto command = Apr::EncodeAmmProtect(opcode, address, size, type, protection, mask);
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
     return AppendAmm(buffer, &*command, sizeof(*command));
@@ -377,8 +433,13 @@ static constexpr std::int32_t PrtAllocationMask = 1019;
 
 static int RecordPrt(Apr::CommandBufferObject* buffer, const void* command, std::uint32_t bytes) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (bytes > RemainingCommandBytes(*buffer) && !buffer->base) return SCE_KERNEL_ERROR_EBUSY;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (bytes > RemainingCommandBytes(local) && !local.base) return SCE_KERNEL_ERROR_EBUSY;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     return Append(buffer, command, bytes);
 }
 
@@ -392,7 +453,12 @@ static int RecordMapBegin(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, 
     RequireWritableObject(buffer, objectGuard, function);
     if (InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
     const int result = AppendCommand(buffer, opcode, Apr::AmmMapCommand{{}, address, directOffset, size, type, protection});
-    if (result == 0) buffer->recording |= Apr::MapActive;
+    if (result == 0) {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+        local.recording |= Apr::MapActive;
+        if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
     return result;
 }
 
@@ -682,7 +748,12 @@ int APS5_VABI sceAmprCommandBufferConstructMarker(Apr::CommandBufferObject* buff
 int APS5_VABI sceAmprCommandBufferConstructNop(Apr::CommandBufferObject* buffer, std::int16_t type, const void* payload, std::uint32_t payloadBytes, const std::uint32_t* word) {
     std::optional<GuestArena::HostWrite> objectGuard;
     RequireWritableObject(buffer, objectGuard, __func__);
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (payloadBytes > (word ? 56u : 60u)) return SCE_KERNEL_ERROR_EINVAL;
     if (payloadBytes != 0u && !payload) throw std::invalid_argument("sceAmprCommandBufferConstructNop: null payload");
     const std::uint32_t dwords = (payloadBytes + 3u) / 4u + (word ? 1u : 0u);
@@ -690,15 +761,17 @@ int APS5_VABI sceAmprCommandBufferConstructNop(Apr::CommandBufferObject* buffer,
     std::uint32_t stagedWord = 0;
     if (word && !CopyGuestIn(stagedWord, word)) return SCE_KERNEL_ERROR_EFAULT;
     if (payloadBytes != 0u && !CopyGuestInBytes(staged.data(), payload, payloadBytes)) return SCE_KERNEL_ERROR_EFAULT;
-    const std::uint32_t offset = buffer->offset;
+    const std::uint32_t offset = local.offset;
     const int result = AppendNop(*buffer, Apr::NopHeader(dwords, static_cast<std::uint32_t>(type)), nullptr);
     if (result != 0) return result;
-    std::uint8_t* data = buffer->base + offset + Apr::NopHeaderBytes;
+    const ErrnoGuard guard;
+    if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    std::uint8_t* data = local.base + offset + Apr::NopHeaderBytes;
     if (word) {
-        std::memcpy(data, &stagedWord, sizeof(stagedWord));
+        if (!GuestCopyOut_nid_no_patch(data, &stagedWord, sizeof(stagedWord))) return SCE_KERNEL_ERROR_EFAULT;
         data += sizeof(stagedWord);
     }
-    if (payloadBytes != 0u) std::memcpy(data, staged.data(), payloadBytes);
+    if (payloadBytes != 0u && !GuestCopyOut_nid_no_patch(data, staged.data(), payloadBytes)) return SCE_KERNEL_ERROR_EFAULT;
     std::memset(data + payloadBytes, 0, (4u - payloadBytes % 4u) % 4u);
     return 0;
 }
@@ -749,7 +822,12 @@ uint32_t APS5_VABI sceAmprCommandBufferGetType(const Apr::CommandBufferObject* b
 int APS5_VABI sceAmprCommandBufferNop(Apr::CommandBufferObject* buffer, std::uint32_t dwords) {
     std::optional<GuestArena::HostWrite> objectGuard;
     RequireWritableObject(buffer, objectGuard, __func__);
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords == 0u || dwords > 16u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords - 1u), nullptr);
 }
@@ -757,7 +835,12 @@ int APS5_VABI sceAmprCommandBufferNop(Apr::CommandBufferObject* buffer, std::uin
 int APS5_VABI sceAmprCommandBufferNopWithData(Apr::CommandBufferObject* buffer, std::uint32_t dwords, const std::uint32_t* data) {
     std::optional<GuestArena::HostWrite> objectGuard;
     RequireWritableObject(buffer, objectGuard, __func__);
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    {
+        const ErrnoGuard guard;
+        if (!GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords > 15u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords), data);
 }
