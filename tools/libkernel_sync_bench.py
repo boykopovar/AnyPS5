@@ -3,6 +3,7 @@ import errno
 import io
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -72,12 +73,21 @@ def write_stdout(text):
             sys.stdout = io.StringIO()
 
 
+def parse_affinity_mask(text):
+    value = text.strip(" \t\n\r\v\f")
+    match = re.fullmatch(r"\+?(?:0[xX][0-9a-fA-F]+|(?P<octal>0[0-7]*)|[1-9][0-9]*)", value)
+    if match and 0 < int(value, 8 if match["octal"] else 0) < 1 << 64:
+        return value
+    raise argparse.ArgumentTypeError("expected a nonzero 64-bit CPU mask in decimal, octal (074) or hex (0x3c)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Interleave two builds of guest_kernel_sync_contention_tests and compare medians")
     parser.add_argument("--base", required=True, type=Path)
     parser.add_argument("--change", required=True, type=Path)
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--affinity", default="")
+    parser.add_argument("--affinity", type=parse_affinity_mask, metavar="MASK",
+                        help="nonzero 64-bit CPU mask, e.g. 60, 074 or 0x3c for CPUs 2 through 5")
     parser.add_argument("--scale", type=int, default=1)
     parser.add_argument("--filter", default="")
     args = parser.parse_args()

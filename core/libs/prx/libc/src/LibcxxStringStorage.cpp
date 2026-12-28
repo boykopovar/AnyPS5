@@ -253,6 +253,48 @@ void* ReplaceRange(void* string, std::uint64_t position, std::uint64_t removed,
     return string;
 }
 
+struct Contents {
+    const char* data;
+    std::uint64_t size;
+};
+
+Contents ReadContents(const void* string) {
+    const auto representation = ReadString(string);
+    if ((representation[0] & LongFlag) != 0) {
+        const auto fields = ReadLongString(representation);
+        return {reinterpret_cast<const char*>(static_cast<std::uintptr_t>(fields.address)), fields.size};
+    }
+    const std::uint64_t size = representation[0] >> 1u;
+    if (size > InlineCapacity) _ZSt18_Xinvalid_argumentPKc_nid_postfix("basic_string: invalid short size");
+    return {static_cast<const char*>(string) + 1, size};
+}
+
+Contents Substring(const void* string, std::uint64_t position, std::uint64_t count) {
+    const auto contents = ReadContents(string);
+    if (position > contents.size) _ZSt14_Xout_of_rangePKc_nid_postfix("basic_string");
+    return {contents.data + position, std::min(count, contents.size - position)};
+}
+
+int Compare(const void* string, std::uint64_t position, std::uint64_t count, const char* other) {
+    if (!other) _ZSt18_Xinvalid_argumentPKc_nid_postfix("basic_string::compare: null source");
+    const auto left = Substring(string, position, count);
+    const std::uint64_t size = strlen_nid_postfix(other);
+    const auto common = std::min(left.size, size);
+    std::array<char, 4096> leftBytes;
+    std::array<char, 4096> rightBytes;
+    for (std::uint64_t compared = 0; compared < common;) {
+        const auto step = static_cast<std::size_t>(std::min<std::uint64_t>(leftBytes.size(), common - compared));
+        if (!GuestCopyIn_nid_no_patch(leftBytes.data(), left.data + compared, step) ||
+            !GuestCopyIn_nid_no_patch(rightBytes.data(), other + compared, step)) {
+            _ZSt18_Xinvalid_argumentPKc_nid_postfix("basic_string::compare: unreadable string storage");
+        }
+        if (const int order = memcmp_nid_postfix(leftBytes.data(), rightBytes.data(), step)) return order;
+        compared += step;
+    }
+    if (left.size == size) return 0;
+    return left.size < size ? -1 : 1;
+}
+
 void* Append(void* string, const char* source, std::uint64_t count, char value = '\0') {
     if (!count) return string;
     auto representation = ReadString(string);
@@ -476,4 +518,46 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9alloc
 extern "C" void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc_nid_postfix(
     void* string, char value) {
     Append(string, nullptr, 1, value);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc_nid_postfix(void* string, char value) {
+    return Assign(string, nullptr, 1, value);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm_nid_postfix(
+    void* string, const void* source, std::uint64_t position, std::uint64_t count) {
+    const auto part = Substring(source, position, count);
+    return Assign(string, part.data, part.size);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm_nid_postfix(
+    void* string, const void* source, std::uint64_t position, std::uint64_t count) {
+    const auto part = Substring(source, position, count);
+    return Append(string, part.data, part.size);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc_nid_postfix(
+    void* string, std::uint64_t position, std::uint64_t count, char value) {
+    return ReplaceRange(string, position, 0, nullptr, count, value);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc_nid_postfix(
+    void* string, std::uint64_t position, std::uint64_t removed, const char* source) {
+    if (!source) _ZSt18_Xinvalid_argumentPKc_nid_postfix("basic_string::replace: null source");
+    return ReplaceRange(string, position, removed, source, strlen_nid_postfix(source));
+}
+
+extern "C" char* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm_nid_postfix(void* string, std::uint64_t position) {
+    const auto contents = ReadContents(string);
+    if (position >= contents.size) _ZSt14_Xout_of_rangePKc_nid_postfix("basic_string");
+    return const_cast<char*>(contents.data) + position;
+}
+
+extern "C" int APS5_VABI _ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc_nid_postfix(const void* string, const char* other) {
+    return Compare(string, 0, UINT64_MAX, other);
+}
+
+extern "C" int APS5_VABI _ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc_nid_postfix(
+    const void* string, std::uint64_t position, std::uint64_t count, const char* other) {
+    return Compare(string, position, count, other);
 }
