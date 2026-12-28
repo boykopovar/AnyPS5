@@ -6784,7 +6784,7 @@ HostDepthPlanes ReadHostDepthPlanes(const std::function<void(std::uint64_t addre
             ++result.left;
             return;
         }
-        std::vector<bool> units{!unmappedSince(begin, end, surface.stencilMark) && !stencilWrittenSinceBaseline(surface, begin, bytes)};
+        std::vector<bool> units{!unmappedSince(begin, end, surface.stencilMark) && !stencilWrittenSinceBaseline(surface, begin, bytes) && !aliasWritten(begin, bytes, surface.stencilWrittenAt)};
         keepCommitted(begin, bytes, bytes, units);
         if (anyUnit(units)) read(surface, true, bytes, units);
     };
