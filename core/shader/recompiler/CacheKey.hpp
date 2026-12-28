@@ -63,6 +63,7 @@ public:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -110,6 +111,7 @@ private:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
@@ -121,6 +123,8 @@ private:
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
         append(key, request.context.splitState.size());
         for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.liftedOffsets.size());
+        for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -151,6 +155,10 @@ private:
             append(key, parameter.sourceLocation);
             append(key, parameter.perVertex);
         }
+    }
+
+    static void appendImageSelectors(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.graphics && request.graphics->specializedImageSelectors) append(key, 0x73656c6563746f72ull);
     }
 
     static void appendTessellation(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -417,6 +425,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
@@ -425,6 +434,7 @@ private:
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
         if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
         append(key, value.inlineNanRepairs);

@@ -1181,7 +1181,7 @@ bool RemoveValueSignalLocked(int guest, std::uint64_t ticket) {
     const auto found = std::find_if(queued.begin(), queued.end(), [ticket](const QueuedSignal& entry) { return entry.ticket == ticket; });
     if (found == queued.end()) return false;
     queued.erase(found);
-    if (queued.empty()) pending.words[SignalWord(guest)].fetch_and(~SignalBit(guest), std::memory_order_relaxed);
+    ClearPendingBitIfDrainedLocked(guest);
     return true;
 }
 

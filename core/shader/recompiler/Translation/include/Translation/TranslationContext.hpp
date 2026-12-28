@@ -290,6 +290,8 @@ private:
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnary(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool floatUnaryZeroInfinity(const RdnaInstruction& inst, IrOpcode opcode);
+    bool legacyMinMaxF32(const RdnaInstruction& inst, IrOpcode compare);
     bool floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
     IrValue* directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign = false);

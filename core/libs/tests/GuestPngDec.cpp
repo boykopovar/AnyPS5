@@ -19,7 +19,15 @@
 #include <utility>
 #include <vector>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -38,10 +46,86 @@ static void TamperContextOnRead(std::uintptr_t address, std::size_t) {
     }
 }
 
+static void* gTrappedPngPage = nullptr;
+static std::size_t gTrappedPngPageSize = 0;
+static unsigned gTrappedPngReadCalls = 0;
+
 static void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
     std::fprintf(stderr, "%s:%u: PNG decoder assertion failed\n", location.file_name(), location.line());
     std::abort();
+}
+
+static void ResolveTrappedPngHook(std::uintptr_t address, std::size_t) {
+    errno = 99;
+    if (!gTrappedPngPage) return;
+    const auto base = reinterpret_cast<std::uintptr_t>(gTrappedPngPage);
+    if (address >= base && address < base + gTrappedPngPageSize) {
+        ++gTrappedPngReadCalls;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    }
+}
+
+static void ProtectTrappedPngPage(bool noAccess) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PAGE_NOACCESS : PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(gTrappedPngPage, gTrappedPngPageSize, noAccess ? PROT_NONE : PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+static std::size_t PeakVirtualBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0);
+    Require(counters.PeakPagefileUsage > 0);
+    return static_cast<std::size_t>(counters.PeakPagefileUsage);
+#elif defined(__APPLE__)
+    rusage usage{};
+    Require(getrusage(RUSAGE_SELF, &usage) == 0);
+    Require(usage.ru_maxrss > 0);
+    return static_cast<std::size_t>(usage.ru_maxrss);
+#else
+    std::FILE* status = std::fopen("/proc/self/status", "r");
+    Require(status != nullptr);
+    unsigned long peakKb = 0;
+    bool found = false;
+    char line[256];
+    while (std::fgets(line, sizeof(line), status) != nullptr) {
+        if (std::sscanf(line, "VmPeak: %lu kB", &peakKb) == 1) {
+            found = true;
+            break;
+        }
+    }
+    Require(std::fclose(status) == 0);
+    Require(found);
+    Require(peakKb > 0);
+    return static_cast<std::size_t>(peakKb) * 1024u;
+#endif
+}
+
+template <typename Call>
+static std::int32_t CallWithoutHugeAllocation(Call call) {
+    const std::size_t before = PeakVirtualBytes();
+    std::int32_t result = 0;
+    bool threw = false;
+    try {
+        result = call();
+    } catch (...) {
+        threw = true;
+    }
+    const std::size_t after = PeakVirtualBytes();
+    Require(!threw);
+    Require(after >= before);
+    Require(after < before + (256ull << 20));
+    return result;
 }
 
 struct StreamFeed {
@@ -985,6 +1069,12 @@ int main() {
     PngDecParseParam parseBadPng = parse;
     parseBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecParseHeader(&parseBadPng, &info) == invalidAddr);
+    PngDecParseParam parseHugeUnmapped = parse;
+    parseHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    parseHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecParseHeader(&parseHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     const PngDecParseParam parseNull{nullptr, 16, 0};
     Require(scePngDecParseHeader(&parseNull, &info) == invalidAddr);
     const PngDecParseParam parseEmpty{rgbPng.data(), 0, 0};
@@ -1009,6 +1099,12 @@ int main() {
     PngDecDecodeParam decodeBadPng = decode;
     decodeBadPng.png_mem_addr = reinterpret_cast<const void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadPng, &info) == invalidAddr);
+    PngDecDecodeParam decodeHugeUnmapped = decode;
+    decodeHugeUnmapped.png_mem_addr = reinterpret_cast<const void*>(0x10);
+    decodeHugeUnmapped.png_mem_size = 0xFFFF0000u;
+    errno = 71;
+    Require(CallWithoutHugeAllocation([&] { return scePngDecDecode(handle, &decodeHugeUnmapped, &info); }) == invalidAddr);
+    Require(errno == 71);
     PngDecDecodeParam decodeBadImage = decode;
     decodeBadImage.image_mem_addr = reinterpret_cast<void*>(0x10);
     Require(scePngDecDecode(handle, &decodeBadImage, &info) == invalidAddr);
@@ -1017,6 +1113,58 @@ int main() {
     for (std::size_t pixel = 0; pixel < 6; ++pixel) {
         for (std::size_t c = 0; c < 3; ++c) Require(image[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
         Require(image[pixel * 4 + 3] == 0x77);
+    }
+
+    {
+#ifdef _WIN32
+        SYSTEM_INFO systemInfo{};
+        GetSystemInfo(&systemInfo);
+        const std::size_t trappedPageSize = systemInfo.dwPageSize;
+        auto* trappedPage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, trappedPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(trappedPage != nullptr);
+#else
+        const long trappedPageLong = sysconf(_SC_PAGESIZE);
+        Require(trappedPageLong > 0);
+        const std::size_t trappedPageSize = static_cast<std::size_t>(trappedPageLong);
+        auto* trappedPage = static_cast<std::uint8_t*>(mmap(nullptr, trappedPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(trappedPage != MAP_FAILED);
+#endif
+        Require(rgbPng.size() <= trappedPageSize);
+        std::memcpy(trappedPage, rgbPng.data(), rgbPng.size());
+        gTrappedPngPage = trappedPage;
+        gTrappedPngPageSize = trappedPageSize;
+        gTrappedPngReadCalls = 0;
+        ProtectTrappedPngPage(true);
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ResolveTrappedPngHook);
+        const PngDecParseParam trappedParse{trappedPage, static_cast<std::uint32_t>(rgbPng.size()), 0};
+        info = {};
+        errno = 71;
+        Require(scePngDecParseHeader(&trappedParse, &info) == 0);
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 1);
+        ProtectTrappedPngPage(true);
+        std::vector<std::uint8_t> trappedImage(3 * 2 * 4, 0xCC);
+        PngDecDecodeParam trappedDecode = DecodeParam(rgbPng, trappedImage);
+        trappedDecode.png_mem_addr = trappedPage;
+        info = {};
+        errno = 71;
+        Require(scePngDecDecode(handle, &trappedDecode, &info) == (3 << 16 | 2));
+        Require(errno == 71);
+        Require(info.image_width == 3 && info.image_height == 2 && info.color_space == 3);
+        Require(gTrappedPngReadCalls >= 2);
+        for (std::size_t pixel = 0; pixel < 6; ++pixel) {
+            for (std::size_t c = 0; c < 3; ++c) Require(trappedImage[pixel * 4 + c] == static_cast<std::uint8_t>(10 + (pixel * 3 + c) * 13));
+            Require(trappedImage[pixel * 4 + 3] == 0x77);
+        }
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+        gTrappedPngPage = nullptr;
+        gTrappedPngPageSize = 0;
+#ifdef _WIN32
+        Require(VirtualFree(trappedPage, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(trappedPage, trappedPageSize) == 0);
+#endif
     }
 
     const PngDecCreateParam narrowParam{sizeof(PngDecCreateParam), 0, 9};

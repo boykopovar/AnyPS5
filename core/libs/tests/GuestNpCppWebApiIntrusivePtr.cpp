@@ -650,6 +650,7 @@ static void TestUserProfileVectorAssign() {
 static MallocManagedSize MspaceStats(NpCppWebApiTest::LibContext& context) {
     MallocManagedSize stats{};
     stats.size = sizeof(MallocManagedSize);
+    stats.version = 1;
     Require(sceLibcMspaceMallocStats_nid_postfix(NpCppWebApiContextMspace(context.value()), &stats) == 0);
     return stats;
 }
@@ -786,6 +787,7 @@ static void TestTerminateReleasesArena() {
     Require(secondMspace != nullptr);
     MallocManagedSize fresh{};
     fresh.size = sizeof(fresh);
+    fresh.version = 1;
     Require(sceLibcMspaceMallocStats_nid_postfix(secondMspace, &fresh) == 0);
     Require(fresh.currentInuseSize == 0);
     auto* reused = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));

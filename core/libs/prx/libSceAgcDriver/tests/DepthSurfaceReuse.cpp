@@ -1,5 +1,6 @@
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
@@ -565,6 +566,265 @@ void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+std::atomic<std::uint64_t> notedCopy{0};
+std::atomic<std::size_t> notedCopyBytes{0};
+
+void NoteCopyWhileRead(std::uint64_t address, std::size_t bytes) {
+    const auto copy = notedCopy.load();
+    if (copy != 0u && address < copy + notedCopyBytes.load() && copy < address + bytes) NoteCopyDestination(notedCopy.exchange(0), notedCopyBytes.load());
+}
+
+void TestReplacedCopyWordsClear(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::uint32_t expanded = 0xfffffff3u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 2u, expanded);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    const auto surfaceWords = std::span(words).first(bytes / 4u);
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, target);
+        return std::ranges::find(clearedImages, lastImage) != clearedImages.end();
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    NoteCopyDestination(htile, words.size() * sizeof(std::uint32_t));
+    std::ranges::fill(surfaceWords.first(surfaceWords.size() / 2u), 0u);
+    Require(!clears(), "an HTILE with clear words in one half fast-cleared its depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words that a copy may have written fast-cleared a depth surface once the words beside them were clear");
+    std::ranges::fill(surfaceWords, expanded);
+    Require(!clears(), "expanded words over a copy fast-cleared a depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(clears(), "clear words stored after the copied words were gone did not fast-clear the depth surface");
+    NoteCopyDestination(htile, words.size() * sizeof(std::uint32_t));
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words that a later copy wrote fast-cleared the depth surface");
+    std::ranges::fill(surfaceWords, 0xfffc000fu);
+    Require(!clears(), "depth-only expanded words over a copy fast-cleared a depth surface");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(clears(), "clear words stored after the depth-only expanded words did not fast-clear the depth surface");
+    NoteCopyDestination(htile, bytes);
+    std::ranges::fill(surfaceWords, expanded);
+    notedCopyBytes = bytes;
+    notedCopy = htile;
+    AgcDriver::GuestMemory::SetFlushHook(&NoteCopyWhileRead);
+    const bool clearedByRead = clears();
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    Require(!clearedByRead && notedCopy == 0u, "the bind over expanded words must read them and find no clear");
+    std::ranges::fill(surfaceWords, 0u);
+    Require(!clears(), "clear words of a copy noted while a bind read the words before it fast-cleared the depth surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSplitCopyNoteEvictsNoOther(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t liveCopies = 256u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes, 0xfffffff3u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget copied{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    copied.htileAddress = htile;
+    auto splitting = copied;
+    splitting.address = 0xc1000000;
+    splitting.htileAddress = htile + 2u * bytes;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, copied);
+    const auto image = lastImage;
+    std::uint64_t elsewhere = 0x7000000000;
+    const auto copyElsewhere = [&](std::size_t count) {
+        for (std::size_t index = 0; index < count; ++index, elsewhere += 0x20000u) NoteCopyDestination(elsewhere, 0x10000u);
+    };
+    copyElsewhere(liveCopies);
+    std::fill_n(words.begin(), bytes / sizeof(std::uint32_t), 0u);
+    NoteCopyDestination(htile, bytes);
+    copyElsewhere(liveCopies - 3u);
+    NoteCopyDestination(htile + bytes, 3u * bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, splitting);
+    copyElsewhere(1u);
+    clearedImages.clear();
+    DepthSurfaceView(context, copied);
+    Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "words that one of the last 256 copies wrote into an HTILE cleared its depth surface after a bind had split the note of another copy");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSamplerKeepsCopyNoteAfterBind(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xfffffff3u);
+    std::fill_n(words.begin(), words.size() / 2u, 0u);
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+    auto sampled = DecodeTextureResource(tsharp({target.address, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccAddress = target.htileAddress;
+    sampled.dccPipeAligned = true;
+    const auto keys = [&] { return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u); };
+    NoteCopyDestination(target.htileAddress + bytes / 2u, bytes / 2u);
+    Require(keys() == DccKeys::Uncompressed, "the fixture needs a copied HTILE that is sampled as stored");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    Require(keys() == DccKeys::Uncompressed, "a bind over a copied HTILE turned its clear words into DCC keys for the sampler");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestEndedCopyNotesStayApart(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t copies = 65u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataWords = bytes / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> words(2u * copies * metadataWords, 0u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    auto sampled = DecodeTextureResource(tsharp({0xc1000000, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccPipeAligned = true;
+    const auto keysBehind = [&](std::size_t copy) {
+        sampled.dccAddress = htile + (2u * copy + 1u) * bytes;
+        return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u);
+    };
+    const auto clear = keysBehind(0u);
+    Require(clear != DccKeys::Uncompressed, "the fixture needs clear HTILE words that the sampler takes");
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(2u * copy * metadataWords), metadataWords, 0xfffffff3u);
+        target.htileAddress = htile + 2u * copy * bytes;
+        NoteCopyDestination(target.htileAddress, bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        DepthSurfaceView(context, target);
+    }
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        Require(keysBehind(copy) == clear, "a clear HTILE that no copy wrote, between copies that a bind had read, was sampled as copied (gap " + std::to_string(copy) + ")");
+    }
+    ClearDepthSurfaces(context.device);
+}
+
+void TestPartialFillKeepsReadCopyNote(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto metadataWords = bytes / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> words(3u * metadataWords, 0u);
+    std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(metadataWords), metadataWords, 0xfffffff3u);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile + bytes;
+    auto sampled = DecodeTextureResource(tsharp({0xc1000000, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
+    sampled.dccPipeAligned = true;
+    sampled.dccAddress = htile;
+    const auto keys = [&] { return TextureClearKeys(sampled, static_cast<std::uint64_t>(extent.width) * extent.height * 4u); };
+    NoteCopyDestination(htile, 3u * bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(metadataWords), metadataWords, 0u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    DepthSurfaceView(context, target);
+    Require(std::ranges::find(clearedImages, lastImage) != clearedImages.end(), "a bind did not end the copy's note over the third of it that it had read without a clear");
+    NoteDepthMetadataFill(htile, bytes, 0u);
+    Require(keys() == DccKeys::Uncompressed, "a fill over a third of a copy ended the copy's note there after a bind had read the third beside it");
+    NoteDepthMetadataFill(htile, 3u * bytes, 0u);
+    Require(keys() != DccKeys::Uncompressed, "a fill over a whole copy kept the note of a copy that a bind had read in part");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCopiedStencilClearWords(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::uint32_t clearsStencil = 0x0000000fu;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0xc0800000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&](bool stencil) {
+        target.htileStencil = stencil;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, target);
+        return std::ranges::find(clearedImages, lastImage) != clearedImages.end();
+    };
+    clears(false);
+    NoteCopyDestination(htile, bytes);
+    std::ranges::fill(words, clearsStencil);
+    Require(!clears(false), "copied words that clear only the stencil cleared a surface whose HTILE holds no stencil");
+    Require(!clears(true), "copied words that a bind without stencil in the HTILE read first cleared the stencil in a bind with it");
+    std::ranges::fill(words, 0xffffffffu);
+    Require(!clears(true), "words without a clear over a copy cleared the stencil");
+    std::ranges::fill(words, clearsStencil);
+    Require(clears(true), "stencil clear words stored after the copied words were gone did not clear the stencil");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCopiedExpandedWordsUnderSmallerHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 1024};
+    constexpr VkExtent2D half{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto part = static_cast<std::size_t>(HtileMetadataBytes(half));
+    Require(2u * part <= bytes, "the fixture needs an HTILE that holds two smaller ones");
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    const auto clears = [&](std::size_t offset) {
+        DepthTarget smaller{0xc1000000 + offset * 0x10000u, 0xc1800000 + offset * 0x10000u, half, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+        smaller.htileAddress = htile + offset;
+        smaller.htileStencil = true;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, smaller);
+        return !clearedImages.empty();
+    };
+    for (const bool copied : {true, false}) {
+        for (const auto first : {part, std::size_t{0}}) {
+            const auto label = std::string(copied ? "copied" : "stored") + " words that a bind without stencil in the HTILE had read as expanded cleared the stencil of a smaller surface at +";
+            std::ranges::fill(words, 0xffffffffu);
+            clears(part);
+            clears(0u);
+            std::ranges::fill(words, 0xfffc000fu);
+            if (copied) NoteCopyDestination(htile, bytes);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            DepthSurfaceView(context, target);
+            for (const auto offset : {first, part - first}) Require(!clears(offset), label + std::to_string(offset) + ", bound first at +" + std::to_string(first));
+        }
+    }
+    ClearDepthSurfaces(context.device);
+}
+
+void TestStencilClearsAfterLargerExpandedRead(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 1024};
+    constexpr VkExtent2D half{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const auto part = static_cast<std::size_t>(HtileMetadataBytes(half));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    DepthTarget smaller{0xc1000000, 0xc1800000, half, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    smaller.htileAddress = htile + part;
+    smaller.htileStencil = true;
+    const auto clears = [&] {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        DepthSurfaceView(context, smaller);
+        return !clearedImages.empty();
+    };
+    clears();
+    std::ranges::fill(words, 0xfffc000fu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    for (auto word = part / 4u; word < words.size(); word += 2u) words[word] = 0x0000000fu;
+    Require(clears(), "stencil clear words stored after a larger bind without stencil in the HTILE had read expanded words did not clear the stencil");
+    ClearDepthSurfaces(context.device);
+}
+
 bool HostBiasIs(const Context& context, VkFormat format, DepthBiasUnits units, float constant, float value, VkDepthBiasRepresentationEXT representation) {
     const auto host = HostDepthBiasConstant(context, format, units, constant);
     return host.value == value && host.representation == representation;
@@ -847,6 +1107,40 @@ void TestLayeredSurfaceAllocation(const Context& context) {
     Require(destroys(image) == 1 && ImageMemoryReleasedBytes() - released == 65536u, "the last view of a layered depth array must release its allocation once with its size");
 }
 
+void TestLookupsFollowSurfaceLifetime(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto depthBytes = DepthSliceBytes(extent, 2u);
+    const auto stencilBytes = DepthSliceBytes(extent, 1u);
+    const DepthTarget first{0xa0000000, 0xa0800000, extent, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0};
+    const DepthTarget second{0xa1000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    const auto expect = [&](bool firstLive, bool secondLive, const char* message) {
+        Require(DepthSurfaceAt(first.address) == firstLive && DepthSurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(Depth16SurfaceAt(first.address) == firstLive && Depth16SurfaceAt(first.stencilAddress) == firstLive, message);
+        Require(DepthSurfaceOverlaps(context.device, first.address + depthBytes - 1u, 1u) == firstLive && DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes - 1u, 1u) == firstLive, message);
+        Require(!DepthSurfaceOverlaps(context.device, first.address + depthBytes, 1u) && !DepthSurfaceOverlaps(context.device, first.stencilAddress + stencilBytes, 1u), message);
+        Require(DepthSurfaceAt(second.address) == secondLive && !Depth16SurfaceAt(second.address) && DepthSurfaceOverlaps(context.device, second.address, 1u) == secondLive, message);
+    };
+    expect(false, false, "a lookup found a depth surface that was never created");
+    for (int pass = 0; pass < 3; ++pass) {
+        DepthSurfaceView(context, first);
+        expect(true, false, "a lookup missed a depth surface that was just bound");
+        DepthSurfaceView(context, second);
+        expect(true, true, "a lookup missed one of two bound depth surfaces");
+        RetireDepthSurfaces(context.device, first.address + depthBytes, 1u);
+        expect(true, true, "retiring memory behind a depth plane retired its surface");
+        RetireDepthSurfaces(context.device, pass == 0 ? first.address : first.stencilAddress, 1u);
+        expect(false, true, "a lookup found a retired depth surface");
+        DepthSurfaceView(context, first);
+        expect(true, true, "a lookup missed a depth surface bound again after it was retired");
+        RetireDepthSurfaces(context.device, first.address, second.address + 1u - first.address);
+        expect(false, false, "a lookup found a depth surface after a range over both was retired");
+    }
+    DepthSurfaceView(context, second);
+    ClearDepthSurfaces(context.device);
+    expect(false, false, "a lookup found a depth surface after its device was cleared");
+}
+
 void TestDisplacedSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     const auto destroyed = [](VkImage image) { return std::find(destroyedImages.begin(), destroyedImages.end(), image) != destroyedImages.end(); };
@@ -904,6 +1198,34 @@ void TestUntrackedHtileScan(const Context& context) {
         throw;
     }
     AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCopiedHtileReadEnds(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xb4000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    untrackedHtileBegin = htile + bytes - sizeof(std::uint32_t);
+    untrackedHtileEnd = htile + bytes;
+    const auto lastWordReads = [&](std::size_t clearWord) {
+        std::ranges::fill(words, 0xffffffffu);
+        words[clearWord] = 0u;
+        NoteCopyDestination(htile, bytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        untrackedHtileReads = 0;
+        AgcDriver::GuestMemory::SetFlushHook(&CountUntrackedHtileReads);
+        DepthSurfaceView(context, target);
+        AgcDriver::GuestMemory::SetFlushHook(nullptr);
+        return untrackedHtileReads.load();
+    };
+    const auto whole = lastWordReads(words.size() - 1u);
+    Require(lastWordReads(0u) < whole, "a bind read a copied HTILE to its end although its first word keeps the copy's note");
     ClearDepthSurfaces(context.device);
 }
 
@@ -1283,6 +1605,66 @@ void FlushStencilBaseline(std::uint64_t address, std::size_t bytes) {
     static_cast<void>(FlushDepthPlanes(address, bytes, DepthPlaneScope::Whole));
 }
 
+void TestCaptureReadKeepsPendingClear(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto planeBytes = static_cast<std::size_t>(DepthSliceBytes(extent, 4u));
+    const auto htileBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    GuestBlock block(planeBytes + 65536u);
+    auto storageContext = context;
+    storageContext.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    };
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    DepthTarget target{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    target.htileAddress = block.Address() + planeBytes;
+    const auto created = createdImages.size();
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE && createdImages.size() > created, "the depth fixture must render");
+    const auto image = createdImages[created];
+    Require(DepthPlanesStale(), "the depth fixture must have pending results");
+    NoteHtileDepthClear(target.htileAddress, htileBytes);
+    clearedImages.clear();
+    std::vector<std::byte> recorded;
+    const auto planes = ReadHostDepthPlanes([&](std::uint64_t, std::span<const std::byte> bytes) { recorded.insert(recorded.end(), bytes.begin(), bytes.end()); });
+    Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "reading the host's depth planes for a capture applied the surface's pending depth clear");
+    Require(planes.read == 1u && planes.left == 0u && recorded.size() == planeBytes, "the capture read did not record the whole plane of a pending depth clear");
+    std::vector<float> depths(recorded.size() / sizeof(float));
+    std::memcpy(depths.data(), recorded.data(), recorded.size());
+    Require(std::ranges::all_of(depths, [](float depth) { return depth == 1.0f; }), "the capture read did not record the pending depth clear's value");
+    clearedImages.clear();
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "the depth fixture must render again");
+    Require(std::ranges::find(clearedImages, image) != clearedImages.end(), "the depth clear left pending by the capture read was not applied when the surface was bound again");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestCaptureReadLeavesGcnPlane(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto planeBytes = static_cast<std::size_t>(extent.width) * extent.height * 4u;
+    GuestBlock block(planeBytes + 65536u);
+    auto storageContext = context;
+    storageContext.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    };
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    DepthTarget target{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.gcn = true;
+    target.gcnTileMode = TextureTileMode::kGcnDepth2D64;
+    target.gcnSliceTiles = extent.width / 8u * (extent.height / 8u);
+    target.depthSlicePitch = static_cast<std::uint32_t>(planeBytes);
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "the PS4 depth fixture must render");
+    Require(DepthPlanesStale(), "the PS4 depth fixture must have pending results");
+    std::vector<std::byte> recorded;
+    const auto planes = ReadHostDepthPlanes([&](std::uint64_t, std::span<const std::byte> bytes) { recorded.insert(recorded.end(), bytes.begin(), bytes.end()); });
+    Require(planes.read == 0u && planes.left == 1u && recorded.empty(), "the capture read recorded a depth plane in a PS4 tile mode instead of counting it left (read " + std::to_string(planes.read) + ", left " + std::to_string(planes.left) + ", " + std::to_string(recorded.size()) + " bytes)");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestUnwatchedStencilRefresh(const Context& context, bool failRefresh) {
     ClearDepthSurfaces(context.device);
     static int storageTag = 0;
@@ -1528,6 +1910,44 @@ void TestD16DepthConvertEdgeCases(const Context& context) {
     ClearDepthSurfaces(only.device);
 }
 
+
+void TestPendingImageOverCopiedHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    static int storageTag = 0;
+    Context owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    GuestBlock block(65536u);
+    std::memset(block.data, 0xff, block.bytes);
+    DepthTarget target{0xb4000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = block.Address();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(owned, target);
+    std::memset(block.data, 0xff, block.bytes);
+    std::shared_ptr<StorageTexture> written;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        written = StorageTexture::Create(owned, detiler, DecodeTextureResource(tsharp({block.Address(), FormatR32Float, 128, 128, TileDepth64KB})), 0);
+        written->MarkDirty();
+    }
+    Require(StorageTexture::AnyPendingInside(block.Address(), bytes, nullptr), "the image over the copied HTILE is not pending");
+    untrackedHtileBegin = block.Address();
+    untrackedHtileEnd = block.Address() + bytes;
+    untrackedHtileReads = 0;
+    NoteCopyDestination(block.Address(), bytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::GuestMemory::SetFlushHook(&CountUntrackedHtileReads);
+    DepthSurfaceView(owned, target);
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    Require(untrackedHtileReads.load() == 0u, "a bind read a copied HTILE under a pending image, so it stored that image although its words take no clear");
+    ClearDepthSurfaces(owned.device);
+}
 
 void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     static int storageTag = 0;
@@ -1836,6 +2256,14 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         TestUnwatchedDepthReplacement(context);
         return;
     }
+    if (mode == "capture-pending-clear") {
+        TestCaptureReadKeepsPendingClear(context);
+        return;
+    }
+    if (mode == "capture-gcn-plane") {
+        TestCaptureReadLeavesGcnPlane(context);
+        return;
+    }
     Require(mode.empty(), "unknown depth surface test mode");
     TestFailedPlaneCopyConstruction(context);
     TestD16StencilFallback(context);
@@ -1847,12 +2275,22 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestCopiedHtileProvesNoClear(context);
     TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
+    TestReplacedCopyWordsClear(context);
+    TestSplitCopyNoteEvictsNoOther(context);
+    TestSamplerKeepsCopyNoteAfterBind(context);
+    TestEndedCopyNotesStayApart(context);
+    TestPartialFillKeepsReadCopyNote(context);
+    TestCopiedStencilClearWords(context);
+    TestCopiedExpandedWordsUnderSmallerHtile(context);
+    TestStencilClearsAfterLargerExpandedRead(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
     TestRetiredMultisampleHtileReplacement(context);
     TestStencilUnormView(context);
     TestUntrackedHtileScan(context);
     TestUntrackedHtileStencilScan(context);
+    TestCopiedHtileReadEnds(context);
+    TestPendingImageOverCopiedHtile(context);
     TestUntrackedHtileDriverStore(context);
     TestReplacedInteriorHtilePage(context);
     TestReplacedStencilPlane(context);
@@ -1864,6 +2302,8 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestUnmappedStalePlaneFlush(context);
     TestReadOnlyStalePlaneFlush(context);
     TestPartiallyResidentPlanes(context);
+    TestCaptureReadKeepsPendingClear(context);
+    TestCaptureReadLeavesGcnPlane(context);
     constexpr std::uint64_t depth32 = 0x40000000;
     constexpr std::uint64_t depth16 = 0x50000000;
     constexpr std::uint64_t depthStencil = 0x60000000;
@@ -1957,6 +2397,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     }
     TestRetiredSurfaceRelease(context);
     TestLayeredSurfaceAllocation(context);
+    TestLookupsFollowSurfaceLifetime(context);
     TestDisplacedSurfaceRelease(context);
 
     ClearDepthSurfaces(context.device);
