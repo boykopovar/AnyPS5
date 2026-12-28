@@ -2937,6 +2937,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         ~Done() { flag = false; }
     } done{releasing};
     const auto releasedBefore = ImageMemoryReleasedBytes();
+    const bool slotWanted = AllocationSlotWanted();
+    const auto slotPresent = slotWanted ? Recorder::Presents() : 0u;
     std::uint64_t freed = 0;
     std::size_t sampledEntries = 0;
     std::size_t storageEntries = 0;
@@ -2967,6 +2969,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                 for (auto it = cache.entries.end(); it != cache.entries.begin() && freed < bytes;) {
                     --it;
                     if (it->source != nullptr && it->source->Dirty()) continue;
+                    if (slotWanted && (it->accounted == 0 || (slotPresent != 0 && it->present + 1u >= slotPresent))) continue;
                     if (it->texture.use_count() != 1) {
                         sawPinned = true;
                         continue;
@@ -2983,7 +2986,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
             bool sawPinned = evictUnusedSampled();
             while (freed < bytes && sawPinned) {
                 std::vector<std::shared_ptr<ShaderResources>> dropped;
-                if (!SharedResourceCache().TryDropSampled(256u, dropped) || dropped.empty()) break;
+                if (!SharedResourceCache().TryDropSampled(256u, dropped, slotWanted) || dropped.empty()) break;
                 dropped.clear();
                 freed = ImageMemoryReleasedBytes() - releasedBefore;
                 if (freed >= bytes) break;
@@ -3098,7 +3101,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
         report = count <= 5 || (count & (count - 1)) == 0;
         if (report && count > 1) std::snprintf(emptySuffix, sizeof(emptySuffix), "; %llu consecutive empty releases", static_cast<unsigned long long>(count));
     }
-    if (report) {
+    if (report && !slotWanted) {
         char kept[192] = "";
         if (storageScanned) std::snprintf(kept, sizeof(kept), "; of the %zu cached storage images, %zu with pending results and %zu used in this or the previous present were kept", storageCached, storagePending, storageRecent);
         std::fprintf(stderr, "[gpu] texture caches released %llu MiB of the %llu MiB asked for: %zu sampled entries%s, %zu storage images%s%s%s\n", static_cast<unsigned long long>(freed >> 20u), static_cast<unsigned long long>(bytes >> 20u), sampledEntries, sampledSkipped ? " (cache busy, skipped)" : "", storageEntries, storageSkipped ? " (cache or device busy, skipped)" : "", kept, emptySuffix);
@@ -4140,7 +4143,9 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             if (!item.writeOnly || item.size == 0) continue;
             const auto begin = item.address;
             const auto end = item.address + item.size;
-            const bool shared = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) { return !other.writeOnly && other.size != 0 && other.address < end && begin < other.address + other.size; });
+            const auto firstDword = begin & ~std::uint64_t{3};
+            const auto lastDword = (end + 3u) & ~std::uint64_t{3};
+            const bool shared = std::any_of(allocations.begin(), allocations.end(), [&](const Allocation& other) { return !other.writeOnly && other.size != 0 && other.address < lastDword && firstDword < other.address + other.size; });
             if (!shared) writeOnlyRanges.emplace_back(begin, end);
         }
         timing.descriptorsMs = phase(BuildPhase::Descriptors);
@@ -7060,6 +7065,7 @@ std::shared_ptr<ShaderResources> ResourceCache::Find(const Key& key) {
         return nullptr;
     }
     entries.splice(entries.begin(), entries, found->second);
+    found->second->present = Recorder::Presents();
     noteUse(key);
     return found->second->second;
 }
@@ -7249,7 +7255,7 @@ void ResourceCache::Insert(const Key& key, std::shared_ptr<ShaderResources> reso
         entries.erase(found->second);
         index.erase(found);
     }
-    entries.emplace_front(key, std::move(resources));
+    entries.push_front(Entry{key, std::move(resources), Recorder::Presents()});
     index.emplace(key, entries.begin());
     if (capacity == 0) {
         const char* value = std::getenv("APS5_RESOURCE_CACHE_ENTRIES");
@@ -7327,12 +7333,14 @@ bool ResourceCache::TryRemoveUnusedImage(const StorageTexture* image, std::vecto
     return true;
 }
 
-bool ResourceCache::TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted) {
+bool ResourceCache::TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted, bool keepRecent) {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
+    const auto present = keepRecent ? Recorder::Presents() : 0u;
     for (auto it = entries.end(); it != entries.begin() && evicted.size() < maxEntries;) {
         --it;
         if (it->second->SampledTextures().empty()) continue;
+        if (present != 0 && it->present + 1u >= present) continue;
         evicted.push_back(std::move(it->second));
         index.erase(it->first);
         it = entries.erase(it);
@@ -7371,6 +7379,7 @@ bool ResourceCache::Touch(const Key& key) {
     const auto found = index.find(key);
     if (found == index.end()) return false;
     entries.splice(entries.begin(), entries, found->second);
+    found->second->present = Recorder::Presents();
     noteUse(key);
     return true;
 }
@@ -10109,11 +10118,13 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         std::uint64_t address = item.address;
         std::size_t size = item.size;
+        const auto firstDword = item.address & ~std::uint64_t{3};
+        const auto dwordBytes = static_cast<std::size_t>(((item.address + item.size + 3) & ~std::uint64_t{3}) - firstDword);
         if (override != moved.end()) {
             address = override->address;
             size = override->size;
         } else {
-            if (movedOnly || !item.guest || item.written || guestMemory.WritesOverlap(item.address, item.size)) continue;
+            if (movedOnly || !item.guest || item.written || guestMemory.WritesOverlap(firstDword, dwordBytes)) continue;
             const bool direct = [&] {
                 if (sharedOnly) {
                     const auto& ranges = *split->space;
@@ -10133,6 +10144,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             GuestMemory::FlushGpuWrites(begin, bytes);
             stamped = false;
             if (recorder.PendingWriteOverlaps(begin, bytes)) continue;
+        } else if (override == moved.end() && recorder.PendingWriteOverlaps(firstDword, dwordBytes)) {
+            continue;
         }
         const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
         const auto forgetSerial = GuestMemory::ForgetSerial();
@@ -10154,15 +10167,9 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         }
         if (buffer == nullptr) {
             const bool uploaded = bytes != 0 && bytes <= uploadLimit;
-            const auto whole = (bytes + 3) & ~std::size_t{3};
-            const auto readable = whole == bytes || GuestMemory::Accessible(reinterpret_cast<const void*>(begin), whole) ? whole : bytes;
-            const auto fill = [&](std::byte* target) {
-                std::memcpy(target, reinterpret_cast<const void*>(begin), readable);
-                std::memset(target + readable, 0, whole - readable);
-            };
             if (uploaded) {
-                auto slice = recorder.DrawUpload(whole);
-                fill(slice.bytes);
+                auto slice = recorder.DrawUpload(bytes);
+                std::memcpy(slice.bytes, reinterpret_cast<const void*>(begin), bytes);
                 buffer = std::move(slice.buffer);
                 offset = slice.offset;
             } else {
@@ -10170,8 +10177,8 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
                     const auto proof = owned && generation == 0 ? recorder.ArmOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage) : Recorder::OwnedDrawInputProof{};
-                    buffer = std::make_shared<Buffer>(context, whole, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    fill(buffer->Bytes().data());
+                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
                     if (owned && generation == 0) recorder.KeepOwnedDrawInput(begin, bytes, proof, buffer, Recorder::SnapshotUse::Storage, 0);
                     else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
                 }
@@ -10538,6 +10545,9 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> partialDwords;
+    guestMemory.PartialDwordStores(partialDwords);
+    recorder.NotePendingReach(partialDwords);
     static const bool traceDccKeys = std::getenv("APS5_TRACE_DCC_KEYS") != nullptr;
     if (traceDccKeys) traceDccKeyWriters(guestMemory.DeclaredWrites(), compute, drawShaders);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
