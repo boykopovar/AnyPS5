@@ -54,7 +54,6 @@ using WtfAbi::StringImpl;
 using WtfAbi::StringView;
 
 constexpr int StackLimit = 1000;
-constexpr unsigned InitialJSONCapacity = 512;
 
 struct ObjectEntry {
     String key;
@@ -353,15 +352,6 @@ private:
     }
 };
 
-struct OwnedStringBuilder {
-    OwnedStringBuilder() { WtfAbi::Clear(builder); }
-    OwnedStringBuilder(const OwnedStringBuilder&) = delete;
-    OwnedStringBuilder& operator=(const OwnedStringBuilder&) = delete;
-    ~OwnedStringBuilder() { WtfAbi::Clear(builder); }
-
-    StringBuilder builder{};
-};
-
 }  // namespace
 
 String MakeString(std::initializer_list<TextPart> parts) {
@@ -398,11 +388,7 @@ RefPtr<Value> ParseJSON(const StringView& json) {
 }
 
 String ToJSONString(const Value& value) {
-    OwnedStringBuilder result;
-    result.builder.shouldCrashOnOverflow = true;
-    WtfAbi::ReserveCapacity(result.builder, InitialJSONCapacity);
-    value.vptr->writeJSON(&value, result.builder);
-    return WtfAbi::ToString(result.builder);
+    return _ZNK3WTF8JSONImpl5Value12toJSONStringEv(&value);
 }
 
 }  // namespace NKWebKit::JsonAbi
