@@ -38,6 +38,11 @@ struct IntPoint {
     std::int32_t y{};
 };
 
+struct AutofillData {
+    WtfAbi::AtomString fieldName;
+    WtfAbi::String idlExposedValue;
+};
+
 constexpr std::int32_t LayoutUnitDenominator = 64;
 constexpr std::int32_t LargestWholeLayoutUnit = std::numeric_limits<std::int32_t>::max() / LayoutUnitDenominator * LayoutUnitDenominator;
 

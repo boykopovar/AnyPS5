@@ -146,6 +146,7 @@
 #include "prx/libSceNKWebKit/include/HtmlElementExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlEmbeddedElementExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlFormElementExports.hpp"
+#include "prx/libSceNKWebKit/include/HtmlFormOwnerExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlInputElementExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlSelectElementExports.hpp"
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"

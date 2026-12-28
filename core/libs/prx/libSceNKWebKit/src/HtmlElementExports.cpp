@@ -105,36 +105,11 @@
  * THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
- * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
- *           (C) 1999 Antti Koivisto (koivisto@kde.org)
- *           (C) 2001 Dirk Mueller (mueller@kde.org)
- * Copyright (C) 2004-2010, 2012-2016 Apple Inc. All rights reserved.
- *           (C) 2006 Alexey Proskuryakov (ap@nypop.com)
- *
- * Derived from Source/WebCore/html/HTMLFormElement.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Library General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Library General Public License for more details.
- *
- * You should have received a copy of the GNU Library General Public License
- * along with this library; see the file COPYING.LIB.  If not, write to
- * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
- * Boston, MA 02110-1301, USA.
- *
- */
-
 #include "prx/libSceNKWebKit/include/HtmlElementExports.hpp"
 
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
@@ -148,7 +123,6 @@ namespace {
 using namespace NKWebKit;
 using namespace NKWebKit::WebCoreAbi;
 using Dom::Checked;
-using Markup::ElementName;
 using Markup::NodeName;
 using WtfAbi::AtomString;
 using WtfAbi::EqualLettersIgnoringASCIICase;
@@ -225,9 +199,7 @@ EnterKeyHint APS5_VABI _ZNK7WebCore11HTMLElement21canonicalEnterKeyHintEv(const 
 }
 
 Element* APS5_VABI _ZNK7WebCore11HTMLElement4formEv(const Element* self) {
-    Element* ancestor = Dom::ParentElement(Checked(self, __func__));
-    while (ancestor && !Dom::HasElementName(*ancestor, ElementName::HTML_form)) ancestor = Dom::ParentElement(*ancestor);
-    return ancestor;
+    return Dom::ClosestForm(Checked(self, __func__));
 }
 
 }
