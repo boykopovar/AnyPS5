@@ -1,5 +1,6 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -44,6 +45,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/DispatchArguments_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/StorePageGather_spv.h"
 #include "BdaAbi.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/HeadsetQueue.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include <algorithm>
 #include <array>
@@ -76,6 +78,8 @@ namespace {
 
 Recorder* activeRecorder = nullptr;
 std::atomic<unsigned> writeOnlyHazardRecorders{0};
+std::atomic<std::uint64_t> dispatchArgumentChunkCount{0};
+std::atomic<std::uint64_t> dispatchArgumentSliceCount{0};
 
 bool DrawProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -675,7 +679,26 @@ bool LateTrustEnabled() {
 }
 // Store-run and queued-label counters (Recorder::StoreCounts), relaxed: they are only reported.
 std::atomic<std::uint64_t> storeCount{0}, storeRuns{0}, storesJoined{0}, storesReplaced{0}, storeWawBarriers{0}, storeJoinsRefused{0};
-std::atomic<std::uint64_t> keyStoreCount{0}, keyStoreRuns{0}, keyStoreRunsForWriter{0}, keyStoresJoined{0};
+std::atomic<std::uint64_t> keyStoreCount{0}, keyStoreRuns{0}, keyStoreRunsForWriter{0}, keyStoresJoined{0}, keyStoresGuarded{0}, keyBlocksLeftToCpu{0};
+
+bool GuardedKeyStores(const Context& context) {
+    static const bool disabled = std::getenv("APS5_NO_GUARDED_KEY_STORE") != nullptr;
+    return !disabled && context.bufferDeviceAddress;
+}
+
+constexpr std::size_t OnesBufferBytes = std::size_t{1} << 20;
+constexpr std::uint64_t KeyGuardBlockBytes = 65536;
+
+std::vector<std::uint8_t> CpuWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0) return {};
+    static_cast<void>(GuestMemory::CollectWritesUncached(address, bytes));
+    const auto count = static_cast<std::size_t>((address + bytes - 1) / KeyGuardBlockBytes - address / KeyGuardBlockBytes + 1);
+    std::vector<std::uint64_t> generations(count, generation);
+    std::vector<std::uint8_t> changed(count);
+    std::vector<std::uint8_t> cpu(count);
+    if (!GuestMemory::ChangedBlocks(address, bytes, generations, changed, cpu)) return {};
+    return cpu;
+}
 
 // Debug aid: APS5_DCC_KEYS_EACH=1 records every DCC key store at once (see Recorder::QueueKeyStore).
 bool KeyStoresEach() {
@@ -2274,7 +2297,7 @@ void Recorder::SetQueuedLabelRecorder(void (*recorder)()) {
 }
 
 Recorder::StoreStatistics Recorder::StoreCounts() {
-    return StoreStatistics{storeCount.load(std::memory_order_relaxed), storeRuns.load(std::memory_order_relaxed), storesJoined.load(std::memory_order_relaxed), storesReplaced.load(std::memory_order_relaxed), storeWawBarriers.load(std::memory_order_relaxed), storeJoinsRefused.load(std::memory_order_relaxed), queuedLabelsNoted.load(std::memory_order_relaxed), queuedLabelsOverRecorded.load(std::memory_order_relaxed), queuedLabelHits.load(std::memory_order_relaxed), queuedLabelHookRecords.load(std::memory_order_relaxed), queuedLabelHookInCompletion.load(std::memory_order_relaxed), keyStoreCount.load(std::memory_order_relaxed), keyStoreRuns.load(std::memory_order_relaxed), keyStoreRunsForWriter.load(std::memory_order_relaxed), keyStoresJoined.load(std::memory_order_relaxed), storeRunsAtSubmit.load(std::memory_order_relaxed), storeRunsForced.load(std::memory_order_relaxed)};
+    return StoreStatistics{storeCount.load(std::memory_order_relaxed), storeRuns.load(std::memory_order_relaxed), storesJoined.load(std::memory_order_relaxed), storesReplaced.load(std::memory_order_relaxed), storeWawBarriers.load(std::memory_order_relaxed), storeJoinsRefused.load(std::memory_order_relaxed), queuedLabelsNoted.load(std::memory_order_relaxed), queuedLabelsOverRecorded.load(std::memory_order_relaxed), queuedLabelHits.load(std::memory_order_relaxed), queuedLabelHookRecords.load(std::memory_order_relaxed), queuedLabelHookInCompletion.load(std::memory_order_relaxed), keyStoreCount.load(std::memory_order_relaxed), keyStoreRuns.load(std::memory_order_relaxed), keyStoreRunsForWriter.load(std::memory_order_relaxed), keyStoresJoined.load(std::memory_order_relaxed), keyStoresGuarded.load(std::memory_order_relaxed), keyBlocksLeftToCpu.load(std::memory_order_relaxed), storeRunsAtSubmit.load(std::memory_order_relaxed), storeRunsForced.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t Recorder::ThreadHookWaits() {
@@ -2546,6 +2569,16 @@ void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
     open->renderPass.afterEnd.push_back(std::move(work));
 }
 
+bool Recorder::DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work) {
+    if (open == nullptr || !open->renderPass.open || writes.first >= writes.second || open->renderPass.afterPass || open->renderPass.deferredPastPass >= MaxDeferredPastPass) return false;
+    const PassAccess access{{}, std::span(&writes, 1), {}, {}, false, false};
+    if (open->passHazards.Check(access, false) != PassHazard::None) return false;
+    open->passHazards.Add(access);
+    open->renderPass.afterEnd.push_back(std::move(work));
+    ++open->renderPass.deferredPastPass;
+    return true;
+}
+
 void Recorder::SealPassWriteOnly() {
     if (open != nullptr) open->passHazards.SealWriteOnly();
     setWriteOnlyHazards(false);
@@ -2598,7 +2631,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     if (failure != nullptr) std::rethrow_exception(failure);
 }
 
-void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize last, std::shared_ptr<void> seed, std::uint64_t begin, std::uint64_t end) {
+void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize last, std::shared_ptr<void> seed, std::uint64_t begin, std::uint64_t end, VkDeviceAddress target) {
     ensureOpen();
     // A queued label store over the keys lands first (program order: the key store is later).
     FlushStoresOverlapping(begin, static_cast<std::size_t>(end - begin));
@@ -2612,7 +2645,52 @@ void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize l
             return;
         }
     }
-    open->keyStores.push_back({buffer, first, last, std::move(seed), begin, end});
+    std::shared_ptr<Buffer> snapshot;
+    std::uint64_t cpuGeneration = 0;
+    const VkDeviceSize fillBegin = std::min((first + 3) & ~VkDeviceSize{3}, last);
+    const VkDeviceSize fillEnd = std::max(last & ~VkDeviceSize{3}, fillBegin);
+    const auto guestFill = begin + (fillBegin - first);
+    const auto fillBytes = static_cast<std::size_t>(fillEnd - fillBegin);
+    bool eligible = target != 0 && fillBytes != 0 && GuardedKeyStores(context) && GuestMemory::Accessible(reinterpret_cast<const void*>(guestFill), fillBytes);
+    std::vector<PendingWrite> pendingFills;
+    if (eligible && !PendingWriteSettled(begin, static_cast<std::size_t>(end - begin))) {
+        auto pending = PendingWritesOver(begin, static_cast<std::size_t>(end - begin));
+        eligible = std::all_of(pending.begin(), pending.end(), [](const PendingWrite& write) { return write.value >= 0; });
+        static const bool trace = std::getenv("APS5_TRACE_KEY_GUARD") != nullptr;
+        static std::atomic<int> traced{0};
+        if (!eligible && trace && traced.fetch_add(1, std::memory_order_relaxed) < 40) {
+            std::string text;
+            for (const auto& write : pending) {
+                char item[96];
+                std::snprintf(item, sizeof(item), " 0x%llx+0x%llx:%d", static_cast<unsigned long long>(write.begin), static_cast<unsigned long long>(write.end - write.begin), write.value);
+                text += item;
+            }
+            std::fprintf(stderr, "[key-guard] unguarded 0x%llx+0x%zx: pending%s\n", static_cast<unsigned long long>(begin), static_cast<std::size_t>(end - begin), text.c_str());
+        }
+        if (eligible) {
+            std::sort(pending.begin(), pending.end(), [](const PendingWrite& a, const PendingWrite& b) { return a.note < b.note; });
+            pendingFills = std::move(pending);
+        }
+    }
+    if (eligible) {
+        try {
+            snapshot = std::make_shared<Buffer>(context, fillBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        } catch (const std::exception&) {
+            snapshot = nullptr;
+        }
+        if (snapshot != nullptr && (!snapshot->Mapped() || snapshot->DeviceAddress() == 0)) snapshot = nullptr;
+        if (snapshot != nullptr) {
+            cpuGeneration = GuestMemory::CollectWritesUncached(guestFill, fillBytes);
+            std::memcpy(snapshot->Bytes().data(), reinterpret_cast<const void*>(guestFill), fillBytes);
+            for (const auto& fill : pendingFills) {
+                const auto from = std::max<std::uint64_t>(fill.begin, guestFill);
+                const auto to = std::min<std::uint64_t>(fill.end, guestFill + fillBytes);
+                if (from < to) std::memset(snapshot->Bytes().data() + (from - guestFill), fill.value, static_cast<std::size_t>(to - from));
+            }
+            keyStoresGuarded.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    open->keyStores.push_back({buffer, first, last, std::move(seed), begin, end, std::move(snapshot), target, cpuGeneration});
     if (KeyStoresEach()) recordKeyStores(false);
 }
 
@@ -2640,14 +2718,52 @@ void Recorder::recordKeyStores(bool forWriter) {
     const auto timing = beginTiming(ClassKey(CommandClass::DccKeyStore));
     // Ordered behind every earlier recorded read or write of the ranges (the title's DCC clear or
     // decompress kernel storing keys through a V#), and visible to the work after and to the host.
-    recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     const auto fill = context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer");
     const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
     std::uint64_t bytes = 0;
+    const bool anyGuarded = std::any_of(stores.begin(), stores.end(), [](const Batch::KeyStore& store) { return store.snapshot != nullptr; });
+    if (anyGuarded && onesBuffer == nullptr) {
+        try {
+            onesBuffer = std::make_shared<Buffer>(context, OnesBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+            std::memset(onesBuffer->Bytes().data(), 0xff, OnesBufferBytes);
+        } catch (const std::exception&) {
+            onesBuffer = nullptr;
+        }
+    }
+    const bool kernel = anyGuarded && onesBuffer != nullptr && onesBuffer->Mapped() && onesBuffer->DeviceAddress() != 0;
+    if (kernel) open->kept.push_back(onesBuffer);
     for (const auto& store : stores) {
         const VkDeviceSize fillBegin = std::min((store.first + 3) & ~VkDeviceSize{3}, store.last);
         const VkDeviceSize fillEnd = std::max(store.last & ~VkDeviceSize{3}, fillBegin);
-        if (fillEnd > fillBegin) fill(commands, store.buffer, fillBegin, fillEnd - fillBegin, 0xffffffffu);
+        const auto guestFill = store.begin + (fillBegin - store.first);
+        const auto cpuWritten = store.snapshot != nullptr ? CpuWrittenBlocks(guestFill, static_cast<std::size_t>(fillEnd - fillBegin), store.cpuGeneration) : std::vector<std::uint8_t>{};
+        const auto leftToCpu = [&](VkDeviceSize offset) {
+            const auto block = static_cast<std::size_t>((guestFill + offset) / KeyGuardBlockBytes - guestFill / KeyGuardBlockBytes);
+            return block < cpuWritten.size() && cpuWritten[block] != 0;
+        };
+        std::vector<std::pair<VkDeviceSize, VkDeviceSize>> runs;
+        for (VkDeviceSize done = 0; done < fillEnd - fillBegin;) {
+            const auto next = std::min<VkDeviceSize>(fillEnd - fillBegin, cpuWritten.empty() ? fillEnd - fillBegin : (guestFill + done) / KeyGuardBlockBytes * KeyGuardBlockBytes + KeyGuardBlockBytes - guestFill);
+            if (leftToCpu(done)) keyBlocksLeftToCpu.fetch_add(1, std::memory_order_relaxed);
+            else if (!runs.empty() && runs.back().second == done) runs.back().second = next;
+            else runs.emplace_back(done, next);
+            done = next;
+        }
+        bool filled = false;
+        if (fillEnd > fillBegin && kernel && store.snapshot != nullptr) {
+            filled = true;
+            for (const auto& [from, to] : runs) {
+                for (VkDeviceSize done = from; done < to && filled; done += OnesBufferBytes) {
+                    const auto chunk = static_cast<std::uint32_t>(std::min<VkDeviceSize>(OnesBufferBytes, to - done) / 4u);
+                    filled = RecordChangedCopy(commands, onesBuffer->DeviceAddress(), store.snapshot->DeviceAddress() + done, store.target + (fillBegin - store.first) + done, chunk);
+                }
+            }
+            open->kept.push_back(store.snapshot);
+        }
+        if (!filled) {
+            for (const auto& [from, to] : runs) fill(commands, store.buffer, fillBegin + from, to - from, 0xffffffffu);
+        }
         if (store.seed != nullptr) {
             VkBufferCopy copies[2];
             std::uint32_t copyCount = 0;
@@ -2657,7 +2773,7 @@ void Recorder::recordKeyStores(bool forWriter) {
         }
         bytes += store.last - store.first;
     }
-    recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+    recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
     CountBarriers(CommandClass::DccKeyStore, 2);
     EndGpuTiming(timing, bytes);
     open->coveredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -3053,7 +3169,15 @@ void reportBarriers() {
         std::snprintf(text, sizeof(text), " %s %llu", CommandClassNames[i], static_cast<unsigned long long>(mergedCount));
         mergedLine += text;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str());
+    static std::uint64_t lastOverlapDeferred = 0, lastOverlapJoined = 0, lastOverlapFlushed = 0;
+    const auto overlap = Recorder::OverlapCounts();
+    const auto deferredDelta = overlap.deferred - lastOverlapDeferred;
+    const auto joinedDelta = overlap.overlapped - lastOverlapJoined;
+    const auto flushedDelta = overlap.flushed - lastOverlapFlushed;
+    lastOverlapDeferred = overlap.deferred;
+    lastOverlapJoined = overlap.overlapped;
+    lastOverlapFlushed = overlap.flushed;
+    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s; overlap: deferred %llu joined %llu flushed %llu", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str(), static_cast<unsigned long long>(deferredDelta), static_cast<unsigned long long>(joinedDelta), static_cast<unsigned long long>(flushedDelta));
     if (Recorder::BarrierValidate()) {
         std::uint64_t emitted = 0, skipped = 0;
         std::string classes, kinds;
@@ -4333,6 +4457,17 @@ void Recorder::readSamples(Batch& batch) {
     samplesPassed.fetch_add(total + samples, std::memory_order_acq_rel);
 }
 
+std::uint64_t Recorder::TimestampTicks(std::uint64_t begin, std::uint64_t end) {
+    return end > begin ? end - begin : 0;
+}
+
+Recorder::GpuTimingTotals Recorder::GpuTimingTotalsForTest() {
+    std::lock_guard lock(timingMutex);
+    const auto copy = timingByKey.find(ClassKey(CommandClass::Copy));
+    const auto copies = copy != timingByKey.end() ? copy->second : TimingTotals{};
+    return {copies.count, copies.ms, timingClassMs, timingUnionMs, timingBatchMs + timingUnsampledBatchMs};
+}
+
 void Recorder::readGpuTiming(Batch& batch) {
     if (batch.queries == VK_NULL_HANDLE || batch.timedKeys.empty()) return;
     std::vector<std::uint64_t> stamps(batch.timedKeys.size() * 2);
@@ -4358,15 +4493,19 @@ void Recorder::readGpuTiming(Batch& batch) {
     // its class range) against the batch span gives what no range covers.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
     intervals.reserve(batch.timedKeys.size());
+    bool batchOrdered = false;
     std::unique_lock lock(timingMutex);
     for (std::size_t i = 0; i < batch.timedKeys.size(); ++i) {
-        const auto ns = static_cast<double>(stamps[i * 2 + 1] - stamps[i * 2]) * period;
+        const bool ordered = stamps[i * 2 + 1] >= stamps[i * 2];
+        const auto ns = static_cast<double>(TimestampTicks(stamps[i * 2], stamps[i * 2 + 1])) * period;
         if (i == batch.batchTiming) {
+            batchOrdered = ordered;
+            if (!ordered) continue;
             // The whole batch: apart from the per-program totals it contains.
             batch.gpuStartNs = static_cast<double>(stamps[i * 2]) * period;
             batch.gpuEndNs = static_cast<double>(stamps[i * 2 + 1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
-            if (stamps[i * 2 + 1] >= stamps[i * 2]) noteStampedBatch(ns);
+            noteStampedBatch(ns);
             (batch.classTimed ? timingBatchMs : timingUnsampledBatchMs) += ns / 1e6;
             AgcDriver::PerformanceCounters::AddGpuNanoseconds(static_cast<std::uint64_t>(ns));
             continue;
@@ -4374,9 +4513,9 @@ void Recorder::readGpuTiming(Batch& batch) {
         const auto key = batch.timedKeys[i];
         const auto beginNs = static_cast<double>(stamps[i * 2]) * period;
         const auto endNs = static_cast<double>(stamps[i * 2 + 1]) * period;
-        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
+        if (ordered && key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
             PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], beginNs, endNs, batch.traceId);
-        } else if (BatchDetailEnabled() && batch.traceId != 0) {
+        } else if (ordered && BatchDetailEnabled() && batch.traceId != 0) {
             PerformanceTrace::GpuRange("program " + TimingKeyLabel(key), beginNs, endNs, batch.traceId);
         }
         auto& totals = timingByKey[key];
@@ -4384,7 +4523,7 @@ void Recorder::readGpuTiming(Batch& batch) {
         totals.ms += ns / 1e6;
         totals.bytes += batch.timedBytes[i];
         (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count) ? timingClassMs : timingProgramMs) += ns / 1e6;
-        intervals.emplace_back(stamps[i * 2], stamps[i * 2 + 1]);
+        if (ordered) intervals.emplace_back(stamps[i * 2], stamps[i * 2 + 1]);
     }
     std::sort(intervals.begin(), intervals.end());
     std::uint64_t coveredTicks = 0, unionEnd = 0;
@@ -4393,7 +4532,7 @@ void Recorder::readGpuTiming(Batch& batch) {
         if (end > from) coveredTicks += end - from;
         unionEnd = std::max(unionEnd, end);
     }
-    timingUnionMs += static_cast<double>(coveredTicks) * period / 1e6;
+    if (batchOrdered) timingUnionMs += static_cast<double>(coveredTicks) * period / 1e6;
     if (batch.classTimed) ++timingBatches;
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport < std::chrono::seconds(10)) return;
@@ -4544,7 +4683,7 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.emplace(owner, bytes).second) open->keptBytes += bytes;
+    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
 }
 
 void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
@@ -4841,6 +4980,31 @@ Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
     }
     drawUploadUsed = offset + bytes;
     return {drawUpload, offset, drawUpload->Bytes().data() + offset};
+}
+
+Recorder::DispatchArgumentSlice Recorder::DispatchArguments(std::size_t bytes) {
+    Require(bytes != 0, "zero-sized dispatch argument slice");
+    ensureOpen();
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
+    auto& ring = open->dispatchArguments;
+    auto& used = open->dispatchArgumentsUsed;
+    auto offset = (used + alignment - 1) & ~(alignment - 1);
+    if (ring == nullptr || offset + bytes > ring->Size()) {
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        const VkMemoryPropertyFlags properties = CheckpointMarkersEnabled() ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        auto chunk = std::make_shared<Buffer>(context, std::max(DispatchArgumentChunk, bytes), usage, properties);
+        Keep(chunk, chunk->Size());
+        ring = std::move(chunk);
+        offset = 0;
+        dispatchArgumentChunkCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    used = offset + bytes;
+    dispatchArgumentSliceCount.fetch_add(1, std::memory_order_relaxed);
+    return {ring, offset, ring->DeviceAddress() + offset};
+}
+
+Recorder::DispatchArgumentStatistics Recorder::DispatchArgumentCounts() {
+    return {dispatchArgumentChunkCount.load(std::memory_order_relaxed), dispatchArgumentSliceCount.load(std::memory_order_relaxed)};
 }
 
 void Recorder::retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp) {
@@ -6287,6 +6451,7 @@ void Recorder::Submit() {
                 VkResult idle;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
                 }
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -6961,6 +7126,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 VkResult idle;
                 {
                     const QueueAccess access(context.queue);
+                    std::lock_guard headsetLock(HeadsetQueueMutex());
                     idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
                 }
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -7034,6 +7200,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             VkResult idle;
             {
                 const QueueAccess access(context.queue);
+                std::lock_guard headsetLock(HeadsetQueueMutex());
                 idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             }
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
@@ -7102,6 +7269,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             try {
                 action();
             } catch (const BdaUnalignedAccess& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 static std::mutex failuresMutex;
                 static std::unordered_map<std::uint32_t, std::uint64_t> failures;
                 constexpr std::uint64_t kDeferredFailureFirst = 8, kDeferredFailureEvery = 1024;
@@ -7112,6 +7280,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 if (count <= kDeferredFailureFirst) std::fprintf(stderr, "[gpu] deferred write-back failed: %s\n", error.what());
                 else if (count % kDeferredFailureEvery == 0) std::fprintf(stderr, "[gpu] deferred write-back failed with an unaligned BDA access at pc 0x%x %llu times so far; latest: %s\n", error.instruction, static_cast<unsigned long long>(count), error.what());
             } catch (const std::exception& error) {
+                NoteResultWarning(ResultWarning::WriteBackFailed);
                 AgcDriver::LogCoalescedStderr_nid_no_patch("[gpu] deferred write-back failed: %s\n", error.what());
             }
         }
@@ -7158,6 +7327,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
         pendingSamples.insert(pendingSamples.begin(), std::make_move_iterator(batch->foldedSamples.begin()), std::make_move_iterator(batch->foldedSamples.end()));
     } else {
+        NoteResultWarning(ResultWarning::OcclusionSamplesLost);
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
     for (auto& action : batch->discards) {

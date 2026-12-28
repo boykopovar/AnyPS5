@@ -14,5 +14,20 @@ void* APS5_VABI sceAjmiBatchJobInlineBuffer_nid_no_patch(void* position, const v
 void* APS5_VABI sceAjmiBatchJobControlBufferRa_nid_no_patch(void* position, std::uint32_t instance, std::uint64_t flags, const void* sidebandInput, std::size_t sidebandInputSize, void* sidebandOutput, std::size_t sidebandOutputSize, void* returnAddress);
 void* APS5_VABI sceAjmiBatchJobRunSplitBufferRa_nid_no_patch(void* position, std::uint32_t instance, std::uint64_t flags, const AjmBuffer* inputBuffers, std::size_t inputBuffersNum, const AjmBuffer* outputBuffers, std::size_t outputBuffersNum, void* sidebandOutput, std::size_t sidebandOutputSize, void* returnAddress);
 void* APS5_VABI sceAjmiBatchJobRunBufferRa_nid_no_patch(void* position, std::uint32_t instance, std::uint64_t flags, const void* input, std::size_t inputSize, void* output, std::size_t outputSize, void* sideband, std::size_t sidebandSize, void* returnAddress);
+int APS5_VABI sceAjmBatchCancel_nid_disambig1(uint32_t context, uint32_t batch);
+int APS5_VABI sceAjmBatchErrorDump_nid_disambig1(const AjmBatchInfo* info, AjmBatchError* error);
+int APS5_VABI sceAjmBatchStartBuffer_nid_disambig1(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id);
+int APS5_VABI sceAjmBatchWait_nid_disambig1(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error);
+int APS5_VABI sceAjmDecAt9ParseConfigData_nid_disambig1(const void* configData, AjmDecAt9ConfigDataInfo* configInfo);
+int APS5_VABI sceAjmDecMp3ParseFrame_nid_disambig1(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame);
+int APS5_VABI sceAjmFinalize_nid_disambig1(uint32_t context);
+int APS5_VABI sceAjmInitialize_nid_disambig1(int64_t reserved, uint32_t* context);
+int APS5_VABI sceAjmInstanceCreate_nid_disambig1(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance);
+int APS5_VABI sceAjmInstanceDestroy_nid_disambig1(uint32_t context, uint32_t instance);
+int APS5_VABI sceAjmMemoryRegister_nid_disambig1(uint32_t context, void* ptr, size_t pages);
+int APS5_VABI sceAjmMemoryUnregister_nid_disambig1(uint32_t context, void* ptr);
+int APS5_VABI sceAjmModuleRegister_nid_disambig1(uint32_t context, uint32_t codec, int64_t reserved);
+int APS5_VABI sceAjmModuleUnregister_nid_disambig1(uint32_t context, uint32_t codec);
+const char* APS5_VABI sceAjmStrError_nid_disambig1(int error);
 
 }

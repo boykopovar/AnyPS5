@@ -252,6 +252,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Random.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexSqrt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
@@ -288,7 +289,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemAbsolute.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemError.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemOperations.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxDirectoryIterator.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemPath.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemStatus.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HashSearch.cpp

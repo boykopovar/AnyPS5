@@ -44,9 +44,17 @@ def read_snapshot(path):
     try:
         snapshot = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys)
         progress.validate_snapshot(snapshot)
+        validate_shared_sources(snapshot)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{path}: {error}") from error
     return snapshot
+
+
+def validate_shared_sources(snapshot):
+    owner_resolver = getattr(progress, "comparison_owners", None) or comparison_owners
+    for section in ("libraries", "shaders"):
+        groups = {group["name"]: group for group in snapshot[section]["groups"]}
+        owner_resolver(groups)
 
 
 def main(argv=None):

@@ -877,6 +877,10 @@ void TestAt9() {
     param.i_bw_pcm = 1;
     param.ui_config_data[0] = 0xFD;
     Require(sceAudiodecCreateDecoder(&ctrl, 1) == errorInvalidAt9Config);
+    for (const std::int32_t wordSize : {0, 3, -1}) {
+        param.i_bw_pcm = wordSize;
+        Require(sceAudiodecCreateDecoder(&ctrl, 1) == errorInvalidAt9Config);
+    }
 }
 
 void TestDecodeCheckOrder() {

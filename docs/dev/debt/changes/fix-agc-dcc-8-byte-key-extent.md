@@ -2,7 +2,7 @@
 
 ## change [DCC key stores]
 
-- [DCC key stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DccMetadata.cpp) cover the console's DCC extent only for pipe-aligned DCC of single-level, single-layer 4-byte and 8-byte SW_64KB_R_X surfaces; other surfaces, and every texture and color target key read, cover one byte per 256 bytes. While that extent is longer than one key per 256 bytes, a different clear code the CPU writes over the keys after the driver last checked them is not kept: the next write stores uncompressed keys over it (`StorageTexture::keysReplacedByClear`).
+- [DCC key stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DccMetadata.cpp) cover the console's DCC extent only for pipe-aligned DCC of single-level, single-layer 4-byte and 8-byte SW_64KB_R_X surfaces; other surfaces, and every texture and color target key read, cover one byte per 256 bytes. While that extent is longer than one key per 256 bytes, retention, writability and the uncompressed store cover the whole rounded extent (`DccKeyCount`), but `StorageTexture::keysReplacedByClear` proves a clear code the CPU wrote only over the first `DccKeyBytes` (one key per 256 bytes): a different clear code written there after the driver last checked is kept, while a clear rewrite confined to the keys past `DccKeyBytes` is not proved and the next write stores uncompressed keys over the rounded extent.
 
 ## change [DCC key fills over other images]
 
