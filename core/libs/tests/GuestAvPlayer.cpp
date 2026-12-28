@@ -2174,6 +2174,52 @@ void TestLoopWarningSharedByStreams() {
     Check(sceAvPlayerClose(player) == 0, "shared loop timing close failed");
 }
 
+void TestAudioJoinsLoopingVideo(std::uint32_t syncMode) {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "late audio init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "late audio source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "late audio ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "late audio video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "late audio audio failed");
+    Check(sceAvPlayerSetAvSyncMode(player, syncMode) == 0, "late audio sync mode failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "late audio looping failed");
+    Check(sceAvPlayerStart(player) == 0, "late audio start failed");
+    AvPlayerFrameInfoEx frame{};
+    AvPlayerFrameInfo sound{};
+    std::uint64_t lastVideo = 0;
+    int passes = 0;
+    const auto pullVideo = [&] {
+        if (!sceAvPlayerGetVideoDataEx(player, &frame)) return false;
+        CheckVideoFrame(frame);
+        if (frame.timestamp < lastVideo) ++passes;
+        lastVideo = frame.timestamp;
+        return true;
+    };
+    constexpr int skippedPasses = 4;
+    Check(WaitFor([&] {
+        pullVideo();
+        return passes == skippedPasses && FrameIndex(lastVideo) >= FrameCount / 2;
+    }, 15000), "late audio video did not loop");
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "late audio missing");
+    CheckEnglishAudio(sound);
+    if (syncMode == 0) Check(sound.timestamp + 150 >= lastVideo, "audio of a skipped pass was handed out at " + std::to_string(sound.timestamp) + " ms with the picture at " + std::to_string(lastVideo) + " ms");
+    std::uint64_t lastSound = sound.timestamp;
+    int soundPasses = 0;
+    Check(WaitFor([&] {
+        if (soundPasses <= passes - skippedPasses && sceAvPlayerGetAudioData(player, &sound)) {
+            CheckEnglishAudio(sound);
+            if (sound.timestamp < lastSound) ++soundPasses;
+            lastSound = sound.timestamp;
+        }
+        pullVideo();
+        return passes >= skippedPasses + 2;
+    }, 4000), "picture stopped after audio joined a looping video");
+    Check(soundPasses >= 1 && soundPasses <= 3, "audio did not stay with the looping video");
+    Check(sceAvPlayerClose(player) == 0, "late audio close failed");
+}
+
 void TestLoopWarningWaitsForOldPassAudio() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -3559,6 +3605,13 @@ int main(int argc, char** argv) {
             TestPausedPreparationAfterAudioStarts(0);
             TestPausedPreparationAfterAudioStarts(1);
             std::puts("AvPlayer paused first video tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--audio-joins-loop") == 0) {
+            WriteMovie();
+            TestAudioJoinsLoopingVideo(0);
+            TestAudioJoinsLoopingVideo(1);
+            std::puts("AvPlayer audio joining a loop tests passed");
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--buffer-wait-accuracy") == 0) {
