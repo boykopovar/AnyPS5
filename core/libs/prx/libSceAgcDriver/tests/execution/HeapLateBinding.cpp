@@ -8,7 +8,9 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -51,6 +53,31 @@ alignas(256) constexpr std::array<std::uint32_t, 16> StoreLaneTableCode{
     0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0x7e080301u, 0xf0208f08u, 0x00090401u, 0xbf810000u,
 };
 
+template <std::uint32_t Row, std::uint32_t Value>
+alignas(256) constexpr auto StoreRowCode = [] {
+    static_assert(Value >= 1u && Value <= 64u);
+    std::array<std::uint32_t, StoreLaneTableCode.size() + 1u> code{};
+    std::copy_n(StoreLaneTableCode.begin(), 11, code.begin());
+    code[11] = 0x7e0402ffu;
+    code[12] = Row;
+    code[13] = 0x4a080280u + Value;
+    std::copy(StoreLaneTableCode.begin() + 13, StoreLaneTableCode.end(), code.begin() + 14);
+    return code;
+}();
+
+template <std::uint32_t Side, std::uint32_t Rows, std::uint32_t Row>
+alignas(256) constexpr auto SampleRowCode = [] {
+    auto code = SampleTableCode;
+    code[16] = std::bit_cast<std::uint32_t>(1.0f / static_cast<float>(Side));
+    code[18] = std::bit_cast<std::uint32_t>((static_cast<float>(Row) + 0.5f) / static_cast<float>(Rows));
+    return code;
+}();
+
+alignas(256) constexpr std::array<std::uint32_t, 10> CopyWordCode{
+    0xf4080100u, 0xfa000000u, 0xf4080700u, 0xfa000020u, 0x7e000280u,
+    0xe0302000u, 0x80010100u, 0xe0702000u, 0x80070100u, 0xbf810000u,
+};
+
 constexpr std::array<std::uint32_t, 4> PointClamp{0x92u, (4u * 256u) << 12u, 0u, 0u};
 
 using TableWords = std::array<std::uint32_t, Records * Stride / 4>;
@@ -80,16 +107,16 @@ std::array<std::uint32_t, 4> Buffer(const void* base, std::uint32_t bytes) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 4> Image(const void* texels) {
+std::array<std::uint32_t, 4> Image(const void* texels, std::uint32_t width = Width, std::uint32_t height = Height, std::uint32_t tileMode = 0) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
-    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+    return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (tileMode << 20u) | (Type2D << 28u)};
 }
 
-void SetRecord(std::uint32_t record, const void* texels) {
+void SetRecord(std::uint32_t record, const void* texels, std::uint32_t width = Width, std::uint32_t height = Height, std::uint32_t tileMode = 0) {
     auto* words = TablePointer->data() + record * (Stride / 4u);
     std::fill(words, words + Stride / 4u, 0u);
     std::copy(PointClamp.begin(), PointClamp.end(), words);
-    const auto image = Image(texels);
+    const auto image = Image(texels, width, height, tileMode);
     std::copy(image.begin(), image.end(), words + 4);
 }
 
@@ -300,14 +327,171 @@ void RunTests() {
     second.Unregister();
 }
 
+template <std::uint32_t Side, std::uint32_t Rows, std::uint32_t TileMode>
+void PartlyStoredTests(const std::string& shape, bool composes) {
+    using AgcDriver::Graphics::StorageTexture;
+    constexpr std::size_t Bytes = std::size_t{Side} * Rows * 4u;
+    constexpr std::uint32_t SecondRow = Rows / 2u;
+    static_assert(Bytes == 2u * BlockBytes);
+    const auto reserve = [](std::size_t bytes) {
+        auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
+        Require(data != nullptr, "cannot reserve guest memory for the two-block image");
+        GuestArena::GuestArenaCommit_nid_postfix(data, bytes, GuestReadWrite, bytes);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(data, bytes, true, true, true);
+        return data;
+    };
+    auto* texels = reinterpret_cast<std::uint32_t*>(reserve(Bytes));
+    auto* extra = reserve(BlockBytes);
+    static_assert(4u * sizeof(Slot) <= BlockBytes);
+    const std::array<Slot*, 4> slots{new (extra) Slot{}, new (extra + sizeof(Slot)) Slot{}, new (extra + 2u * sizeof(Slot)) Slot{}, new (extra + 3u * sizeof(Slot)) Slot{}};
+    auto& firstRead = *slots[0];
+    auto& secondRead = *slots[1];
+    auto& writer = *slots[2];
+    auto& buffered = *slots[3];
+    constexpr std::size_t BlockWords = BlockBytes / 4u;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    auto* second = texels + BlockWords;
+    SetRecord(1, texels, Side, Rows, TileMode);
+    (*KeysPointer)[0] = 1;
+    const auto fill = [](std::uint32_t* block, std::uint32_t value) { std::fill_n(block, BlockWords, value); };
+    const auto untouched = [](const std::uint32_t* block, std::uint32_t value) { return std::all_of(block, block + BlockWords, [&](std::uint32_t word) { return word == value; }); };
+    const auto written = [](std::uint32_t value) { return [value](std::uint32_t lane) { return lane + value; }; };
+    const auto titled = [](std::uint32_t value) { return [value](std::uint32_t) { return value; }; };
+    const auto partlyStored = [&](std::uint32_t secondFill) { return StorageTexture::FindPending(address, Bytes) != nullptr && untouched(second, secondFill); };
+    std::vector<std::uint32_t> words;
+    const auto begin = [&] {
+        for (auto* slot : slots) Prepare(*slot);
+        words.clear();
+    };
+    const auto finish = [&](const std::string& what) {
+        WriteData(words, &writer.done, 1);
+        Submit(0x20, words);
+        WaitDone(writer, shape + ", " + what);
+    };
+    const auto readBoth = [&] {
+        Dispatch(words, SampleRowCode<Side, Rows, 0u>.data(), firstRead);
+        Dispatch(words, SampleRowCode<Side, Rows, SecondRow>.data(), secondRead);
+    };
+    const auto buffer = [&](const void* from, const void* to) {
+        const auto source = Buffer(from, 64u);
+        const auto target = Buffer(to, 64u);
+        std::copy(source.begin(), source.end(), buffered.srt.begin());
+        std::copy(target.begin(), target.end(), buffered.srt.begin() + 8);
+        Dispatch(words, CopyWordCode.data(), buffered);
+    };
+    const auto check = [&](const std::function<std::uint32_t(std::uint32_t)>& one, const std::function<std::uint32_t(std::uint32_t)>& two, const std::string& what) {
+        RequireSampled(firstRead, one, shape + ", " + what + ", the first block");
+        RequireSampled(secondRead, two, shape + ", " + what + ", the second block");
+    };
+    const auto composedImages = [] { return StorageTexture::GpuComposedImages(); };
+    const auto requireComposed = [&](std::uint64_t before, const std::string& what) {
+        if (composes) Require(composedImages() != before, shape + ", " + what + ": the samples were not served from composed bytes");
+    };
+    const auto storeFirstBlock = [&](std::uint32_t secondFill, const std::string& what) {
+        Require(StorageTexture::FlushPendingForGpuAccess(address, 64u, "partly stored image test"), shape + ", " + what + ": the buffer access stored nothing");
+        AgcDriverWaitIdle_nid_postfix();
+        Require(partlyStored(secondFill), shape + ", " + what + ": the image is not partly stored");
+    };
+
+    fill(texels, 0x1000u);
+    fill(second, 0x2000u);
+    begin();
+    readBoth();
+    finish("before any GPU write");
+    check(titled(0x1000u), titled(0x2000u), "before any GPU write");
+
+    begin();
+    Dispatch(words, StoreRowCode<0u, 1u>.data(), writer);
+    Dispatch(words, StoreRowCode<SecondRow, 2u>.data(), writer);
+    finish("the first GPU write");
+    storeFirstBlock(0x2000u, "a finished store");
+    Require(!untouched(texels, 0x1000u), shape + ", a finished store: the named block was not stored");
+    auto composed = composedImages();
+    begin();
+    readBoth();
+    finish("a finished store");
+    check(written(1u), written(2u), "a finished store");
+    requireComposed(composed, "a finished store");
+    if (composes) Require(partlyStored(0x2000u), shape + ", a finished store: the samples stored the pending block");
+
+    if (partlyStored(0x2000u)) {
+        fill(texels, 0x3000u);
+        begin();
+        readBoth();
+        finish("a title write to the stored block");
+        check(titled(0x3000u), written(2u), "a title write to the stored block");
+    }
+
+    fill(texels, 0x4000u);
+    fill(second, 0x5000u);
+    begin();
+    Dispatch(words, StoreRowCode<0u, 3u>.data(), writer);
+    Dispatch(words, StoreRowCode<SecondRow, 4u>.data(), writer);
+    finish("the second GPU write");
+    storeFirstBlock(0x5000u, "a GPU write after the store");
+    begin();
+    Dispatch(words, StoreRowCode<0u, 5u>.data(), writer);
+    readBoth();
+    finish("a GPU write after the store");
+    check(written(5u), written(4u), "a GPU write after the store");
+
+    for (const bool writes : {false, true}) {
+        const std::string what = writes ? "a buffer write to one block in the batch that samples it" : "a buffer read of one block in the batch that samples it";
+        fill(texels, 0x6000u);
+        fill(second, 0x7000u);
+        begin();
+        readBoth();
+        finish(what + ", before");
+        check(titled(0x6000u), titled(0x7000u), what + ", before");
+        composed = composedImages();
+        begin();
+        writer.gate = 0x77777u;
+        Dispatch(words, StoreRowCode<0u, 6u>.data(), writer);
+        Dispatch(words, StoreRowCode<SecondRow, 7u>.data(), writer);
+        if (writes) buffer(const_cast<const std::uint32_t*>(&writer.gate), texels);
+        else buffer(texels, buffered.output.data());
+        readBoth();
+        finish(what);
+        if (!writes) Require(buffered.output[0] == 6u, shape + ", " + what + ": the buffer read " + std::to_string(buffered.output[0]));
+        check([&](std::uint32_t lane) { return writes && lane == 0u ? 0x77777u : lane + 6u; }, written(7u), what);
+        std::cout << shape << ", " << what << ": " << composedImages() - composed << " images composed, the second block " << (partlyStored(0x7000u) ? "left pending\n" : "stored\n");
+    }
+
+    StorageTexture::FlushAllPending("partly stored image test read-back");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(texels[0] == 0x77777u && !untouched(second, 0x7000u), shape + ": the last store lost a block");
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(texels);
+    mutation.Remove(extra);
 }
 
-int main() {
+void PartlyStoredTests() {
+    Fixture fixture;
+    const bool composes = AgcDriver::Graphics::BindlessImagesRequested() && std::getenv("APS5_NO_SAMPLED_FROM_STORAGE") != nullptr;
+    std::size_t failed = 0;
+    const auto run = [&](auto&& test) {
+        try {
+            test();
+        } catch (const std::exception& error) {
+            ++failed;
+            std::cerr << error.what() << '\n';
+        }
+    };
+    run([&] { PartlyStoredTests<256u, 128u, 0u>("linear", composes); });
+    run([&] { PartlyStoredTests<128u, 256u, 0x1bu>("tiled", composes); });
+    Require(failed == 0, std::to_string(failed) + " shapes of a partly stored image failed");
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
-        RunTests();
+        if (argc == 2 && std::string(argv[1]) == "--partly-stored") PartlyStoredTests();
+        else RunTests();
         std::cout << "heap late binding tests passed\n";
         AgcDriverWaitIdle_nid_postfix();
         AgcDriverShutdown_nid_postfix();

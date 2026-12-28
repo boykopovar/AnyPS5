@@ -9654,6 +9654,10 @@ std::uint64_t StorageTexture::ComposedRefreshes() {
     return composedRefreshes.load(std::memory_order_relaxed);
 }
 
+std::uint64_t StorageTexture::GpuComposedImages() {
+    return gpuComposedImages.load(std::memory_order_relaxed);
+}
+
 std::uint64_t StorageTexture::ComposedCreations() {
     return composedCreations.load(std::memory_order_relaxed);
 }
