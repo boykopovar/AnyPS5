@@ -846,9 +846,25 @@ bool TranslationContext::floatUnary(const RdnaInstruction& inst, IrOpcode opcode
 
 bool TranslationContext::floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode) {
     const IrU32 value(ir.BitCastU32(floatUnaryValue(inst, opcode).Value()));
-    const IrU1 infinite(ir.IEqual(ir.BitwiseAnd(value.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+    const IrU32 compared(opcode == IrOpcode::FPLog2 ? value : IrU32(ir.BitwiseOr(value.Value(), ir.Constant(0x80000000u))));
+    const IrU1 infinite(ir.IEqual(compared.Value(), ir.Constant(0xff800000u)));
     const IrU32 clamped(ir.BitwiseOr(ir.BitwiseAnd(value.Value(), ir.Constant(0x80000000u)), ir.Constant(0x7f7fffffu)));
     writeOperand(inst.destination, &ir.BitCastF32(ir.Select(infinite.Value(), clamped.Value(), value.Value())));
+    return true;
+}
+
+bool TranslationContext::floatUnaryZeroInfinity(const RdnaInstruction& inst, IrOpcode opcode) {
+    const IrU32 value(ir.BitCastU32(floatUnaryValue(inst, opcode).Value()));
+    const IrU1 infinite(ir.IEqual(ir.BitwiseAnd(value.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+    writeOperand(inst.destination, &ir.BitCastF32(ir.Select(infinite.Value(), ir.Constant(0u), value.Value())));
+    return true;
+}
+
+bool TranslationContext::legacyMinMaxF32(const RdnaInstruction& inst, IrOpcode compare) {
+    IrValue* lhs = readOperand(sourceAt(inst, 0u), IrType::F32);
+    IrValue* rhs = readOperand(sourceAt(inst, 1u), IrType::F32);
+    IrValue& takeLhs = ir.Emit(compare, IrType::U1, {lhs, rhs});
+    writeOperand(inst.destination, &ir.BitCastF32(ir.Select(takeLhs, ir.BitCastU32(*lhs), ir.BitCastU32(*rhs))));
     return true;
 }
 

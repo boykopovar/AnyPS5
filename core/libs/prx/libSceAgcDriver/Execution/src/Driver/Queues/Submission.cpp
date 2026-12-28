@@ -449,6 +449,7 @@ bool Driver::settleStoresOver(std::uint32_t queue, std::uint64_t address, std::s
     const bool pipelineWrites = DrawPipeline::Active() && DrawPipeline::Queue0().Overlaps(address, bytes);
     const bool finisherWrites = DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(address, address + bytes);
     const bool recordedWrites = [&] {
+        if (!Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) && !Graphics::LeaseWritesMayBePending()) return false;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         const auto* recorder = Graphics::Recorder::Active();
         return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;
@@ -807,9 +808,11 @@ void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
 }
 
 void Driver::waitFlipWork(std::uint64_t workSerial) {
-    if (workSerial == 0) return;
-    auto localDevice = device.Load();
-    if (localDevice == nullptr) return;
+    waitRecordedWork(device.Load(), workSerial);
+}
+
+void Driver::waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial) {
+    if (localDevice == nullptr || workSerial == 0) return;
     if (localDevice->CanWaitUnlocked()) {
         try {
             localDevice->WaitRecorded(workSerial);
