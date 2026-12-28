@@ -29,6 +29,7 @@ let conversionSettings;
 const failureDownloadUrls = new Map();
 let logs = [];
 let omittedLogLines = 0;
+let cleanupWarnings = [];
 let release;
 let verifiedRelease;
 let progressState = null;
@@ -363,6 +364,12 @@ function renderError() {
     errorState.view.download.textContent = translate(locale, "downloadFailureReport");
   }
   errorState.renderedLocale = locale;
+}
+
+function renderCleanupWarnings() {
+  const warning = $("cleanup-warning");
+  warning.hidden = cleanupWarnings.length === 0;
+  warning.textContent = cleanupWarnings.map(({ name, message }) => translate(locale, "discardFolderFailed", { name, message })).join("\n");
 }
 
 async function fail(value, { keepInspection = false, patchError = false, input } = {}) {
@@ -707,6 +714,8 @@ $("change").onclick = () => {
   $("result-folders").hidden = true;
   $("result-folders-list").replaceChildren();
   errorState = null;
+  cleanupWarnings = [];
+  renderCleanupWarnings();
   releaseFailure = undefined;
   clearProgress();
   clearLog();
@@ -906,11 +915,15 @@ $("convert").onclick = async () => {
       const discard = async transaction => {
         try { await transaction.discard(); }
         catch (error) {
-          if (errorState?.worker !== currentWorker || $("error").hidden) return;
           const message = error instanceof Error ? error.message : String(error);
-          errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
-          errorState.renderedLocale = null;
-          renderError();
+          if (errorState?.worker === currentWorker && !$("error").hidden) {
+            errorState.appended.push(() => translate(locale, "discardFolderFailed", { name, message }));
+            errorState.renderedLocale = null;
+            renderError();
+          } else {
+            cleanupWarnings.push({ name, message });
+            renderCleanupWarnings();
+          }
         }
       };
       let transaction;
@@ -966,6 +979,7 @@ localeSelect.onchange = () => {
   updateLocaleLabels();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
   if (!$("warnings").hidden) renderWarnings();
+  renderCleanupWarnings();
   renderResult();
   update();
 };
