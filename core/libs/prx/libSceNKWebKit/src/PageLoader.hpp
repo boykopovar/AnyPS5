@@ -207,6 +207,7 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void didDisplayInsecureContent();
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoadData(const Load& load);

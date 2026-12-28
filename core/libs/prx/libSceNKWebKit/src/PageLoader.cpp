@@ -543,7 +543,8 @@ DocumentSettings PageLoader::documentSettings() const {
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
-            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))}};
+            preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
+        PoolOf(page).secureSchemes};
 }
 
 void PageLoader::RequireNoWebPage(const char* function) const {
@@ -948,6 +949,12 @@ void PageLoader::didFinishLoad(const Load& load) {
     if (!tellsClientInTransaction) tellClient();
 }
 
+void PageLoader::didDisplayInsecureContent() {
+    const PageLoadState::Transaction transaction(pageLoadState);
+    pageLoadState.DidDisplayInsecureContent();
+    pageLoadState.CommitChanges();
+}
+
 void PageLoader::didReceiveTitle(const std::u16string& title) {
     const PageLoadState::Transaction transaction(pageLoadState);
     pageLoadState.SetTitle(title);
@@ -1003,10 +1010,16 @@ void PageLoader::webPageLoadSubstituteData(const Load& load) {
     if (load->usesNetwork && load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didCommitLoad(load); });
     const bool tellsTitleWhileParsing = ProgramWebKitVersion() == WebKitVersion::V610;
+    const auto tellWhatParsingFinds = [&] {
+        const auto insecureContent = load->content.insecureContent;
+        if (insecureContent == Dom::InsecureContent::ShownBeforeTitle) post(&PageLoader::didDisplayInsecureContent);
+        if (load->content.title && tellsTitleWhileParsing) webPageUpdateTitle(load);
+        if (insecureContent == Dom::InsecureContent::ShownAfterTitle) post(&PageLoader::didDisplayInsecureContent);
+    };
     const bool isReadAtEnd = load->content.decoded.isReadAtEnd;
-    if (load->content.title && tellsTitleWhileParsing && !isReadAtEnd) webPageUpdateTitle(load);
+    if (!isReadAtEnd) tellWhatParsingFinds();
     if (load->usesNetwork && !load->source.bytes.empty()) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
-    if (load->content.title && tellsTitleWhileParsing && isReadAtEnd) webPageUpdateTitle(load);
+    if (isReadAtEnd) tellWhatParsingFinds();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post(&PageLoader::didReachLayoutMilestone);
     post(&PageLoader::didFinishProgress);
