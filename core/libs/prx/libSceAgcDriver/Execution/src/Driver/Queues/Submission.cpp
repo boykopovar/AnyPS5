@@ -178,7 +178,7 @@ bool EopRelease(std::span<const std::uint32_t> words) {
 }
 
 bool ScannedPacket(std::uint32_t header, std::uint32_t opcode) {
-    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u;
+    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u || opcode == 0x40u || opcode == 0x50u || opcode == 0x83u;
 }
 
 template<typename TAction>
@@ -449,6 +449,7 @@ bool Driver::settleStoresOver(std::uint32_t queue, std::uint64_t address, std::s
     const bool pipelineWrites = DrawPipeline::Active() && DrawPipeline::Queue0().Overlaps(address, bytes);
     const bool finisherWrites = DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(address, address + bytes);
     const bool recordedWrites = [&] {
+        if (!Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) && !Graphics::LeaseWritesMayBePending()) return false;
         std::lock_guard gpu(GuestMemory::GpuMutex());
         const auto* recorder = Graphics::Recorder::Active();
         return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;
@@ -807,9 +808,11 @@ void Driver::holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier) {
 }
 
 void Driver::waitFlipWork(std::uint64_t workSerial) {
-    if (workSerial == 0) return;
-    auto localDevice = device.Load();
-    if (localDevice == nullptr) return;
+    waitRecordedWork(device.Load(), workSerial);
+}
+
+void Driver::waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial) {
+    if (localDevice == nullptr || workSerial == 0) return;
     if (localDevice->CanWaitUnlocked()) {
         try {
             localDevice->WaitRecorded(workSerial);
@@ -1549,8 +1552,14 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
             const auto bytes = label->Bytes();
             if (label->address % 4 == 0 && bytes.size() <= 64) {
                 for (std::size_t offset = 0; offset < bytes.size(); offset += 4) submission.labelWrites.push_back(label->address + offset);
+            } else {
+                submission.storedRanges.emplace_back(label->address, label->address + bytes.size());
             }
         }
+        return;
+    }
+    if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
+        for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
         return;
     }
     if ((opcode != 0x3c && opcode != 0x93) || packet.size() < 7 || ((packet[1] >> 4u) & 3u) != 1u) return;
@@ -1564,7 +1573,9 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
         if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
         if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
     }
-    if (Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) submission.heldAtSubmit.insert(cursor);
+    if (!Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
+    if (std::any_of(submission.storedRanges.begin(), submission.storedRanges.end(), [&](const auto& range) { return range.first < address + bytes && address < range.second; })) return;
+    submission.heldAtSubmit.insert(cursor);
 }
 
 void Driver::forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission) {

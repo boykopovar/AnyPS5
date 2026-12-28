@@ -803,9 +803,11 @@ constexpr int ReasonEcLibrary = 16;
 constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonPassedNullParameter = 67;
 constexpr int EcBufferTooSmall = 100;
+constexpr int EcInvalidEncoding = 102;
 constexpr int EcInvalidForm = 104;
 constexpr int EcPointAtInfinity = 106;
 constexpr int EcPointIsNotOnCurve = 107;
+constexpr int EcInvalidCompressionBit = 109;
 constexpr int EcInvalidPrivateKey = 123;
 constexpr int EcUnknownGroup = 129;
 constexpr int EcdsaBadSignature = 100;
@@ -814,6 +816,11 @@ constexpr int EcdhNoPrivateValue = 100;
 constexpr int EcdhPointArithmeticFailure = 101;
 constexpr int EcdhKdfFailed = 102;
 constexpr int EcdhKeyTruncation = 104;
+
+int RejectPoint(int reason) {
+    LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, reason, __FILE__, __LINE__);
+    return 0;
+}
 
 void Check(int result, const char* function) {
     if (result != 0) throw std::runtime_error(std::string(function) + ": mbedtls error " + std::to_string(result));
@@ -1466,8 +1473,12 @@ EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radica
 
 extern "C" {
 
-EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+EcGroup* LibreSslEcGroupNewByCurveName_nid_no_patch(int nid) {
     return NewGroup(nid).release();
+}
+
+EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcGroupNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_GROUP_free_nid_postfix(EcGroup* group) {
@@ -1522,24 +1533,25 @@ std::size_t APS5_VABI EC_POINT_point2oct_nid_postfix(const EcGroup* group, const
 int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* point, const unsigned char* buffer, std::size_t length, void*) {
     if (group == nullptr || point == nullptr) APS5_INVALID_ARG_EX;
     RequireSameCurve(*group, point->curve, "EC_POINT_oct2point: a point of another curve");
-    if (length == 0) return 0;
+    if (length == 0) return RejectPoint(EcBufferTooSmall);
     if (buffer == nullptr) APS5_INVALID_ARG_EX;
     const int yBit = buffer[0] & 1;
     const int form = buffer[0] & ~1;
-    if (form != 0 && form != PointConversionCompressed && form != PointConversionUncompressed && form != PointConversionHybrid) return 0;
-    if ((form == 0 || form == PointConversionUncompressed) && yBit) return 0;
+    if (form != 0 && form != PointConversionCompressed && form != PointConversionUncompressed && form != PointConversionHybrid) return RejectPoint(EcInvalidEncoding);
+    if ((form == 0 || form == PointConversionUncompressed) && yBit) return RejectPoint(EcInvalidEncoding);
     if (form == 0) {
-        if (length != 1) return 0;
+        if (length != 1) return RejectPoint(EcInvalidEncoding);
         Check(mbedtls_ecp_set_zero(&point->point), __func__);
         return 1;
     }
     const std::size_t fieldSize = FieldSize(*group);
-    if (length != (form == PointConversionCompressed ? 1 + fieldSize : 1 + 2 * fieldSize)) return 0;
+    if (length != (form == PointConversionCompressed ? 1 + fieldSize : 1 + 2 * fieldSize)) return RejectPoint(EcInvalidEncoding);
     const mbedtls_ecp_group& curve = group->group;
     Mpi coordinate;
     Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1, fieldSize), __func__);
-    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return 0;
+    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
     if (form == PointConversionCompressed) {
+        ERR_clear_error_nid_postfix();
         Point decoded;
         if (group->curve.serial == 0 && mbedtls_mpi_get_bit(&curve.P, 1) != 0) {
             Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, buffer, length), __func__);
@@ -1567,7 +1579,6 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
             Check(mbedtls_mpi_add_mpi(&rhs.value, &rhs.value, &curve.B), __func__);
             Check(mbedtls_mpi_mod_mpi(&rhs.value, &rhs.value, &curve.P), __func__);
             if (group->curve.serial != 0) {
-                ERR_clear_error_nid_postfix();
                 const EcRootResult root = EcModSqrt_nid_no_patch(y.value, rhs.value, curve.P);
                 if (root == EcRootResult::NotASquare) {
                     ERR_clear_error_nid_postfix();
@@ -1580,11 +1591,13 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
                     return 0;
                 }
             } else if (ModSqrt(&y.value, &rhs.value, &curve.P) != 1) {
-                return 0;
+                return RejectPoint(EcInvalidCompressedPoint);
             }
             if (mbedtls_mpi_get_bit(&y.value, 0) != yBit) {
+                Mpi p;
+                Check(mbedtls_mpi_copy(&p.value, &curve.P), __func__);
                 if (mbedtls_mpi_cmp_int(&y.value, 0) == 0) {
-                    return 0;
+                    return RejectPoint(Jacobi(coordinate, p) == 1 ? EcInvalidCompressionBit : EcInvalidCompressedPoint);
                 }
                 Check(mbedtls_mpi_sub_mpi(&y.value, &curve.P, &y.value), __func__);
             }
@@ -1594,17 +1607,17 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
             Check(mbedtls_mpi_write_binary(&y.value, decodedBytes.data() + 1 + fieldSize, fieldSize), __func__);
             Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, decodedBytes.data(), decodedBytes.size()), __func__);
         }
-        if (mbedtls_ecp_check_pubkey(&curve, &decoded.value) != 0) return 0;
+        if (mbedtls_ecp_check_pubkey(&curve, &decoded.value) != 0) return RejectPoint(EcInvalidCompressedPoint);
         Check(mbedtls_ecp_copy(&point->point, &decoded.value), __func__);
         return 1;
     }
     Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1 + fieldSize, fieldSize), __func__);
-    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return 0;
-    if (form == PointConversionHybrid && yBit != (buffer[length - 1] & 1)) return 0;
+    if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
+    if (form == PointConversionHybrid && yBit != (buffer[length - 1] & 1)) return RejectPoint(EcInvalidEncoding);
     std::vector<unsigned char> uncompressed(buffer, buffer + length);
     uncompressed[0] = PointConversionUncompressed;
     Check(mbedtls_ecp_point_read_binary(&curve, &point->point, uncompressed.data(), uncompressed.size()), __func__);
-    return mbedtls_ecp_check_pubkey(&curve, &point->point) == 0 ? 1 : 0;
+    return mbedtls_ecp_check_pubkey(&curve, &point->point) == 0 ? 1 : RejectPoint(EcPointIsNotOnCurve);
 }
 
 int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, const Bignum* generatorScalar, const EcPoint* point, const Bignum* pointScalar, BignumContext*) {
@@ -1644,12 +1657,16 @@ EcKey* APS5_VABI EC_KEY_new_nid_postfix(void) {
     return new EcKey;
 }
 
-EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+EcKey* LibreSslEcKeyNewByCurveName_nid_no_patch(int nid) {
     std::unique_ptr<EcGroup> group = NewGroup(nid);
     if (!group) return nullptr;
     EcKey* key = new EcKey;
     key->group = group.release();
     return key;
+}
+
+EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcKeyNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_KEY_free_nid_postfix(EcKey* key) {

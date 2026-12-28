@@ -305,6 +305,7 @@ class RunnerTests(ReplayFixture):
         self.interrupt_trial = False
         self.loader_logs = {}
         self.passes = 1
+        self.warm_frames = {"baseline": 3, "candidate": 3}
         self.warm_s = {"baseline": 0.03, "candidate": 0.024}
 
     def execute(self, command, directory, environment, timeout, log_bytes):
@@ -328,7 +329,10 @@ class RunnerTests(ReplayFixture):
             memo.write_bytes(directory.name.encode())
             native = native_result()
             if self.passes > 1:
-                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm], "frames": 3, "p50": 10.0,
+                native["frames"] *= self.passes - 1
+                native["frame_ms"]["each"] *= self.passes - 1
+                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm],
+                                     "frames": 3 if index == 0 else self.warm_frames[arm], "p50": 10.0,
                                      "pace_timeouts": 0, "synthesized": 0, "draws": 30, "dispatches": 6,
                                      "gpu_busy_ms": 12.0, "timed_batches": 3} for index in range(self.passes)]
             if self.workload_mismatch and arm == "candidate":
@@ -403,6 +407,20 @@ class RunnerTests(ReplayFixture):
         markdown = runner.evidence.replay_comparison_report(report, markdown=True)
         self.assertIn("Warm ms per frame median [min, max]", markdown)
         self.assertIn("| 1 | +0% | +0% | +0% | -20% | +0% |", markdown)
+
+    def test_offline_rejects_inconsistent_warm_frame_counts(self):
+        self.recipe["warmups"] = 0
+        self.recipe["trials"] = 1
+        self.recipe["repeat"] = self.passes = 2
+        self.warm_frames["candidate"] = 300
+        self.warm_s["candidate"] = self.warm_s["baseline"]
+        live = self.run_comparison()
+        for result in (live, runner._offline_report(self.root / "evidence")):
+            self.assertEqual(result["observations"]["baseline"]["healthy_trials"], 1)
+            self.assertEqual(result["observations"]["candidate"]["healthy_trials"], 0)
+            self.assertNotIn("warm_ms_per_frame", result["pairs"][0]["metrics"])
+            self.assertEqual(result["paired_observations"]["warm_ms_per_frame"]["n"], 0)
+            self.assertIsNone(result["paired_observations"]["warm_ms_per_frame"]["median_change_pct"])
 
     def test_warm_trial_with_missing_passes_is_not_healthy(self):
         self.recipe["warmups"] = 0

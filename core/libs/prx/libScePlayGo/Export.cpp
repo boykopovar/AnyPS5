@@ -266,6 +266,7 @@ int APS5_VABI scePlayGoGetChunkId(int handle, uint16_t* outChunkIdList, uint32_t
     if (!outEntries) return SCE_PLAYGO_ERROR_BAD_POINTER;
     const auto& valid = Chunks().ids;
     if (!outChunkIdList) {
+        if (!GuestWritable_nid_no_patch(outEntries, sizeof(*outEntries))) return SCE_PLAYGO_ERROR_BAD_POINTER;
         const auto count = static_cast<uint32_t>(valid.size());
         return GuestCopyOut_nid_no_patch(outEntries, &count, sizeof(count)) ? 0 : SCE_PLAYGO_ERROR_BAD_POINTER;
     }
@@ -275,7 +276,12 @@ int APS5_VABI scePlayGoGetChunkId(int handle, uint16_t* outChunkIdList, uint32_t
         if (list.size() == numberOfEntries) break;
         list.push_back(id);
     }
-    if (!GuestCopyOut_nid_no_patch(outChunkIdList, list.data(), list.size() * sizeof(uint16_t))) return SCE_PLAYGO_ERROR_BAD_POINTER;
+    const std::size_t listBytes = list.size() * sizeof(uint16_t);
+    if (!GuestWritable_nid_no_patch(outEntries, sizeof(*outEntries)) ||
+        (listBytes != 0 && !GuestWritable_nid_no_patch(outChunkIdList, listBytes))) {
+        return SCE_PLAYGO_ERROR_BAD_POINTER;
+    }
+    if (listBytes != 0 && !GuestCopyOut_nid_no_patch(outChunkIdList, list.data(), listBytes)) return SCE_PLAYGO_ERROR_BAD_POINTER;
     const auto written = static_cast<uint32_t>(list.size());
     return GuestCopyOut_nid_no_patch(outEntries, &written, sizeof(written)) ? 0 : SCE_PLAYGO_ERROR_BAD_POINTER;
 }

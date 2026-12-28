@@ -41,8 +41,8 @@ unsigned char* MapPage() {
     void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(page != nullptr);
 #else
-    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    Require(page != MAP_FAILED);
+    void* page = mmap(nullptr, 8192, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(page != MAP_FAILED && mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0);
 #endif
     return static_cast<unsigned char*>(page);
 }
@@ -60,7 +60,7 @@ void UnmapPage(void* page) {
 #ifdef _WIN32
     Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(page, 4096) == 0);
+    Require(munmap(page, 8192) == 0);
 #endif
 }
 
@@ -168,10 +168,25 @@ void TestStringBuilder() {
     const char* text = "abc";
     StringImpl ascii{2, 3, text, StringImplFlag8Bit};
     unsigned char* page = MapPage();
-    auto* builder = reinterpret_cast<StringBuilder*>(page);
-    *builder = StringBuilder{&ascii, nullptr, nullptr, false, false, 3, true};
+    auto* builder = reinterpret_cast<StringBuilder*>(page + 4096 - 24);
+    *builder = StringBuilder{&ascii, nullptr, 3, false};
     ProtectReadOnly(page);
     Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(builder));
+    UnmapPage(page);
+
+    page = MapPage();
+    builder = reinterpret_cast<StringBuilder*>(page + 4096 - 24);
+    *builder = StringBuilder{nullptr, nullptr, 0, false};
+    ProtectReadOnly(page);
+    Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(builder));
+    UnmapPage(page);
+
+    page = MapPage();
+    builder = reinterpret_cast<StringBuilder*>(page + 4096 - 24);
+    const LegacyStringBuilder cut{nullptr, &ascii, text, {}};
+    std::memcpy(static_cast<void*>(builder), &cut, 24);
+    Require(FaultsAsNotImplemented([&] { return _ZNK3WTF13StringBuilder10isAllASCIIEv(builder); },
+        "_ZNK3WTF13StringBuilder10isAllASCIIEv"));
     UnmapPage(page);
 }
 

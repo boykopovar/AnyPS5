@@ -45,6 +45,8 @@ LibcxxLocaleId* const classicFacetIds[] {
     &_ZNSt3__18numpunctIwE2idE_nid_postfix,
     &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
     &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
+    &_ZNSt3__15ctypeIwE2idE_nid_postfix,
+    &_ZNSt3__17collateIwE2idE_nid_postfix,
 };
 
 bool IsInstallableFacet(const LibcxxFacet* facet) {
