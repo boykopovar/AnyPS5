@@ -155,16 +155,17 @@ int APS5_VABI sceVideoRecordingCopyBGRAtoNV12(void* dst, const void* src, uint32
     if (pixels > std::numeric_limits<std::size_t>::max() / 4) return ErrorInvalidArgument;
     const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
     const std::size_t chromaBase = static_cast<std::size_t>(pixels);
-    std::vector<std::uint8_t> evenRow(rowBytes);
-    std::vector<std::uint8_t> oddRow(rowBytes);
-    std::vector<std::uint8_t> lumaRow(width);
-    std::vector<std::uint8_t> chromaRow(width);
+    std::vector<std::uint8_t> rowStorage(static_cast<std::size_t>(width) * 10);
+    auto* const evenRow = rowStorage.data();
+    auto* const oddRow = evenRow + rowBytes;
+    auto* const lumaRow = oddRow + rowBytes;
+    auto* const chromaRow = lumaRow + width;
     auto* const destination = static_cast<std::uint8_t*>(dst);
     const auto* const source = static_cast<const std::uint8_t*>(src);
     const int savedErrno = errno;
     for (std::uint32_t row = 0; row < height; ++row) {
-        std::vector<std::uint8_t>& input = (row & 1u) == 0 ? evenRow : oddRow;
-        if (!GuestCopyIn_nid_no_patch(input.data(), source + static_cast<std::size_t>(row) * rowBytes, rowBytes)) {
+        const auto* const input = (row & 1u) == 0 ? evenRow : oddRow;
+        if (!GuestCopyIn_nid_no_patch(input, source + static_cast<std::size_t>(row) * rowBytes, rowBytes)) {
             errno = savedErrno;
             return ErrorInvalidArgument;
         }
@@ -172,7 +173,7 @@ int APS5_VABI sceVideoRecordingCopyBGRAtoNV12(void* dst, const void* src, uint32
             const std::size_t offset = static_cast<std::size_t>(column) * 4;
             lumaRow[column] = Limited(Luma(input[offset + 2] / 255.0, input[offset + 1] / 255.0, input[offset] / 255.0));
         }
-        if (!GuestCopyOut_nid_no_patch(destination + static_cast<std::size_t>(row) * width, lumaRow.data(), width)) {
+        if (!GuestCopyOut_nid_no_patch(destination + static_cast<std::size_t>(row) * width, lumaRow, width)) {
             errno = savedErrno;
             return ErrorInvalidArgument;
         }
@@ -180,12 +181,12 @@ int APS5_VABI sceVideoRecordingCopyBGRAtoNV12(void* dst, const void* src, uint32
         for (std::uint32_t column = 0; column < width; column += 2) {
             double blueDifference = 0.0;
             double redDifference = 0.0;
-            for (const auto* plane : {&evenRow, &oddRow}) {
+            for (const auto* plane : {evenRow, oddRow}) {
                 for (std::uint32_t dx = 0; dx < 2; ++dx) {
                     const std::size_t offset = static_cast<std::size_t>(column + dx) * 4;
-                    const double blue = (*plane)[offset] / 255.0;
-                    const double green = (*plane)[offset + 1] / 255.0;
-                    const double red = (*plane)[offset + 2] / 255.0;
+                    const double blue = plane[offset] / 255.0;
+                    const double green = plane[offset + 1] / 255.0;
+                    const double red = plane[offset + 2] / 255.0;
                     blueDifference += BlueDifference(red, green, blue);
                     redDifference += RedDifference(red, green, blue);
                 }
@@ -193,7 +194,7 @@ int APS5_VABI sceVideoRecordingCopyBGRAtoNV12(void* dst, const void* src, uint32
             chromaRow[column] = Limited(blueDifference / 4.0);
             chromaRow[column + 1] = Limited(redDifference / 4.0);
         }
-        if (!GuestCopyOut_nid_no_patch(destination + chromaBase + static_cast<std::size_t>(row / 2) * width, chromaRow.data(), width)) {
+        if (!GuestCopyOut_nid_no_patch(destination + chromaBase + static_cast<std::size_t>(row / 2) * width, chromaRow, width)) {
             errno = savedErrno;
             return ErrorInvalidArgument;
         }
