@@ -279,7 +279,7 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
             } else {
                 if (parts.size() < 4) return false;
                 const std::size_t offset = std::stoul(parts[2]), size = std::stoul(parts[3]);
-                if (size > 8 || offset + size > source.buffer.size()) return false;
+                if (size > 8 || size > source.buffer.size() || offset > source.buffer.size() - size) return false;
                 std::uint64_t number = 0;
                 std::memcpy(&number, source.buffer.data() + offset, size);
                 values[k] = number;

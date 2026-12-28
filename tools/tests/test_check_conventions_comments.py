@@ -24,11 +24,13 @@ def git_test_env(root):
         GIT_AUTHOR_EMAIL="test@example.com",
         GIT_COMMITTER_NAME="Conventions Test",
         GIT_COMMITTER_EMAIL="test@example.com",
-        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_COUNT="3",
         GIT_CONFIG_KEY_0="commit.gpgsign",
         GIT_CONFIG_VALUE_0="false",
         GIT_CONFIG_KEY_1="safe.directory",
         GIT_CONFIG_VALUE_1=str(root),
+        GIT_CONFIG_KEY_2="maintenance.auto",
+        GIT_CONFIG_VALUE_2="false",
     )
     return env
 
