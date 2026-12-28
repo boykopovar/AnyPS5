@@ -114,8 +114,10 @@ void TestDocumentsMap() {
     for (const Hashed& expected : Expected) Require(Dom::DocumentsMapTraits::Hash(expected.identifier) == expected.hash);
 
     Dom::DocumentsMap colliding;
-    Require(colliding.Add({5, 1}).entry == colliding.table);
-    Require(colliding.Add({13, 1}).entry == colliding.table + 3);
+    const auto* const first = colliding.Add({5, 1}).entry;
+    Require(first == colliding.table);
+    const auto* const second = colliding.Add({13, 1}).entry;
+    Require(second == colliding.table + 3);
     Require(colliding.Find({13, 1}) == colliding.table + 3 && colliding.TableSize() == 8);
     colliding.Remove(colliding.Find({5, 1}));
     Require(!colliding.table->key.object && colliding.table->key.processIdentifier == ~std::uint64_t{0} && colliding.DeletedCount() == 1);
