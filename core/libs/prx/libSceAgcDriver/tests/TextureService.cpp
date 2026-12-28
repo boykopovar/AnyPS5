@@ -1823,7 +1823,7 @@ void samplerWorkerTests(const Device& device) {
     std::cout << "sampler halves: the worker primes both halves\n";
 }
 
-void samplerLazyTests(const Device& device) {
+void samplerLazyTests(const Device& device, std::uint32_t registeredSamplers) {
     Fixture fixture(device);
     fixture.resolver->variants = {{1u, Abi::SamplerVariant::Compare}, {2u, Abi::SamplerVariant::NoSampler}};
     Recorder recorder(fixture.context, device.Timeline());
@@ -1835,7 +1835,7 @@ void samplerLazyTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     PairReader reader(fixture, service, recorder, 8u);
     for (std::uint32_t record = 0; record < 8u; ++record) reader.Choose(record, record % 2u);
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, 2u))};
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.PairRegistration(0u, 8u, 0u, registeredSamplers))};
     service.Serve(served, recorder);
     Require(service.Totals().entries == 0u, "lazy mode created entries before a miss");
     reader.missing = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
@@ -1846,7 +1846,7 @@ void samplerLazyTests(const Device& device) {
     for (std::uint32_t record = 0; record < 8u; ++record) Require(reader.Expected(record) != 0u, "lazy mode left record " + std::to_string(record) + " without a half");
     const auto misses = fixture.table->Totals().misses;
     reader.Read("lazy after the fill", 0x1202u);
-    Require(fixture.table->Totals().misses == misses, "lazy mode missed a sampler half its registration names");
+    Require(fixture.table->Totals().misses == misses, "lazy mode missed a sampler half its first misses were read with");
     reader.Choose(0u, 7u);
     fixture.records[1] = {1u, 0x31u, 950u, true};
     fixture.write(1u, true);
@@ -1861,7 +1861,7 @@ void samplerLazyTests(const Device& device) {
     const auto filled = fixture.table->Totals().misses;
     reader.Read("lazy unregistered samplers after the fill", 0x1204u);
     Require(fixture.table->Totals().misses == filled, "a pair filled by one miss missed again");
-    std::cout << "sampler halves: lazy mode is exact one serve after the miss\n";
+    std::cout << "sampler halves: lazy mode with " << registeredSamplers << " registered S#s is exact one serve after the miss\n";
 }
 
 void samplerMissTests(const Device& device) {
@@ -6394,7 +6394,8 @@ int main(int argc, char** argv) {
         samplerHalfTests(*device);
         sharedSamplerTests(*device);
         samplerWorkerTests(*device);
-        samplerLazyTests(*device);
+        samplerLazyTests(*device, 2u);
+        samplerLazyTests(*device, 1u);
         samplerMissTests(*device);
         samplerEvictionTests(*device);
         samplerWorkerEvictionTests(*device);
