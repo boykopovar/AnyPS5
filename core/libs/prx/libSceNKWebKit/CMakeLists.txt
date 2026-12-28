@@ -60,6 +60,9 @@ if(BUILD_TESTING)
         if(testName STREQUAL "wtf" OR testName STREQUAL "presentingapplicationpid" OR testName STREQUAL "blobdatafilereference" OR testName STREQUAL "wtfplatformdefaults")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel)
         endif()
+        if(testName STREQUAL "wtfsystemhelpers")
+            target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel libcairo)
+        endif()
         if(testName STREQUAL "dragimage")
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libcairo)
         endif()
@@ -126,6 +129,7 @@ if(BUILD_TESTING)
         set_tests_properties(nkwebkit_wtftext_allocation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
 endif()
 
 if(BUILD_TESTING)
