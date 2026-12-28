@@ -2514,6 +2514,13 @@ bool APS5_VABI _ZNSt3__14__fs10filesystem20__create_directoriesERKNS1_4pathEPNS_
 bool APS5_VABI _ZNSt3__14__fs10filesystem8__removeERKNS1_4pathEPNS_10error_codeE_nid_postfix(const void* path, void* error);
 void APS5_VABI _ZNSt3__14__fs10filesystem8__renameERKNS1_4pathES4_PNS_10error_codeE_nid_postfix(const void* from, const void* to, void* error);
 bool APS5_VABI _ZNSt3__14__fs10filesystem12__equivalentERKNS1_4pathES4_PNS_10error_codeE_nid_postfix(const void* path1, const void* path2, void* error);
+void APS5_VABI _ZNSt3__14__fs10filesystem18directory_iteratorC2ERKNS1_4pathEPNS_10error_codeENS1_17directory_optionsE_nid_postfix(void* self, const void* path, void* error, std::uint8_t options);
+void* APS5_VABI _ZNSt3__14__fs10filesystem18directory_iterator11__incrementEPNS_10error_codeE_nid_postfix(void* self, void* error);
+const void* APS5_VABI _ZNKSt3__14__fs10filesystem18directory_iterator13__dereferenceEv_nid_postfix(const void* self);
+void APS5_VABI _ZNSt3__14__fs10filesystem28recursive_directory_iteratorC2ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE_nid_postfix(void* self, const void* path, std::uint8_t options, void* error);
+void* APS5_VABI _ZNSt3__14__fs10filesystem28recursive_directory_iterator11__incrementEPNS_10error_codeE_nid_postfix(void* self, void* error);
+const void* APS5_VABI _ZNKSt3__14__fs10filesystem28recursive_directory_iterator13__dereferenceEv_nid_postfix(const void* self);
+int APS5_VABI _ZNKSt3__14__fs10filesystem28recursive_directory_iterator5depthEv_nid_postfix(const void* self);
 LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path16__root_directoryEv_nid_postfix(const void* self);
 LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path10__filenameEv_nid_postfix(const void* self);
 LibcxxStringView APS5_VABI _ZNKSt3__14__fs10filesystem4path11__extensionEv_nid_postfix(const void* self);
