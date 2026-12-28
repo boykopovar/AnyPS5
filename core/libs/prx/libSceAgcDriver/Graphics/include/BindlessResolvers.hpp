@@ -25,6 +25,7 @@ public:
     bool Arm(std::uint64_t address, std::size_t bytes) override;
     bool Armed(std::uint64_t address, std::size_t bytes) override;
     bool ArmingHeld(std::uint64_t address, std::size_t bytes) override;
+    std::uint64_t ArmingReleases() override;
 
 private:
     GuestPushPages pages;

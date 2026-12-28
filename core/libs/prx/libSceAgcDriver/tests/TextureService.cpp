@@ -653,7 +653,14 @@ public:
     bool ArmingHeld(std::uint64_t address, std::size_t bytes) override {
         return heldArming != 0u && bytes != 0u && address <= heldArming && heldArming - address < bytes;
     }
+    std::uint64_t ArmingReleases() override {
+        if (heldArming != releasedArming) ++armingReleases;
+        releasedArming = heldArming;
+        return armingReleases;
+    }
     std::uint64_t heldArming = 0u;
+    std::uint64_t releasedArming = 0u;
+    std::uint64_t armingReleases = 0u;
     std::uint64_t Arms() {
         std::lock_guard lock(mutex);
         return arms;
@@ -3602,10 +3609,14 @@ void driverLateBindingTests(const Device& device) {
     AgcDriver::Graphics::GuestBindlessMemory pages;
     Require(pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a new import the driver makes no read of is not held from arming");
     const auto recorded = [] { return AgcDriver::Graphics::HostImportSettles().recorded; };
+    const auto writable = [&] {
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(reinterpret_cast<const void*>(block.Surface(1u)), &info, sizeof(info)) == sizeof(info) && info.Protect == PAGE_READWRITE;
+    };
     const auto unread = recorded();
-    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
-    Require(recorded() == unread + 1u, "the first serve after an import did not record its first GPU use once");
-    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    AgcDriver::Graphics::RecordHeldImportUses(context, recorder);
+    Require(recorded() == unread + 1u && writable(), "the first draw or dispatch after an import did not record its first GPU use once");
+    AgcDriver::Graphics::RecordHeldImportUses(context, recorder);
     Require(recorded() == unread + 1u && pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a serve before the batch was submitted recorded the first use again or released the import");
     {
         Recorder other(context, device.Timeline());
@@ -3621,7 +3632,7 @@ void driverLateBindingTests(const Device& device) {
     }
     Recorder::FailNextSubmitsForTest(0u);
     Require(refused, "the batch holding the first use was not discarded");
-    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    AgcDriver::Graphics::RecordHeldImportUses(context, recorder);
     Require(recorded() == unread + 2u && pages.ArmingHeld(block.Surface(1u), GuestBlock::SurfaceBytes), "a first use lost with its batch was not recorded again or released the import");
 #endif
     const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(depthDescriptor), 0);
@@ -3640,12 +3651,15 @@ void driverLateBindingTests(const Device& device) {
     Require(depthTexture != nullptr && depthTexture->IsDepthCopy(), "a depth-compared entry over a pending storage image is not a depth copy");
 #ifdef _WIN32
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
-    Require(service.Totals().convertedEntries == 0u && !pages.Armed(block.Surface(1u), GuestBlock::SurfaceBytes), "an entry was bound late before the first GPU use of its import finished");
+    Require(service.Totals().convertedEntries == 0u && !pages.Armed(block.Surface(1u), GuestBlock::SurfaceBytes) && writable(), "an entry was bound late or its block was write-protected before the first GPU use of its import finished");
 #endif
     recorder.Sync();
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
     const auto copied = service.Totals();
     Require(copied.convertedEntries == 2u, "the depth-copy entry was not classified as converted: " + std::to_string(copied.convertedEntries));
+#ifdef _WIN32
+    Require(!writable(), "the depth-copy entry was bound late over a block that is not write-protected");
+#endif
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
     const auto copyQuiet = service.Totals();
     Require(copyQuiet.reproved == copied.reproved && copyQuiet.refreshed == copied.refreshed, "a quiet serve re-ran a converted depth copy: reproved " + std::to_string(copyQuiet.reproved - copied.reproved) + ", refreshed " + std::to_string(copyQuiet.refreshed - copied.refreshed));
@@ -5311,6 +5325,9 @@ void lateBindingHeldArmingTests(const Device& device) {
     Require(written.servedStale == held.servedStale + 1u && written.oldEntries == 1u, "a title write to a surface whose arming is held was not found by the next serve");
     service.Serve(served, recorder);
     Require(service.Totals().reproved == written.reproved && service.Totals().oldEntries == 1u, "a serve re-proved an entry whose arming is still held");
+    const auto checked = service.Totals().deferredArmChecks;
+    for (int turn = 0; turn < 8; ++turn) service.Serve(served, recorder);
+    Require(service.Totals().deferredArmChecks == checked, "serves checked a held entry's arming again although nothing was released");
     fixture.memory->heldArming = 0u;
     service.Serve(served, recorder);
     const auto released = service.Totals();

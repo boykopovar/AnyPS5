@@ -1484,11 +1484,19 @@ void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t by
 #endif
 }
 
-bool GuestArenaArmsPrivateBlocks_nid_no_patch() {
+bool GuestArenaArmsUnderImports_nid_no_patch() {
 #ifdef _WIN32
-    return WindowsMappings::ArmsPrivateBlocks();
+    return WindowsMappings::ArmsUnderImports();
 #else
     return false;
+#endif
+}
+
+std::uint64_t GuestArenaArmingReleases_nid_no_patch() {
+#ifdef _WIN32
+    return WindowsMappings::ArmingReleases();
+#else
+    return 0;
 #endif
 }
 

@@ -29,6 +29,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef CopyMemory
+#undef FillMemory
+#endif
 
 namespace {
 
@@ -290,6 +298,15 @@ struct LoneTexels {
         return GuestArena::GuestArenaWriteNoticesArmed_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), BlockBytes);
     }
 
+    bool Writable() const {
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(data, &info, sizeof(info)) == sizeof(info) && info.Protect == PAGE_READWRITE;
+#else
+        return true;
+#endif
+    }
+
     bool Held() const {
         return GuestArena::GuestArenaArmingHeld_nid_no_patch(reinterpret_cast<std::uintptr_t>(data), BlockBytes);
     }
@@ -334,8 +351,10 @@ void LoneImportTests(Slot& slot, bool arms) {
         const auto name = "an image alone in its 64 KiB import, mapping " + std::to_string(turn);
         lone.Fill(base);
         Sample(0x20, slot, [&](std::uint32_t lane) { return base + lane; }, name + ": the first sample");
+        const bool held = lone.Held();
         const bool armed = lone.Armed();
-        Require(!armed || (ownSettles && !lone.Held()), name + ": its block was armed before its import's first GPU use finished");
+        Require(!held || (!armed && lone.Writable()), name + ": its block was armed or write-protected before its import's first GPU use finished");
+        Require(!armed || ownSettles, name + ": its block was armed before its import's recorded first GPU use finished");
         lone.Fill(base + 0x4000u);
         Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x4000u + lane; }, name + ": a title write before it was armed");
         if (!arms) continue;
@@ -343,7 +362,7 @@ void LoneImportTests(Slot& slot, bool arms) {
         for (; serve < Serves && !lone.Armed(); ++serve) Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x4000u + lane; }, name + ": a sample before it is armed");
         const auto after = AgcDriver::Graphics::HostImportSettles();
         Require((after.submitted != before.submitted) == ownSettles && (after.recorded != before.recorded) != ownSettles, name + ": its first GPU use was not made where this run expects it");
-        Require(lone.Armed(), name + ": its block was not armed after its import's first GPU use");
+        Require(lone.Armed() && !lone.Writable(), name + ": its block was not armed after its import's first GPU use");
         unarmed += serve;
         most = std::max(most, serve);
         recorded += after.recorded - before.recorded;
@@ -351,8 +370,39 @@ void LoneImportTests(Slot& slot, bool arms) {
         Sample(0x20, slot, [&](std::uint32_t lane) { return base + 0x8000u + lane; }, name + ": a title write after it was armed");
     }
     lone.Unmap();
-    Require(arms || AgcDriver::Graphics::HostImportSettles().recorded == recordedBefore, "a first GPU use was recorded although private blocks are not armed");
+    const bool gated = std::getenv("APS5_ARM_BLOCKS") != nullptr;
+    Require(gated || AgcDriver::Graphics::HostImportSettles().recorded == recordedBefore, "a first GPU use was recorded although private blocks are not armed");
     std::cout << "an image alone in its 64 KiB import: " << remaps << " mappings sampled, " << unarmed << " dispatches before the arming, at most " << most << " for one mapping, " << recorded << " first uses recorded in a batch\n";
+}
+
+void LoneBufferTests(const Texels& texels) {
+    constexpr std::uint32_t Remaps = 8;
+    constexpr std::uint32_t Dispatches = 200;
+    LoneTexels lone;
+    SetRecord(1, texels.data);
+    (*KeysPointer)[0] = 1;
+    const auto before = AgcDriver::Graphics::HostImportSettles().recorded;
+    std::uint32_t most = 0;
+    for (std::uint32_t turn = 0; turn < Remaps; ++turn) {
+        if (turn != 0u) {
+            lone.Unmap();
+            lone.Map();
+        }
+        auto& slot = *new (lone.data) Slot{};
+        const auto name = "an output buffer alone in its 64 KiB import, mapping " + std::to_string(turn);
+        const auto recorded = AgcDriver::Graphics::HostImportSettles().recorded;
+        std::uint32_t dispatches = 0;
+        for (; dispatches < Dispatches && (dispatches == 0u || lone.Held()); ++dispatches) {
+            Sample(0x20, slot, [&](std::uint32_t lane) { return texels.data[lane]; }, name);
+            Require(!lone.Held() || lone.Writable(), name + ": its block was write-protected before its import's first GPU use finished");
+        }
+        Require(!lone.Held(), name + ": its import stayed held from arming");
+        Require(AgcDriver::Graphics::HostImportSettles().recorded != recorded, name + ": no first GPU use was recorded");
+        most = std::max(most, dispatches);
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    lone.Unmap();
+    std::cout << "an output buffer alone in its 64 KiB import: " << AgcDriver::Graphics::HostImportSettles().recorded - before << " first uses recorded for " << Remaps << " mappings, at most " << most << " dispatches until the hold ended\n";
 }
 
 struct Fixture {
@@ -484,6 +534,7 @@ void RunTests() {
 #ifdef _WIN32
     LoneTableTests(slot, first, second);
     LoneImportTests(slot, arms);
+    if (!arms && std::getenv("APS5_ARM_BLOCKS") != nullptr && std::getenv("APS5_NO_DEFERRED_SETTLES") != nullptr) LoneBufferTests(first);
 #else
     LoneTableTests(slot, first, second);
     LoneImportTests(slot, false);

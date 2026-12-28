@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -14,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
@@ -110,14 +112,6 @@ std::uint64_t GuestAliasSerial() {
 #endif
 }
 
-struct ImportFirstUse {
-    std::uint64_t base = 0;
-    std::shared_ptr<ImportArmingHold> hold;
-    std::uint64_t recorder = 0;
-    std::uint64_t serial = 0;
-    std::shared_ptr<std::atomic<bool>> discarded;
-};
-
 class ImportArmingHold {
 public:
     ImportArmingHold(std::uint64_t address, std::uint64_t bytes) : address(static_cast<std::uintptr_t>(address)), bytes(static_cast<std::size_t>(bytes)) {
@@ -127,6 +121,8 @@ public:
     ImportArmingHold(const ImportArmingHold&) = delete;
     ImportArmingHold& operator=(const ImportArmingHold&) = delete;
     bool Released() const { return released.load(std::memory_order_acquire); }
+    bool Unused() const { return !recorded.load(std::memory_order_acquire) && !released.load(std::memory_order_acquire); }
+    void SetRecorded(bool value) { recorded.store(value, std::memory_order_release); }
     void Release() {
         if (!released.exchange(true, std::memory_order_acq_rel)) GuestArena::GuestArenaReleaseArming_nid_no_patch(address, bytes);
     }
@@ -135,6 +131,35 @@ private:
     std::uintptr_t address;
     std::size_t bytes;
     std::atomic<bool> released{false};
+    std::atomic<bool> recorded{false};
+};
+
+std::atomic<bool> firstUsesDue{false};
+std::atomic<std::size_t> firstUsesOutstanding{0};
+
+class ImportFirstUses {
+public:
+    ImportFirstUses() { firstUsesOutstanding.fetch_add(1, std::memory_order_acq_rel); }
+    ~ImportFirstUses() {
+        firstUsesOutstanding.fetch_sub(1, std::memory_order_acq_rel);
+        if (finished || holds.empty()) return;
+        for (const auto& hold : holds) hold->SetRecorded(false);
+        firstUsesDue.store(true, std::memory_order_release);
+    }
+    ImportFirstUses(const ImportFirstUses&) = delete;
+    ImportFirstUses& operator=(const ImportFirstUses&) = delete;
+    void Add(const std::shared_ptr<ImportArmingHold>& hold) {
+        holds.push_back(hold);
+        hold->SetRecorded(true);
+    }
+    void Finish() {
+        finished = true;
+        for (const auto& hold : holds) hold->Release();
+    }
+
+private:
+    std::vector<std::shared_ptr<ImportArmingHold>> holds;
+    bool finished = false;
 };
 
 namespace {
@@ -607,8 +632,8 @@ struct HostImports {
     std::vector<std::uint64_t> settleWanted;
     std::vector<std::uint64_t> settleReady;
     std::set<std::uint64_t> firstUsesWanted;
-    std::vector<ImportFirstUse> firstUses;
     std::uint64_t firstUsesRecorded = 0;
+    std::uint64_t firstUsesExamined = 0;
     std::chrono::steady_clock::time_point settlePolled{};
     std::uint64_t settlesSubmitted = 0;
     std::uint64_t settlesWaited = 0;
@@ -1701,11 +1726,9 @@ const char* prepareSettleBatch(const Context& context, ImportSettle& settle, Set
     return nullptr;
 }
 
-std::atomic<bool> firstUsesDue{false};
-
 void wantFirstUse(HostImports& state, std::uint64_t base) {
     const auto import = state.imports.find(base);
-    if (import == state.imports.end() || import->second.armingHold == nullptr || import->second.armingHold->Released()) return;
+    if (import == state.imports.end() || import->second.armingHold == nullptr || !import->second.armingHold->Unused()) return;
     state.firstUsesWanted.insert(base);
     firstUsesDue.store(true, std::memory_order_release);
 }
@@ -4600,9 +4623,11 @@ public:
         }
         // Every caller holds the device lock today; the pool serializes its jobs regardless.
         std::lock_guard running(runMutex);
+        const bool gpuHolder = GuestMemory::GpuMutex().HeldByThisThread();
         {
             std::lock_guard lock(mutex);
             job = blocks;
+            jobGpuHolder = gpuHolder;
             next.store(0, std::memory_order_relaxed);
             copiedBlocks.store(0, std::memory_order_relaxed);
             finished = 0;
@@ -4613,6 +4638,7 @@ public:
         std::unique_lock lock(mutex);
         done.wait(lock, [&] { return finished == helpers; });
         job = {};
+        jobGpuHolder = false;
         return copiedBlocks.load(std::memory_order_relaxed);
     }
 
@@ -4642,13 +4668,18 @@ private:
         std::uint64_t seen = 0;
         for (;;) {
             std::span<const RefreshBlock> blocks;
+            bool gpuHolder = false;
             {
                 std::unique_lock lock(mutex);
                 if (!wake.wait(lock, token, [&] { return serial != seen; })) return;
                 seen = serial;
                 blocks = job;
+                gpuHolder = jobGpuHolder;
             }
-            work(blocks);
+            {
+                const CompareHelperScope scope(gpuHolder);
+                work(blocks);
+            }
             {
                 std::lock_guard lock(mutex);
                 ++finished;
@@ -4664,6 +4695,7 @@ private:
     std::condition_variable_any wake;
     std::condition_variable done;
     std::span<const RefreshBlock> job;
+    bool jobGpuHolder = false;
     std::uint64_t serial = 0;
     unsigned finished = 0;
     std::atomic<std::size_t> next{0};
@@ -5783,6 +5815,33 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end) {
     return hold;
 }
 
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions) {
+    const auto firstEndingAfter = [&](std::uint64_t address) { return std::partition_point(space.begin(), space.end(), [&](const auto& range) { return range.end <= address; }); };
+    const auto covered = [&](const ShaderRecompiler::BdaAbi::Range& range) {
+        auto reached = range.begin;
+        for (auto at = firstEndingAfter(range.begin); at != space.end() && at->begin <= reached && reached < range.end; ++at) reached = at->end;
+        return reached >= range.end;
+    };
+    const auto overReadOnly = [&](std::uint64_t begin, std::uint64_t end) {
+        for (auto at = firstEndingAfter(begin); at != space.end() && at->begin < end; ++at) {
+            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return true;
+        }
+        return false;
+    };
+    AddressTableInputs inputs;
+    for (const auto& region : regions) {
+        if (region.overlay || !covered(region.range)) inputs.regions.push_back(region.range);
+    }
+    for (const auto& [begin, end] : writes) {
+        const bool overRegion = std::any_of(inputs.regions.begin(), inputs.regions.end(), [&](const auto& range) { return range.begin < end && begin < range.end; });
+        if (overRegion || overReadOnly(begin, end)) inputs.writes.emplace_back(begin, end);
+    }
+    if (inputs.writes.empty()) return inputs;
+    inputs.regions.clear();
+    for (const auto& region : regions) inputs.regions.push_back(region.range);
+    return inputs;
+}
+
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores) {
     std::vector<std::uint64_t> key;
     key.reserve(writes.size() * 2u + 1u + own.size() * 4u);
@@ -6481,7 +6540,7 @@ HostImportSettleCounts HostImportSettles() {
 #ifdef _WIN32
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    return {state.settlesSubmitted, state.settlesWaited, state.settlesRewatched, state.settlesParked, state.settleUnmapWaits, state.settlesKeptCompared, state.firstUsesRecorded};
+    return {state.settlesSubmitted, state.settlesWaited, state.settlesRewatched, state.settlesParked, state.settleUnmapWaits, state.settlesKeptCompared, state.firstUsesRecorded, state.firstUsesExamined};
 #else
     return {};
 #endif
@@ -6554,51 +6613,49 @@ const HostImport* HostImportJoinedFor(const Context& context, std::uint64_t addr
 
 void RecordHeldImportUses(const Context& context, Recorder& recorder) {
 #ifdef _WIN32
-    if (!firstUsesDue.load(std::memory_order_acquire) || !GuestArena::GuestArenaArmsPrivateBlocks_nid_no_patch() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    const bool outstanding = firstUsesOutstanding.load(std::memory_order_acquire) != 0;
+    if ((!outstanding && !firstUsesDue.load(std::memory_order_acquire)) || !GuestArena::GuestArenaArmsUnderImports_nid_no_patch()) return;
+    std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
+    if (outstanding) recorder.RunFinished();
+    if (!firstUsesDue.load(std::memory_order_acquire)) return;
     auto& state = Imports();
     std::unique_lock lock(state.mutex);
+    if (importsStale(context, state) && !refreshedFromLoggedChanges(context, state)) refreshImports(context, state, GuestAllocations::GuestAllocationsAcquire_nid_postfix());
     settleUnwatchedImports(context, state);
-    std::erase_if(state.firstUses, [&](const ImportFirstUse& use) {
-        if (use.recorder != recorder.Id() && Recorder::Alive(use.recorder)) return false;
-        if (use.recorder != recorder.Id() || use.discarded->load(std::memory_order_acquire)) {
-            const auto import = state.imports.find(use.base);
-            if (import != state.imports.end() && import->second.armingHold == use.hold) wantFirstUse(state, use.base);
-            return true;
-        }
-        if (!recorder.Reached(use.serial)) return false;
-        use.hold->Release();
-        return true;
+    firstUsesDue.store(false, std::memory_order_release);
+    state.firstUsesExamined += state.firstUsesWanted.size();
+    std::erase_if(state.firstUsesWanted, [&](std::uint64_t base) {
+        const auto import = state.imports.find(base);
+        return import == state.imports.end() || import->second.armingHold == nullptr || import->second.armingHold->Released();
     });
-    if (importsStale(context, state) || state.firstUsesWanted.empty()) {
-        firstUsesDue.store(!state.firstUses.empty() || !state.firstUsesWanted.empty() || !state.pendingSettles.empty(), std::memory_order_release);
-        return;
-    }
+    const auto unused = [&](std::uint64_t base) { return state.imports.at(base).armingHold->Unused(); };
+    const auto wanted = static_cast<std::size_t>(std::ranges::count_if(state.firstUsesWanted, unused));
+    if (!state.pendingSettles.empty() || wanted != 0) firstUsesDue.store(true, std::memory_order_release);
+    if (wanted == 0) return;
     lock.unlock();
+    const auto target = std::make_shared<Buffer>(context, wanted * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
     const auto commands = recorder.Commands();
     lock.lock();
     if (importsStale(context, state)) return;
     std::vector<const HostImport*> held;
     for (const auto base : state.firstUsesWanted) {
         const auto import = state.imports.find(base);
-        if (import != state.imports.end() && import->second.armingHold != nullptr && !import->second.armingHold->Released()) held.push_back(&import->second);
+        if (held.size() < wanted && import != state.imports.end() && import->second.armingHold != nullptr && import->second.armingHold->Unused()) held.push_back(&import->second);
     }
-    if (!held.empty()) {
-        const auto target = std::make_shared<Buffer>(context, held.size() * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
-        const auto discarded = std::make_shared<std::atomic<bool>>(false);
-        recorder.OnDiscard([discarded] { discarded->store(true, std::memory_order_release); });
-        recorder.Keep(target, target->Size());
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        for (std::size_t index = 0; index < held.size(); ++index) {
-            const VkBufferCopy region{0, index * 4u, 4};
-            copy(commands, held[index]->buffer, target->Handle(), 1, &region);
-            ++state.firstUsesRecorded;
-            state.firstUses.push_back({held[index]->base, held[index]->armingHold, recorder.Id(), recorder.OpenSerial(), discarded});
-        }
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    if (held.empty()) return;
+    const auto uses = std::make_shared<ImportFirstUses>();
+    recorder.Keep(target, target->Size());
+    recorder.OnFinished([uses] { uses->Finish(); });
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (std::size_t index = 0; index < held.size(); ++index) {
+        const VkBufferCopy region{0, index * 4u, 4};
+        copy(commands, held[index]->buffer, target->Handle(), 1, &region);
+        ++state.firstUsesRecorded;
+        uses->Add(held[index]->armingHold);
     }
-    state.firstUsesWanted.clear();
-    firstUsesDue.store(!state.firstUses.empty() || !state.pendingSettles.empty(), std::memory_order_release);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 #else
     static_cast<void>(context);
     static_cast<void>(recorder);
@@ -8224,6 +8281,7 @@ void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
             std::snprintf(text, sizeof(text), "guest snapshot differs from registered memory: snapshot 0x%llx+0x%zx (%s region 0x%llx+0x%llx%s%s%s) differs first at +0x%zx", static_cast<unsigned long long>(snapshot.address), snapshot.bytes.size(), live ? "live" : "snapshot-backed", static_cast<unsigned long long>(owner->begin), static_cast<unsigned long long>(owner->end - owner->begin), owner->writable ? ", writable" : "", owner->hostBacked ? ", host-backed" : "", owner->mirror != nullptr ? ", mirrored" : "", first);
             static const bool fatal = std::getenv("APS5_SNAPSHOT_CHECK_FATAL") != nullptr;
             if (!live || fatal) throw std::runtime_error(text);
+            NoteResultWarning(ResultWarning::SnapshotChanged);
             static AgcDriver::Mutex reportMutex;
             static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
             std::lock_guard lock(reportMutex);
@@ -11167,24 +11225,20 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
-    if (!shadowOverlays.empty()) return std::nullopt;
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
-    const auto& spaceRanges = space->ranges;
-    const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
-        auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
-        for (; at != spaceRanges.end() && at->begin < written.second; ++at) {
-            if ((at->permissions & ShaderRecompiler::BdaAbi::Write) == 0u) return false;
-        }
-        return true;
-    });
-    if (inWritable) return CachedTable{space->serial, &space->ranges};
-    std::vector<ShaderRecompiler::BdaAbi::Range> own;
+    std::vector<AddressTableRegion> own;
     own.reserve(regions.size());
-    for (const auto& region : regions) own.push_back(addressRange(region));
-    auto key = AddressTableKey(writes, own, addressStores);
+    for (const auto& region : regions) own.push_back({addressRange(region), region.overlay});
+    const auto inputs = AddressTableInputsOver(space->ranges, writes, own);
+    if (inputs.writes.empty() && inputs.regions.empty() && shadowOverlays.empty()) return CachedTable{space->serial, &space->ranges};
+    auto key = AddressTableKey(inputs.writes, inputs.regions, addressStores);
     for (auto at = writes.begin() + static_cast<std::ptrdiff_t>(addressStores ? declaredWrites : writes.size()); at != writes.end(); ++at) {
+        if (std::find(inputs.writes.begin(), inputs.writes.end(), *at) == inputs.writes.end()) continue;
         const auto* region = owner(at->first, at->second);
         if (region != nullptr && region->mirror != nullptr && region->mirror->resident != nullptr) key.insert(key.end(), {at->first, region->mirror->resident->BoundBytes()});
+    }
+    if (!shadowOverlays.empty()) {
+        key.push_back(std::numeric_limits<std::uint64_t>::max() - 2u);
+        for (const auto& overlay : shadowOverlays) key.insert(key.end(), {overlay.begin, overlay.end, overlay.deviceAddress, overlay.importBase, overlay.importAddress});
     }
     static const bool verify = std::getenv("APS5_VERIFY_BDA_TABLES") != nullptr;
     std::lock_guard lock(space->tableMutex);

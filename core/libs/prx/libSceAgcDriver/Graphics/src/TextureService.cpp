@@ -157,7 +157,6 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
 
 void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
     if (context.textureService == nullptr) return;
-    RecordHeldImportUses(context, recorder);
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
@@ -2045,11 +2044,20 @@ PushSubscription::Counts TextureService::noticeCounts() const {
 
 void TextureService::noteDeferredArm(const DeviceImageKeys::Key& key, const Entry& entry) {
     const auto& resolution = entry.resolution;
-    if (resolution.armingHeld && resolution.owner != nullptr && entry.binding == Binding::Old && (!resolution.perUse || resolution.converted)) deferredArms.insert(key);
-    else deferredArms.erase(key);
+    if (resolution.armingHeld && resolution.owner != nullptr && entry.binding == Binding::Old && (!resolution.perUse || resolution.converted)) {
+        deferredArms.insert(key);
+        deferredArmsRetriedAt.reset();
+    } else {
+        deferredArms.erase(key);
+    }
 }
 
 void TextureService::retryDeferredArms() {
+    if (deferredArms.empty()) return;
+    const auto releases = memory->ArmingReleases();
+    if (deferredArmsRetriedAt == releases) return;
+    deferredArmsRetriedAt = releases;
+    totals.deferredArmChecks += deferredArms.size();
     for (auto it = deferredArms.begin(); it != deferredArms.end();) {
         const auto found = entries.find(*it);
         if (found != entries.end() && !found->second.dirty) {

@@ -149,7 +149,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
-bool GuestArenaArmsPrivateBlocks_nid_no_patch();
+bool GuestArenaArmsUnderImports_nid_no_patch();
 void GuestArenaSetWriteSink_nid_no_patch(void (*sink)(std::uintptr_t begin, std::uintptr_t end) noexcept);
 bool GuestArenaCanArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmWriteNotices_nid_no_patch(std::uintptr_t address, std::size_t bytes);
@@ -158,6 +158,7 @@ void GuestArenaHoldArming_nid_no_patch(std::uintptr_t address, std::size_t bytes
 void GuestArenaReleaseArming_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmingHeld_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaArmingPostponed_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+std::uint64_t GuestArenaArmingReleases_nid_no_patch();
 std::uint64_t GuestArenaWriteNoticePages_nid_no_patch();
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;

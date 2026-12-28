@@ -339,6 +339,9 @@ public:
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
     void OnDiscard(std::function<void()> action);
+    void OnFinished(std::function<void()> action);
+    void RunFinished();
+    std::uint64_t FinishedChecks() const { return finishedChecks; }
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
     void NotePendingWrite(std::uint64_t address, std::size_t bytes);
@@ -553,7 +556,6 @@ public:
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
     std::size_t InFlightBatches() const { return inFlight.size(); }
     bool SubmittedWorkRunning() const;
-    bool Reached(std::uint64_t serial) const;
     // Reaps that retired at least one batch so far (the [recorder] line's 'with work' count).
     static std::uint64_t ReapsWithWork();
     static void DestroyThreadDeferred();
@@ -745,6 +747,11 @@ public:
     // so a batch is submitted after a bounded amount of work (APS5_BATCH_CAP).
     static std::uint64_t RecordedWorkSinceSubmit();
     static void CountRecordedWork();
+    static std::uint64_t OpenGuestWork();
+    static bool HasOpenWork();
+    static bool IdleProbeDue(std::uint64_t step);
+    static void NoteIdleProbe();
+    static void NoteEarlySubmit();
     bool NoteGuestWork(VkCommandBuffer commands);
     bool OpenGuestWorkForTest() const;
 
@@ -951,6 +958,7 @@ private:
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;
+        std::vector<std::function<void()>> finished;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
         std::vector<std::uint64_t> writeNotes;
         std::vector<std::uint64_t> stampedNotes;
@@ -1344,6 +1352,8 @@ private:
     std::vector<const Batch*> finishing;
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
+    std::uint64_t finishedCheckedAt = 0;
+    std::uint64_t finishedChecks = 0;
     std::size_t inFlightKeptBytes = 0;
     std::uint64_t writeNoteCount = 0;
     std::shared_ptr<Buffer> drawUpload;

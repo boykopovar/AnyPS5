@@ -119,6 +119,10 @@ bool GuestPushPages::ArmingPostponed(std::uint64_t address, std::size_t bytes) {
     return GuestArena::GuestArenaArmingPostponed_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
 }
 
+std::uint64_t GuestPushPages::ArmingReleases() {
+    return GuestArena::GuestArenaArmingReleases_nid_no_patch();
+}
+
 PushSubscription::PushSubscription() : regions(new std::atomic<PushRegion*>[Regions]{}), dirtyRegions(new std::atomic<std::uint64_t>[Regions / 64u]{}) {
     std::call_once(sinksInstalled, [] {
         GuestMemory::SetWriteNoticeListener(&stampListener);

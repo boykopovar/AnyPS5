@@ -2,6 +2,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -1031,6 +1032,8 @@ class PreparationTests(unittest.TestCase):
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":[1]}]}}}', "report must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"shaders":[1]}}]}}}', "shaders must be an object"),
             ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[1]}}]}}}', "missing must be a list of objects"),
+            ('{"titles":{"PPSA00001":{"name":"Test","runs":[{"outcome":"rendering","report":{"missing":[{"calls":2}]}}]}}}',
+             "comparison title PPSA00001 report missing must be a list of named functions"),
         )
         for text, message in cases:
             with self.subTest(message=message):
@@ -1788,7 +1791,7 @@ class PreparationTests(unittest.TestCase):
         for title_id in (first, second):
             package(games / title_id, title_id)
 
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
 
@@ -1816,7 +1819,7 @@ class PreparationTests(unittest.TestCase):
         previous.write_text(json.dumps(summary({"PPSA00001": {"name": "Game", "version": "01.000.000", "runs": [run("rendering", fps=30.0)]}})),
                             encoding="utf-8")
 
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             work.mkdir(parents=True, exist_ok=True)
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
@@ -1859,7 +1862,7 @@ class PreparationTests(unittest.TestCase):
         return result, printed, json.loads(report.read_text(encoding="utf-8")), report.with_suffix(".md").read_text(encoding="utf-8")
 
     def test_cancelling_a_run_records_the_completed_runs_and_the_cancelled_one(self):
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             work.mkdir(parents=True, exist_ok=True)
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
@@ -1881,7 +1884,7 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
 
     def test_cancelling_the_preparation_records_no_run(self):
-        def prepare(*args):
+        def prepare(*args, **kwargs):
             raise KeyboardInterrupt
 
         result, printed, summary, markdown = self.cancelled_main(prepare, None)
@@ -1890,6 +1893,119 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(summary["titles"], {})
         self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
         self.assertIn("PPSA00001 preparation: cancelled\n", printed)
+
+    def test_cancelling_first_run_keeps_red_zone_on_cancellation_record(self):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 1 of 42 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        def run_title(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        result, _, summary, _ = self.cancelled_main(prepare, run_title)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 42, "unframed": 1, "images_without_bounds": 0, "skipped": []},
+        )
+
+    def test_preparation_failure_after_relink_preserves_red_zone_and_error(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("error: unrelated earlier line\nRed-zone framing: 0 of 120 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=RuntimeError("staging failed")), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, 0)
+        summary_path = next(out.glob("*/summary.json"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        title = summary["titles"]["PPSA00001"]
+        self.assertEqual(title["red_zone"], {"leaves": 120, "unframed": 0, "images_without_bounds": 0, "skipped": []})
+        self.assertEqual(title["runs"][0]["outcome"], "relink-failed")
+        self.assertIn("staging failed", title["runs"][0]["first_error"])
+
+    def test_cancelling_staging_after_relink_preserves_red_zone_and_log(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 2 of 80 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=KeyboardInterrupt), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, title_run.CANCELLED_EXIT)
+        run_dir = next(out.glob("abc1234-*"))
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 80, "unframed": 2, "images_without_bounds": 0, "skipped": []},
+        )
+        copied = run_dir / "PPSA00001" / "relink.log"
+        self.assertIn("Red-zone framing: 2 of 80 red-zone leaves left unframed", copied.read_text(encoding="utf-8"))
+
+    def test_cli_forwards_frame_red_zone_and_guards_non_windows(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+        seen = []
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            seen.append(frame_red_zone)
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("", encoding="utf-8")
+            return work / title_id
+
+        fake_run = {"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0,
+                    "first_error": "", "warnings": {}, "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}
+        for extra, expected in (([], False), (["--frame-red-zone"], True)):
+            seen.clear()
+            with patch.object(title_run, "prepare", side_effect=prepare), \
+                    patch.object(title_run, "run_title", return_value=dict(fake_run)), \
+                    patch.object(title_run, "host_platform", return_value="windows"), \
+                    patch.object(title_run, "git", return_value="abc1234"):
+                with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                    rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", *extra, "PPSA00001"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, [expected])
+        with patch.object(title_run, "host_platform", return_value="linux"), \
+                io.StringIO() as err, contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--frame-red-zone", "PPSA00001"])
+            self.assertNotEqual(caught.exception.code, 0)
+            self.assertIn("only supported on Windows", err.getvalue())
 
     def test_a_cancelled_run_kills_its_session(self):
         work = self.root / "work"
@@ -2528,6 +2644,14 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(compared["missingFunctions"])
         self.assertEqual(compared["missingFunctionsTruncated"], {"before": None, "now": None})
 
+    def test_named_missing_function_without_a_library_still_compares(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                         "report": {"missing": [{"name": "sceExample", "calls": 2}]}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 1.0,
+                                       "report": {"missing": []}}])
+        diff = feature("compare_runs")(now, before)["PPSA00001"]["missingFunctions"]
+        self.assertEqual(diff["onlyBefore"], [{"library": None, "name": "sceExample", "calls": 2}])
+
     def test_unsupported_instructions_are_diffed_by_encoding_opcode_and_modifiers(self):
         before = {"unsupported": [{"encoding": "VOP3", "opcode": "V_FOO", "opcodeValue": 4, "modifiers": ["clamp"], "count": 2},
                                   {"encoding": None, "opcode": None, "opcodeValue": 9, "modifiers": None, "count": 1}]}
@@ -2825,6 +2949,14 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["unsupported"][0]["opcode"], "V_FOO")
         self.assertEqual(report["truncated"], {"functions": 0, "unsupported": 0})
 
+    def test_unidentifiable_covered_function_list_is_unavailable_without_losing_other_metrics(self):
+        document = self.report(missing={"functions": [
+            {"library": "libSceNet", "name": "sceNetFoo", "calls": 3}, {"calls": 2}]})
+        report = self.read(document)
+        self.assertIsNone(report["missing"])
+        self.assertEqual(report["averageFps"], 59.9)
+        self.assertEqual(report["shaders"]["compiled"], 12)
+
     def test_cache_hits_are_optional(self):
         document = self.report()
         del document["shaders"]["cacheHits"]
@@ -2895,10 +3027,13 @@ class RunReportTests(unittest.TestCase):
         self.assertEqual(report["shaders"], {"compiled": None, "failed": None, "cacheHits": None})
         self.assertIsNone(report["unsupported"])
 
-    def test_list_entries_that_are_not_objects_are_dropped(self):
+    def test_unidentifiable_function_entry_makes_the_covered_list_unavailable(self):
         report = self.read(self.report(missing={"functions": [1, {"name": "f", "calls": None}]}))
+        self.assertIsNone(report["missing"])
+
+    def test_named_function_without_a_library_is_kept(self):
+        report = self.read(self.report(missing={"functions": [{"name": "f", "calls": None}]}))
         self.assertEqual(report["missing"], [{"name": "f", "calls": None}])
-        self.assertEqual(title_run.tally(report["missing"], ["name"], "calls"), {'["f"]': 0})
 
 
 class InsideTests(unittest.TestCase):
@@ -3271,6 +3406,142 @@ class RetryCancellationAndRunTimerTests(unittest.TestCase):
 
             self.assertEqual(result["outcome"], "exited")
             self.assertEqual(result["seconds"], 0.2)
+
+
+class RedZoneReportingTests(unittest.TestCase):
+    def test_relink_args_appends_frame_red_zone_only_on_windows_without_duplicates(self):
+        self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=True), ["--windows", "--frame-red-zone"])
+        self.assertEqual(title_run.relink_args({"relink": ["--frame-red-zone"]}, "windows", frame_red_zone=True),
+                         ["--windows", "--frame-red-zone"])
+        self.assertEqual(title_run.relink_args({"relink": ["--to-intel", "--"]}, "windows", frame_red_zone=True),
+                         ["--windows", "--to-intel", "--frame-red-zone", "--"])
+        self.assertEqual(title_run.relink_args({}, "linux", frame_red_zone=True), [])
+        self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=False), ["--windows"])
+
+    def test_parse_red_zone_reads_final_pass_skips_and_missing_bounds(self):
+        self.assertIsNone(title_run.parse_red_zone("no red zone output\n"))
+        log = (
+            "Red-zone framing: skipped 9: old reason in eboot.bin\n"
+            "Red-zone framing: 9 of 10 red-zone leaves left unframed\n"
+            "Relinking with --module-dir extra\n"
+            "Red-zone framing: extra.prx has no function bounds in .eh_frame and is not framed\n"
+            "Red-zone framing: skipped 2: store with no room for a guard in libfmod.prx\n"
+            "Red-zone framing: 2 of 760 red-zone leaves left unframed, 1 images without function bounds\n"
+        )
+        self.assertEqual(
+            title_run.parse_red_zone(log),
+            {
+                "leaves": 760,
+                "unframed": 2,
+                "images_without_bounds": 1,
+                "skipped": [{"count": 2, "reason": "store with no room for a guard", "image": "libfmod.prx"}],
+            },
+        )
+        self.assertEqual(
+            title_run.parse_red_zone("Red-zone framing: 0 of 612 red-zone leaves left unframed\n"),
+            {"leaves": 612, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+        )
+        multi = (
+            "Red-zone framing: skipped 1: push or pop in a leaf without pushes in eboot.elf\n"
+            "Red-zone framing: 2 of 100 red-zone leaves left unframed\n"
+            "Executable: picker/picker.bin\n"
+            "Red-zone framing: 0 of 10 red-zone leaves left unframed\n"
+        )
+        self.assertEqual(
+            title_run.parse_red_zone(multi),
+            {
+                "leaves": 100,
+                "unframed": 2,
+                "images_without_bounds": 0,
+                "skipped": [{"count": 1, "reason": "push or pop in a leaf without pushes", "image": "eboot.elf"}],
+                "extra_executables": {
+                    "picker/picker.bin": {"leaves": 10, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                },
+            },
+        )
+
+    def test_render_markdown_and_compare_include_red_zone_coverage(self):
+        def make_summary(rz_a, rz_b):
+            return {
+                "build": {"commit": "abc1234", "dirty": False, "note": ""},
+                "machine": {"os": "Windows", "gpu": "RTX", "driver": "1.0", "cpu": "i7"},
+                "runs": 1,
+                "seconds": 30,
+                "titles": {
+                    "PPSA00001": {
+                        "name": "Clean",
+                        "version": "1.0",
+                        "red_zone": rz_a,
+                        "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                    },
+                    "PPSA00002": {
+                        "name": "Gap",
+                        "version": "1.0",
+                        "red_zone": rz_b,
+                        "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                    },
+                },
+            }
+
+        before = make_summary(
+            {"leaves": 100, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+            {"leaves": 760, "unframed": 6, "images_without_bounds": 1, "skipped": [{"count": 6, "reason": "store with no room for a guard", "image": "eboot.bin"}]},
+        )
+        now = make_summary(
+            {"leaves": 100, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+            {"leaves": 760, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+        )
+        md_before = title_run.render_markdown(before)
+        self.assertIn("Red-zone framing: 1/2 titles without coverage gaps (860 leaves).", md_before)
+        self.assertIn("- Gap (PPSA00002): 6/760 unframed, 1 images without bounds (store with no room for a guard)", md_before)
+        md_compare = title_run.render_markdown(now, before)
+        self.assertIn("Red-zone framing: 2/2 titles without coverage gaps (860 leaves).", md_compare)
+        self.assertIn("| Gap | PPSA00002 | Red-zone unframed (main conversion) | 6 | 0 |", md_compare)
+        compared = json.loads(title_run.compare_json(now, before))["titles"]
+        self.assertEqual(compared["PPSA00002"]["redZoneUnframed"], {"before": 6, "now": 0})
+
+    def test_extra_executable_gap_and_incomplete_conversion_rollup(self):
+        summary = {
+            "build": {"commit": "abc1234", "dirty": False, "note": ""},
+            "machine": {"os": "Windows", "gpu": "RTX", "driver": "1.0", "cpu": "i7"},
+            "runs": 1,
+            "seconds": 30,
+            "titles": {
+                "PPSA00001": {
+                    "name": "ExtraGap",
+                    "version": "1.0",
+                    "red_zone": {
+                        "leaves": 100,
+                        "unframed": 0,
+                        "images_without_bounds": 0,
+                        "skipped": [],
+                        "extra_executables": {
+                            "picker/picker.bin": {
+                                "leaves": 10,
+                                "unframed": 3,
+                                "images_without_bounds": 0,
+                                "skipped": [{"count": 3, "reason": "store with no room for a guard", "image": "picker.bin"}],
+                            },
+                        },
+                    },
+                    "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                },
+                "PPSA00002": {
+                    "name": "BrokenExtra",
+                    "version": "1.0",
+                    "red_zone": {"leaves": 50, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                    "runs": [{"outcome": "relink-failed", "cache": "cold", "fps": 0.0, "first_error": "boom", "report": None}],
+                },
+            },
+        }
+        md = title_run.render_markdown(summary)
+        self.assertIn("Red-zone framing: 0/1 titles without coverage gaps (100 leaves, 1 incomplete).", md)
+        self.assertIn("- ExtraGap (PPSA00001): 0/100 unframed, picker/picker.bin: 3/10 unframed (store with no room for a guard)", md)
+        self.assertIn("- BrokenExtra (PPSA00002): incomplete conversion", md)
+        self.assertEqual(title_run.red_zone_unframed(summary["titles"]["PPSA00001"]), 0)
+        compared = json.loads(title_run.compare_json(summary, summary))["titles"]
+        self.assertEqual(compared["PPSA00001"]["redZoneUnframed"], {"before": 0, "now": 0})
+        self.assertIn("| ExtraGap | PPSA00001 | Red-zone unframed (main conversion) | 0 | 0 |", title_run.render_markdown(summary, summary))
 
 
 if __name__ == "__main__":

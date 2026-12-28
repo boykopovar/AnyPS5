@@ -3555,6 +3555,138 @@ bool heldSettleTests(const Device& device) {
     return true;
 }
 
+bool heldFirstUseTests() {
+    using namespace AgcDriver::GuestMemory;
+    std::unique_ptr<Device> created;
+    try {
+        created = std::make_unique<Device>(false, true);
+    } catch (const TestConfigurationError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
+        return false;
+    }
+    const auto& base = created->GetContext();
+    constexpr std::size_t unit = 65536;
+    if (base.hostImportAlignment == 0 || base.hostImportAlignment > unit || !created->TimelineSemaphores() || !WriteWatched()) {
+        std::cout << "host imports within 64 KiB, timeline semaphores or write watching unavailable: held first uses not tested\n";
+        return false;
+    }
+    std::unique_lock gpu(GpuMutex());
+    struct Switches {
+        Switches() {
+            GuestArena::GuestArenaSetArmGate_nid_no_patch(+[] { return true; });
+            SetHostImportDeferredSettles(false);
+        }
+        ~Switches() {
+            SetHostImportDeferredSettles(true);
+            GuestArena::GuestArenaSetArmGate_nid_no_patch(nullptr);
+        }
+    } switches;
+    ImportProbeFailure failure{};
+    failure.resolve = base.deviceProc;
+    failure.device = base.device;
+    importProbeFailure = &failure;
+    struct Reset {
+        ~Reset() { importProbeFailure = nullptr; }
+    } reset;
+    auto context = base;
+    context.deviceProc = importProbeDeviceProc;
+    context.functions = nullptr;
+    PrepareImportWatch(context);
+    constexpr std::size_t Imports = 4;
+    constexpr std::size_t Units = 2 * Imports + 2;
+    auto* const memory = static_cast<std::uint8_t*>(AllocateWatched(Units * unit, unit));
+    struct Release {
+        void* memory;
+        ~Release() { ReleaseWatched(memory, Units * unit); }
+    } release{memory};
+    const auto block = [&](std::size_t index) { return memory + 2 * index * unit; };
+    const auto add = [&](std::size_t index) {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block(index), unit, true, true, true);
+    };
+    const auto remove = [&](std::size_t index) {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(block(index));
+    };
+    const auto import = [&](std::size_t index) { Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(block(index)), unit) != nullptr, "a 64 KiB import was refused"); };
+    const auto held = [&](std::size_t index) { return GuestArena::GuestArenaArmingHeld_nid_no_patch(reinterpret_cast<std::uintptr_t>(block(index)), unit); };
+    const auto heldImports = [&] {
+        std::size_t count = 0;
+        for (std::size_t index = 0; index < Imports; ++index) count += held(index) ? 1u : 0u;
+        return count;
+    };
+    for (std::size_t index = 0; index < Imports; ++index) add(index);
+    for (std::size_t index = 0; index < Imports; ++index) import(index);
+    Require(heldImports() == Imports, "new 64 KiB imports are not held from arming");
+    Recorder recorder(context, true);
+    recorder.Activate();
+    add(Imports);
+    const auto before = HostImportSettles();
+    RecordHeldImportUses(context, recorder);
+    Require(HostImportSettles().recorded == before.recorded + Imports, "the first uses were not recorded after the title mapped other memory");
+    failure.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool refused = false;
+    try {
+        recorder.Submit();
+        recorder.Sync();
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    failure.submitResult = VK_SUCCESS;
+    Require(refused && heldImports() == Imports, "a first use whose submit failed ended the hold");
+    if (AgcDriver::Graphics::QueueSubmitter::Enabled()) {
+        bool stopped = false;
+        try {
+            RecordHeldImportUses(context, recorder);
+            recorder.Submit();
+            recorder.Sync();
+        } catch (const std::exception&) {
+            stopped = true;
+        }
+        Require(stopped && heldImports() == Imports, "work after a failed asynchronous submit ended the hold");
+        for (std::size_t index = 0; index <= Imports; ++index) remove(index);
+        ClearHostImports(base.device);
+        std::cout << "Held first use tests passed\n";
+        return true;
+    }
+    Recorder second(context, true);
+    second.Activate();
+    RecordHeldImportUses(context, second);
+    const auto recorded = HostImportSettles();
+    Require(recorded.recorded == before.recorded + 2 * Imports, "the first uses of a failed submit were not recorded again");
+    for (int turn = 0; turn < 64; ++turn) RecordHeldImportUses(context, second);
+    const auto examined = HostImportSettles();
+    Require(examined.recorded == recorded.recorded && examined.examined <= recorded.examined + Imports, "draws examined the held imports again while their recorded first use was outstanding");
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    const VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    VkSemaphore gate = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &gate), "vkCreateSemaphore for held first uses");
+    second.HoldNextSubmit(gate, 1);
+    second.Submit();
+    static_cast<void>(second.Reap());
+    const auto checks = second.FinishedChecks();
+    for (int turn = 0; turn < 64; ++turn) RecordHeldImportUses(context, second);
+    const auto outstanding = heldImports();
+    Require(second.FinishedChecks() == checks + 1u, "draws between two submissions checked an unfinished first use more than once");
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signal.semaphore = gate;
+    signal.value = 1;
+    Check(context.Function<PFN_vkSignalSemaphoreKHR>("vkSignalSemaphoreKHR")(context.device, &signal), "vkSignalSemaphoreKHR for held first uses");
+    second.Sync();
+    context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, gate, nullptr);
+    Require(outstanding == Imports, "a first use that was submitted but had not finished ended the hold");
+    Require(heldImports() == 0, "a finished first use did not end the hold without another draw");
+    Require(HostImportSettles().recorded == recorded.recorded, "a finished first use was recorded again");
+    for (std::size_t index = 0; index <= Imports; ++index) remove(index);
+    ClearHostImports(base.device);
+    std::cout << "Held first use tests passed\n";
+    return true;
+}
+
 bool deferredSettleTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
     const auto& context = device.GetContext();
@@ -23409,7 +23541,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     const auto& base = device.GetContext();
     const std::string what = watched ? "clear-key hand-over (watched)" : "clear-key hand-over";
     if (base.hostImportAlignment == 0) {
-        std::cout << "host imports unavailable: " << what << " not tested\n";
+        std::cout << "skipped, host imports unavailable: " << what << " not tested\n";
         return false;
     }
     if (watched && SkipOnCpuVulkan(device, "a clear-key hand-over in watched memory, whose write watch reports the device's own image stores as CPU stores")) return false;
@@ -23421,7 +23553,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     const auto decided = PrepareImportWatch(base);
 #ifndef _WIN32
     if (watched && decided == ImportWatch::Unwatch) {
-        std::cout << "host imports are compared on this device: " << what << " not tested\n";
+        std::cout << "skipped, host imports are compared, not write-watched: " << what << " not tested\n";
         return false;
     }
 #endif
@@ -23429,7 +23561,7 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
     if (watched) {
         block = AllocateWatched(bytes, 65536);
         if (block == nullptr) {
-            std::cout << "no write watching: " << what << " not tested\n";
+            std::cout << "skipped, no write watching: " << what << " not tested\n";
             return false;
         }
     } else {
@@ -23468,11 +23600,11 @@ bool clearHandOverTests(const Device& device, Recorder& recorder, bool watched) 
         }
     } unregister{base, block, address, watched};
     if (HostImportFor(base, address, bytes) == nullptr) {
-        std::cout << "host import of the clear-key hand-over block refused: " << what << " not tested\n";
+        std::cout << "skipped, host import of the test block refused: " << what << " not tested\n";
         return false;
     }
     if (watched && !AgcDriver::GuestMemory::Watched(address, bytes)) {
-        std::cout << "the imported block left the write watch: " << what << " not tested\n";
+        std::cout << "skipped, the imported block left the write watch: " << what << " not tested\n";
         return false;
     }
     TextureDetiler detiler(base);
@@ -24933,6 +25065,9 @@ int main(int argc, char** argv) {
         LibcTerminate_nid_no_patch(1);
     });
     {
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--held-first-use-only") return heldFirstUseTests() ? 0 : 77;
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--async-timeline-return-only") {
             try {
                 return asyncTimelineReturnTests() ? 0 : 77;
@@ -25292,10 +25427,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--clear-hand-over-only") {
             clearHandOverTests(device, recorder, false);
-            if (!clearHandOverTests(device, recorder, true)) {
-                std::cout << "skipped, the clear-key hand-over was not tested in watched memory\n";
-                return 77;
-            }
+            if (!clearHandOverTests(device, recorder, true)) return 77;
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--typed-fill-clear-only") {

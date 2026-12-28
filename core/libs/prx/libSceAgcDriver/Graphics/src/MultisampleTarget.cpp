@@ -21,6 +21,7 @@
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -812,7 +813,7 @@ public:
         });
         const std::array<std::uint32_t, 5> key{static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a), static_cast<std::uint32_t>(viewType)};
         auto& texture = textures[key];
-        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, 0, std::shared_ptr<OwnedImage>{}, orderFormat != VK_FORMAT_UNDEFINED ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{0});
+        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, 0, std::shared_ptr<OwnedImage>{}, VK_IMAGE_USAGE_SAMPLED_BIT);
         return {shared_from_this(), texture.get()};
     }
 
@@ -2513,8 +2514,7 @@ void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std
     try {
         publishColorOwners(overlapping, false);
     } catch (const std::runtime_error& error) {
-        static std::atomic<bool> reported{false};
-        if (!reported.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[gpu] a multisampled color target under a GPU read of 0x%llx+0x%zx was not published: %s\n", static_cast<unsigned long long>(address), bytes, error.what());
+        if (NoteResultWarning(ResultWarning::MultisampleTargetNotPublished) == 0) std::fprintf(stderr, "[gpu] a multisampled color target under a GPU read of 0x%llx+0x%zx was not published: %s\n", static_cast<unsigned long long>(address), bytes, error.what());
     }
 }
 

@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler;
@@ -551,7 +553,20 @@ static bool IsSafe(std::string_view name, std::string_view value) {
     return result.hasValue;
 }
 
+static void TestFormTypesOfPrograms() {
+    const auto parameters = ProgramSdkVersion::processParameters;
+    for (const auto& [sdkVersion, allowsTabBeforeParameters] : {std::pair{0x03200000u, false}, {0x05500000u, false}, {0x06000000u, true}, {0x08600000u, true}, {0u, true}, {0x09000000u, true}}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const char* value : {"text/plain\t;charset=utf-8", "text/plain\t;", "multipart/form-data \t;a", "application/x-www-form-urlencoded\t ;a"})
+            Require(IsSafe("Content-Type", value) == allowsTabBeforeParameters);
+        for (const char* value : {"text/plain ;a", "\ttext/plain\t", "text/plain;\ta"}) Require(IsSafe("Content-Type", value));
+        for (const char* value : {"text/plain\v;a", "text/plain\r;a", "text\t/plain", "text/\tplain", "text/html\t;a"}) Require(!IsSafe("Content-Type", value));
+    }
+    ProgramSdkVersion::processParameters = parameters;
+}
+
 static void TestSafeRequestHeaders() {
+    TestFormTypesOfPrograms();
     for (const char* value : {"", "text/html", "text/html, */*;q=0.8", "a b\tc", "a*b!#$%&'+-.^_`|~", "\x80\xff"}) Require(IsSafe("Accept", value));
     for (const char* value : {"a\"b", "(a)", "a:b", "a<b", "a>b", "a?b", "a@b", "a[b", "a\\b", "a]b", "a{b", "a}b", "a\x7f", "a\x01", "a\x1f", "a\nb"})
         Require(!IsSafe("Accept", value));
@@ -569,7 +584,7 @@ static void TestSafeRequestHeaders() {
                               "text/plain;", "text/plain;;a", "text/plain; a=b; c", "multipart/form-data; boundary=x", "Multipart/Form-Data",
                               "application/x-www-form-urlencoded", "APPLICATION/X-WWW-FORM-URLENCODED;a=b"})
         Require(IsSafe("Content-Type", value));
-    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\t;charset=utf-8", "text/plain\t;", "text/plain\r\n", "text/plain\n;a","text/plain x",
+    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\r\n", "text/plain\n;a","text/plain x",
                               "application/json", "text/html", "text/plainx", "xtext/plain", "text/plain; a=\"b\"", "text/plain; a=(b)", "text/plain; a=b:c",
                               "text/plain,text/html", "text//plain", "text/pl ain", "text/plain\x01", "text/plain;\x7f"})
         Require(!IsSafe("Content-Type", value));
