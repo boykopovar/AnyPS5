@@ -90,8 +90,8 @@
 namespace {
 std::mutex s_mutex;
 std::condition_variable s_readyToRun;
-std::deque<std::function<void()>> s_currentIteration;
-std::deque<std::function<void()>> s_nextIteration;
+auto& s_currentIteration = *new std::deque<std::function<void()>>;
+auto& s_nextIteration = *new std::deque<std::function<void()>>;
 bool s_pendingTasks = false;
 
 enum class Status { Clear, Stopping };
