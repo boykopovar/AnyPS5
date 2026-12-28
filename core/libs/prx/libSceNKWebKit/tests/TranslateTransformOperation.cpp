@@ -21,6 +21,7 @@ namespace {
 
 using NKWebKit::Transforms::BlendingContext616;
 using NKWebKit::Transforms::CompositeOperation;
+using NKWebKit::WtfAbi::LegacyTextStream;
 using NKWebKit::WtfAbi::TextStream;
 using WebCore::Length;
 using WebCore::LengthType;
@@ -386,10 +387,19 @@ void TestCloneAndEquality() {
 }
 
 std::string DumpToString(const WebCore::TranslateTransformOperation* self) {
-    return DumpedText([&](TextStream& stream) {
+    const std::string text = DumpedText([&](TextStream& stream) {
         DumpOp(self, stream);
         Require(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 || stream.formattingFlags == 0);
     });
+    LegacyTextStream legacy{{NKWebKit::WtfAbi::String()}};
+    legacy.text.shouldCrashOnOverflow = true;
+    legacy.text.is8Bit = true;
+    auto& legacyStream = reinterpret_cast<TextStream&>(legacy);
+    DumpOp(self, legacyStream);
+    Require((NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 || legacy.formattingFlags == 0) && legacy.indent == 0 && !legacy.multiLineMode);
+    const NKWebKit::WtfAbi::String released = _ZN3WTF10TextStream7releaseEv(&legacyStream);
+    Require(released.impl && std::string(static_cast<const char*>(released.impl->data), released.impl->length) == text);
+    return text;
 }
 
 void TestDump() {

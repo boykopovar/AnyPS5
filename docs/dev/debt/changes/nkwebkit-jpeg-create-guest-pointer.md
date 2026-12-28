@@ -1,0 +1,5 @@
+# libSceNKWebKitRequirements
+
+## change [libjpeg exports]
+
+- [libjpeg exports](../../../core/libs/prx/libSceNKWebKitRequirements/Jpeg.cpp) have no console verification. The 15 decompression exports run libjpeg-turbo from `3rdparty/libjpeg-turbo`; the console's libjpeg version is unknown. Guest `jpeg_decompress_struct`, `jpeg_error_mgr`, `jpeg_source_mgr` and saved markers are LP64 mirrors copied to and from the host structures around each call, the input position also around each guest source callback; guest callbacks run through `APS5_VABI` trampolines. Errors raised inside libjpeg jump back to the export with `__builtin_longjmp`, so no C++ exception crosses libjpeg's frames; the adapter then calls the guest `error_exit`, and one that returns ends the export early. The default `error_exit` that `jpeg_std_error` installs throws `std::runtime_error` where libjpeg would call `exit`. Create faults on bad `cinfo`. A null object, or one not created by `jpeg_CreateDecompress`, throws `std::invalid_argument`. Closes when: compared with the console.

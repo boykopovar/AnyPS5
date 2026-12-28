@@ -142,10 +142,6 @@ CalculationEntry& FindCalculation(unsigned handle, const char* caller) {
     return entry->second;
 }
 
-void RequireDumpStream() {
-    RequireWebKit610("WebCore::CalcExpressionNode::dump(WTF::TextStream&) const");
-}
-
 class CalcExpressionLength final : public CalcExpressionNode {
 public:
     APS5_VABI ~CalcExpressionLength() override = default;
@@ -156,7 +152,6 @@ public:
         return other.Type() == CalcExpressionNodeType::Length && m_length == static_cast<const CalcExpressionLength&>(other).m_length;
     }
     void APS5_VABI Dump(TextStream& stream) const override {
-        RequireDumpStream();
         DumpLength(stream, m_length);
     }
 
@@ -183,7 +178,6 @@ public:
         return m_progress == blend.m_progress && m_from == blend.m_from && m_to == blend.m_to;
     }
     void APS5_VABI Dump(TextStream& stream) const override {
-        RequireDumpStream();
         Write(stream, "blend(");
         DumpLength(stream, m_from);
         Write(stream, ", ");
@@ -236,7 +230,6 @@ public:
         return true;
     }
     void APS5_VABI Dump(TextStream& stream) const override {
-        RequireDumpStream();
         _ZN3WTF10TextStreamlsEPKv(&stream, m_children[0].get());
         Write(stream, " + ");
         _ZN3WTF10TextStreamlsEPKv(&stream, m_children[1].get());

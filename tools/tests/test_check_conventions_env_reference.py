@@ -123,6 +123,12 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
                                                     "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
 
+    def test_fencing_an_existing_row_reports_it_as_removed(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'static bool a = std::getenv("APS5_DOCUMENTED") != nullptr;\n'}
+        head = {DOC: "```markdown\n" + DOC_TEXT + "```\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
     def test_editing_a_description_that_mentions_a_name_keeps_its_row(self):
         base = {DOC: "| `APS5_DOCUMENTED` | presence |\n| `APS5_GONE` | presence | unlike `APS5_DOCUMENTED` |\n",
                 SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}

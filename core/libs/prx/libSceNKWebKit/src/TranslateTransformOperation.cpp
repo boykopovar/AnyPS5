@@ -400,8 +400,8 @@ bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation19isRepresentableIn2DEv(
 void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TranslateTransformOperation* self, NKWebKit::WtfAbi::TextStream& stream) {
     RequirePointer(self, "dump", "this");
     const auto local = ReadOperation(self, __func__);
-    if (local.m_x.isCalculated() || local.m_y.isCalculated() || local.m_z.isCalculated()) NKWebKit::RequireWebKit610(__func__);
     RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
+    RequireWritableGuestBytes(&stream, NKWebKit::WtfAbi::StreamSize(stream), __func__);
     NKWebKit::Lengths::Write(stream, NKWebKit::Transforms::TypeName(NKWebKit::Transforms::TypeFromProgram(ProgramType(local).number)));
     NKWebKit::Lengths::Write(stream, "(");
     NKWebKit::Lengths::DumpLength(stream, Owned(local.m_x));

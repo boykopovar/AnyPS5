@@ -371,7 +371,9 @@ static void TestDumps() {
     Require(Dumped(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE, rect.size) == "width=3 height=4");
     Require(Dumped(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE, rect) == "(1,2) width=3 height=4");
     const std::string rounded = Dumped(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_16FloatRoundedRectE, RoundedRect<TSize>{rect, {{1, 2}, {3, 4}, {5, 6}, {7, 8}}});
-    Require(rounded.starts_with("(1,2) width=3 height=4") && rounded.find("bottom-right width=7 height=8") != std::string::npos);
+    Require(rounded == (sdkVersion < 0x09000000
+        ? "1.00 2.00 3.00 4.00\ntopLeft=1.00 2.00\ntopRight=3.00 4.00\nbottomLeft=5.00 6.00\nbottomRight=7.00 8.00"
+        : "(1,2) width=3 height=4 (top-left width=1 height=2) (top-right width=3 height=4) (bottom-left width=5 height=6) (bottom-right width=7 height=8)"));
     Require(Dumped(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_27AbsolutePositionConstraintsE, AbsoluteConstraints<TSize>{{1, 2}, {3, 4}}).find("(3,4)") != std::string::npos);
     const std::string fixedConstraints = Dumped(&_ZN7WebCorelsERN3WTF10TextStreamERKNS_32FixedPositionViewportConstraintsE, FixedConstraints<TSize>{nullptr, {1, 2}, 5, rect, {5, 6}});
     Require(fixedConstraints.find("(1,2) width=3 height=4") != std::string::npos && fixedConstraints.find("(5,6)") != std::string::npos);

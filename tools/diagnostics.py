@@ -94,7 +94,7 @@ def arguments(argv):
             sub.add_argument("--thread", action="append", default=[])
         if name in ("analyze", "summary", "findings", "compare"):
             sub.add_argument("--address")
-            sub.add_argument("--length", default="1")
+            sub.add_argument("--length")
             sub.add_argument("--top", type=int, default=10)
             sub.add_argument("--budget-ms", type=float)
             if name != "summary":
@@ -110,6 +110,17 @@ def arguments(argv):
                 if name == "analyze":
                     sub.add_argument("--section", choices=engine.SECTIONS)
     options = parser.parse_args(argv)
+    if options.command in ("analyze", "summary", "findings", "compare"):
+        if options.length is None:
+            options.length = "1"
+        elif options.address is None:
+            parser.error("--length needs --address")
+        if options.address is not None:
+            import memory_trace_address as memory
+            try:
+                memory.parse_range(options.address, options.length)
+            except ValueError as error:
+                parser.error(str(error))
     if options.command == "guide":
         if options.against and (not options.input or options.topic not in (None, "compare")):
             parser.error("--against needs --input and the compare topic or no topic")

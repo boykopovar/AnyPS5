@@ -11,13 +11,15 @@
 #include <windows.h>
 #endif
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #include <thread>
 
-static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EINVAL = 22;
 static constexpr int GUEST_CLOCK_MONOTONIC = 4;
 static constexpr int GUEST_CLOCK_THREAD_CPUTIME_ID = 14;
@@ -31,6 +33,16 @@ static constexpr std::int64_t GIVE_UP_NANOS = 10 * NANOS_PER_SECOND;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 static std::int64_t Nanos(int clockId) {
     KernelTimespec time{-1, -1};
     Require(clock_gettime_nid_postfix(clockId, &time) == 0);
@@ -207,8 +219,10 @@ static void ThreadClocksResolveBelowAMicrosecond() {
 int main() {
     int clockId = 0;
     Require(pthread_getcpuclockid_nid_postfix(nullptr, &clockId) == GUEST_EINVAL);
-    Require(pthread_getcpuclockid_nid_postfix(pthread_self_nid_postfix(), nullptr) == GUEST_EFAULT);
-    Require(pthread_getcpuclockid_nid_postfix(pthread_self_nid_postfix(), reinterpret_cast<int*>(0x10)) == GUEST_EFAULT);
+    errno = 71;
+    for (int* bad : {static_cast<int*>(nullptr), reinterpret_cast<int*>(0x10)})
+        Require(Faults([&] { pthread_getcpuclockid_nid_postfix(pthread_self_nid_postfix(), bad); }, "pthread_getcpuclockid"));
+    Require(errno == 71);
     OwnClockFollowsThreadCpuTime();
     OtherThreadClockReadsThatThread();
     ProcessClocksNameOnlyTheGuest();

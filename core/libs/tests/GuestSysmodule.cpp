@@ -64,6 +64,17 @@ bool ThrowsRuntimeError(TFunction function) {
     return false;
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 constexpr std::uint16_t kFiberModuleId = 0x0006;
 constexpr std::uint16_t kUltModuleId = 0x0007;
 constexpr int kInvalidValue = static_cast<int>(0x805A1000);
@@ -699,7 +710,7 @@ int main(int argc, char** argv) {
     Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0x5d);
     Require(libcHandle == -1);
     errno = 71;
-    Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
+    Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
     Require(errno == 71);
     {
         static int hostWriteCalls = 0;
@@ -709,7 +720,7 @@ int main(int argc, char** argv) {
             errno = 99;
         });
         errno = 71;
-        Require(ThrowsRuntimeError([] { sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10)); }));
+        Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
         Require(hostWriteCalls > 0);
         Require(errno == 71);
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
@@ -725,6 +736,10 @@ int main(int argc, char** argv) {
     Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
     Require(libcHandle == 101);
     RequireLibcPaths({"/app0/sce_module/libc.prx"});
+    errno = 71;
+    Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
+    Require(errno == 71);
+    RequireLibcPaths({});
 
     gAppLibcResult = -2;
     gSandboxLibcResult = 102;
