@@ -8,7 +8,7 @@ PORTABILITY = ".github/workflows/emscripten-libraries.yml"
 WORKFLOWS = (".github/workflows/release.yml", PORTABILITY)
 CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
 INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (install|activate) (\S+)')
-RELEASE = re.compile(r"\d+\.\d+\.\d+")
+RELEASE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 class EmsdkPinTests(unittest.TestCase):
@@ -34,6 +34,29 @@ class EmsdkPinTests(unittest.TestCase):
         for name in WORKFLOWS:
             with self.subTest(workflow=name):
                 self.assert_pinned_workflow(self.workflow(name))
+
+    def test_invalid_release_and_setup_order_are_rejected(self):
+        for name in WORKFLOWS:
+            text = self.workflow(name)
+            version = self.clone_version(text)
+            install = f'"$RUNNER_TEMP/emsdk/emsdk" install {version}'
+            activate = f'"$RUNNER_TEMP/emsdk/emsdk" activate {version}'
+            reordered = re.sub(
+                re.escape(install) + r"(\r?\n[ \t]*)" + re.escape(activate),
+                lambda match: activate + match.group(1) + install,
+                text,
+                count=1,
+            )
+            self.assertNotEqual(reordered, text)
+            mutations = {
+                "latest instead of a release tag": text.replace(version, "latest"),
+                "repeated install without activation": text.replace(activate, install, 1),
+                "activation before installation": reordered,
+            }
+            for mutation, changed in mutations.items():
+                with self.subTest(workflow=name, mutation=mutation):
+                    with self.assertRaises(AssertionError):
+                        self.assert_pinned_workflow(changed)
 
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}
