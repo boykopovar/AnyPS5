@@ -446,7 +446,23 @@ int Run(const int argc, char* argv[]) {
             throw Domain::RelinkerException("Executable output would overwrite the input executable");
         if (requestedOutput.filename().empty() || std::filesystem::is_directory(requestedOutput))
             throw Domain::RelinkerException("Executable output is a directory: " + args.outputPath);
-        const std::string absPath = Io::Utf8Path(Io::AbsolutePath(requestedOutput));
+        auto absoluteOutput = Io::AbsolutePath(requestedOutput);
+#ifndef _WIN32
+        const auto outputParent = absoluteOutput.parent_path();
+        if (std::find(outputParent.begin(), outputParent.end(), "..") != outputParent.end()) {
+            std::filesystem::path resolved;
+            for (const auto& component : outputParent) {
+                resolved /= component;
+                if (component == "..") {
+                    resolved = Io::WeaklyCanonicalPath(resolved);
+                } else if (std::filesystem::exists(std::filesystem::symlink_status(resolved)) && !std::filesystem::is_directory(resolved)) {
+                    throw Domain::RelinkerException("Output parent is not a directory: " + Io::Utf8Path(resolved));
+                }
+            }
+            absoluteOutput = resolved / absoluteOutput.filename();
+        }
+#endif
+        const std::string absPath = Io::Utf8Path(absoluteOutput);
 
         struct ExtraExecutable {
             std::string Argument;
@@ -455,7 +471,7 @@ int Run(const int argc, char* argv[]) {
             std::filesystem::path Output;
         };
         std::vector<ExtraExecutable> extraExecutables;
-        const auto outputDirectory = Io::NativePath(absPath).parent_path();
+        const auto outputDirectory = absoluteOutput.parent_path();
         const auto moduleRoot = args.executables.empty() ? std::filesystem::path() : Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
         const auto moduleDirectories = ModuleDirectories(args, moduleRoot);
         for (const auto& executable : args.executables) {
