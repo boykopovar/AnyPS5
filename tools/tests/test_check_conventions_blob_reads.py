@@ -163,47 +163,74 @@ class PartialCloneTests(unittest.TestCase):
         checkout = next(step for step in steps if step.startswith("uses: actions/checkout@"))
         self.assertIn("\n          filter: blob:none\n", checkout)
 
-    def test_workflow_steps_download_every_blob_the_check_reads(self):
+    def findings(self, root, base, head):
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            check = Check(base, head)
+            check.code()
+            check.build()
+            check.repository()
+            check.docs()
+            check.workflows()
+            check.commits()
+        finally:
+            os.chdir(previous)
+        return sorted(check.findings)
+
+    def partial_clone(self, directory, steps):
         if os.name == "nt" or not shutil.which("bash"):
             self.skipTest("the workflow steps run in bash on Linux")
+        source, server, client = (Path(directory) / name for name in ("source", "server.git", "client"))
+        source.mkdir()
+        repository(source, 2)
+
+        def git(*args, cwd=source):
+            return subprocess.run(["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
+                                   "-c", "commit.gpgsign=false", *args],
+                                  cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+        debt = source / "docs/dev/TechnicalDebt.md"
+        debt.write_text("# Project technical debt\n\nPull request line.\n", encoding="utf-8")
+        git("commit", "-qam", "docs: extend the debt index")
+        head = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "target", "base")
+        debt.write_text("# Project technical debt\n\nMain line.\n", encoding="utf-8")
+        git("commit", "-qam", "docs: extend the debt index on main")
+        expected = self.findings(source, "target", head)
+        git("clone", "-q", "--bare", str(source), str(server))
+        for setting in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+            git("config", setting, "true", cwd=server)
+        git("update-ref", "refs/pull/1/head", head, cwd=server)
+        git("symbolic-ref", "HEAD", "refs/heads/target", cwd=server)
+        for ref in git("for-each-ref", "--format=%(refname)", "refs/tags", cwd=server).split():
+            git("update-ref", "-d", ref, cwd=server)
+        git("clone", "-q", "--filter=blob:none", "--branch", "target", server.as_uri(), str(client))
+        environment = dict(os.environ, HEAD_SHA=head)
+        for name in steps:
+            subprocess.run(["bash", "-e", "-c", self.step_script(name)], cwd=client, env=environment,
+                           capture_output=True, check=True)
+        server.rename(server.with_name("gone.git"))
+        return client, head, expected
+
+    def test_workflow_steps_download_every_blob_the_check_reads(self):
         with tempfile.TemporaryDirectory() as directory:
-            source, server, client = (Path(directory) / name for name in ("source", "server.git", "client"))
-            source.mkdir()
-            repository(source, 2)
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source, capture_output=True, text=True, check=True).stdout.strip()
+            client, head, expected = self.partial_clone(directory, (
+                "Fetch pull request objects without checking out its code",
+                "Download the files the check reads in one request"))
+            self.assertIn(EXPECTED[-1], expected)
+            self.assertEqual(self.findings(client, "HEAD", head), expected)
 
-            def git(*args, cwd=None):
-                subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True)
-
-            git("clone", "-q", "--bare", str(source), str(server))
-            for setting in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
-                git("config", setting, "true", cwd=server)
-            git("update-ref", "refs/pull/1/head", head, cwd=server)
-            git("update-ref", "refs/heads/main", "base", cwd=server)
-            git("symbolic-ref", "HEAD", "refs/heads/main", cwd=server)
-            for ref in subprocess.run(["git", "for-each-ref", "--format=%(refname)", "refs/heads/master", "refs/tags"],
-                                      cwd=server, capture_output=True, text=True, check=True).stdout.split():
-                git("update-ref", "-d", ref, cwd=server)
-            git("clone", "-q", "--filter=blob:none", server.as_uri(), str(client))
-            environment = dict(os.environ, HEAD_SHA=head)
-            for name in ("Fetch pull request objects without checking out its code",
-                         "Download the files the check reads in one request"):
-                subprocess.run(["bash", "-e", "-c", self.step_script(name)], cwd=client, env=environment,
-                               capture_output=True, check=True)
+    def test_a_search_that_cannot_read_a_blob_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client, head, _ = self.partial_clone(directory, ("Fetch pull request objects without checking out its code",))
             previous = os.getcwd()
             os.chdir(client)
             try:
-                with patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "1"}):
-                    check = Check("HEAD", head)
-                    check.code()
-                    check.build()
-                    check.repository()
-                    check.docs()
-                    check.workflows()
-                    check.commits()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    check_conventions.grep("-n", "APS5_VABI", head, "--", ":(top)core/libs/prx")
             finally:
                 os.chdir(previous)
-            self.assertEqual(sorted(check.findings), EXPECTED)
 
 
 if __name__ == "__main__":
