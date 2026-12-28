@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -143,7 +144,7 @@ void CensusRetention() {
             waitOffsets[value] = stream.Wait(&labelB, value);
             serials[value] = value <= 8u ? 41u : 42u;
         }
-        next.Flip();
+        const auto flip = next.Flip();
         next.WriteData(&labelA, 1000u);
         next.Wait(&labelB, 1000u);
         std::array<QueueCensusSegment, 2> submitted{{
@@ -153,7 +154,8 @@ void CensusRetention() {
         const auto census = TakeQueueCensus(submitted, 0, {});
         const auto firstCount = std::min<std::size_t>(count, 8u);
         const auto lastCount = std::min<std::size_t>(count > 8u ? count - 8u : 0u, 8u);
-        Check(census.flip && census.labels.total == count, "the census retains the label total and stops counting at the flip");
+        Check(census.flip && census.flipSerial == 42u && census.flipOffset == flip, "the census identifies the terminating flip");
+        Check(census.labels.total == count, "the census retains the label total and stops counting at the flip");
         Check(census.labels.first.size() == firstCount && census.labels.last.size() == lastCount, "the census retains the first and last eight label writes");
         Check(census.waits.total == count, "the census retains the wait total and stops counting at the flip");
         Check(census.waits.first.size() == firstCount && census.waits.last.size() == lastCount, "the census retains the first and last eight waits");
