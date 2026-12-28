@@ -662,8 +662,8 @@ int RunFlip(const std::string& mode) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "direct";
     try {
-        if (!Counted && mode != "window" && mode != "interval" && mode != "scopes") throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
         if (mode == "scopes") return RunScopedWorkers();
+        if (!Counted && mode != "window" && mode != "interval") throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
         if (mode == "direct") return RunDirect();
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();
