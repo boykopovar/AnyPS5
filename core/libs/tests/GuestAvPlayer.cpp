@@ -1723,6 +1723,28 @@ void TestAutoStartKeepsStartedPlayback() {
     Check(startedByTitle, "auto-start won every race against the title's own start");
 }
 
+void TestAudioSeekSampleBoundary() {
+    constexpr std::uint32_t samplesPerFrame = 1024;
+    for (const auto position : {22u, 43u, 64u}) {
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "audio seek init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio seek add source failed");
+        Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio seek enable failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "audio seek no-sync mode rejected");
+        Check(sceAvPlayerJumpToTime(player, position) == 0, "audio seek failed");
+        Check(sceAvPlayerStart(player) == 0, "audio seek start failed");
+        AvPlayerFrameInfo audio{};
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no audio after seek");
+        CheckEnglishAudio(audio);
+        const auto expectedSamples = samplesPerFrame - position * SampleRate / 1000 % samplesPerFrame;
+        Check(audio.timestamp == position, "first sample timestamp differs from seek target");
+        Check(audio.details.audio.size == expectedSamples * 2 * sizeof(std::int16_t), "audio seek trimmed the wrong number of samples");
+        Check(sceAvPlayerClose(player) == 0, "audio seek close failed");
+    }
+}
+
 void TestNonzeroMediaOrigin() {
     auto movie = WebmMovie;
     constexpr std::array<std::uint8_t, 9> clusterTimestamp{0x1f, 0x43, 0xb6, 0x75, 0x43, 0xca, 0xe7, 0x81, 0x00};
@@ -3232,6 +3254,7 @@ int main(int argc, char** argv) {
         TestHandedOutFramesStayIntact();
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
+        TestAudioSeekSampleBoundary();
         TestNonzeroMediaOrigin();
         TestCoarseVideoTimeBaseOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
