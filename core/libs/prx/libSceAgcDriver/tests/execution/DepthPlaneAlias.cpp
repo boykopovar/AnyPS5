@@ -110,6 +110,26 @@ void StencilTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     Require(kept >= StencilWords, "a stencil draw after a write through another address was not stored by the surface that took the plane: " + std::to_string(kept) + " of " + std::to_string(StencilWords) + " words");
 }
 
+void DepthTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    const auto stencils = reinterpret_cast<std::uintptr_t>(MapView(Allocate(2 * StencilBytes), 2 * StencilBytes));
+    const auto physical = Allocate(PlaneBytes);
+    auto* plane = MapView(physical);
+    auto* other = MapView(physical);
+    const auto base = reinterpret_cast<std::uintptr_t>(plane);
+    const Surface first{base, stencils, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const Surface second{base, stencils + StencilBytes, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    DrawOptions options{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
+    Require(Draw(device, shaders, first, options, PlaneExtent, Colors) == PlaneTexels, "the depth draw did not cover the plane");
+    WriteThrough(device, other, Overwritten, Vertex);
+    device.WaitIdle();
+    options.depthWrite = false;
+    Require(Draw(device, shaders, second, options, PlaneExtent, Colors) == PlaneTexels, "the draw without depth writes did not cover the plane");
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes));
+    device.WaitIdle();
+    Require(Held(plane, Overwritten, Vertex) == UnitTexels, "a depth plane another surface took was stored over memory written before through another address: " + std::to_string(Held(plane, Overwritten, Vertex)) + " of " + std::to_string(UnitTexels) + " words are left");
+    Require(Held(plane, 0, 0.5f) == UnitTexels && Held(plane, 2, 0.5f) == UnitTexels, "the surface that took a depth plane did not store the rest of it");
+}
+
 }
 
 int main() {
@@ -155,6 +175,7 @@ int main() {
         store();
         Require(Held(plane, Overwritten, 0.5f) == UnitTexels, "an older depth plane saved through another address kept a newer one from being stored");
         StencilTakenOver(*device, shaders, swizzle);
+        DepthTakenOver(*device, shaders, swizzle);
         std::cout << "depth plane alias tests passed\n";
         return 0;
     } catch (const std::exception& error) {
