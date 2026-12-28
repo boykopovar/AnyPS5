@@ -1315,6 +1315,31 @@ void TestCaptureReadKeepsPendingClear(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestCaptureReadLeavesGcnPlane(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{256, 256};
+    const auto planeBytes = static_cast<std::size_t>(extent.width) * extent.height * 4u;
+    GuestBlock block(planeBytes + 65536u);
+    auto storageContext = context;
+    storageContext.formatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+        *properties = {};
+        properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    };
+    TextureDetiler detiler(storageContext);
+    storageContext.detiler = &detiler;
+    DepthTarget target{block.Address(), 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.gcn = true;
+    target.gcnTileMode = TextureTileMode::kGcnDepth2D64;
+    target.gcnSliceTiles = extent.width / 8u * (extent.height / 8u);
+    target.depthSlicePitch = static_cast<std::uint32_t>(planeBytes);
+    Require(DepthSurfaceView(storageContext, target, true) != VK_NULL_HANDLE, "the PS4 depth fixture must render");
+    Require(DepthPlanesStale(), "the PS4 depth fixture must have pending results");
+    std::vector<std::byte> recorded;
+    const auto planes = ReadHostDepthPlanes([&](std::uint64_t, std::span<const std::byte> bytes) { recorded.insert(recorded.end(), bytes.begin(), bytes.end()); });
+    Require(planes.read == 0u && planes.left == 1u && recorded.empty(), "the capture read recorded a depth plane in a PS4 tile mode instead of counting it left (read " + std::to_string(planes.read) + ", left " + std::to_string(planes.left) + ", " + std::to_string(recorded.size()) + " bytes)");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestUnwatchedStencilRefresh(const Context& context, bool failRefresh) {
     ClearDepthSurfaces(context.device);
     static int storageTag = 0;
@@ -1872,6 +1897,10 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
         TestCaptureReadKeepsPendingClear(context);
         return;
     }
+    if (mode == "capture-gcn-plane") {
+        TestCaptureReadLeavesGcnPlane(context);
+        return;
+    }
     Require(mode.empty(), "unknown depth surface test mode");
     TestFailedPlaneCopyConstruction(context);
     TestD16StencilFallback(context);
@@ -1901,6 +1930,7 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestReadOnlyStalePlaneFlush(context);
     TestPartiallyResidentPlanes(context);
     TestCaptureReadKeepsPendingClear(context);
+    TestCaptureReadLeavesGcnPlane(context);
     constexpr std::uint64_t depth32 = 0x40000000;
     constexpr std::uint64_t depth16 = 0x50000000;
     constexpr std::uint64_t depthStencil = 0x60000000;
