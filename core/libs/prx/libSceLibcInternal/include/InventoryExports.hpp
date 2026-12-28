@@ -17,13 +17,10 @@ extern "C" {
 void APS5_VABI libSceLibcInternalInventory_019_nid_no_patch(LibcException::SystemErrorObject* self, LibcException::ErrorCode code, const char* message);
 void APS5_VABI libSceLibcInternalInventory_021_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_022_nid_no_patch(void* self);
-int APS5_VABI libSceLibcInternalInventory_023_nid_no_patch();
 void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5_LockEv_nid_postfix(void* self);
-int APS5_VABI libSceLibcInternalInventory_025_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_026_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_027_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_028_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_029_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_030_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_031_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_032_nid_no_patch();
