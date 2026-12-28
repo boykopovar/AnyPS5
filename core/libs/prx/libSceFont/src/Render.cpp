@@ -81,29 +81,35 @@ RenderSurfaceSystemUse* SurfaceSystemUse(FontRenderSurface* surface) {
 }
 
 bool SurfaceScaleFrame(FontRenderSurface* surface, const StyleStateBlock& base, StyleStateBlock& state, int& rc) {
-    if (!surface || (surface->styleFlag & 0x1) == 0) return false;
-    const FontStyleFrame* frame = SurfaceSystemUse(surface)->styleframe;
+    if (!surface) return false;
+    FontRenderSurface localSurface{};
+    if (!GuestCopyIn_nid_no_patch(&localSurface, surface, sizeof(localSurface))) return false;
+    if ((localSurface.styleFlag & 0x1) == 0) return false;
+    const auto* sys = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
+    const FontStyleFrame* frame = sys->styleframe;
     if (!frame) return false;
+    FontStyleFrame localFrame{};
+    if (!GuestCopyIn_nid_no_patch(&localFrame, frame, sizeof(localFrame))) return false;
     StyleStateBlock frameScale{};
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
-        frameScale.dpi_x = frame->hDpi;
-        frameScale.dpi_y = frame->vDpi;
-        frameScale.scale_unit = frame->scaleUnit;
-        frameScale.scale_w = frame->scalePixelW;
-        frameScale.scale_h = frame->scalePixelH;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
+        frameScale.dpi_x = localFrame.hDpi;
+        frameScale.dpi_y = localFrame.vDpi;
+        frameScale.scale_unit = localFrame.scaleUnit;
+        frameScale.scale_w = localFrame.scalePixelW;
+        frameScale.scale_h = localFrame.scalePixelH;
     } else {
         if (base.scale_unit == 0) return false;
         StyleStateBlock combined{};
-        frameScale = *ApplyStyleFrame(&base, frame, combined);
+        frameScale = *ApplyStyleFrame(&base, &localFrame, combined);
         if (frameScale.dpi_x == base.dpi_x && frameScale.dpi_y == base.dpi_y) return false;
     }
     state = {};
     state.dpi_x = frameScale.dpi_x;
     state.dpi_y = frameScale.dpi_y;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SLANT) != 0) state.slant_ratio = frame->slantRatio;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
-        state.effect_weight_x = frame->effectWeightX;
-        state.effect_weight_y = frame->effectWeightY;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SLANT) != 0) state.slant_ratio = localFrame.slantRatio;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
+        state.effect_weight_x = localFrame.effectWeightX;
+        state.effect_weight_y = localFrame.effectWeightY;
     }
     rc = StyleStateGetScalePixel(&frameScale, &state.scale_w, &state.scale_h);
     return true;
@@ -423,7 +429,9 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
             if (preRc == SCE_FONT_OK) preRc = ComputeHorizontalLayout(fontHandle, &frameState, layout);
             if (preRc == SCE_FONT_OK) {
                 baseline = LoadFloat(layout, HORIZONTAL_BASELINE);
-                SurfaceSystemUse(surface)->catchedScale = baseline;
+                GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<std::uint8_t*>(surface) + offsetof(FontRenderSurface, reserved_q) + offsetof(RenderSurfaceSystemUse, catchedScale),
+                    &baseline, sizeof(baseline));
             }
         }
         yUsed = y + baseline;
@@ -437,7 +445,9 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
             if (preRc == SCE_FONT_OK) preRc = ComputeVerticalLayout(fontHandle, &frameState, layout);
             if (preRc == SCE_FONT_OK) {
                 offset = LoadFloat(layout, VERTICAL_BASELINE_OFFSET_X);
-                SurfaceSystemUse(surface)->catchedScale = offset;
+                GuestCopyOut_nid_no_patch(
+                    reinterpret_cast<std::uint8_t*>(surface) + offsetof(FontRenderSurface, reserved_q) + offsetof(RenderSurfaceSystemUse, catchedScale),
+                    &offset, sizeof(offset));
             } else {
                 preRc = CachedColumnOffset(fontHandle, font, offset);
             }
