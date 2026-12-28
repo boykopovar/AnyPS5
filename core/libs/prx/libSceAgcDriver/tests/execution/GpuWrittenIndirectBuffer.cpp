@@ -721,11 +721,15 @@ void WaitWrittenBeforeReopen(const GuestBlock& block) {
     Require(sceAgcDriverSubmitDcb(&firstDcb) == 0 && sceAgcDriverSubmitDcb(&secondDcb) == 0, name + ": the submissions failed");
     Store(block, GateOffset, 1);
     AwaitBlockedOn(label, name);
+    std::atomic<bool> entered{false};
     std::atomic<bool> reopened{false};
     std::thread reopen([&] {
+        entered.store(true);
+        entered.notify_one();
         AgcDriverWaitForVideoOutReopen_nid_no_patch(Handle, label, sizeof(std::uint32_t));
         reopened.store(true);
     });
+    entered.wait(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool early = reopened.load();
     Store(block, LabelOffset, 1);
