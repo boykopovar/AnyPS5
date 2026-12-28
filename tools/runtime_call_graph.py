@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import performance_capture
 import trace_digest
 
 
@@ -54,8 +55,8 @@ def _rank(edge):
 
 def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        value = performance_capture.strict_json(Path(path).read_bytes(), str(path))
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
     return validate_graph(value, path, limit=limit, consumer=consumer, provider=provider, library=library,
                           unresolved_only=unresolved_only)
@@ -136,12 +137,78 @@ def report(graph, limit=None, consumer=None, provider=None, library=None, unreso
     return "\n".join(lines) + "\n"
 
 
+def compare_graphs(baseline, current):
+    destinations = [{}, {}]
+    unresolved = [[], []]
+    for index, graph in enumerate((baseline, current)):
+        for edge in graph["edges"]:
+            consumer, provider = edge["consumer"], edge["provider"]
+            if consumer["module"] is None or provider["module"] is None:
+                unresolved[index].append(edge)
+                continue
+            key = (consumer["module"], consumer["offset"], edge["import"]["library"], edge["import"]["name"])
+            destinations[index].setdefault(key, set()).add((provider["module"], provider["offset"]))
+
+    changes = []
+    for key in sorted(destinations[0].keys() | destinations[1].keys()):
+        old = destinations[0].get(key, set())
+        new = destinations[1].get(key, set())
+        added, removed = sorted(new - old), sorted(old - new)
+        if added or removed:
+            consumer_module, consumer_offset, library, name = key
+            changes.append({"consumer": {"module": consumer_module, "offset": consumer_offset},
+                            "import": {"library": library, "name": name},
+                            "added": [{"module": module, "offset": offset} for module, offset in added],
+                            "removed": [{"module": module, "offset": offset} for module, offset in removed]})
+    return {"baseline": {"total_calls": baseline["total_calls"],
+                         "dropped_callsite_events": baseline["dropped_callsite_events"]},
+            "current": {"total_calls": current["total_calls"],
+                        "dropped_callsite_events": current["dropped_callsite_events"]},
+            "changes": changes, "unresolved": {"baseline": unresolved[0], "current": unresolved[1]}}
+
+
+def comparison_report(comparison):
+    before, after = comparison["baseline"], comparison["current"]
+    lines = ["# Runtime import destination comparison", "",
+             f"Dropped callsite events: baseline {before['dropped_callsite_events']}; "
+             f"current {after['dropped_callsite_events']}.", ""]
+    changes = comparison["changes"]
+    if not changes:
+        lines.extend(["No resolved import destinations changed.", ""])
+    else:
+        lines.extend(["| Consumer | Import | Added providers | Removed providers |",
+                      "| --- | --- | --- | --- |"])
+        for change in changes:
+            consumer = _image_label(change["consumer"])
+            imported = change["import"]["library"] + " / " + change["import"]["name"]
+            added = ", ".join(_image_label(image) for image in change["added"]) or "—"
+            removed = ", ".join(_image_label(image) for image in change["removed"]) or "—"
+            lines.append("| " + _cell(consumer) + " | " + _cell(imported) + " | " +
+                         _cell(added) + " | " + _cell(removed) + " |")
+        lines.append("")
+    unresolved = comparison["unresolved"]
+    lines.extend(["## Unresolved evidence", "",
+                  f"Baseline: {len(unresolved['baseline'])} unresolved edges; "
+                  f"current: {len(unresolved['current'])} unresolved edges.", ""])
+    for label in ("baseline", "current"):
+        if unresolved[label]:
+            lines.extend([f"### {label.title()}", "", "| Calls | Consumer | Import | Provider |",
+                          "| ---: | --- | --- | --- |"])
+            for edge in unresolved[label]:
+                imported = edge["import"]["library"] + " / " + edge["import"]["name"]
+                lines.append("| " + str(edge["calls"]) + " | " + _cell(_image_label(edge["consumer"])) +
+                             " | " + _cell(imported) + " | " + _cell(_image_label(edge["provider"])) + " |")
+            lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="summarize actual imported-function providers observed by APS5_TRACE_CALLS")
     parser.add_argument("graph", type=Path, help="JSON written through APS5_TRACE_CALLS_GRAPH_FILE")
+    parser.add_argument("--compare", type=Path, help="compare this graph against the positional baseline graph")
     parser.add_argument("--consumer", help="keep edges from this loaded consumer module")
     parser.add_argument("--provider", help="keep edges resolved in this host provider module")
     parser.add_argument("--library", help="keep imports from this guest library")
@@ -151,9 +218,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
+    if args.compare is not None and (args.consumer is not None or args.provider is not None or args.library is not None
+                                     or args.limit is not None or args.unresolved):
+        parser.error("--compare cannot be combined with graph filters or --limit")
     try:
         graph = load_graph(args.graph, limit=args.limit, consumer=args.consumer, provider=args.provider,
                            library=args.library, unresolved_only=args.unresolved)
+        if args.compare is not None:
+            comparison = compare_graphs(graph, load_graph(args.compare))
+            sys.stdout.write((json.dumps(comparison, ensure_ascii=False, indent=2) + "\n")
+                             if args.json else comparison_report(comparison))
+            return 0
         if args.json:
             sys.stdout.write(json.dumps(graph, ensure_ascii=False, indent=2) + "\n")
         else:

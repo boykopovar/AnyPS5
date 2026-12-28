@@ -3,9 +3,12 @@
 
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <vector>
 
 namespace File {
+
+class PipeSignal;
 
 enum class FcntlArgument { None, Int, Pointer };
 
@@ -17,23 +20,26 @@ int Ioctl(int fd, std::uint64_t request, void* argument);
 int DuplicateFrom(int fd, int start);
 void RememberDescriptor(int fd, int openFlags, bool fixedSizeWrites = false);
 bool HasFixedSizeWrites(int fd);
-void RememberPipe(int fd, int openFlags = 0);
+void RememberPipe(int reader, int writer, int openFlags);
+std::shared_ptr<PipeSignal> PipeSignalOf(int fd);
 void ShareDescriptor(int from, int to);
 void ForgetDescriptor(int fd);
 int PipeProcessGroup(int fd);
 int SetPipeProcessGroup(int fd, int group);
 bool Appends(int fd);
+bool SyncsWrites(int fd);
 void SyncWrites(int fd);
 
 class WriteSync {
 public:
-    explicit WriteSync(int fd) : _fd(fd), _exceptions(std::uncaught_exceptions()) {}
+    explicit WriteSync(int fd) : _fd(fd), _syncs(SyncsWrites(fd)), _exceptions(std::uncaught_exceptions()) {}
     ~WriteSync() noexcept(false) {
-        if (std::uncaught_exceptions() == _exceptions) SyncWrites(_fd);
+        if (_syncs && std::uncaught_exceptions() == _exceptions) SyncWrites(_fd);
     }
 
 private:
     int _fd;
+    bool _syncs;
     int _exceptions;
 };
 bool IsVnode(int fd);

@@ -92,14 +92,14 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     for (const auto& header : originalHeaders) {
-        if (header.Type != 0x6474e550) continue;
+        if (header.Type != 0x6474e550 || header.FileSize == 0) continue;
         std::vector<std::uint8_t> metadata(4);
         Io::WriteU32(metadata, 0, image.GetRva(header.MappedAddress, header.FileSize));
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     WindowsTlsLayout tlsLayout;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;

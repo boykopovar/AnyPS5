@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <atomic>
 #include <cstdlib>
@@ -74,7 +75,7 @@ int main() {
     _Mtx_destroy_nid_postfix(&recMutex);
     Require(_Mtx_trylock_nid_postfix(&recMutex) == 4);
 
-    RequireThrows<std::invalid_argument>([] {
+    RequireThrows<GuestFaultError>([] {
         _Mtx_init_with_name_nid_postfix(nullptr, plain, "NullHandle");
     });
     RequireThrows<std::runtime_error>([] {

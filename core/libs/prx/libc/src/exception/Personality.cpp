@@ -18,7 +18,7 @@ bool ValidActions(_Unwind_Action actions, bool allowHandlerFrame) {
 
 }
 
-extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(
+extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_no_patch(
     int version, _Unwind_Action actions, std::uint64_t exceptionClass,
     _Unwind_Exception* exception, _Unwind_Context* context
 ) {
@@ -115,6 +115,11 @@ extern "C" _Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(
     if (actions & _UA_SEARCH_PHASE) return _URC_HANDLER_FOUND;
     if (actions & _UA_HANDLER_FRAME) LibcException::Terminate();
     return _URC_CONTINUE_UNWIND;
+}
+
+
+_Unwind_Reason_Code APS5_VABI __gxx_personality_v0_nid_postfix(int version, _Unwind_Action actions, std::uint64_t exceptionClass, _Unwind_Exception* exception, _Unwind_Context* context) {
+    return __gxx_personality_v0_nid_no_patch(version, actions, exceptionClass, exception, context);
 }
 
 extern "C" _Unwind_Reason_Code APS5_VABI __gcc_personality_v0_nid_postfix(
