@@ -57,6 +57,7 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    bool carried = false;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -187,6 +188,8 @@ void SetImportRetireCredit(bool enabled);
 // that heap: the other half stays for the buffers, mirrors and textures that share it.
 std::uint64_t HostImportBudget(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t physicalBytes);
 void SetHostImportMaxBytes(std::uint64_t bytes);
+void SetHostImportPieceBytes(std::uint64_t bytes);
+std::uint64_t CarriedHostImports();
 std::uint64_t HostImportLiveBytes();
 // A flip ends a frame: an import used in the current or the previous frame is never evicted for another one.
 void NoteHostImportFrame();
@@ -392,6 +395,15 @@ struct HeapMirrorHold {
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
+struct AddressTableRegion {
+    ShaderRecompiler::BdaAbi::Range range;
+    bool overlay = false;
+};
+struct AddressTableInputs {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    std::vector<ShaderRecompiler::BdaAbi::Range> regions;
+};
+AddressTableInputs AddressTableInputsOver(std::span<const ShaderRecompiler::BdaAbi::Range> space, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const AddressTableRegion> regions);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
@@ -546,6 +558,7 @@ public:
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
     void MarkDirectWrites(const Recorder& recorder, bool copyBacksOwed = false) const;
+    void PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except = {}) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
