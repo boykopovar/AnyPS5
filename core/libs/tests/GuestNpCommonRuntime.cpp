@@ -1,5 +1,7 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 
 #include <algorithm>
@@ -211,6 +213,37 @@ void UseAllocator(const NpAllocator& allocator) {
     Require(block != nullptr && block[63] == 0x5A, "reallocation keeps the contents");
     allocator.release(block, allocator.context);
     allocator.release(nullptr, allocator.context);
+}
+
+std::size_t AvailableFlexibleMemory() {
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0, "the flexible memory budget is readable");
+    return available;
+}
+
+void TestRefusedMemoryHeaps() {
+    const auto available = AvailableFlexibleMemory();
+    void* other = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&other, 0x4000, 3, 0, "np-other") == 0, "another mapping is made");
+    *static_cast<int*>(other) = 71;
+    const auto remaining = AvailableFlexibleMemory();
+    const std::string longName(32, 'n');
+    for (void* const address : {static_cast<void*>(nullptr), other}) {
+        NpMemoryHeap heap {};
+        heap.memory.address = address;
+        const auto refused = [&](std::uint64_t size, const char* name, int error, int code) {
+            errno = 0;
+            Require(sceNpMemoryHeapInit(&heap, size, name) == error && errno == code, "a memory heap reports why it was refused");
+            Require(heap.memory.address == address && heap.memory.size == 0 && heap.heap.mspace == nullptr, "a refused memory heap is left alone");
+            Require(AvailableFlexibleMemory() == remaining, "a refused memory heap keeps no memory");
+            Require(*static_cast<int*>(other) == 71, "a refused memory heap leaves other mappings alone");
+        };
+        refused(0x10000, longName.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+        refused(0x10000, nullptr, SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(0x10000, reinterpret_cast<const char*>(0x10), SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(remaining + 0x4000, "np-test", SCE_KERNEL_ERROR_ENOMEM, 0);
+    }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(other), 0x4000) == 0 && AvailableFlexibleMemory() == available, "the other mapping is released");
 }
 
 void TestHeaps() {
@@ -2910,6 +2943,7 @@ int main(int argc, char** argv) {
     TestSharedEventFlags();
     TestThreads();
     TestConditionWakeups();
+    TestRefusedMemoryHeaps();
     TestHeaps();
     TestObjects();
     TestAllocatorEx();
