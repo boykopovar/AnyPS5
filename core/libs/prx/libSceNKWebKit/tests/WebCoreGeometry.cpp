@@ -1,6 +1,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,11 +14,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <malloc.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <emmintrin.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -732,6 +737,10 @@ static std::size_t LiveHeapBytes() {
         if (entry._useflag == _USEDENTRY) bytes += entry._size;
     }
     return bytes;
+#elif defined(__APPLE__)
+    malloc_statistics_t statistics{};
+    malloc_zone_statistics(nullptr, &statistics);
+    return statistics.size_in_use;
 #else
     return mallinfo2().uordblks;
 #endif
@@ -1412,6 +1421,7 @@ static void TestCalculateBackendSize() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestFloatPoint();
     TestFloatSize();
     TestFloatSizeFromIntSize();

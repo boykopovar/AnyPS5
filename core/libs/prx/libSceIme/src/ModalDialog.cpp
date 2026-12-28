@@ -17,6 +17,13 @@ constexpr std::uint8_t StickHigh = 192;
 constexpr std::uint32_t StickLeft = 0x80000000;
 constexpr std::uint32_t StickRight = 0x40000000;
 
+std::uint32_t PadButtons(const ImeHostPad& pad) {
+    std::uint32_t now = pad.buttons;
+    if (pad.leftX < StickLow) now |= StickLeft;
+    if (pad.leftX > StickHigh) now |= StickRight;
+    return now;
+}
+
 struct Session {
     std::uint32_t owner = ModalDialogAnyOwner;
     ModalDialogState state = ModalDialogState::Idle;
@@ -27,6 +34,11 @@ struct Session {
     bool armed = false;
     bool drawn = false;
     std::chrono::steady_clock::time_point openedAt;
+
+    void DisarmPad(const ImeHostPad& pad) {
+        held = PadButtons(pad);
+        armed = false;
+    }
 };
 
 std::mutex g_mutex;
@@ -68,6 +80,11 @@ void Apply(Session& session, ModalDialogInputKind kind) {
     }
 }
 
+}
+
+void DisarmModalPad(const ImeHostPad& pad) {
+    std::lock_guard lock(g_mutex);
+    g_session.DisarmPad(pad);
 }
 
 extern "C" {
@@ -153,16 +170,13 @@ void ModalDialogPublishInput_nid_postfix(ModalDialogInputKind kind) {
 void ModalDialogPublishPad_nid_postfix(const ImeHostPad& pad) {
     std::lock_guard lock(g_mutex);
     if (InputOwnedByIme()) {
-        g_session.held = 0;
-        g_session.armed = false;
+        g_session.DisarmPad(pad);
         return;
     }
     Session& session = g_session;
     Expire(session);
     if (session.state != ModalDialogState::Showing) return;
-    std::uint32_t now = pad.buttons;
-    if (pad.leftX < StickLow) now |= StickLeft;
-    if (pad.leftX > StickHigh) now |= StickRight;
+    const auto now = PadButtons(pad);
     const std::uint32_t pressed = now & ~session.held;
     session.held = now;
     if ((now & (PadButtonCross | PadButtonCircle)) == 0) session.armed = true;
