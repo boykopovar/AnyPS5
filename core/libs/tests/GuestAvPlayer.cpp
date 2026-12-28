@@ -1866,6 +1866,28 @@ void TestJumpPastTheLatestTimeReportsTheDuration() {
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
+void TestPausedVideoAfterAudioFirstJump(AvPlayerInternal* player, Events& events) {
+    Check(sceAvPlayerResume(player) == 0, "resume before jump failed");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerJumpToTime(player, 300) == 0, "jump failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
+    AvPlayerFrameInfo audio{};
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "no audio after jump");
+    Check(audio.timestamp >= 300, "audio before jump target");
+    Check(sceAvPlayerPause(player) == 0, "pause after jump failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "paused jump frame blocked after audio");
+    CheckVideoFrame(frame);
+    Check(frame.timestamp >= 300 && frame.timestamp <= 367, "paused jump landed at " + std::to_string(frame.timestamp));
+    const auto preview = frame.timestamp;
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, static_cast<double>(preview + 50));
+    Check(!sceAvPlayerGetVideoDataEx(player, &frame), "second video frame delivered while paused");
+    Check(!sceAvPlayerGetAudioData(player, &audio), "audio delivered while paused");
+    Check(sceAvPlayerResume(player) == 0, "resume after jump failed");
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "video stalled after resume");
+    Check(frame.timestamp > preview, "video did not advance after resume");
+}
+
 void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Events events;
     auto init = InitData(&events);
@@ -1883,6 +1905,7 @@ void TestPausedPreparationAfterAudioStarts(std::uint32_t syncMode) {
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "first video frame blocked during paused preparation after audio started");
     CheckVideoFrame(frame);
     Check(!sceAvPlayerGetVideoDataEx(player, &frame), "paused preparation delivered more than the initial video frame");
+    TestPausedVideoAfterAudioFirstJump(player, events);
     Check(sceAvPlayerClose(player) == 0, "close failed");
 }
 
