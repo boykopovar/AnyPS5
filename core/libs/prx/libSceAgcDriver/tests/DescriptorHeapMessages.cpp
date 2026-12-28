@@ -167,6 +167,22 @@ void CheckConstrainedViewLimits() {
         rejected = true;
     }
     Require(rejected, "a 49-descriptor limit accepted a second view");
+
+    context.descriptorIndexingLimits.maxUpdateAfterBindDescriptorsInAllPools = 50u;
+    const auto layoutsBeforeTwoViews = layoutCreates;
+    DescriptorHeap twoViewHeap(context, {8u, 8u, 8u});
+    Require(lastPoolMaxSets == 2u, "a 50-descriptor limit did not create exactly two view slots");
+    const auto* first = &twoViewHeap.Layout(VK_SHADER_STAGE_VERTEX_BIT);
+    twoViewHeap.Layout(VK_SHADER_STAGE_FRAGMENT_BIT);
+    Require(&twoViewHeap.Layout(VK_SHADER_STAGE_VERTEX_BIT) == first, "reusing a stage mask consumed another view");
+    rejected = false;
+    try {
+        twoViewHeap.Layout(VK_SHADER_STAGE_COMPUTE_BIT);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a 50-descriptor limit accepted a third distinct view");
+    Require(layoutCreates == layoutsBeforeTwoViews + 2u, "a repeated or rejected stage mask created an extra layout");
 }
 
 }
