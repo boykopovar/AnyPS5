@@ -63,6 +63,14 @@ public:
         Require(mprotect(allocation + page, page, PROT_READ) == 0);
 #endif
     }
+    void ReadableAfter() {
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(allocation + page * 2, page, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(allocation + page * 2, page, PROT_READ) == 0);
+#endif
+    }
     void NoAccess() {
 #ifdef _WIN32
         DWORD previous;
