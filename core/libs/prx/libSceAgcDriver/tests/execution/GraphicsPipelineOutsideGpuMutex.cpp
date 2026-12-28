@@ -122,7 +122,8 @@ std::jthread HoldDrawCommitsUntilBuiltAhead() {
     static std::latch released(1);
     AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([] { released.wait(); }, {});
     return std::jthread([] {
-        for (int waited = 0; waited < 10000 && AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts().builtAhead < Groups; ++waited) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < limit && AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts().builtAhead < Groups) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         released.count_down();
     });
 }
