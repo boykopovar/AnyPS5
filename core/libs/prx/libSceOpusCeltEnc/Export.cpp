@@ -77,7 +77,7 @@ int encoderError(std::uint32_t offset) {
 
 std::uint32_t guestStateWord(const void* state, std::size_t offset) {
     std::uint32_t word = 0;
-    if (!GuestCopyIn_nid_no_patch(&word, static_cast<const std::uint8_t*>(state) + offset, sizeof word)) throw std::runtime_error("OpusCeltEnc: unreadable state");
+    if (!GuestCopyIn_nid_no_patch(&word, static_cast<const std::uint8_t*>(state) + offset, sizeof word)) GuestFault_nid_no_patch(__func__);
     return word;
 }
 

@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "unicode/putil.h"
+#include <atomic>
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -284,6 +285,63 @@ void GuestPointers() {
     u_setDataDirectory_nid_postfix(nullptr);
 }
 
+std::array<int, 16> calls;
+std::size_t nextCall;
+std::atomic<int> concurrentCalls{};
+
+template<int Id>
+std::int8_t APS5_VABI RecordCleanup() {
+    Require(nextCall < calls.size());
+    calls[nextCall++] = Id;
+    return Id % 2;
+}
+
+std::int8_t APS5_VABI RegisterDuringCleanup() {
+    Require(std::string(u_getDataDirectory_nid_postfix()) == "/app0/cleanup");
+    ucln_registerCleanup_nid_postfix(1, RecordCleanup<11>);
+    ucln_registerCleanup_nid_postfix(5, RecordCleanup<15>);
+    return RecordCleanup<1>();
+}
+
+std::int8_t APS5_VABI CountCleanup() {
+    ++concurrentCalls;
+    return 0;
+}
+
+void LibraryCleanup() {
+    u_cleanup_nid_postfix();
+    ucln_registerCleanup_nid_postfix(7, RecordCleanup<2>);
+    ucln_registerCleanup_nid_postfix(7, RecordCleanup<7>);
+    ucln_registerCleanup_nid_postfix(0, RecordCleanup<0>);
+    ucln_registerCleanup_nid_postfix(2, RecordCleanup<2>);
+    ucln_cleanupOne_nid_postfix(2);
+    ucln_cleanupOne_nid_postfix(2);
+    Require(nextCall == 1 && calls[0] == 2);
+    ucln_registerCleanup_nid_postfix(3, RecordCleanup<3>);
+    ucln_registerCleanup_nid_postfix(3, nullptr);
+    ucln_registerCleanup_nid_postfix(5, RecordCleanup<5>);
+    ucln_registerCleanup_nid_postfix(1, RegisterDuringCleanup);
+    ucln_registerCleanup_nid_postfix(-1, RecordCleanup<9>);
+    ucln_registerCleanup_nid_postfix(8, RecordCleanup<9>);
+    u_setDataDirectory_nid_postfix("/app0/cleanup");
+    u_cleanup_nid_postfix();
+    Require(nextCall == 5 && calls[1] == 0 && calls[2] == 1 && calls[3] == 15 && calls[4] == 7);
+    Require(std::string(u_getDataDirectory_nid_postfix()).empty());
+    u_cleanup_nid_postfix();
+    Require(nextCall == 5);
+    RequireThrows([] { ucln_cleanupOne_nid_postfix(-1); });
+    RequireThrows([] { ucln_cleanupOne_nid_postfix(8); });
+
+    ucln_registerCleanup_nid_postfix(4, CountCleanup);
+    std::array<std::thread, 8> threads;
+    for (auto& worker : threads) worker = std::thread([] { ucln_cleanupOne_nid_postfix(4); });
+    for (auto& worker : threads) worker.join();
+    Require(concurrentCalls == 1);
+    ucln_registerCleanup_nid_postfix(4, CountCleanup);
+    u_cleanup_nid_postfix();
+    Require(concurrentCalls == 2);
+}
+
 void Cleanup() {
     std::int32_t status = 0;
     u_cleanup_nid_postfix();
@@ -358,6 +416,58 @@ void APS5_VABI LoggingRelease(const void* context, void* buffer) {
     ++g_log.releases;
     g_log.context = context;
     g_log.lastRelease = buffer;
+}
+
+void ObjectMemory() {
+    int marker = 0;
+    std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(&marker, LoggingAllocate, LoggingReallocate, LoggingRelease, &status);
+    Require(status == 0);
+    g_log = {};
+    auto* object = _ZN6icu_687UMemorynwEm_nid_postfix(sizeof(void*));
+    Require(object == g_arena && g_log.lastSize == sizeof(void*) && g_log.context == &marker);
+    std::memset(g_arena, 0xab, sizeof(g_arena));
+    _ZN6icu_687UObjectC1Ev_nid_postfix(object);
+    Require(g_arena[sizeof(void*)] == 0xab);
+    struct Slots {
+        void (APS5_VABI* destroy)(void*);
+        void (APS5_VABI* dispose)(void*);
+        const void* (APS5_VABI* classId)(const void*);
+    };
+    const void* addressPoint = nullptr;
+    std::memcpy(&addressPoint, object, sizeof(addressPoint));
+    Slots slots{};
+    std::memcpy(&slots, addressPoint, sizeof(slots));
+    Require(slots.classId(object) == nullptr);
+    Require(_ZNK6icu_687UObject17getDynamicClassIDEv_nid_postfix(object) == nullptr);
+    Require(_ZN6icu_687UMemoryaSERKS0__nid_postfix(object, &marker) == object);
+    Require(std::memcmp(&addressPoint, object, sizeof(addressPoint)) == 0);
+    uprv_deleteUObject_nid_postfix(object);
+    Require(g_log.releases == 1 && g_log.lastRelease == object && g_log.context == &marker);
+    _ZN6icu_687UMemorydlEPv_nid_postfix(nullptr);
+    _ZN6icu_687UMemorydaEPv_nid_postfix(nullptr);
+    auto* zero = _ZN6icu_687UMemorynaEm_nid_postfix(0);
+    Require(zero == uprv_malloc_nid_postfix(0) && zero != nullptr);
+    _ZN6icu_687UMemorydaEPv_nid_postfix(zero);
+    Require(g_log.allocations == 1 && g_log.releases == 1);
+    auto* array = _ZN6icu_687UMemorynaEm_nid_postfix(96);
+    Require(array == g_arena && g_log.allocations == 2 && g_log.lastSize == 96);
+    _ZN6icu_687UMemorydaEPv_nid_postfix(array);
+    Require(g_log.releases == 2 && g_log.lastRelease == array);
+    alignas(void*) unsigned char storage[sizeof(void*)]{};
+    _ZN6icu_687UObjectC1Ev_nid_postfix(storage);
+    slots.destroy(storage);
+    _ZN6icu_687UObjectC1Ev_nid_postfix(storage);
+    _ZN6icu_687UObjectD2Ev_nid_postfix(storage);
+    Require(g_log.releases == 2);
+    RequireThrows([] { _ZN6icu_687UObjectC1Ev_nid_postfix(nullptr); });
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(&marker, Allocate_nid_no_patch, Reallocate_nid_no_patch, Release_nid_no_patch, &status);
+    Require(status == 0);
+    Require(_ZN6icu_687UMemorynwEm_nid_postfix(12) == nullptr);
+    Require(_ZN6icu_687UMemorynaEm_nid_postfix(24) == nullptr);
+    u_cleanup_nid_postfix();
 }
 
 void UprvMemoryWithUserFunctions() {
@@ -475,9 +585,11 @@ int main() {
     Memory();
     UprvMemoryWithUserFunctions();
     UprvMemoryWithDefaultHeap();
+    ObjectMemory();
     DataDirectory();
     TimeZoneDirectory();
     GuestPointers();
+    LibraryCleanup();
     Cleanup();
     std::puts("ICU configuration tests passed");
 }

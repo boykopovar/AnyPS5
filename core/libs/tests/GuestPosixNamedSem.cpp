@@ -61,6 +61,10 @@ static void CheckNames() {
     REQUIRE(OpenFails("/anyps5-named-flags", O_CREAT_FLAG | 0x2, GUEST_EINVAL));
     REQUIRE(OpenFails("/anyps5-named-missing", 0, GUEST_ENOENT));
     REQUIRE(OpenFails("/anyps5-named-missing", O_EXCL_FLAG, GUEST_ENOENT));
+    REQUIRE(OpenFails("/anyps5-named/below", 0, GUEST_ENOENT));
+    REQUIRE(OpenFails("/anyps5-named/below", O_EXCL_FLAG, GUEST_ENOENT));
+    REQUIRE(UnlinkFails("/anyps5-named/below", GUEST_ENOENT));
+    REQUIRE(Throws([] { sem_open_nid_postfix("/anyps5-named/below", O_CREAT_FLAG, 0600, 1); }));
     const std::string longPath = "/" + std::string(1015, 'p');
     REQUIRE(OpenFails(longPath.c_str(), O_CREAT_FLAG, GUEST_ENAMETOOLONG));
     REQUIRE(UnlinkFails(longPath.c_str(), GUEST_ENAMETOOLONG));
