@@ -13,7 +13,3 @@
 # libSceAppChecker
 
 ## remove aerolib symbol database
-
-# libSceHubAppUtil
-
-## remove PS5 3.20 export inventory

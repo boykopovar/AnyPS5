@@ -13,7 +13,6 @@
 #include "Recompiler.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
-#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -35,6 +34,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -365,9 +365,14 @@ void MetadataPassTests(AgcDriver::VulkanDevice& device, Block& block, Block& key
     }
 }
 
-bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
+struct FillCases {
+    std::size_t tried = 0;
+    std::size_t recorded = 0;
+};
+
+FillCases PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels, std::uint32_t seed) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
-    std::uint32_t seed = 2000;
+    FillCases cases;
     for (const auto& [swap, drawn] : swaps) {
         for (const auto& item : OneChannelDifferentCases) {
             const auto color = DecodeTarget(block, keys, swap);
@@ -380,12 +385,14 @@ bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& k
                 recorded = device.FillBuffer(keys.Address(), KeyBytes, pattern);
                 Require(!recorded || AgcDriver::Graphics::DccKeyWritersPending(keys.Address(), KeyBytes), what + ": the recorded fill is not a pending key writer");
             });
-            if (!recorded) return false;
+            ++cases.tried;
+            if (!recorded) continue;
+            ++cases.recorded;
             ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, ClearWord(item.keys, swap)), drawn, what);
             RequireUncompressedKeys(keys, what);
         }
     }
-    return true;
+    return cases;
 }
 
 std::uint16_t BlendedWord(std::uint16_t stored, std::uint8_t mapping, const std::array<float, 4>& rgba, bool additive) {
@@ -464,7 +471,8 @@ std::uint32_t PartialWriteTests(AgcDriver::VulkanDevice& device, Block& block, B
             const auto before = FillUnderKeys(block, keys, item, swap, ++seed);
             auto color = DecodeTarget(block, keys, swap);
             color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0x5u);
-            const auto mask = color.partialWriteMask;
+            const std::uint32_t mask = swap < 2u ? 0x0f0fu : 0xf0f0u;
+            Require(color.partialWriteMask == mask, "red and blue of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not map to the nibbles of mask " + (swap < 2u ? "0x0f0f" : "0xf0f0"));
             Draw(device, color, Float32Export, distinctChannels);
             const std::string what = std::string("a partial write of red and blue into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under " + item.code + " DCC keys";
             const auto stored = ReadBack(device, block);
@@ -500,46 +508,54 @@ void RefusalTests(const Block& block, const Block& keys) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool pendingKeyFill = argc == 2 && std::string_view(argv[1]) == "--pending-key-fill";
+        Require(argc == 1 || pendingKeyFill, "unknown argument; the only one is --pending-key-fill");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        const auto target = device->Target();
-        if (!TargetHasCapability(target, spv::CapabilityFragmentShaderPixelInterlockEXT)) {
-            std::puts("skipped, the device lacks fragmentShaderPixelInterlock");
-            return VulkanTestSkipped;
-        }
-        if (!TargetHasCapability(target, spv::CapabilityStorageImageReadWithoutFormat)) {
-            std::puts("skipped, the device lacks shaderStorageImageReadWithoutFormat");
-            return VulkanTestSkipped;
-        }
         const auto surfaceBytes = ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 2).Bytes();
         Block alphaHigh(surfaceBytes);
         Block alphaHighKeys(BlockBytes);
         Block alphaLow(surfaceBytes);
         Block alphaLowKeys(BlockBytes);
-        RefusalTests(alphaHigh, alphaHighKeys);
         const auto distinctChannels = Float32Program({1.0f / 15.0f, 2.0f / 15.0f, 7.0f / 15.0f, 14.0f / 15.0f});
         constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 2> alphaHighSwaps{{{0u, 0xe721u}, {1u, 0xe127u}}};
         constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 2> alphaLowSwaps{{{2u, 0x127eu}, {3u, 0x721eu}}};
+        if (pendingKeyFill) {
+            const auto high = PendingKeyFillTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels, 2000);
+            const auto low = PendingKeyFillTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels, 3000);
+            std::cout << "pending key fill cases checked: alpha-high swaps " << high.recorded << " of " << high.tried << ", alpha-low swaps " << low.recorded << " of " << low.tried << '\n';
+            if (high.recorded + low.recorded == 0) {
+                std::puts("skipped, the device records no GPU fill of the DCC keys (VulkanDevice::FillBuffer returned false for every case)");
+                return VulkanTestSkipped;
+            }
+            Require(high.recorded == high.tried && low.recorded == low.tried, "the device recorded the GPU fill of the keys for some cases only");
+            std::puts("DCC 4_4_4_4 unorm pending key fill tests passed");
+            return 0;
+        }
+        RefusalTests(alphaHigh, alphaHighKeys);
         ClearTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         ClearTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
-        const bool filled = PendingKeyFillTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) && PendingKeyFillTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
-        const char* const fills = filled ? "" : "; the pending key fill cases did not run: the device records no GPU fill of the keys";
         constexpr std::array<float, 4> blendedChannels{1.25f, 0.2f, 7.0f / 15.0f, 0.6f};
         const auto blendedProgram = Float32Program(blendedChannels);
+        for (const auto& [capability, feature] : {std::pair{spv::CapabilityFragmentShaderPixelInterlockEXT, "fragmentShaderPixelInterlock"}, std::pair{spv::CapabilityStorageImageReadWithoutFormat, "shaderStorageImageReadWithoutFormat"}}) {
+            if (TargetHasCapability(device->Target(), capability)) continue;
+            std::printf("DCC 4_4_4_4 unorm color target tests passed; the blends and partial writes, which merge through pixel interlock, were skipped: the device lacks %s (the pending key fill cases are the --pending-key-fill entry)\n", feature);
+            return 0;
+        }
         if (std::getenv("APS5_NO_RESIDENT_TARGETS") != nullptr) {
             NonResidentBlendRefusal(*device, alphaHigh, alphaHighKeys, blendedProgram);
-            std::printf("DCC 4_4_4_4 unorm color target tests passed; a blend into a non-resident target was refused%s\n", fills);
+            std::puts("DCC 4_4_4_4 unorm color target tests passed; a blend into a non-resident target was refused (the pending key fill cases are the --pending-key-fill entry)");
             return 0;
         }
         constexpr std::array<std::uint32_t, 2> alphaHighBlendSwaps{0u, 1u};
         constexpr std::array<std::uint32_t, 2> alphaLowBlendSwaps{2u, 3u};
         const auto blended = BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighBlendSwaps, blendedChannels, blendedProgram) + BlendTests(*device, alphaLow, alphaLowKeys, alphaLowBlendSwaps, blendedChannels, blendedProgram);
         const auto partial = PartialWriteTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) + PartialWriteTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
-        std::printf("DCC 4_4_4_4 unorm color target tests passed, with %u blended draws and %u partial writes through the pixel-interlock merge%s\n", blended, partial, fills);
+        std::printf("DCC 4_4_4_4 unorm color target tests passed, with %u blended draws and %u partial writes through the pixel-interlock merge (the pending key fill cases are the --pending-key-fill entry)\n", blended, partial);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

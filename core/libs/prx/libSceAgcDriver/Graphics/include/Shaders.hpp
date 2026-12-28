@@ -114,14 +114,14 @@ inline VkShaderStageFlags PushConstantStages(std::span<const CompiledShader> sha
     return result;
 }
 
+inline VkShaderStageFlags DrawPushStages(VkShaderStageFlags shaderStages, bool tessellationCapture) {
+    return tessellationCapture ? shaderStages | VK_SHADER_STAGE_GEOMETRY_BIT : shaderStages;
+}
+
 inline bool ShadersCountSamples(std::span<const CompiledShader> shaders) {
     return std::ranges::any_of(shaders, [](const CompiledShader& shader) {
         return shader.stage == ShaderRecompiler::ShaderStage::Fragment && shader.program != nullptr && std::ranges::any_of(shader.program->specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsSampleCounter(constant.id); });
     });
-}
-
-inline VkShaderStageFlags DrawPushStages(VkShaderStageFlags shaderStages, bool tessellationCapture) {
-    return tessellationCapture ? shaderStages | VK_SHADER_STAGE_GEOMETRY_BIT : shaderStages;
 }
 
 inline std::array<std::byte, PipelinePushConstantBytes> AssemblePushConstants(std::span<const CompiledShader> shaders) {

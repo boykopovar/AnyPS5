@@ -209,6 +209,8 @@ public:
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
+    static constexpr std::size_t MaxDeferredPastPass = 256;
+    bool DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
     static bool HasWriteOnlyHazards();
     // DCC "uncompressed" key stores (DccMetadata.cpp StoreUncompressedOnGpu): queued on the open
@@ -218,7 +220,7 @@ public:
     // that know their ranges). `seed` (kept) supplies an
     // unaligned head or tail; [begin, end) is the guest range. Debug aid: APS5_DCC_KEYS_EACH=1
     // records every store at once, as before (QueueKeyStore then records and returns).
-    void QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize last, std::shared_ptr<void> seed, std::uint64_t begin, std::uint64_t end);
+    void QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize last, std::shared_ptr<void> seed, std::uint64_t begin, std::uint64_t end, VkDeviceAddress target = 0);
     bool HasQueuedKeyStores() const { return open != nullptr && !open->keyStores.empty(); }
     bool QueuedKeyStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether `overlaps(begin, end)` holds for a queued store's range.
@@ -316,6 +318,18 @@ public:
         std::byte* bytes = nullptr;
     };
     UploadSlice DrawUpload(std::size_t bytes);
+    static constexpr std::size_t DispatchArgumentChunk = std::size_t{64} << 10u;
+    struct DispatchArgumentSlice {
+        std::shared_ptr<Buffer> buffer;
+        VkDeviceSize offset = 0;
+        VkDeviceAddress address = 0;
+    };
+    DispatchArgumentSlice DispatchArguments(std::size_t bytes);
+    struct DispatchArgumentStatistics {
+        std::uint64_t chunks = 0;
+        std::uint64_t slices = 0;
+    };
+    static DispatchArgumentStatistics DispatchArgumentCounts();
     static constexpr std::size_t IndexRangeEntries = 16384;
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
@@ -415,6 +429,7 @@ public:
     static ReadStatistics ReadCounts();
     // Whether the OPEN (unsubmitted) batch writes the range: a wait on such a range must submit it.
     bool OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
+    bool OpenCompletionPending() const;
     std::uint64_t PendingWriterSerial(std::uint64_t address, std::size_t bytes) const;
     std::uint64_t PendingWriterSerial(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> exceptNotes) const;
     std::uint64_t PendingLeaseSerial(std::uint64_t address, std::size_t bytes) const;
@@ -778,7 +793,7 @@ public:
         std::uint64_t stores, runs, joined, replaced, wawBarriers, joinsRefused, queuedNoted, queuedOverRecorded, queuedHits, queuedHookRecords, queuedHookInCompletion;
         // DCC key stores queued, the runs that recorded them (at Submit, or before a writer of a
         // queued range), and the queued stores a duplicate range joined.
-        std::uint64_t keyStores, keyStoreRuns, keyStoreRunsForWriter, keyStoresJoined;
+        std::uint64_t keyStores, keyStoreRuns, keyStoreRunsForWriter, keyStoresJoined, keyStoresGuarded, keyBlocksLeftToCpu;
         // Store runs recorded at Submit, and in place before a later writer or reader of a queued
         // store's bytes (FlushStores).
         std::uint64_t runsAtSubmit, runsForced;
@@ -788,6 +803,15 @@ public:
     // queries around each timed range; the totals per key are reported every 10 s. Begin returns the
     // range index to pass to End, or NoTiming when timing is off or the batch's queries are used up.
     static constexpr std::uint32_t NoTiming = 0xffffffffu;
+    static std::uint64_t TimestampTicks(std::uint64_t begin, std::uint64_t end);
+    struct GpuTimingTotals {
+        std::uint64_t copies = 0;
+        double copyMs = 0;
+        double classMs = 0;
+        double coveredMs = 0;
+        double batchMs = 0;
+    };
+    static GpuTimingTotals GpuTimingTotalsForTest();
     static constexpr std::uint64_t DrawTimingFlag = std::uint64_t{1} << 63u;
     static constexpr std::uint64_t DrawStageTimingFlag = std::uint64_t{1} << 62u;
     static constexpr std::uint64_t DrawTimingKey(std::uint64_t variantId) { return variantId | DrawTimingFlag; }
@@ -916,6 +940,8 @@ private:
         std::size_t keptBytes = 0;
         std::unordered_map<const void*, std::size_t> keptOwners;
         std::array<std::shared_ptr<DeviceBuffer>, static_cast<std::size_t>(UploadScratch::Count)> uploadScratch;
+        std::shared_ptr<Buffer> dispatchArguments;
+        VkDeviceSize dispatchArgumentsUsed = 0;
         std::vector<std::function<void()>> completions;
         std::vector<Validation> validations;
         std::uint32_t validationCount = 0;
@@ -1053,6 +1079,7 @@ private:
             std::uint32_t timing = NoTiming;
             std::function<void(CommandState&)> afterPass;
             std::vector<std::function<void(Recorder&)>> afterEnd;
+            std::size_t deferredPastPass = 0;
             PassBreak closedBy = PassBreak::NewBatch;
         } renderPass;
         PassHazards passHazards;
@@ -1072,6 +1099,9 @@ private:
             std::shared_ptr<void> seed;
             std::uint64_t begin;
             std::uint64_t end;
+            std::shared_ptr<Buffer> snapshot;
+            VkDeviceAddress target = 0;
+            std::uint64_t cpuGeneration = 0;
         };
         std::vector<KeyStore> keyStores;
         std::vector<std::uint64_t> drawTraceTokens;
@@ -1120,16 +1150,17 @@ private:
     std::vector<SampleSegment> pendingSamples;
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
+    bool sampledDrawsHeld = false;
     bool shaderSamplesDirty = false;
     std::shared_ptr<Buffer> shaderSlots;
     std::uint32_t shaderSlotNext = 0;
     std::uint64_t sampleDumps = 0;
     std::vector<std::uint64_t> shaderCountedPrograms;
-    bool sampledDrawsHeld = false;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;
     int changedCopyState = 0;
+    std::shared_ptr<Buffer> onesBuffer;
     VkPipelineLayout changedCopyLayout = VK_NULL_HANDLE;
     VkPipeline changedCopyPipeline = VK_NULL_HANDLE;
     int boundChangedCopyState = 0;

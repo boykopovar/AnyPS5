@@ -224,9 +224,11 @@ static void DestroyActivityParameter(ActivityParameter* self) {
 }
 
 int APS5_VABI _ZN3sce2Np9CppWebApi10Activities2V114UserActivities11ActivityApi28ParameterToGetUserActivitiesC1Ev(void* rawSelf) {
-    auto* self = static_cast<ActivityParameter*>(rawSelf);
-    self->base = nullptr;
-    self->state = nullptr;
+    const ActivityParameter constructed{};
+    if (!GuestWritable_nid_no_patch(rawSelf, sizeof(constructed)) ||
+        !GuestCopyOut_nid_no_patch(rawSelf, &constructed, sizeof(constructed))) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 
