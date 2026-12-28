@@ -8,6 +8,10 @@
 
 namespace NKWebKit::WebCoreAbi {
 
+enum class InputMode : std::uint8_t { Unspecified, None, Text, Telephone, Url, Email, Numeric, Decimal, Search };
+
+enum class EnterKeyHint : std::uint8_t { Unspecified, Enter, Done, Go, Next, Previous, Search, Send };
+
 struct Attr : Node {
     Element* element;
     WebCore::QualifiedNameImpl* name;
