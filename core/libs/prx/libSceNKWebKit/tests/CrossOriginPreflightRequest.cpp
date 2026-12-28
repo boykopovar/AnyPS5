@@ -287,9 +287,12 @@ static void TestRequestHeaders() {
     }
     {
         Request request;
-        request.Set("Content-Type", "text/plain\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
+        request.Set("Content-Type", "text/html\t;charset=utf-8").Set("Accept", std::string(129, 'a'));
         Preflight preflight(request);
         Require(preflight.RequestHeaders() == "accept,content-type");
+        request.Set("Content-Type", "text/plain\t;charset=utf-8");
+        Preflight form(request);
+        Require(form.RequestHeaders() == "accept");
     }
     {
         Request request;

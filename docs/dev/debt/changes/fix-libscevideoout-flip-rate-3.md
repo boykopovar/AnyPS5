@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutSetFlipRate]
+
+- [sceVideoOutSetFlipRate](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) (libSceVideoOut) - accepts the rates 0 to 3, or 0 to 2 for a PS4 title, and returns `VIDEO_OUT_ERROR_INVALID_VALUE` for any other; at rate n, [each flip](../../../core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp) waits until n + 1 vblanks have passed since the previous flip, or since the port opened for the first. A flip keeps the rate set when it was submitted; a linked slave's flip follows its master instead. PPSA13356 passes 60, ignoring the result. A PS5 (firmware 11.60, payload process, one run) returned 0 for 0 to 3, this error for -1, 30, 60 and 2147483647 ([measured](https://github.com/boykopovar/AnyPS5/pull/19048#issuecomment-6830927820)); a PS4 Pro (firmware 10.71) accepts only 0 to 2 ([measured](https://github.com/boykopovar/AnyPS5/pull/12721#issuecomment-6526496342)). Not measured: the interval at rate 3, queued flips, a PS4 title on a PS5, a title process.

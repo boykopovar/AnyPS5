@@ -4,9 +4,13 @@
 #include <cstddef>
 #include <string_view>
 
+#include "SceTypes.hpp"
+
 namespace File {
 
 bool IsRandomDevicePath(std::string_view path);
+bool IsDevicePath(std::string_view path);
+bool FillDeviceStat(FileStat* sb);
 int OpenRandomDevice();
 int OpenNullDevice(int flags);
 bool IsNullDevice(int fd);
