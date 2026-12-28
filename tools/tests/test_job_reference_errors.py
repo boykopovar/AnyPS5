@@ -223,6 +223,18 @@ class DependencyStagingTests(unittest.TestCase):
             self.assertCountEqual(scanned, graph)
             self.assertTrue(all(scanned.count(name) == 1 for name in graph))
 
+    def test_missing_transitive_runtime_names_the_missing_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            providers = root / "build/core/libs/libs"
+            providers.mkdir(parents=True)
+            (providers / "A.prx").write_bytes(b"A")
+            destination = root / "staged"
+            destination.mkdir()
+            with mock.patch.object(runner, "read_host_imports", return_value=["Missing.PRX"]):
+                with self.assertRaisesRegex(RuntimeError, "Missing patched runtime missing\\.prx"):
+                    runner.stage_libraries(destination, root / "build", None, ["A.prx"])
+
 
 @unittest.skipUnless(sys.platform in ("win32", "linux"), "reference CLI supports Windows and Linux")
 class ReferenceErrorTests(unittest.TestCase):
