@@ -400,14 +400,12 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() {
 }
 
 int APS5_VABI libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(const void* config) {
-    if (config == nullptr)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
+    if (config == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<std::byte, kConfigSize> copy{};
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(copy.data(), config, copy.size());
     errno = savedErrno;
-    if (!copied)
-        throw std::invalid_argument("vJpgNFIBlCk: unreadable configuration");
+    if (!copied) GuestFault_nid_no_patch(__func__);
     const std::lock_guard<std::mutex> lock(g_configMutex);
     g_config = copy;
     g_configCopy = copy;

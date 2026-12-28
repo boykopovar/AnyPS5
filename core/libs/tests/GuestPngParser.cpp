@@ -33,6 +33,17 @@ void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 struct GuestString {
     union {
         char inline_[16];
@@ -457,14 +468,12 @@ int main() {
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
-    bool threwUnmapped = false;
     errno = 71;
-    try {
-        static_cast<void>(libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(reinterpret_cast<const void*>(0x10)));
-    } catch (const std::invalid_argument&) {
-        threwUnmapped = true;
-    }
-    Require(threwUnmapped && errno == 71);
+    Require(Faults([] { static_cast<void>(libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(nullptr)); }, "vJpgNFIBlCk"));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults([] { static_cast<void>(libScePngParserUnknown_vJpgNFIBlCk_nid_no_patch(reinterpret_cast<const void*>(0x10))); }, "vJpgNFIBlCk"));
+    Require(errno == 71);
 
     std::array<unsigned char, 0x58> config{};
     for (std::size_t i = 0; i < config.size(); ++i) config[i] = static_cast<unsigned char>(i + 1);
