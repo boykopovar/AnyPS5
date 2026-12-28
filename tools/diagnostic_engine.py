@@ -156,11 +156,14 @@ def coverage_advice(items, workflows):
     missing = {section for flow in workflows.values() for section in flow["unavailable"]}
     results = [{"section": section, "next": advice.get(section, "Capture a performance trace around the same scene.")}
                for section in sorted(missing)]
-    for item in items:
+    for side, item in items:
         for warning in item["quality"]["warnings"]:
             action = ("Repeat a shorter capture around the event to reduce loss." if item["kind"] != "report"
                       else "Check run.incomplete, run.recovered and truncated counts. Repeat with a clean shutdown.")
-            results.append({"kind": item["kind"], "warning": warning, "next": action})
+            entry = {"kind": item["kind"], "warning": warning, "next": action}
+            if side:
+                entry["side"] = side
+            results.append(entry)
     return results
 
 
@@ -190,9 +193,9 @@ def guide_context(options):
             topics.append("performance")
         topics.extend(key for key in ("audio", "memory") if key in item)
     if options.against:
-        comparison = compare_captures(result, analyze_capture(options.against, options))
+        candidate = analyze_capture(options.against, options)
+        result = compare_captures(result, candidate)
         topics = ["compare"]
-        result = comparison
     sections = sorted({key for item in items for key in SECTIONS if key in item})
     context = {"status": result["status"], "errors": result["errors"][:options.top],
                "errors_omitted": max(0, len(result["errors"]) - options.top),
@@ -200,11 +203,14 @@ def guide_context(options):
                "suggested_topics": list(dict.fromkeys(topics)) or ["quality"]}
     if options.against:
         context["comparability"] = {row["kind"]: row["comparability"] for row in result["comparisons"]}
+        advice_items = [("baseline", item) for item in items]
+        advice_items.extend(("candidate", item) for item in candidate["artifacts"])
     else:
+        advice_items = [(None, item) for item in items]
         findings = sorted((f for item in items for f in item["findings"]), key=lambda f: (f["severity"], f["id"]))
         context["findings"] = [{k: f[k] for k in ("id", "category", "severity")} for f in findings[:options.top]]
         context["findings_omitted"] = max(0, len(findings) - options.top)
-    return context, items
+    return context, advice_items
 
 
 def guide_steps(topic, context, options, capabilities):
@@ -822,11 +828,15 @@ def timeline(options):
         trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
-    notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]
+    lost = sum(count for _, _, count in trace.losses)
+    notes = [f"{layout['left_out']} bars omitted", f"{lost} recorded lost events"]
     page = trace_timeline.page(trace_timeline.svg(layout), options.path.name, notes)
     with options.output.open("x", encoding="utf8", errors="backslashreplace") as stream:
         stream.write(page)
-    return {"timeline": str(options.output), "bars": len(layout["bars"])}
+    result = {"timeline": str(options.output), "bars": len(layout["bars"])}
+    if lost:
+        result.update(status="incomplete", events_lost=lost)
+    return result
 
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
