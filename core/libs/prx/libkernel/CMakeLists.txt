@@ -565,7 +565,9 @@ if(BUILD_TESTING)
     set_tests_properties(guest_module_info PROPERTIES
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:guest_module_fixture>")
     if(WIN32)
-        set_tests_properties(guest_module_info PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME guest_module_info_host_unloads COMMAND guest_module_info_tests --host-unloads)
+        set_tests_properties(guest_module_info_host_unloads PROPERTIES TIMEOUT 60)
+        set_tests_properties(guest_module_info guest_module_info_host_unloads PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_file_timestamp_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileTimestamps.cpp)
