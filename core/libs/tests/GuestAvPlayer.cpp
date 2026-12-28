@@ -2843,12 +2843,23 @@ struct RestartOnStop {
     FaultingMovie movie;
     AvPlayerInternal* player = nullptr;
     std::atomic<int> result = -1;
+    std::atomic_bool restart = true;
+    std::atomic_bool stoppedDuringRead = false;
+
+    ~RestartOnStop() {
+        if (!player) return;
+        restart = false;
+        movie.holdRead = false;
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        sceAvPlayerClose(player);
+    }
 };
 
 void APS5_VABI RestartAfterRead(void* object, std::int32_t id, std::int32_t source, void* data) {
     auto& test = *static_cast<RestartOnStop*>(object);
     OnEvent(&test.events, id, source, data);
-    if (id != EventStop || !test.movie.holdRead.exchange(false)) return;
+    if (id != EventStop || !test.restart.exchange(false)) return;
+    test.stoppedDuringRead = test.movie.holdRead.load();
     test.result = sceAvPlayerStart(test.player);
 }
 
@@ -2859,6 +2870,7 @@ void TestBufferedAudioEof() {
         if (movie) init.file_replacement = {movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
         auto* player = sceAvPlayerInit(&init);
         Check(player != nullptr, "audio eof clock init failed");
+        if (restart) restart->player = player;
         Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "audio eof clock source failed");
         Check(WaitFor([&] { return events.Seen(EventReady); }), "audio eof clock ready missing");
         Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "audio eof clock audio failed");
@@ -2907,7 +2919,6 @@ void TestBufferedAudioEof() {
         test.movie.failHeldChunk = true;
         SeparateMovieChunks(test.movie, 4013);
         auto* player = open(test.events, true, &test.movie, &test);
-        test.player = player;
         leaveFinalFrame(player, false);
         test.movie.holdRead = true;
         Check(sceAvPlayerSetLooping(player, true) == 0, "restart loop enable failed");
@@ -2916,6 +2927,8 @@ void TestBufferedAudioEof() {
         Check(sceAvPlayerSetLooping(player, false) == 0, "restart loop cancellation failed");
         AvPlayerFrameInfo sound{};
         const auto last = pullFinal(player, sound);
+        const bool active = sceAvPlayerIsActive(player);
+        test.movie.holdRead = false;
         Check(WaitFor([&] { return test.events.Count(EventPlay) == 2; }), "restart play missing");
         Check(test.result == 0 && test.movie.failedReads == 1, "restart missed the old read failure");
         Check(sceAvPlayerIsActive(player), "old read failure stopped new playback");
@@ -2927,7 +2940,9 @@ void TestBufferedAudioEof() {
             return test.events.Seen(EventStop);
         }), "restarted audio never finished");
         Check(latest == last && test.events.Count(EventWarning, LoopingBack) == 1, "restarted audio ended early");
+        test.player = nullptr;
         close(player);
+        Check(active && !test.stoppedDuringRead, "natural stop raced the outstanding read");
     }
 
     {
@@ -2967,6 +2982,22 @@ void TestBufferedAudioEof() {
         Check(sound.timestamp < last, "loop did not rewind");
         Check(events.Count(EventWarning, LoopingBack) == 1, "buffered loop warning missing");
         close(player);
+    }
+
+    {
+        Events events;
+        auto* player = open(events, true);
+        leaveFinalFrame(player, false);
+        Check(sceAvPlayerSetLooping(player, true) == 0, "pre-drain loop enable failed");
+        AvPlayerFrameInfo sound{};
+        const auto last = pullFinal(player, sound);
+        Check(sceAvPlayerCurrentTime(player) == last - 42, "audio clock rebased before drain");
+        AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+        Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0; }), "loop audio missing after drain");
+        Check(sceAvPlayerSetLooping(player, false) == 0, "post-drain loop cancellation failed");
+        const auto clock = sceAvPlayerCurrentTime(player);
+        close(player);
+        Check(clock == last, "cancelled loop missed the pre-drain audio timestamp");
     }
 
     enum class Rewind { Cancel, CancelDuringRead, CancelAfterPrefetch, Empty, Failure };

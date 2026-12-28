@@ -164,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && event.playback == playback && state != State::Stop && state != State::EndOfFile) {
+        if (source && event.playback == playback && state != State::Stop) {
             previous = state;
             state = State::Error;
         }
@@ -217,6 +217,8 @@ void Player::checkEndOfFile() {
     {
         std::lock_guard lock(mutex);
         if (!source || state != State::Play || !source->Finished()) return;
+        std::lock_guard eventLock(eventMutex);
+        if (!events.empty()) return;
         previous = state;
         state = State::EndOfFile;
     }

@@ -548,7 +548,7 @@ public:
 
     bool Finished() override {
         std::lock_guard lock(mutex);
-        return finishedLocked();
+        return !demuxBusy && finishedLocked();
     }
 
 private:
@@ -630,7 +630,7 @@ private:
 
     void reconcileExhaustedAudioClock() {
         if (!audioDriving || !audioExhausted() || audioClockReconciled()) return;
-        if (!cancelledLoop(audio.epoch)) presentationClock.Rebase(lastAudioTimestamp);
+        if (!cancelledLoop(audio.epoch) || video.stream < 0 || presentationClock.Now() < lastAudioTimestamp) presentationClock.Rebase(lastAudioTimestamp);
         markAudioClockReconciled();
     }
 
@@ -976,6 +976,7 @@ private:
             bool repeat = false;
             {
                 std::unique_lock lock(mutex);
+                demuxBusy = false;
                 condition.Wait(lock, [&] {
                     return stopping || reposition.has_value() || (demuxState == DemuxState::Loop && !audioEofHeld) ||
                            (demuxState == DemuxState::Reading && !cancelledLoop(demuxEpoch) && !demuxerSaturated());
@@ -990,6 +991,7 @@ private:
                     demuxState = DemuxState::Reading;
                     repeat = true;
                 }
+                demuxBusy = true;
             }
             if (requested) {
                 seek(requested->target);
@@ -1036,11 +1038,10 @@ private:
             if (result < 0) {
                 const int ioError = format->pb ? format->pb->error : 0;
                 const bool failed = result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF);
-                if (failed) {
-                    APS5_LOG_ERR("Could not read a packet: %d", result);
-                    if (!awaitingPacket || !endQueued) events.OnError();
-                }
+                if (failed) APS5_LOG_ERR("Could not read a packet: %d", result);
                 std::lock_guard lock(mutex);
+                const bool cancelled = awaitingPacket ? !looping : cancelledLoop(demuxEpoch);
+                if (failed && !cancelled && (!awaitingPacket || !endQueued)) events.OnError();
                 if (!failed && looping && !awaitingPacket) demuxState = DemuxState::Loop;
                 else finish(failed || awaitingPacket ? DemuxState::Error : DemuxState::End);
                 continue;
@@ -1073,6 +1074,11 @@ private:
             condition.NotifyAll();
         }
         av_packet_free(&packet);
+    }
+
+    void decoderError(std::uint64_t epoch) {
+        std::lock_guard lock(mutex);
+        if (epoch >= minEpoch && !cancelledLoop(epoch)) events.OnError();
     }
 
     void decodeLoop(Decoder& decoder) {
@@ -1147,7 +1153,7 @@ private:
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return true;
             if (result < 0) {
                 APS5_LOG_ERR("Could not receive a decoded frame: %d", result);
-                events.OnError();
+                decoderError(decoder.epoch);
                 return false;
             }
             const bool delivered = decoder.video ? deliverVideo(decoder, *frame) : deliverAudio(decoder, *frame);
@@ -1222,14 +1228,14 @@ private:
             }
         }
         if (frame.width <= 0 || frame.height <= 0) {
-            events.OnError();
+            decoderError(decoder.epoch);
             return false;
         }
         const auto width = static_cast<std::uint32_t>(frame.width);
         const auto height = static_cast<std::uint32_t>(frame.height);
         if (AlignUp64(width, VideoBufferPitchAlignment) > bufferPitch || AlignUp64(height, VideoHeightAlignment) > bufferHeight) {
             APS5_LOG_ERR("Video frame %ux%u exceeds the %ux%u output buffers", width, height, bufferPitch, bufferHeight);
-            events.OnError();
+            decoderError(decoder.epoch);
             return false;
         }
         const auto pitch = videoPitch(width);
@@ -1244,7 +1250,7 @@ private:
         if (!scaler || sws_scale(scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) < 0) {
             APS5_LOG_CHARS_ERR("Could not convert a video frame to NV12");
             returnBuffer(decoder, buffer);
-            events.OnError();
+            decoderError(decoder.epoch);
             return false;
         }
         const auto chromaHeight = (height + 1) / 2;
@@ -1286,7 +1292,7 @@ private:
         const int index = decoder.activeStream;
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
-            events.OnError();
+            decoderError(decoder.epoch);
             return false;
         }
         std::uint64_t epoch = 0;
@@ -1308,7 +1314,7 @@ private:
             av_channel_layout_uninit(&resamplerLayout);
             if (swr_alloc_set_opts2(&resampler, &frame.ch_layout, AV_SAMPLE_FMT_S16, frame.sample_rate, &frame.ch_layout, static_cast<AVSampleFormat>(frame.format), frame.sample_rate, 0, nullptr) < 0 || swr_init(resampler) < 0) {
                 swr_free(&resampler);
-                events.OnError();
+                decoderError(decoder.epoch);
                 return false;
             }
             av_channel_layout_copy(&resamplerLayout, &frame.ch_layout);
@@ -1319,7 +1325,7 @@ private:
         auto* output = reinterpret_cast<std::uint8_t*>(sampleBuffer.data());
         const int converted = swr_convert(resampler, &output, frame.nb_samples, frame.extended_data, frame.nb_samples);
         if (converted < 0) {
-            events.OnError();
+            decoderError(decoder.epoch);
             return false;
         }
         for (int offset = firstSample; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
@@ -1367,6 +1373,7 @@ private:
     bool stopping = false;
     bool paused = false;
     DemuxState demuxState = DemuxState::Reading;
+    bool demuxBusy = false;
     bool requestedLooping = false;
     bool looping = false;
     std::atomic<std::uint32_t> syncMode = SyncModeDefault;
