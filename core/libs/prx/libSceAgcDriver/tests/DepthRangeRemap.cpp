@@ -134,8 +134,14 @@ void pushedTransformTests(ShaderRecompiler::ShaderStage stage) {
     require(!facts.specializationDefaults.contains(PipelineSpecialization::DepthRemapBase + 1u) && !facts.specializationDefaults.contains(PipelineSpecialization::DepthRemapBase + 2u), "the depth remap scale or offset is a specialization constant");
     require(facts.pushConstantVariable && facts.pushDwordLoads.contains(DepthRemapPushOffsetBytes / 4u) && facts.pushDwordLoads.contains(DepthRemapPushOffsetBytes / 4u + 1u), "the remapped vertex shader does not read the scale and offset from the push block");
     require(!inspect(plain).pushConstantVariable, "a vertex shader without a depth remap gained a push constant block");
+    auto boundary = baseRequest(true, stage);
+    boundary.layout.pushConstantOffsetBytes = 4u;
+    boundary.layout.pushConstantSizeBytes = DepthRemapPushOffsetBytes - 4u;
+    const auto boundaryFacts = inspect(Recompile(boundary));
+    require(boundaryFacts.pushConstantVariable && boundaryFacts.pushDwordLoads.contains(DepthRemapPushOffsetBytes / 4u) && boundaryFacts.pushDwordLoads.contains(DepthRemapPushOffsetBytes / 4u + 1u), "a remapped vertex shader at the depth remap push boundary lost its transform loads");
     auto crowded = baseRequest(true, stage);
-    crowded.layout.pushConstantSizeBytes = DepthRemapPushOffsetBytes + 4u;
+    crowded.layout.pushConstantOffsetBytes = 4u;
+    crowded.layout.pushConstantSizeBytes = DepthRemapPushOffsetBytes;
     bool refused = false;
     try {
         static_cast<void>(Recompile(crowded));
