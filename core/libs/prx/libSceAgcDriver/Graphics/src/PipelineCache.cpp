@@ -679,7 +679,26 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
     const auto markPersistedSeed = [&] {
         if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
     };
-    auto disk = sameHeader && pendingSeed.empty() ? File{} : readFile(verifyUnchanged);
+    const auto affordable = [&](std::uint64_t bytes, std::uint64_t held) {
+        if (final || bytes < CheckedSaveBytes) return true;
+        const auto memory = hostMemory();
+        const auto reserve = saveReserveBytes(memory);
+        if (AffordsSave(memory.available, held, reserve, 0)) return true;
+        if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
+            std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(bytes) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
+            return true;
+        }
+        ++putOffInARow;
+        const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
+        static std::atomic<std::int64_t> nextReport{0};
+        const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        auto due = nextReport.load(std::memory_order_relaxed);
+        if (now >= due && nextReport.compare_exchange_strong(due, now + 60, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-cache] not saving %.1f KiB now: the host has %.0f MiB of memory free, the save would hold %.0f MiB and %.0f MiB are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB); %llu saves put off so far\n", static_cast<double>(bytes) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(held) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(postponed));
+        return false;
+    };
+    const bool readsFile = !sameHeader || !pendingSeed.empty();
+    if (readsFile && !verifyUnchanged && onDisk.has_value() && !affordable(onDisk->dataBytes, onDisk->dataBytes)) return Failed;
+    auto disk = readsFile ? readFile(verifyUnchanged) : File{};
     if (disk.state == FileState::MemoryLimited) {
         std::fprintf(stderr, "[pipeline-cache] insufficient host memory above the save reserve to merge %s\n", path.string().c_str());
         return Failed;
@@ -749,27 +768,10 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
             return Busy;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return Failed;
-        const auto affordable = [&](std::uint64_t held) {
-            if (final || size < CheckedSaveBytes) return true;
-            const auto memory = hostMemory();
-            const auto reserve = saveReserveBytes(memory);
-            if (AffordsSave(memory.available, held, reserve, 0)) return true;
-            if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
-                std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
-                return true;
-            }
-            ++putOffInARow;
-            const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
-            static std::atomic<std::int64_t> nextReport{0};
-            const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-            auto due = nextReport.load(std::memory_order_relaxed);
-            if (now >= due && nextReport.compare_exchange_strong(due, now + 60, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-cache] not saving %.1f KiB now: the host has %.0f MiB of memory free, the save would hold %.0f MiB and %.0f MiB are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB); %llu saves put off so far\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(held) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(postponed));
-            return false;
-        };
 #ifdef _WIN32
         if (const auto from = mappedSaveFromBytes(); from.has_value() && size >= *from) {
             const auto window = saveWindowBytes();
-            if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return Failed;
+            if (!affordable(size, window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return Failed;
             std::error_code error;
             const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
             if (!error) {
@@ -782,7 +784,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         }
 #endif
         if (contents == nullptr) {
-            if (!affordable(size)) return Failed;
+            if (!affordable(size, size)) return Failed;
             file.resize(sizeof(FileHeader) + size);
             contents = file.data();
         }

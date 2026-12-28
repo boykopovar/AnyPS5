@@ -440,7 +440,7 @@ int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const 
     return 0;
 }
 
-int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const Context& context, const VkPhysicalDeviceProperties& properties) {
     std::size_t large = (std::size_t{70} << 20u) + 12345u;
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
@@ -462,6 +462,19 @@ int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path
     FillLarge(cache->Handle(), large);
     cache->SaveNow();
     Check(Read(file) == saved && PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 1, "the save after a written one was not put off again under the reserve");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+    {
+        PipelineCache other(context, properties);
+        large += 4096;
+        FillLarge(other.Handle(), large);
+    }
+    Check(HoldsLarge(file, large), "the other writer's save does not hold its cache's bytes");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto otherSave = Read(file);
+    const unsigned created = creations;
+    cache->SaveNow();
+    Check(Read(file) == otherSave && PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 2, "a save over another writer's file was not put off under the reserve");
+    Check(creations == created, "a save that was put off read and merged the other writer's file first");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
     cache.reset();
     Check(HoldsLarge(file, large), "the teardown save does not hold the cache's bytes");
@@ -1375,7 +1388,7 @@ int main(int argc, char** argv) {
         std::puts("mapped-default: without the switch a 257 MiB cache was saved from a buffer");
         return 0;
     }
-    if (mode == "mapped-starved") return RunStarved(std::move(cache), file);
+    if (mode == "mapped-starved") return RunStarved(std::move(cache), file, context, properties);
     if (mode == "mapped" || mode == "mapped-low-memory") return RunMapped(mode == "mapped-low-memory", std::move(cache), file, context, properties);
     if (mode == "read-retry") {
         {

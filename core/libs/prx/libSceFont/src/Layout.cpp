@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <ft2build.h>
@@ -76,25 +77,25 @@ void FillImageMetrics(FontRenderOutput* result, const FontGlyphMetrics* metrics,
     const float topF = y + metrics->Horizontal.bearingY;
     const float rightF = leftF + metrics->width;
     const float bottomF = topF - metrics->height;
-    const int left = FloorToInt(leftF);
-    const int top = CeilToInt(topF);
-    const int right = CeilToInt(rightF);
-    const int bottom = FloorToInt(bottomF);
+    const auto left = FloorToInt(leftF);
+    const auto top = CeilToInt(topF);
+    const auto right = CeilToInt(rightF);
+    const auto bottom = FloorToInt(bottomF);
     const float advanceF = x + metrics->Horizontal.advance;
-    const int advance = CeilToInt(advanceF);
+    const auto advance = CeilToInt(advanceF);
     result->ImageMetrics.bearingX = static_cast<float>(left) - x;
     result->ImageMetrics.bearingY = static_cast<float>(top) - y;
     result->ImageMetrics.advance = static_cast<float>(advance) - x;
-    int stride = advance;
+    auto stride = advance;
     if (advanceF != static_cast<float>(advance)) {
-        const int candidate = static_cast<int>((static_cast<float>(right) - rightF) + advanceF);
+        const auto candidate = static_cast<std::int64_t>((static_cast<float>(right) - rightF) + advanceF);
         stride = right + 1;
         if (advanceF <= rightF) stride = candidate;
         if (stride < candidate) stride = candidate;
     }
     result->ImageMetrics.stride = static_cast<float>(stride) - x;
-    result->ImageMetrics.width = static_cast<std::uint32_t>(std::max(0, right - left));
-    result->ImageMetrics.height = static_cast<std::uint32_t>(std::max(0, top - bottom));
+    result->ImageMetrics.width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, right - left));
+    result->ImageMetrics.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, top - bottom));
 }
 
 void ApplyRenderSlant(FT_GlyphSlot slot, float slantRatio, FontGlyphMetrics& metrics, float scaleX) {
@@ -175,6 +176,8 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
     if (bytesPerPixel != 1 && bytesPerPixel != 4) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
     const auto face = static_cast<FT_Face>(obj.ft_face);
     if (!face || !face->size) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
+    x = std::fmin(std::fmax(x, -0x1p32f), 0x1p32f);
+    y = std::fmin(std::fmax(y, -0x1p32f), 0x1p32f);
     FT_Vector delta{};
     delta.x = static_cast<FT_Pos>(static_cast<std::int32_t>((x - std::floor(x)) * 64.0f));
     delta.y = static_cast<FT_Pos>(-static_cast<std::int32_t>((y - std::floor(y)) * 64.0f));
@@ -237,8 +240,8 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
             blitMono = slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO;
         }
     }
-    const int destX = static_cast<int>(std::floor(x)) + bitmapLeft;
-    const int destY = static_cast<int>(std::floor(y)) - bitmapTop;
+    const int destX = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(x)) + bitmapLeft, -0x40000000, std::numeric_limits<int>::max()));
+    const int destY = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(y)) - bitmapTop, -0x40000000, std::numeric_limits<int>::max()));
     const int clipX0 = std::clamp(static_cast<int>(surface->sc_x0), 0, surface->width);
     const int clipY0 = std::clamp(static_cast<int>(surface->sc_y0), 0, surface->height);
     const int clipX1 = std::clamp(static_cast<int>(surface->sc_x1), 0, surface->width);
@@ -250,9 +253,9 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
     if (glyphW > 0 && glyphH > 0 && clipX1 > clipX0 && clipY1 > clipY0) {
         auto* targetBase = static_cast<std::uint8_t*>(surface->buffer);
         const int startRow = std::max(destY, clipY0);
-        const int endRow = std::min(destY + glyphH, clipY1);
+        const int endRow = static_cast<int>(std::min<std::int64_t>(std::int64_t{destY} + glyphH, clipY1));
         const int startColumn = std::max(destX, clipX0);
-        const int endColumn = std::min(destX + glyphW, clipX1);
+        const int endColumn = static_cast<int>(std::min<std::int64_t>(std::int64_t{destX} + glyphW, clipX1));
         updateX = startColumn;
         updateY = startRow;
         updateW = std::max(0, endColumn - startColumn);
@@ -622,7 +625,7 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
-    if (!TryGetState(glyph.owner)) return false;
+    if (!TryGetGlyphOwner(glyph)) return false;
     auto* font = GetNativeFont(glyph.owner);
     std::uint32_t previousFontLock = 0;
     if (!AcquireFontLock(font, previousFontLock)) return false;
@@ -633,7 +636,7 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     };
     const FontLock fontLock{font, previousFontLock};
 
-    FontState* state = TryGetState(glyph.owner);
+    FontState* state = TryGetGlyphOwner(glyph);
     if (!state || !state->face) return false;
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, glyph.codepoint, &glyphIndex);

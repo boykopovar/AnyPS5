@@ -137,6 +137,17 @@ private:
     std::uint32_t nextBlockId = 0;
 };
 
+// A compute sample without a LOD keeps LOD 0 where quad derivatives are not available: see computeSamplesBaseLevel, and descriptor tables.
+inline bool SampleExplicitLod(const IrProgram& program, const MemoryInfo& memory) {
+    const auto stage = program.Resources().stage;
+    if (ImageSampleExplicitLod(memory.imageSampleFlags, stage)) return true;
+    if (stage != IrShaderStage::Compute) return false;
+    if (program.Metadata().computeSamplesBaseLevel) return true;
+    if (!program.Resources().resourceTrackingComplete) return false;
+    const auto& info = program.Info();
+    return (memory.resource < info.images.size() && info.images[memory.resource].table != NoTable) || (memory.sampler < info.samplers.size() && info.samplers[memory.sampler].table != NoTable);
+}
+
 std::string ProgramToString(const IrProgram& program);
 void ValidateProgram(const IrProgram& program, bool requireSsa);
 void ResolveControlFlowIdentities(IrProgram& program);
@@ -145,7 +156,7 @@ enum class RuntimeReadComparison { ByOperands, SameInstruction };
 bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands);
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value);
 bool IsAddressResourceKind(ResourceKind kind);
-PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component);
+PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component, bool gcn);
 std::uint32_t NativeBinding(IrShaderStage stage, DescriptorBindingKind kind);
 ImageResourceClass ImageBindingResourceClass(DescriptorBindingKind kind);
 std::uint32_t ImageBindingIndex(DescriptorBindingKind kind);

@@ -7,10 +7,12 @@
 #include "Cookies.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "GuestAccess.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceHttp/include/Http.hpp"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <list>
@@ -18,6 +20,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <memory>
+#include <new>
 #include <optional>
 #include <limits>
 #include <stdexcept>
@@ -279,9 +282,19 @@ static int Read(int id, TRead read) {
     return read(handle->settings);
 }
 
-static bool IsConnectionHeader(const char* name) {
+static bool CopyHeaderString(const char* source, std::string& destination) {
+    constexpr std::size_t maxHeaderStringBytes = 65536;
+    const int savedErrno = errno;
+    const int result = CopyGuestString_nid_no_patch(source, maxHeaderStringBytes, destination);
+    errno = savedErrno;
+    if (result == 12) throw std::bad_alloc();
+    return result == 0;
+}
+
+static bool IsConnectionHeader(const std::string& name) {
     static constexpr char Connection[] = "connection";
-    for (std::size_t i = 0; i < sizeof(Connection); ++i) {
+    if (name.size() != sizeof(Connection) - 1) return false;
+    for (std::size_t i = 0; i < sizeof(Connection) - 1; ++i) {
         const char c = name[i] >= 'A' && name[i] <= 'Z' ? static_cast<char>(name[i] - 'A' + 'a') : name[i];
         if (c != Connection[i]) return false;
     }
@@ -319,8 +332,22 @@ extern "C" {
 
 int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* value, uint32_t mode) {
     if (mode > 1) return ERROR_INVALID_VALUE;
-    if (name && IsConnectionHeader(name)) return ERROR_HTTP_INVALID_VALUE;
-    return Update(id, __func__, [&](auto& settings) { return Http2::AddHeader(settings, name, value, mode); }, true);
+    std::string copiedName;
+    if (name) {
+        if (!CopyHeaderString(name, copiedName)) return ERROR_INVALID_VALUE;
+        if (IsConnectionHeader(copiedName)) return ERROR_HTTP_INVALID_VALUE;
+    }
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* handle = FindAnyHandle(id);
+        if (!handle || !HasSettings(*handle)) return ERROR_INVALID_ID;
+        if (handle->transport) NotImplemented_nid_no_patch(__func__);
+    }
+    std::string copiedValue;
+    if (name && value && !CopyHeaderString(value, copiedValue)) return ERROR_INVALID_VALUE;
+    return Update(id, __func__, [&](auto& settings) {
+        return Http2::AddHeader(settings, name ? copiedName.c_str() : nullptr, (name && value) ? copiedValue.c_str() : nullptr, mode);
+    }, true);
 }
 
 int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, const char* url, uint64_t content_length) {
@@ -447,12 +474,11 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         return ERROR_INVALID_VALUE;
     auto registration = PrepareAsync(req_id, 1);
     const auto operation = registration.front();
-    std::thread worker;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
-        worker = std::thread([request, state, operation, async, data, size, req_id] {
+        Libc::StartDetachedHostThread([request, state, operation, async, data, size, req_id] {
             ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerEntered);
             std::vector<std::uint8_t> staged;
             int result = 0;
@@ -467,7 +493,6 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         });
         state->active.splice(state->active.end(), registration);
     }
-    worker.detach();
     return 0;
 }
 
@@ -510,12 +535,11 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         CompleteAsync(state, operation, req_id, async ? &*async : nullptr, result, std::move(failure));
         return 0;
     }
-    std::thread worker;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
         ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WorkerStarting);
-        worker = std::thread([request, state, operation, async, body = std::move(body), req_id]() mutable {
+        Libc::StartDetachedHostThread([request, state, operation, async, body = std::move(body), req_id]() mutable {
             int result = 0;
             std::exception_ptr failure;
             try {
@@ -527,7 +551,6 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         });
         state->active.splice(state->active.end(), registration);
     }
-    worker.detach();
     return 0;
 }
 

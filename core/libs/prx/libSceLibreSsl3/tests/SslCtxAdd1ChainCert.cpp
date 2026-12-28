@@ -33,7 +33,7 @@ int main() {
         reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
-    LibreSsl3SslCtx context{};
+    LibreSslCtx context{};
     LibreSsl3X509 first{};
     LibreSsl3X509 second{};
     first.references = 1;
@@ -49,7 +49,7 @@ int main() {
     Require(SSL_CTX_add1_chain_cert_nid_postfix(nullptr, &first) == 0);
     Require(SSL_CTX_add1_chain_cert_nid_postfix(&context, nullptr) == 0);
 
-    LibreSsl3SslCtx fullContext{};
+    LibreSslCtx fullContext{};
     std::array<LibreSsl3X509, 3> entries{};
     for (auto& entry : entries) {
         entry.references = 1;
