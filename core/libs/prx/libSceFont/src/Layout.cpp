@@ -529,30 +529,35 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
 }
 
 const FontStyleFrame* Font::SurfaceStyleFrame(const FontRenderSurface* surface) {
-    const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(surface->reserved_q);
-    if ((surface->styleFlag & 0x1) == 0 || !ValidStyleFrame(systemUse->styleframe)) return nullptr;
+    if (!surface) return nullptr;
+    FontRenderSurface localSurface{};
+    if (!GuestCopyIn_nid_no_patch(&localSurface, surface, sizeof(localSurface))) return nullptr;
+    const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
+    if ((localSurface.styleFlag & 0x1) == 0 || !ValidStyleFrame(systemUse->styleframe)) return nullptr;
     return systemUse->styleframe;
 }
 
 const StyleStateBlock* Font::ApplyStyleFrame(const StyleStateBlock* base, const FontStyleFrame* frame, StyleStateBlock& temporary) {
     if (!frame) return base;
+    FontStyleFrame localFrame{};
+    if (!GuestCopyIn_nid_no_patch(&localFrame, frame, sizeof(localFrame))) return base;
     temporary = *base;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
-        temporary.scale_unit = frame->scaleUnit;
-        temporary.scale_w = frame->scalePixelW;
-        temporary.scale_h = frame->scalePixelH;
-        temporary.dpi_x = frame->hDpi ? frame->hDpi : 0x48;
-        temporary.dpi_y = frame->vDpi ? frame->vDpi : 0x48;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
+        temporary.scale_unit = localFrame.scaleUnit;
+        temporary.scale_w = localFrame.scalePixelW;
+        temporary.scale_h = localFrame.scalePixelH;
+        temporary.dpi_x = localFrame.hDpi ? localFrame.hDpi : 0x48;
+        temporary.dpi_y = localFrame.vDpi ? localFrame.vDpi : 0x48;
     } else {
-        const std::uint32_t wantX = frame->hDpi == 0 ? temporary.dpi_x : frame->hDpi;
-        const std::uint32_t wantY = frame->vDpi == 0 ? temporary.dpi_y : frame->vDpi;
+        const std::uint32_t wantX = localFrame.hDpi == 0 ? temporary.dpi_x : localFrame.hDpi;
+        const std::uint32_t wantY = localFrame.vDpi == 0 ? temporary.dpi_y : localFrame.vDpi;
         temporary.dpi_x = wantX;
         temporary.dpi_y = wantY;
     }
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SLANT) != 0) temporary.slant_ratio = frame->slantRatio;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
-        temporary.effect_weight_x = frame->effectWeightX;
-        temporary.effect_weight_y = frame->effectWeightY;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_SLANT) != 0) temporary.slant_ratio = localFrame.slantRatio;
+    if ((localFrame.flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
+        temporary.effect_weight_x = localFrame.effectWeightX;
+        temporary.effect_weight_y = localFrame.effectWeightY;
     }
     return &temporary;
 }
