@@ -133,10 +133,16 @@ int main() {
     times.reserve(iterations);
     const auto started = Clock::now();
     for (std::size_t i = 0; i < iterations; ++i) {
+        const auto offset = static_cast<std::uint32_t>((warmup + i) * 4u);
         const auto begin = Clock::now();
-        const auto result = CompileSpecialized(code, static_cast<std::uint32_t>((warmup + i) * 4u));
+        const auto result = CompileSpecialized(code, offset);
         times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - begin).count());
         ValidateSpirv(result);
+        if (!ReachedSpecializedPushPath(result)) {
+            std::fprintf(stderr, "timed specialization sample failed: iteration %zu offset %u specializationId %llu pushConstants %zu userDataRegisterReads %llx\n",
+                i, offset, static_cast<unsigned long long>(result.specializationId), result.pushConstants.size(), static_cast<unsigned long long>(result.userDataRegisterReads));
+            return 1;
+        }
     }
     const double total = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     std::sort(times.begin(), times.end());
