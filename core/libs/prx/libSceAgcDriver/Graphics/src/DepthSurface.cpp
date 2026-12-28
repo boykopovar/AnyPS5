@@ -1584,7 +1584,13 @@ public:
         if (written) stencilWrittenSinceClear = true;
         if (!StencilMirrorable()) return;
         const auto [begin, end] = staleStencilRange(*this);
-        if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
+        const auto bytes = static_cast<std::size_t>(end - begin);
+        if (stencilBaseline.size() != bytes || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
+        if (written && stencilBaseline.empty() && GuestMemory::Rewatched(begin, bytes)) {
+            GuestMemory::CollectWrites(begin, bytes);
+            const auto now = GuestMemory::TrackerGeneration();
+            if (GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) stencilGeneration = now;
+        }
         const bool raised = !stencilStale;
         stencilStale = true;
         if (raised) noteDepthProducer();
@@ -2518,6 +2524,7 @@ public:
             if (stencilGeneration == 0u || !GuestMemory::WrittenSince(begin, bytes, stencilGeneration)) return false;
             if (!compared) return !GuestMemory::OnlyRewatchedSince(begin, bytes, stencilGeneration);
             if (!GuestMemory::StoredOnlyUnwatchedSince(begin, bytes, stencilGeneration)) return true;
+            if (GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline)) return false;
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
