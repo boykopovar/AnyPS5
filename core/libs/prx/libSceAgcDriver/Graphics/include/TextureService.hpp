@@ -103,6 +103,7 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual std::uint64_t ChangeSerial() { return 0u; }
 };
 
 class TextureService {
@@ -162,7 +163,9 @@ public:
         std::uint64_t onDemandTables = 0;
         std::uint64_t postponedKeys = 0;
         std::uint64_t serves = 0;
+        std::uint64_t fastServes = 0;
         std::uint64_t serveNanoseconds = 0;
+        std::uint64_t fastServeNanoseconds = 0;
         std::uint64_t presentWaits = 0;
         std::uint64_t presentWaitNanoseconds = 0;
         std::uint64_t queued = 0;
@@ -205,6 +208,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
+    bool TryServeFast(std::span<const std::uint64_t> ids, Recorder& recorder);
     void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
@@ -273,6 +277,27 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
+    struct FastProof {
+        std::uint64_t memory = 0;
+        std::uint64_t producer = 0;
+        std::uint64_t releases = 0;
+        std::uint64_t depth = 0;
+        std::uint64_t depthReleased = 0;
+        std::uint64_t multisample = 0;
+        bool operator==(const FastProof&) const = default;
+    };
+    struct ServeSnapshot {
+        bool valid = false;
+        const Recorder* recorder = nullptr;
+        std::uint64_t batch = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t tableMutation = 0;
+        std::uint64_t misses = 0;
+        FastProof proof;
+        std::vector<std::uint64_t> ids;
+    };
+    void markDirty();
+    bool fastProof(FastProof& proof);
 
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
@@ -378,6 +403,10 @@ private:
     bool stopping = false;
     bool takingMisses = false;
     std::thread worker;
+    std::atomic<std::uint64_t> fastEpoch{0};
+    std::atomic<std::uint64_t> fastServes{0};
+    std::atomic<std::uint64_t> fastServeNanoseconds{0};
+    ServeSnapshot fastSnapshot;
 };
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);

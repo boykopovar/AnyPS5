@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -121,6 +122,18 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+}
+
+std::uint64_t GuestBindlessMemory::ChangeSerial() {
+    const auto epoch = GuestMemory::CollectEpoch();
+    if (epoch == 0u || !GuestMemory::WriteWatched()) return 0u;
+    const auto mix = [](std::uint64_t hash, std::uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); };
+    auto serial = epoch;
+    serial = mix(serial, GuestMemory::ProofSerial());
+    serial = mix(serial, GuestMemory::UnwatchSerial());
+    serial = mix(serial, GuestMemory::ForgetSerial());
+    serial = mix(serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
+    return serial;
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
