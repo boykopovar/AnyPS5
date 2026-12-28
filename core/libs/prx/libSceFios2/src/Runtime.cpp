@@ -642,6 +642,15 @@ bool OpError(SceFiosOp op, std::int32_t& error) {
     return true;
 }
 
+bool OpErrorAndPath(SceFiosOp op, std::int32_t& error, std::string& path) {
+    const std::lock_guard lock(Global().mutex);
+    const auto found = FindOp(Global(), op);
+    if (!found) return false;
+    error = (found->done || found->ioDone) ? found->error : 1;
+    path = found->path;
+    return true;
+}
+
 std::int32_t SetOpBuffer(SceFiosOp op, void* buffer) {
     const std::lock_guard lock(Global().mutex);
     const auto found = FindOp(Global(), op);

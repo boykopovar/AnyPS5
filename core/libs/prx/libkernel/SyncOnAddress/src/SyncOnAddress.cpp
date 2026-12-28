@@ -1296,7 +1296,7 @@ void ThreadLifecycle::ReleaseRobustUmutexes() {
 
 extern "C" {
 
-int APS5_VABI sceKernelSyncOnAddressWait(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name) {
+int APS5_VABI sceKernelSyncOnAddressWait(std::uint64_t* address, std::uint64_t expected, KernelUseconds* timeout, const char* name) {
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }

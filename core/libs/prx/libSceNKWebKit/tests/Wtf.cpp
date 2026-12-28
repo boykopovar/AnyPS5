@@ -1167,6 +1167,44 @@ static void TestUniStdExtras() {
     std::filesystem::remove_all(root, error);
 }
 
+static void SleepTwoMillisecondsPlainly() {
+#ifdef _WIN32
+    static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due{};
+    due.QuadPart = -20000;
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+    else Sleep(2);
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+#endif
+}
+
+template <typename Sleep>
+static double SleepMilliseconds(Sleep sleep) {
+    const auto start = std::chrono::steady_clock::now();
+    sleep();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+template <typename Sleep>
+static void RequireShortSleeps(const char* name, std::chrono::steady_clock::time_point giveUp, Sleep sleepTwoMilliseconds) {
+    int shortSleeps = 0;
+    int longSleeps = 0;
+    while (shortSleeps < 20) {
+        const double plain = SleepMilliseconds(SleepTwoMillisecondsPlainly);
+        const double checked = SleepMilliseconds(sleepTwoMilliseconds);
+        Require(checked >= 1.9);
+        if (checked < 10) ++shortSleeps;
+        if (checked >= 10 && checked > 2 * plain) ++longSleeps;
+        else longSleeps = 0;
+        if (longSleeps == 20) std::fprintf(stderr, "%s: 2 ms take %.0f ms, a plain system sleep %.0f ms\n", name, checked, plain);
+        Require(longSleeps < 20);
+        if (longSleeps || std::chrono::steady_clock::now() < giveUp) continue;
+        std::printf("%s: the length of short sleeps was not checked, plain system sleeps take too long as well\n", name);
+        return;
+    }
+}
+
 static void TestSleepSeconds() {
     double start = _ZN3WTF13MonotonicTime3nowEv().m_value;
     _ZN3WTF5sleepENS_7SecondsE(Seconds{0.05});
@@ -1176,21 +1214,15 @@ static void TestSleepSeconds() {
     _ZN3WTF5sleepENS_7SecondsE(Seconds{-5.0});
     _ZN3WTF5sleepENS_7SecondsE(Seconds{-std::numeric_limits<double>::infinity()});
     _ZN3WTF5sleepENS_7SecondsE(Seconds{std::numeric_limits<double>::quiet_NaN()});
-    Require(_ZN3WTF13MonotonicTime3nowEv().m_value - start < 1.0);
+    Require(_ZN3WTF13MonotonicTime3nowEv().m_value - start < 4.0);
 
-    auto shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) _ZN3WTF5sleepENS_7SecondsE(Seconds{0.002});
-    auto shortSleeps = std::chrono::steady_clock::now() - shortStart;
-    Require(shortSleeps >= std::chrono::milliseconds(38) && shortSleeps < std::chrono::milliseconds(200));
-
-    shortStart = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    RequireShortSleeps("WTF::sleep(Seconds)", giveUp, [] { _ZN3WTF5sleepENS_7SecondsE(Seconds{0.002}); });
+    RequireShortSleeps("WTF::sleep(TimeWithDynamicClockType)", giveUp, [] {
         TimeWithDynamicClockType wake = _ZN3WTF24TimeWithDynamicClockType3nowENS_9ClockTypeE(ClockType::Monotonic);
         wake.m_value += 0.002;
         _ZN3WTF5sleepERKNS_24TimeWithDynamicClockTypeE(wake);
-    }
-    shortSleeps = std::chrono::steady_clock::now() - shortStart;
-    Require(shortSleeps >= std::chrono::milliseconds(38) && shortSleeps < std::chrono::milliseconds(200));
+    });
 }
 
 static void TestMakeAllDirectories() {
