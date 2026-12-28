@@ -105,6 +105,48 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("#8 MERGED depends on #4 CLOSED", output)
         self.assertNotIn("#10", output)
 
+    def test_optional_pull_summary_groups_unique_symbols_by_kind(self):
+        rows = tracker.tracker_rows(
+            "| A | Function | https://github.com/boykopovar/AnyPS5/pull/7 "
+            "https://github.com/boykopovar/AnyPS5/pull/9 |\n"
+            "| B | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+            "| C | Function | |"
+        )
+        with patch.object(tracker.pr_overlap, "main_status", return_value={}):
+            report = tracker.import_retest(rows, {}, "a" * 40, None)
+        self.assertEqual(report["by_pull"], {
+            7: {"Function": ["A"], "Data": ["B"]},
+            9: {"Function": ["A"], "Data": []},
+        })
+        self.assertEqual(report["unlinked"], 1)
+        ordinary = "\n".join(tracker.markdown(report))
+        self.assertNotIn("Pull request | Functions | Data", ordinary)
+        grouped = "\n".join(tracker.markdown(report, by_pr=True))
+        self.assertIn("| #7 | `A` | `B` |", grouped)
+        self.assertIn("| #9 | `A` | — |", grouped)
+        self.assertIn("Unlinked imports: 1", grouped)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tracker.md"
+            path.write_text(
+                "| A | Data | https://github.com/boykopovar/AnyPS5/pull/7 "
+                "https://github.com/boykopovar/AnyPS5/pull/9 |\n"
+                "| B | Data | https://github.com/boykopovar/AnyPS5/pull/7 |\n"
+                "| C | Data | |\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, tracker.__file__, str(path), "--by-pr"],
+                cwd=Path(tracker.__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| #7 | — | `A`, `B` |", result.stdout)
+        self.assertIn("Unlinked imports: 1", result.stdout)
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "

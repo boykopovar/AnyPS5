@@ -932,7 +932,7 @@ void TestOversizedPcmCapacity(std::uint32_t type, Param& param, Info& info,
 }
 
 template <typename Param, typename Info>
-void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes) {
+void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes, bool partialRetry) {
     AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
     const std::int32_t reference = sceAudiodecCreateDecoder(&ctrl, type);
     const std::int32_t retried = sceAudiodecCreateDecoder(&ctrl, type);
@@ -947,6 +947,13 @@ void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const 
     Require(Decode(retried, ctrl, streams, data, size) == 0 && streams.au.ui_au_size == first);
     Require(Decode(retried, ctrl, streams, data + first, size - first, frameBytes - 1) == errorInvalidPcmSize);
     Require(streams.au.ui_au_size == size - first && streams.pcm.ui_pcm_size == frameBytes - 1);
+    if (partialRetry) {
+        Require(second > 7);
+        Require(Decode(retried, ctrl, streams, data + first, 1) == errorApiFail);
+        Require(streams.au.ui_au_size == 0 && streams.pcm.ui_pcm_size == 0);
+        Require(Decode(retried, ctrl, streams, data + first, second - 1) == errorApiFail);
+        Require(streams.au.ui_au_size == 0 && streams.pcm.ui_pcm_size == 0);
+    }
     std::fill(streams.output.begin(), streams.output.end(), 0);
     Require(Decode(retried, ctrl, streams, data + first, size - first) == 0);
     Require(streams.au.ui_au_size == second && streams.pcm.ui_pcm_size == frameBytes);
@@ -958,10 +965,12 @@ void TestRetriesAfterSmallPcm() {
     AudiodecParamMp3 mp3{sizeof(mp3), 1};
     AudiodecMp3Info mp3Info{};
     mp3Info.ui_size = sizeof(mp3Info);
-    TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2);
     AudiodecParamM4aac aacAdts{sizeof(aacAdts), 1, 1, 3, 2, 0};
     AudiodecM4aacInfo adtsInfo{sizeof(adtsInfo), 0, 0, 0, 0};
-    TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2);
+    for (bool partialRetry : {false, true}) {
+        TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2, partialRetry);
+        TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2, partialRetry);
+    }
 }
 
 void TestUnwritablePcmDestination() {

@@ -488,13 +488,19 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         port.hasVirtualHaptics = false;
     }
     if (data == nullptr) {
-        const std::uint64_t waitStart = sceKernelGetProcessTime();
-        while (SDL_GetQueuedAudioSize(port.device) > 0) {
-            if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
+        auto lastProgress = sceKernelGetProcessTime();
+        auto leastQueued = SDL_GetQueuedAudioSize(port.device);
+        while (leastQueued > 0) {
+            sleepUs(lock, DRAIN_SLEEP_US);
+            const auto queued = SDL_GetQueuedAudioSize(port.device);
+            const auto now = sceKernelGetProcessTime();
+            if (queued < leastQueued) {
+                leastQueued = queued;
+                lastProgress = now;
+            } else if (now - lastProgress > DRAIN_TIMEOUT_US) {
                 clearStalledQueue(port);
                 break;
             }
-            sleepUs(lock, DRAIN_SLEEP_US);
         }
         return;
     }
