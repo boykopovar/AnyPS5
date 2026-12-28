@@ -52,9 +52,10 @@ constexpr std::array<TargetFlag, 18> targetFlags{{
     {"allowBdaLookupUnroll", &ShaderRecompiler::SpirvTarget::allowBdaLookupUnroll},
 }};
 
-constexpr std::array<TargetFlag, 2> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 3> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneReadShuffle", &ShaderRecompiler::SpirvTarget::laneReadShuffle},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
