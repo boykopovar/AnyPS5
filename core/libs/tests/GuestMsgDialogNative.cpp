@@ -1,6 +1,7 @@
 #include "prx/libSceMsgDialog.native/libSceMsgDialog.native.hpp"
 #include "prx/libSceMsgDialog/include/MsgDialogParam.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/PsnDialogNotice.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -224,11 +225,18 @@ void ShownDialog() {
     Require(Session() == ModalDialogState::Showing);
     for (int poll = 0; poll < 3; ++poll) Require(sceMsgDialogUpdateStatus() == kStatusRunning && sceMsgDialogGetStatus() == kStatusRunning);
     Require(sceMsgDialogGetResult(&result) == kErrNotFinished);
+    ModalDialogView view;
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 2);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Show);
+    Require(PsnDialogNoticeOffer_nid_postfix(PsnDialogNoticeKind::PsnFeature));
     Require(sceMsgDialogGetStatus() == kStatusFinished);
     result = MsgDialogResult{};
     Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == kButtonIdNo);
+    Require(ModalDialogReadView_nid_postfix(view) && view.buttons.size() == 1);
+    ModalDialogReset_nid_postfix(ModalDialogOwnerPsnNotice);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
 
     Require(sceMsgDialogOpen(&param) == 0 && sceMsgDialogGetStatus() == kStatusRunning);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);

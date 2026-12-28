@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 import subprocess
@@ -50,23 +51,28 @@ class TestShardTests(unittest.TestCase):
 
 
 class OpenPrProgressTests(unittest.TestCase):
+    source_path = Path("core/libs/prx/libSceExample/Export.cpp")
+
+    @classmethod
+    def setUpClass(cls):
+        template = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(template.cleanup)
+        cls.template = Path(template.name)
+        source = cls.template / cls.source_path
+        source.parent.mkdir(parents=True)
+        cls.write_source(source, {"first": "stub", "second": "stub"})
+        for args in (("init", "-b", "main"), ("config", "user.name", "test"),
+                     ("config", "user.email", "test@example.invalid"), ("add", "."), ("commit", "-m", "base")):
+            subprocess.run(["git", *args], cwd=cls.template, check=True, capture_output=True)
+        cls.base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cls.template, text=True).strip()
+
     def setUp(self):
         self.assertIsNotNone(progress_prs, "open-PR progress estimator must be available")
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "repo"
-        self.root.mkdir()
-        self.git("init", "-b", "main")
-        self.git("config", "user.name", "test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.source = self.root / "core/libs/prx/libSceExample/Export.cpp"
-        self.source.parent.mkdir(parents=True)
-        self.write_source({"first": "stub", "second": "stub"})
-        self.git("add", ".")
-        self.git("commit", "-m", "base")
-        self.base = self.git("rev-parse", "HEAD").stdout.strip()
-
-    def tearDown(self):
-        self.temp.cleanup()
+        shutil.copytree(self.template, self.root)
+        self.source = self.root / self.source_path
 
     def git(self, *args, check=True):
         result = subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True)
@@ -74,13 +80,14 @@ class OpenPrProgressTests(unittest.TestCase):
             self.fail(result.stderr)
         return result
 
-    def write_source(self, implementations):
+    @staticmethod
+    def write_source(source, implementations):
         lines = []
         for name, implementation in implementations.items():
             body = "NotImplemented_nid_no_patch(__func__); return 0;" if implementation == "stub" else f"return {implementation};"
             lines.append(f"int APS5_VABI {name}() {{ {body} }}")
             lines.append("")
-        self.source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        source.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def branch(self, number, changes, parent=None):
         self.git("checkout", "--detach", parent or self.base)
