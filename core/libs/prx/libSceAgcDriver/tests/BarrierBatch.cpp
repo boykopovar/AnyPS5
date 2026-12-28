@@ -112,6 +112,16 @@ void testScopedTrailingStages() {
     Expect(OrderedByTrailing(Full, All, BarrierMask{All, graphics, SW, SR}), "ALL_COMMANDS trailing barrier orders graphics stages");
 }
 
+void testTrailingTransferDestinationRequiresEveryAccessBit() {
+    constexpr VkPipelineStageFlags transfer = Transfer;
+    constexpr BarrierMask transferDestination{All, Transfer, 0, TR};
+    constexpr VkAccessFlags required[] = {SR, SW, TR, TW};
+    Expect(OrderedByTrailing(Full, transfer, transferDestination), "the full shader/transfer access mask orders a transfer-only destination");
+    for (const auto access : required) {
+        Expect(!OrderedByTrailing(Full & ~access, transfer, transferDestination), "a transfer-only destination still requires every shader/transfer access bit");
+    }
+}
+
 }
 
 int main() {
@@ -121,6 +131,7 @@ int main() {
     testOrderedByTrailing();
     testHostAndImage();
     testScopedTrailingStages();
+    testTrailingTransferDestinationRequiresEveryAccessBit();
     if (failures != 0) {
         std::fprintf(stderr, "%d barrier batch checks failed\n", failures);
         return 1;
