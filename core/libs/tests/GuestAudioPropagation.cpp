@@ -96,6 +96,18 @@ void RequireThrows(TCall call, const char* message) {
     Require(false, message);
 }
 
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* function, const char* message) {
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::exception& error) {
+        const char* what = error.what();
+        faulted = std::strstr(what, function) != nullptr && std::strstr(what, "faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
 void* Resolve(const char* name) {
 #ifdef _WIN32
     const HMODULE module = GetModuleHandleA("libSceAudioPropagation.prx");
@@ -1018,7 +1030,7 @@ void TestMeasuredGpuContracts() {
     Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short cpu memory");
     candidate = memory;
     candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = cpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
-    RequireThrows<std::invalid_argument>([&] { (void)attempt(candidate); }, "measured GPU create rejects working GPU pointer safely");
+    RequireGuestFault([&] { (void)attempt(candidate); }, "sceAudioPropagationSystemCreate", "measured GPU create did not guest-fault for a working GPU pointer");
     auto nonGpu = options;
     nonGpu.flags = 0; nonGpu.frameSamples = 256;
     auto nonGpuMemory = Memory();
