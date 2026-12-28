@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { batchOutputDirectory, PATCH_LIMIT } from "../batch.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
 import { releaseAsset } from "../release-manifest.mjs";
 
@@ -41,7 +41,12 @@ async function load(release, options = {}) {
     context
   });
   await module.link(async name => {
-    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory, MEMORY_LIMIT: 0, PATCH_LIMIT }
+    const exports = name === "./batch.mjs" ? {
+      batchMemoryEstimate: options.actualMemory ? batchMemoryEstimate : () => {},
+      batchOutputDirectory,
+      MEMORY_LIMIT: options.actualMemory ? MEMORY_LIMIT : 0,
+      PATCH_LIMIT
+    }
       : name === "./i18n.mjs" ? { translate }
       : name === "./release-manifest.mjs" ? { releaseAsset }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {},
@@ -107,6 +112,37 @@ await localConverterTypeError.self.onmessage({ data: { type: "convert", locale: 
 assert.equal(localConverterTypeError.progress.find(item => item.type === "error")?.message,
   translate("en", "converterFailure", { message: "converter module failed to load" }));
 assert.equal(localConverterTypeError.requests.length, 3);
+for (const [mode, measuredBytes, expectedNativeCalls, expectedComplete] of [
+  ["memory", 31_457_255, 2, true],
+  ["memory", 31_457_256, 1, false],
+  ["zip", 40 * 1024 * 1024, 2, true]
+]) {
+  let nativeCalls = 0;
+  let closes = 0;
+  const measuredInputs = [
+    { name: "first.zip", file: { measuredBytes } },
+    { name: "second.zip", file: { measuredBytes } }
+  ];
+  const cumulative = await load(valid("linux"), {
+    actualMemory: true,
+    Archive: class {
+      constructor(file) { this.file = file; }
+      async inspect() {
+        return { pendingSelf: true, selectedBytes: 0, windowsSelectedBytes: 0, retainedBytes: 0, totalBytes: 0, retainedEntryCount: 0, entryCount: 0, files: 0 };
+      }
+      async conversionInput() { return { outputName: "app.elf", selectedBytes: this.file.measuredBytes }; }
+      async close() { closes++; }
+    },
+    native: { Convert() { nativeCalls++; return { ok: true }; } },
+    async packageArchive() {}
+  });
+  await cumulative.self.onmessage({ data: { type: "inspect", locale: "en", inputs: measuredInputs } });
+  await cumulative.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode } });
+  assert.equal(nativeCalls, expectedNativeCalls);
+  assert.equal(closes, 4);
+  assert.equal(cumulative.progress.some(item => item.type === "complete"), expectedComplete);
+  assert.equal(cumulative.progress.some(item => item.type === "error"), !expectedComplete);
+}
 {
   let inspections = 0;
   let conversionLocale;
