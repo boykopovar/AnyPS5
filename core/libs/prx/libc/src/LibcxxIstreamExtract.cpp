@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -151,12 +153,8 @@ bool IsClassicSpace(int ch) {
     return ch == 0x20 || (ch >= 0x09 && ch <= 0x0d);
 }
 
-bool IsDecDigit(int ch) {
-    return ch >= '0' && ch <= '9';
-}
-
-bool IsOctDigit(int ch) {
-    return ch >= '0' && ch <= '7';
+bool IsSign(int ch) {
+    return ch == '+' || ch == '-';
 }
 
 bool IsHexDigit(int ch) {
@@ -255,54 +253,29 @@ int IntegerBase(std::uint32_t flags) {
     return 10;
 }
 
-std::string CollectInteger(Streambuf* buffer, int base, std::uint32_t& state, bool allowSign) {
+template <typename TAccept>
+std::string Collect(Streambuf* buffer, std::uint32_t& state, TAccept&& accept) {
     std::string text;
-    int ch = Peek(buffer);
-    if (ch == EndOfFile) {
-        state |= EofBit;
-        return text;
-    }
-    if (allowSign && (ch == '+' || ch == '-')) {
-        text.push_back(static_cast<char>(ch));
-        Bump(buffer);
-        ch = Peek(buffer);
+    for (int ch = Peek(buffer);; ch = Peek(buffer)) {
         if (ch == EndOfFile) {
             state |= EofBit;
             return text;
         }
-    }
-    int activeBase = base;
-    if (ch == '0' && (base == 0 || base == 16)) {
-        text.push_back('0');
-        Bump(buffer);
-        ch = Peek(buffer);
-        if (ch == EndOfFile) {
-            state |= EofBit;
-            return text;
-        }
-        if (ch == 'x' || ch == 'X') {
-            text.push_back(static_cast<char>(ch));
-            Bump(buffer);
-            activeBase = 16;
-            ch = Peek(buffer);
-        } else if (base == 0) {
-            activeBase = 8;
-        }
-    } else if (base == 0) {
-        activeBase = 10;
-    }
-    const auto accept = [activeBase](int c) {
-        if (activeBase == 8) return IsOctDigit(c);
-        if (activeBase == 16) return IsHexDigit(c);
-        return IsDecDigit(c);
-    };
-    while (ch != EndOfFile && accept(ch)) {
+        if (!accept(text, ch)) return text;
         text.push_back(static_cast<char>(ch));
         Bump(buffer);
-        ch = Peek(buffer);
     }
-    if (ch == EndOfFile) state |= EofBit;
-    return text;
+}
+
+std::string CollectInteger(Streambuf* buffer, int base, std::uint32_t& state) {
+    return Collect(buffer, state, [base](const std::string& text, int ch) {
+        if (IsSign(ch)) return text.empty();
+        const bool prefix = ch == 'x' || ch == 'X';
+        if (!prefix && !IsHexDigit(ch)) return false;
+        if (base == 8 || base == 10) return ch >= '0' && ch < '0' + base;
+        if (base == 16 && prefix) return !text.empty() && text.size() <= 2 && text.back() == '0';
+        return true;
+    });
 }
 
 bool HasCompleteIntegerDigits(const std::string& text) {
@@ -382,65 +355,17 @@ void ParseUnsigned(const std::string& text, int base, std::uint32_t& state, T& o
 }
 
 std::string CollectFloat(Streambuf* buffer, std::uint32_t& state) {
-    std::string text;
-    int ch = Peek(buffer);
-    if (ch == EndOfFile) {
-        state |= EofBit;
-        return text;
-    }
-    if (ch == '+' || ch == '-') {
-        text.push_back(static_cast<char>(ch));
-        Bump(buffer);
-        ch = Peek(buffer);
-        if (ch == EndOfFile) {
-            state |= EofBit;
-            return text;
-        }
-    }
-    bool hexFloat = false;
-    if (ch == '0') {
-        text.push_back('0');
-        Bump(buffer);
-        ch = Peek(buffer);
-        if (ch == 'x' || ch == 'X') {
-            hexFloat = true;
-            text.push_back(static_cast<char>(ch));
-            Bump(buffer);
-            ch = Peek(buffer);
-        }
-    }
-    bool seenDot = false;
-    const auto isMantissaDigit = [hexFloat](int c) { return hexFloat ? IsHexDigit(c) : IsDecDigit(c); };
-    while (ch != EndOfFile) {
-        if (isMantissaDigit(ch)) {
-            text.push_back(static_cast<char>(ch));
-        } else if (ch == '.' && !seenDot) {
-            seenDot = true;
-            text.push_back('.');
-        } else {
-            break;
-        }
-        Bump(buffer);
-        ch = Peek(buffer);
-    }
-    const bool isExpChar = hexFloat ? (ch == 'p' || ch == 'P') : (ch == 'e' || ch == 'E');
-    if (ch != EndOfFile && isExpChar) {
-        text.push_back(static_cast<char>(ch));
-        Bump(buffer);
-        ch = Peek(buffer);
-        if (ch == '+' || ch == '-') {
-            text.push_back(static_cast<char>(ch));
-            Bump(buffer);
-            ch = Peek(buffer);
-        }
-        while (ch != EndOfFile && IsDecDigit(ch)) {
-            text.push_back(static_cast<char>(ch));
-            Bump(buffer);
-            ch = Peek(buffer);
-        }
-    }
-    if (ch == EndOfFile) state |= EofBit;
-    return text;
+    char exponent = 'e';
+    bool integral = true;
+    return Collect(buffer, state, [&](const std::string& text, int ch) {
+        if (ch == '.') return std::exchange(integral, false);
+        if (IsSign(ch)) return text.empty() || std::tolower(static_cast<unsigned char>(text.back())) == exponent;
+        const bool prefix = ch == 'x' || ch == 'X';
+        if (!prefix && !IsHexDigit(ch) && ch != 'p' && ch != 'P' && ch != 'i' && ch != 'I' && ch != 'n' && ch != 'N') return false;
+        if (prefix) exponent = 'p';
+        else if (std::tolower(ch) == exponent) integral = false;
+        return true;
+    });
 }
 
 template <typename T>
@@ -490,14 +415,9 @@ void ExtractBoolAlpha(Streambuf* buffer, std::uint32_t& state, bool& out) {
         matchFalse = nextFalse;
         ++index;
         if ((matchTrue && TrueName[index] == '\0') || (matchFalse && FalseName[index] == '\0')) {
-            if (matchTrue && TrueName[index] == '\0') {
-                out = true;
-                return;
-            }
-            if (matchFalse && FalseName[index] == '\0') {
-                out = false;
-                return;
-            }
+            out = matchTrue;
+            if (Peek(buffer) == EndOfFile) state |= EofBit;
+            return;
         }
     }
     out = false;
@@ -536,7 +456,7 @@ template <typename T>
 void* ExtractSigned(void* self, T* value) {
     return RunExtractor(self, value, [](Streambuf* buffer, std::uint32_t flags, std::uint32_t& state, T& out) {
         const int base = IntegerBase(flags);
-        const auto text = CollectInteger(buffer, base, state, true);
+        const auto text = CollectInteger(buffer, base, state);
         ParseSigned(text, base, state, out);
     });
 }
@@ -545,7 +465,7 @@ template <typename T>
 void* ExtractUnsigned(void* self, T* value) {
     return RunExtractor(self, value, [](Streambuf* buffer, std::uint32_t flags, std::uint32_t& state, T& out) {
         const int base = IntegerBase(flags);
-        const auto text = CollectInteger(buffer, base, state, true);
+        const auto text = CollectInteger(buffer, base, state);
         ParseUnsigned(text, base, state, out);
     });
 }
@@ -578,7 +498,7 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb_nid_postfix
         }
         std::int64_t parsed = 0;
         const int base = IntegerBase(flags);
-        const auto text = CollectInteger(buffer, base, state, true);
+        const auto text = CollectInteger(buffer, base, state);
         ParseSigned(text, base, state, parsed);
         if (parsed == 0) {
             out = false;
@@ -632,15 +552,10 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix
 }
 
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERPv_nid_postfix(void* self, void** value) {
-    return RunExtractor(self, value, [](Streambuf* buffer, std::uint32_t, std::uint32_t& state, void*& out) {
-        const auto text = CollectInteger(buffer, 16, state, false);
-        std::uint64_t parsed = 0;
-        ParseUnsigned(text, 16, state, parsed);
-        if ((state & FailBit) != 0) {
-            out = nullptr;
-            return;
-        }
-        out = reinterpret_cast<void*>(static_cast<std::uintptr_t>(parsed));
+    return RunExtractor(self, value, [value](Streambuf* buffer, std::uint32_t, std::uint32_t& state, void*& out) {
+        const auto text = CollectInteger(buffer, 16, state);
+        out = Read(value);
+        if (sscanf_nid_postfix(text.c_str(), "%p", &out) != 1) state |= FailBit;
     });
 }
 

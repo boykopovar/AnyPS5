@@ -873,6 +873,37 @@ void testInvalidInputIsRejected() {
     }
 }
 
+void testByteSwappedModuleVersionTarget() {
+    auto native = assemble(R"(OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)");
+    native[1] = Spirv13;
+    for (const bool swapped : {false, true}) {
+        const auto input = swapped ? swapByteOrder(native) : native;
+        const std::string label = swapped ? "byte-swapped SPIR-V 1.3" : "native SPIR-V 1.3";
+        try {
+            const auto output = ShaderRecompiler::ValidateAndOptimizeSpirv(input, Vulkan11, Spirv13, false, false);
+            check(output == input, label + " failed the matching Vulkan 1.1 target check");
+        } catch (const std::exception& error) {
+            check(false, label + " was rejected: " + error.what());
+        }
+    }
+    native[1] = 0x00010400u;
+    for (const bool swapped : {false, true}) {
+        const auto input = swapped ? swapByteOrder(native) : native;
+        expectRejected(input, Vulkan11, Spirv13,
+                       swapped ? "byte-swapped SPIR-V 1.4 for a SPIR-V 1.3 target" : "native SPIR-V 1.4 for a SPIR-V 1.3 target");
+    }
+}
+
 void testSpecializedSelectionExitSpirv16(bool maximal = false) {
     std::string source = R"(OpCapability Shader
 OpMemoryModel Logical GLSL450
@@ -1388,6 +1419,7 @@ int main(int argc, char** argv) {
     testSpecializedEarlyReturnNestedSelection();
     testSpecializedTrampolineChainCollapses();
     testSpecializedDeadContinue();
+    testByteSwappedModuleVersionTarget();
     testLongControlFlow(optimizationEnabled, false);
     testLongControlFlow(optimizationEnabled, true);
     testSpecializedConstantsAreShared();

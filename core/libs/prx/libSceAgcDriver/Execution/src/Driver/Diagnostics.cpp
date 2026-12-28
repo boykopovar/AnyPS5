@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include <algorithm>
@@ -292,6 +293,7 @@ bool PreparationClosed() {
 }
 
 void NoteDispatchDropped(std::uint64_t address) {
+    NoteResultWarning(ResultWarning::DispatchNotCompiled);
     auto& dropped = droppedDispatches();
     std::lock_guard lock(dropped.mutex);
     if (dropped.dropped[address]++ == 0) std::fprintf(stderr, "[dispatch] dropping the dispatches of compute shader 0x%llx while its shader is prepared in the background (APS5_ASYNC_DRAW_COMPILE)\n", static_cast<unsigned long long>(address));
@@ -322,6 +324,7 @@ RefusedShaders& refusedShaders() {
 }
 
 void ReportRefusedDraw(const RefusedDraw& refused) {
+    NoteResultWarning(ResultWarning::DrawSkipped);
     auto& shaders = refusedShaders();
     {
         std::lock_guard lock(shaders.mutex);
@@ -333,6 +336,7 @@ void ReportRefusedDraw(const RefusedDraw& refused) {
 }
 
 void ReportRejectedDraw(std::string_view reason) {
+    NoteResultWarning(ResultWarning::DrawSkipped);
     static std::mutex mutex;
     static std::set<std::string, std::less<>> reported;
     const auto line = reason.substr(0, reason.find('\n'));
@@ -349,6 +353,7 @@ bool SkipRefusedDispatches() {
 }
 
 void ReportRefusedDispatch(std::uint64_t address, std::string_view reason) {
+    NoteResultWarning(ResultWarning::DispatchSkipped);
     auto& shaders = refusedShaders();
     {
         std::lock_guard lock(shaders.mutex);

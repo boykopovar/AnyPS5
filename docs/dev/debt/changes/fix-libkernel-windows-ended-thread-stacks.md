@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [Stacks of ended threads](../../../core/libs/prx/libkernel/Pthread/src/Thread.cpp) (libkernel) - on Windows an ended thread's stack is not handed to a later thread of the same size, where [a payload process on firmware 12.70](https://github.com/boykopovar/AnyPS5/issues/7700) got an old one back, and `sceKernelVirtualQuery` and `sceKernelQueryMemoryProtection` do not report it. As measured there it stays readable after a join or detach: the host thread ends on a stack of its own, and the oldest guest stacks are freed once all kept ones exceed 64 MiB (64 stacks of 1 MiB); a larger one is freed at once together with all older ones. If a thread, or the stack it ends on, cannot be created, all kept stacks are freed and it is tried once more; without a stack to end on, the guest stack is freed with the host thread. The initial thread's stack lies in the guest arena and is never freed. How long the console keeps one is not known. The topmost part holds host frames, unlike the console's.
