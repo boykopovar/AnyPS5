@@ -391,6 +391,14 @@ KnownBits commonBits(const KnownBits& lhs, const KnownBits& rhs) {
     return {lhs.zero & rhs.zero, lhs.one & rhs.one};
 }
 
+std::uint32_t reverseBits(std::uint32_t value) {
+    value = ((value & 0x55555555u) << 1u) | ((value >> 1u) & 0x55555555u);
+    value = ((value & 0x33333333u) << 2u) | ((value >> 2u) & 0x33333333u);
+    value = ((value & 0x0f0f0f0fu) << 4u) | ((value >> 4u) & 0x0f0f0f0fu);
+    value = ((value & 0x00ff00ffu) << 8u) | ((value >> 8u) & 0x00ff00ffu);
+    return (value << 16u) | (value >> 16u);
+}
+
 KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& budget) {
     if (isImmediate(value, IrType::U32)) return {~value.ImmediateU32(), value.ImmediateU32()};
     if (value.Type() != IrType::U32 || depth == 0u || budget == 0u) return {};
@@ -435,6 +443,14 @@ KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& bu
             const KnownBits lhs = argument(0);
             const KnownBits rhs = argument(1);
             return {(lhs.zero & rhs.zero) | (lhs.one & rhs.one), (lhs.zero & rhs.one) | (lhs.one & rhs.zero)};
+        }
+        case IrOpcode::BitwiseNot32: {
+            const KnownBits source = argument(0);
+            return {source.one, source.zero};
+        }
+        case IrOpcode::BitReverse32: {
+            const KnownBits source = argument(0);
+            return {reverseBits(source.zero), reverseBits(source.one)};
         }
         case IrOpcode::IAdd32: {
             const KnownBits lhs = argument(0);
