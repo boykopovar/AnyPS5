@@ -916,20 +916,30 @@ private:
         std::map<std::uint32_t, std::pair<std::size_t, std::size_t>> functions;
         std::map<std::uint32_t, std::vector<std::uint32_t>> calls;
         std::vector<std::uint32_t> pending;
+        IdSet globals;
+        globals.Reset(bound);
+        bool entryPoint = false;
         std::uint32_t current = 0;
         for (std::size_t index = 0; index < instructions.size(); ++index) {
             const auto& instruction = instructions[index];
             if (instruction.empty()) continue;
             const auto op = Opcode(instruction);
-            if (op == spv::OpEntryPoint) pending.push_back(instruction.at(2));
+            if (op == spv::OpEntryPoint) {
+                pending.push_back(instruction.at(2));
+                entryPoint = true;
+            }
+            if (op == spv::OpVariable && current == 0u) globals.insert(instruction.at(2));
             if (op == spv::OpFunction) {
                 current = instruction.at(2);
                 functions[current].first = index;
             }
             if (op == spv::OpFunctionCall) calls[current].push_back(instruction.at(3));
             if (op == spv::OpFunctionEnd) functions.at(current).second = index;
+            if (current == 0u) continue;
+            bool usesGlobal = false;
+            if (!visitIds(instruction, [&](std::size_t operand) { usesGlobal |= globals.contains(instruction[operand]); }) || usesGlobal) pending.push_back(current);
         }
-        if (pending.empty()) return;
+        if (!entryPoint) return;
         std::set<std::uint32_t> called;
         while (!pending.empty()) {
             const auto id = pending.back();

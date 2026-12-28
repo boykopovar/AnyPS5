@@ -366,6 +366,8 @@ void testUncalledFunctionsAreRemoved() {
             const auto mainId = module.AllocateId();
             const auto outer = module.AllocateId();
             const auto inner = module.AllocateId();
+            const auto global = module.AllocateId();
+            const auto globalCallee = module.AllocateId();
             const std::set<std::uint32_t> helpers{outer, inner};
             module.AddName(outer, "outer");
             module.AddName(inner, "inner");
@@ -390,6 +392,15 @@ void testUncalledFunctionsAreRemoved() {
                 return result;
             });
             helper(outer, [&](std::uint32_t parameter) { return call(inner, parameter); });
+            helper(globalCallee, [&](std::uint32_t parameter) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpISub, typeU32, result, parameter, parameter);
+                return result;
+            });
+            helper(global, [&](std::uint32_t parameter) {
+                module.AddFunction(spv::OpStore, output, parameter);
+                return call(globalCallee, parameter);
+            });
 
             const auto then = module.AllocateId();
             const auto merge = module.AllocateId();
@@ -423,6 +434,7 @@ void testUncalledFunctionsAreRemoved() {
             check(functions.contains(mainId), "the entry function was removed");
             check(functions.contains(outer) == kept, kept ? "a function was removed that is called, or whose module has no entry point" : "a function that nothing calls was kept");
             check(functions.contains(inner) == kept, kept ? "a function that a called function calls was removed, or one whose module has no entry point" : "a function that only an uncalled function calls was kept");
+            check(functions.contains(global) && functions.contains(globalCallee), "a function that nothing calls was removed with its use of a global variable");
             check(named == (kept ? helpers : std::set<std::uint32_t>{}), "the names do not match the functions that are left");
             check(ends == functions.size() && parameters + 1u == functions.size(), "a function was removed in part");
             check(SpecializeSpirv(specialized) == specialized, "specializing a module without its uncalled functions changed it again");
