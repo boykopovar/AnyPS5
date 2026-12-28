@@ -1550,6 +1550,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         return count;
     }
     const int previousError = errno;
+    std::size_t deliverable = bytes;
 #ifdef _WIN32
     if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
         errno = previousError;
@@ -1561,7 +1562,6 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
             errno = previousError;
             GuestFault_nid_no_patch("fread_nid_postfix");
         }
-        std::size_t deliverable = 0;
         const auto textMode = TextModeStream(handle);
         if (!textMode) {
             return 0;
@@ -1590,7 +1590,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     std::vector<char> scratch;
     if (!wholeWritable) {
         try {
-            scratch.resize(std::min<std::size_t>(bytes, 0x10000));
+            scratch.resize(std::min<std::size_t>(deliverable, 0x10000));
         } catch (const std::bad_alloc&) {
             errno = ENOMEM;
             return 0;
@@ -1617,7 +1617,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
         result = std::fread(buffer, size, count, handle);
 #endif
     } else {
-        result = ReadThroughHostBuffer(static_cast<char*>(buffer), bytes, size, stream, handle, previousError, scratch.data(), scratch.size());
+        result = ReadThroughHostBuffer(static_cast<char*>(buffer), deliverable, size, stream, handle, previousError, scratch.data(), scratch.size());
     }
     const int nativeError = errno;
     stream->SyncStatus();
