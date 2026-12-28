@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Depth16.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -8,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +37,10 @@ using AgcDriver::Graphics::ClearPipelineLibraries;
 using AgcDriver::Graphics::CompiledShader;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::DepthTarget;
+using AgcDriver::Graphics::Depth16Bounds;
 using AgcDriver::Graphics::HostDepthFormat;
+using AgcDriver::Graphics::QuantizeDepth16;
+using AgcDriver::Graphics::QuantizeDepth16Step;
 using AgcDriver::Graphics::RasterDepthClamp;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::State;
@@ -117,6 +123,50 @@ std::uint32_t RegisterTriangle(TriangleSpec spec) {
     VertexPool.push_back({3.0f, -1.0f, spec.z1, 1.0f});
     VertexPool.push_back({-1.0f, 3.0f, spec.z2, 1.0f});
     return first;
+}
+
+void VerifyDepth16RoundingModes() {
+    std::fenv_t originalEnvironment{};
+    Require(std::fegetenv(&originalEnvironment) == 0, "could not read the initial floating-point environment");
+    const int originalMode = std::fegetround();
+    Require(originalMode != -1, "could not read the initial floating-point rounding mode");
+    Require(std::fesetround(FE_TONEAREST) == 0, "could not set nearest rounding for D16 references");
+    const std::array<float, 7> inputs{-0.25f, 0.0f, std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f), 1.0f, 1.25f};
+    struct Reference {
+        std::uint32_t step;
+        std::uint32_t clearBits;
+        std::uint32_t minBoundBits;
+        std::uint32_t maxBoundBits;
+    };
+    std::array<Reference, inputs.size()> references{};
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const auto bounds = Depth16Bounds(inputs[i], inputs[i]);
+        references[i] = {QuantizeDepth16Step(inputs[i]), std::bit_cast<std::uint32_t>(QuantizeDepth16(inputs[i])), std::bit_cast<std::uint32_t>(bounds.first), std::bit_cast<std::uint32_t>(bounds.second)};
+    }
+    const auto reversedReference = Depth16Bounds(inputs[3], inputs[1]);
+    const auto reversedReferenceBits = std::array{std::bit_cast<std::uint32_t>(reversedReference.first), std::bit_cast<std::uint32_t>(reversedReference.second)};
+    const std::array<int, 4> modes{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (const int mode : modes) {
+        Require(std::fesetround(mode) == 0, "could not set a D16 rounding-mode test");
+        std::feclearexcept(FE_ALL_EXCEPT);
+        Require(std::feraiseexcept(FE_INVALID) == 0, "could not set the D16 floating-point exception reference");
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const auto bounds = Depth16Bounds(inputs[i], inputs[i]);
+            Require(QuantizeDepth16Step(inputs[i]) == references[i].step, "D16 step changed with the caller rounding mode");
+            Require(std::bit_cast<std::uint32_t>(QuantizeDepth16(inputs[i])) == references[i].clearBits, "D16 clear changed with the caller rounding mode");
+            Require(std::bit_cast<std::uint32_t>(bounds.first) == references[i].minBoundBits && std::bit_cast<std::uint32_t>(bounds.second) == references[i].maxBoundBits, "D16 bounds or quarter-step margin changed with the caller rounding mode");
+            Require(std::fegetround() == mode, "D16 conversion did not restore the caller rounding mode");
+            Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_INVALID, "D16 conversion changed the caller floating-point exception flags");
+        }
+        const auto reversed = Depth16Bounds(inputs[3], inputs[1]);
+        Require(std::bit_cast<std::uint32_t>(reversed.first) == reversedReferenceBits[0] && std::bit_cast<std::uint32_t>(reversed.second) == reversedReferenceBits[1], "reversed D16 bounds changed with the caller rounding mode");
+        Require(std::fegetround() == mode, "reversed D16 bounds did not restore the caller rounding mode");
+    }
+    Require(std::fesetenv(&originalEnvironment) == 0, "could not restore the initial floating-point environment");
+    Require(std::fegetround() == originalMode, "the D16 test did not preserve the initial rounding mode");
+    Require(QuantizeDepth16Step(0.5f) == 32768u, "the D16 half-step tie did not round to the even code");
+    const float nan = std::bit_cast<float>(0x7fc12345u);
+    Require(std::bit_cast<std::uint32_t>(QuantizeDepth16(nan)) == 0x7fc12345u, "D16 clear quantization changed NaN handling");
 }
 
 struct FragExportSpec {
@@ -1109,6 +1159,7 @@ ModeResult RunMode(AgcDriver::VulkanDevice& device, const Context& context, std:
 
 int main() {
     try {
+        VerifyDepth16RoundingModes();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
 
