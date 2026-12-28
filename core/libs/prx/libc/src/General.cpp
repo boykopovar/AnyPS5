@@ -542,15 +542,18 @@ void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
 #ifdef _WIN32
-static bool SameDirectoryIdentity(const std::filesystem::path& left, const std::filesystem::path& right) {
-    const auto identity = [](const std::filesystem::path& path, BY_HANDLE_FILE_INFORMATION& information) {
+static bool SameDirectoryIdentity(const std::filesystem::path& left, const std::filesystem::path& right, std::error_code& failure) {
+    const auto identity = [&failure](const std::filesystem::path& path, BY_HANDLE_FILE_INFORMATION& information) {
         std::error_code error;
         const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
         const auto handle = CreateFileW((error ? path : verbatim).c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return false;
-        const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
-        return GetFileInformationByHandle(handle, &information) != 0;
+        if (handle != INVALID_HANDLE_VALUE) {
+            const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
+            if (GetFileInformationByHandle(handle, &information) != 0) return true;
+        }
+        failure.assign(static_cast<int>(GetLastError()), std::system_category());
+        return false;
     };
     BY_HANDLE_FILE_INFORMATION leftInformation{};
     BY_HANDLE_FILE_INFORMATION rightInformation{};
@@ -586,7 +589,8 @@ static std::optional<std::filesystem::path> RelativeComponents(const std::filesy
         std::size_t remaining = 0;
         for (auto part = hostPart; part != host.end(); ++part) ++remaining;
         for (std::size_t index = 0; index < remaining; ++index) hostPrefix = hostPrefix.parent_path();
-        if (!SameDirectoryIdentity(hostPrefix, root)) return std::nullopt;
+        std::error_code error;
+        if (!SameDirectoryIdentity(hostPrefix, root, error)) return std::nullopt;
     }
 #endif
     std::filesystem::path relative;
@@ -1393,12 +1397,15 @@ static bool GuestConfinedPath(const std::filesystem::path& directory, const std:
 extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory) {
     const RestoreErrno restore;
     const auto same = [&directory](const std::filesystem::path& folder) {
-#ifdef _WIN32
-        return SameDirectoryIdentity(directory, folder);
-#else
         std::error_code error;
-        return std::filesystem::equivalent(directory, folder, error);
+#ifdef _WIN32
+        const bool equal = SameDirectoryIdentity(directory, folder, error);
+#else
+        const bool equal = std::filesystem::equivalent(directory, folder, error);
 #endif
+        if (error && error != std::errc::no_such_file_or_directory)
+            throw std::filesystem::filesystem_error("Guest folder cannot be compared with the title folder", directory, folder, error);
+        return equal;
     };
     auto folder = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"));
     while (!same(folder)) {
