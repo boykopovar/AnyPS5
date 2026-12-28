@@ -20,7 +20,7 @@ For **Save ZIP to disk**, Cancel is available until the browser starts committin
 
 ### Browser conversion receipt
 
-Each exported app includes `anyps5-conversion.json` next to the executable. The receipt records the release `tag` and full commit `revision`, the `target`, and whether the Intel translation option was enabled (`toIntel`). A batch ZIP has one receipt in each numbered app folder. The receipt contains no paths or input filenames. The converter also shows the release tag and revision when it finishes. If the release manifest has no valid revision, the receipt records `null` for `revision`.
+Each exported app includes `anyps5-conversion.json` next to the executable. The receipt records the release `tag` and full commit `revision`, the `target`, whether the Intel translation option was enabled (`toIntel`), and whether a patch was supplied (`patchSupplied`). This boolean does not say whether the patch changed the output. A batch ZIP has one receipt in each numbered app folder. The receipt contains no paths, input filenames, patch filenames or patch contents. Receipts created before `patchSupplied` was added do not contain the field; its absence means unknown. The converter also shows the release tag and revision when it finishes. If the release manifest has no valid revision, the receipt records `null` for `revision`.
 
 ## Verify a release download
 

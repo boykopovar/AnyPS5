@@ -97,10 +97,11 @@ async function convertInput(item, index, native, libraries, data, destination, d
       if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
     }
     if (data.patch !== undefined) input.patch = data.patch;
+    const patchSupplied = input.patch !== undefined;
     const converted = native.Convert(input, itemReport);
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
-    const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel) };
+    const receipt = { version: 1, release: { tag, revision }, target: data.target, toIntel: Boolean(data.toIntel), patchSupplied };
     const outputFolder = inputs.length > 1 ? batchOutputDirectory(item.name, index, locale) : null;
     const options = outputFolder
       ? { prefix: `${outputFolder}/`, writer, receipt, expandedLibraryBytes: libraries.expandedBytes }
