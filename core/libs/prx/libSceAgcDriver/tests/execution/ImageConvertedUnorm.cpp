@@ -40,6 +40,7 @@ constexpr std::uint32_t LoadGroups = LoadWidth / Threads;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t UnormFormat = 30;
 constexpr std::uint32_t UintFormat = 34;
+constexpr std::uint32_t Rgba8Format = 56;
 constexpr std::uint32_t FloatFormat = 43;
 constexpr std::uint32_t NativeFloatFormat = 36;
 constexpr std::uint32_t AlphaFloatFormat = 131;
@@ -61,6 +62,7 @@ constexpr std::size_t StoreOffset = 32768;
 constexpr std::uint32_t D16Width = 1024;
 constexpr std::uint32_t D16Groups = D16Width / Threads;
 constexpr std::array<std::uint32_t, 4> PointSampler{0x00000092u, 0x00fff000u, 0u, 0u};
+constexpr std::array<std::uint32_t, 4> MipPointSampler{0x00000092u, 0x00fff000u, 0x04000000u, 0u};
 constexpr std::array<std::uint32_t, 4> BilinearSampler{0x00000092u, 0x00fff000u, 0x00500000u, 0u};
 constexpr std::array<std::uint32_t, 4> WrapBilinearSampler{0x00000090u, 0x00fff000u, 0x00500000u, 0u};
 constexpr std::array<std::uint32_t, 4> WrapPointSampler{0x00000090u, 0x00fff000u, 0u, 0u};
@@ -68,6 +70,8 @@ constexpr std::uint32_t SampleStep = 0x3a200000u;
 constexpr std::uint32_t OffGridStep = 0x3a206000u;
 constexpr std::uint32_t SampleStart = 0x39c00000u;
 constexpr std::uint32_t WrappedStart = 0xbac00000u;
+constexpr std::uint32_t TexelStep = 0x3a000000u;
+constexpr std::uint32_t BelowEdgeStart = 0x39ffbe77u;
 constexpr double SampleTolerance = 1.0e-5;
 
 alignas(256) std::array<std::uint32_t, LoadWidth * 4> Output{};
@@ -102,10 +106,17 @@ constexpr std::array<std::uint32_t, 9> SamplerCode(std::uint32_t word0) {
     };
 }
 
-constexpr std::array<std::uint32_t, 13> SampleAtCode(std::uint32_t step, std::uint32_t start) {
+constexpr std::array<std::uint32_t, 13> SampleAtCode(std::uint32_t step, std::uint32_t start, std::uint32_t opcode = 0xf09c0f08u) {
     return {
-        0x34060084u, 0x7e280d00u, 0x102828ffu, step, 0x062828ffu, start, 0x7e2a0280u, 0xf09c0f08u,
+        0x34060084u, 0x7e280d00u, 0x102828ffu, step, 0x062828ffu, start, 0x7e2a0280u, opcode,
         0x00610a14u, 0xbf8c3f70u, 0xe0781000u, 0x80000a03u, 0xbf810000u,
+    };
+}
+
+constexpr std::array<std::uint32_t, 19> SharedSamplerBiasCode(std::uint32_t step, std::uint32_t start) {
+    return {
+        0x34060084u, 0x7e280d00u, 0x102828ffu, step, 0x062828ffu, start, 0x7e2a0280u, 0x7e2602f2u, 0xf0940f08u, 0x00610a13u,
+        0xf0940f08u, 0x00640e13u, 0xbf8c0000u, 0xe0781000u, 0x80000e03u, 0xbf8c0000u, 0xe0781000u, 0x80000a03u, 0xbf810000u,
     };
 }
 
@@ -147,6 +158,9 @@ alignas(256) constexpr auto StoreXzD16 = StoreCode(0x5u, D16);
 alignas(256) constexpr auto SampleLz = SamplerCode(0xf09c0f08u);
 alignas(256) constexpr auto LoadSample = LoadSampleCode();
 alignas(256) constexpr auto SampleAt = SampleAtCode(SampleStep, SampleStart);
+alignas(256) constexpr auto SampleImplicit = SampleAtCode(SampleStep, SampleStart, 0xf0800f08u);
+alignas(256) constexpr auto SampleBelowEdge = SampleAtCode(TexelStep, BelowEdgeStart);
+alignas(256) constexpr auto SharedSamplerBiasBelowEdge = SharedSamplerBiasCode(TexelStep, BelowEdgeStart);
 alignas(256) constexpr auto SampleWrapped = SampleAtCode(SampleStep, WrappedStart);
 alignas(256) constexpr auto SampleOffGrid = SampleAtCode(OffGridStep, SampleStart);
 alignas(256) constexpr auto SampleWrappedOffGrid = SampleAtCode(OffGridStep, WrappedStart);
@@ -477,8 +491,8 @@ double ChannelValue(std::uint32_t texel, std::uint32_t swizzle, std::uint32_t co
     return static_cast<double>(Field(texel, selector - 4u)) / (selector == 6u ? 1023.0 : 2047.0);
 }
 
-void CheckSample(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t step, std::uint32_t start, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& sampler, bool linear, bool wrap, const std::string& what) {
-    Run(device, code, TextureDescriptor(texels, UnormFormat, swizzle, LoadWidth), sampler, 1);
+void CheckSample(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::span<const std::uint32_t> code, std::uint32_t step, std::uint32_t start, std::uint32_t swizzle, const std::array<std::uint32_t, 4>& sampler, bool linear, bool wrap, const std::string& what, const std::array<std::uint32_t, 8>& second = {}) {
+    Run(device, code, TextureDescriptor(texels, UnormFormat, swizzle, LoadWidth), sampler, 1, second);
     const auto texelAt = [&](std::int64_t index) {
         const auto width = static_cast<std::int64_t>(LoadWidth);
         const auto addressed = wrap ? ((index % width) + width) % width : std::clamp<std::int64_t>(index, 0, width - 1);
@@ -1645,6 +1659,13 @@ int main(int argc, char** argv) {
         Run(*device, StoreXyz, TextureDescriptor(texels + Float36Offset, NativeFloatFormat, SwizzleXYZ1, Threads), BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), 1);
         CheckFloatSample(*device, texels + Float36Offset, {0u, 0u, 0x7fc00000u, 0x3f800000u}, "image_sample_lz of R11_G11_B10_FLOAT results still on the GPU", NativeFloatFormat);
         CheckSample(*device, texels, SampleAt, SampleStep, SampleStart, SwizzleXYZ1, PointSampler, false, false, "point image_sample_lz X Y Z 1");
+        CheckSample(*device, texels, SampleImplicit, SampleStep, SampleStart, SwizzleXYZ1, PointSampler, false, false, "point single-level converted image_sample X Y Z 1");
+        CheckSample(*device, texels, SampleBelowEdge, TexelStep, TexelStep, SwizzleXYZ1, MipPointSampler, false, false, "point image_sample_lz just below a texel edge");
+        auto mipped = TextureDescriptor(texels, Rgba8Format, SwizzleXYZW, 64u);
+        mipped[3] |= 1u << 16u;
+        mipped[5] |= 1u << 4u;
+        CheckSample(*device, texels, SharedSamplerBiasBelowEdge, TexelStep, TexelStep, SwizzleXYZ1, MipPointSampler, false, false, "point converted image_sample_b just below a texel edge, sampler shared with a mipped image", mipped);
+        CheckSample(*device, texels, SampleImplicit, SampleStep, SampleStart, SwizzleZYX1, BilinearSampler, true, false, "bilinear single-level converted image_sample Z Y X 1");
         CheckSample(*device, texels, SampleAt, SampleStep, SampleStart, SwizzleZYX1, BilinearSampler, true, false, "bilinear image_sample_lz Z Y X 1");
         CheckSample(*device, texels, SampleWrapped, SampleStep, WrappedStart, SwizzleX011, WrapPointSampler, false, true, "wrapped point image_sample_lz X 0 1 1");
         CheckSample(*device, texels, SampleWrapped, SampleStep, WrappedStart, SwizzleXYZ1, WrapBilinearSampler, true, true, "wrapped bilinear image_sample_lz X Y Z 1");
