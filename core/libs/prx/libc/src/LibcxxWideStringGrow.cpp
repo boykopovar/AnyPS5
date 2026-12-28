@@ -37,6 +37,7 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
     StringStorage storage{};
     if (!GuestCopyIn_nid_no_patch(&storage, self, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unreadable string");
+    const StringStorage previous = storage;
 
     const bool heapBacked = (storage.allocationAndFlag & LongFlag) != 0;
     const auto oldAllocation = storage.allocationAndFlag & ~LongFlag;
@@ -88,9 +89,21 @@ extern "C" void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9alloc
 
     storage.allocationAndFlag = allocation | LongFlag;
     storage.dataAddress = reinterpret_cast<std::uintptr_t>(data.get());
-    if (heapBacked)
-        _ZdlPv_nid_postfix(oldData);
     if (!GuestCopyOut_nid_no_patch(self, &storage, sizeof(storage)))
         throw std::invalid_argument("libc++ wide string growth: unwritable string");
+    if (heapBacked) {
+        try {
+            _ZdlPv_nid_postfix(oldData);
+        } catch (...) {
+            bool restored = false;
+            try {
+                restored = GuestCopyOut_nid_no_patch(self, &previous, sizeof(previous));
+            } catch (...) {
+                restored = false;
+            }
+            if (!restored) data.release();
+            throw;
+        }
+    }
     data.release();
 }
