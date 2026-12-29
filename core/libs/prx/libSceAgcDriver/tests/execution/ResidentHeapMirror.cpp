@@ -34,6 +34,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -1290,6 +1291,52 @@ void PublishSharedBlockLayerTests(AgcDriver::VulkanDevice& device) {
     Require(output.Data()[LayerBytes / ThreadStride] == Stored, name + "an address-based read of array layer 1 texel 0,0 returned " + Hex(output.Data()[LayerBytes / ThreadStride]) + " at heap offset " + Hex(LayerBytes) + ", expected the stored " + Hex(Stored));
 }
 
+const GuestHeap* publishedHeap = nullptr;
+std::uint32_t storesBesidePublish = 0;
+constexpr std::uint64_t StoredBeforePick = 3 * Block;
+constexpr std::uint64_t StoredAfterPick = Block;
+
+void StoreBesidePublish(bool picked) {
+    publishedHeap->Store(picked ? StoredAfterPick : StoredBeforePick, CpuWord);
+    ++storesBesidePublish;
+}
+
+void PublishLateStoreTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("CPU store beside a heap mirror publish: ");
+    static_assert(StoredBeforePick < static_cast<std::uint64_t>(ImageSide) * ImageSide * sizeof(std::uint32_t));
+    GuestHeap heap(true);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, heap, written, output);
+    StoreImage(device, heap.Address());
+    const auto before = StorageTexture::MirrorPublishTotals();
+    publishedHeap = &heap;
+    storesBesidePublish = 0;
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(&StoreBesidePublish);
+    try {
+        Dispatch(device, heap, written, output);
+    } catch (...) {
+        AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+        throw;
+    }
+    AgcDriver::Graphics::SetMirrorPublishHookForTests(nullptr);
+    const auto after = StorageTexture::MirrorPublishTotals();
+    Require(storesBesidePublish == 2, name + "the build picked blocks for " + std::to_string(storesBesidePublish / 2) + " publishes, expected one");
+    Require(after.published > before.published && after.refreshed > before.refreshed, name + "the build published " + std::to_string(after.published - before.published) + " times and refreshed the mirror " + std::to_string(after.refreshed - before.refreshed) + " times; the test needs both");
+    const auto check = [&](const std::string& read) {
+        for (const auto& [offset, expected] : {std::pair{std::uint64_t{0}, Stored}, std::pair{StoredBeforePick, CpuWord}, std::pair{StoredAfterPick, CpuWord}}) {
+            const auto actual = output.Data()[offset / ThreadStride];
+            Require(actual == expected, name + read + " returned " + Hex(actual) + " at heap offset " + Hex(offset) + ", expected " + Hex(expected));
+        }
+    };
+    check("the address-based read of that build");
+    Dispatch(device, heap, written, output);
+    check("the next address-based read");
+}
+
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
@@ -1330,6 +1377,7 @@ int main() {
             ReusedBuildPublishTests(*device);
             PublishKeptBytesTests(*device);
             PublishSharedBlockLayerTests(*device);
+            PublishLateStoreTests(*device);
         }
         {
             const AddressSpaceLimit limit(1);

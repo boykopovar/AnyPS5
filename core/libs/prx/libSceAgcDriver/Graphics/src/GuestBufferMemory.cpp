@@ -8512,6 +8512,7 @@ constexpr std::uint32_t ResidentRefused = std::numeric_limits<std::uint32_t>::ma
 constexpr std::uint64_t ResidentMinBytes = 65536;
 constexpr std::uint64_t ResidentShadowMaxBytes = std::uint64_t{16} << 20;
 ResidentCopyHook residentCopyHook = nullptr;
+MirrorPublishHook mirrorPublishHook = nullptr;
 
 std::uint64_t residentShadowBytes(const ResidentRanges& residents) {
     std::uint64_t bytes = 0;
@@ -8790,6 +8791,10 @@ void reportStaging() {
 
 void SetResidentCopyHookForTests(ResidentCopyHook hook) {
     residentCopyHook = hook;
+}
+
+void SetMirrorPublishHookForTests(MirrorPublishHook hook) {
+    mirrorPublishHook = hook;
 }
 
 ResidentStatistics ResidentCounts() {
@@ -11472,7 +11477,11 @@ void GuestBufferMemory::publishIntoMirrors() {
         const bool written = mirror.writable && WritesOverlap(begin, bytes);
         if (!recording) StorageTexture::NoteMirrorPublishFallback(StorageTexture::MirrorFallback::NoRecorder, bytes);
         else if (written) StorageTexture::NoteMirrorPublishFallback(StorageTexture::MirrorFallback::Written, bytes);
-        else ranges = entry.image->MirrorPublishRanges(begin, end);
+        else {
+            if (mirrorPublishHook != nullptr) mirrorPublishHook(false);
+            ranges = entry.image->MirrorPublishRanges(begin, end);
+            if (mirrorPublishHook != nullptr) mirrorPublishHook(true);
+        }
         if (!ranges.has_value() || ranges->empty()) {
             if (!ranges.has_value()) StorageTexture::FlushPending(begin, bytes, nullptr, "memory access");
             if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(begin, bytes)) {
