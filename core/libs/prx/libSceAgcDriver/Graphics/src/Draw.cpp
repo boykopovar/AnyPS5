@@ -2932,7 +2932,9 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 inputs.listRestartPrimitive = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u : state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ? 2u : 3u;
                 if (args == nullptr) {
                     inputs.restartTable = MeshListRestartTable(indexSpan, draw.indexSize, inputs.listRestartPrimitive);
-                    if (inputs.restartTable.front() == 0u) {
+                    if (inputs.restartTable.empty()) {
+                        inputs.listRestartPrimitive = 0;
+                    } else if (inputs.restartTable.front() == 0u) {
                         inputs.nothing = true;
                         return inputs;
                     }
