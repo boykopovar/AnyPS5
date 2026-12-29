@@ -33,6 +33,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -41,9 +42,9 @@
 namespace {
 
 using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
-using NKWebKit::WebCoreAbi::OptionalPort;
 using NKWebKit::WebCoreAbi::SecurityOriginData;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
+using NKWebKit::WebCoreAbi::SecurityOriginTuple610;
 using NKWebKit::WtfAbi::StringImpl;
 
 static_assert(std::is_trivially_copyable_v<StringImpl>);
@@ -65,8 +66,9 @@ struct TupleSnapshot {
 };
 
 struct OriginSnapshot {
-    unsigned char raw[sizeof(SecurityOriginData)]{};
-    std::uint32_t index = 0;
+    std::uint32_t index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
+    TupleSnapshot tuple{};
+    OpaqueOriginIdentifier opaque{};
 };
 
 template<typename T>
@@ -86,37 +88,42 @@ void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
+template<typename TTuple>
+TupleSnapshot ExtractTuple(const unsigned char* base) {
+    TupleSnapshot tuple{};
+    std::memcpy(&tuple.protocol, base + offsetof(TTuple, protocol), sizeof(tuple.protocol));
+    std::memcpy(&tuple.host, base + offsetof(TTuple, host), sizeof(tuple.host));
+    using Port = decltype(TTuple::port);
+    const unsigned char* const portBase = base + offsetof(TTuple, port);
+    std::memcpy(&tuple.port.value, portBase + offsetof(Port, value), sizeof(tuple.port.value));
+    unsigned char hasValueByte = 0;
+    std::memcpy(&hasValueByte, portBase + offsetof(Port, hasValue), sizeof(hasValueByte));
+    tuple.port.hasValue = hasValueByte != 0;
+    return tuple;
+}
+
 OriginSnapshot ReadOriginSnapshot(const SecurityOriginData* data, const char* function) {
-    OriginSnapshot snapshot{};
-    if (!GuestCopyIn_nid_no_patch(snapshot.raw, data, sizeof(snapshot.raw)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    std::memcpy(&snapshot.index, snapshot.raw + offsetof(SecurityOriginData, index), sizeof(snapshot.index));
-    return snapshot;
+    return NKWebKit::WithProgramLayout<SecurityOriginTuple610, SecurityOriginTuple, SecurityOriginData>([&]<typename TData>(std::type_identity<TData>) {
+        unsigned char raw[sizeof(TData)]{};
+        if (!GuestCopyIn_nid_no_patch(raw, data, sizeof(raw)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        OriginSnapshot snapshot{};
+        if constexpr (std::is_same_v<TData, SecurityOriginData>) {
+            const unsigned char* const storage = raw + offsetof(SecurityOriginData, storage);
+            std::memcpy(&snapshot.index, raw + offsetof(SecurityOriginData, index), sizeof(snapshot.index));
+            snapshot.tuple = ExtractTuple<SecurityOriginTuple>(storage);
+            std::memcpy(&snapshot.opaque, storage, sizeof(snapshot.opaque));
+        } else {
+            snapshot.tuple = ExtractTuple<TData>(raw);
+        }
+        return snapshot;
+    });
 }
 
 std::uint32_t Index(const OriginSnapshot& data) {
     if (data.index != Valueless && data.index > NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex)
         throw std::invalid_argument("invalid WebCore::SecurityOriginData variant index");
     return data.index;
-}
-
-TupleSnapshot ExtractTuple(const OriginSnapshot& snapshot) {
-    TupleSnapshot tuple{};
-    const unsigned char* const base = snapshot.raw + offsetof(SecurityOriginData, storage);
-    std::memcpy(&tuple.protocol, base + offsetof(SecurityOriginTuple, protocol), sizeof(tuple.protocol));
-    std::memcpy(&tuple.host, base + offsetof(SecurityOriginTuple, host), sizeof(tuple.host));
-    const unsigned char* const portBase = base + offsetof(SecurityOriginTuple, port);
-    std::memcpy(&tuple.port.value, portBase + offsetof(OptionalPort, value), sizeof(tuple.port.value));
-    unsigned char hasValueByte = 0;
-    std::memcpy(&hasValueByte, portBase + offsetof(OptionalPort, hasValue), sizeof(hasValueByte));
-    tuple.port.hasValue = hasValueByte != 0;
-    return tuple;
-}
-
-OpaqueOriginIdentifier ExtractOpaque(const OriginSnapshot& snapshot) {
-    OpaqueOriginIdentifier opaque{};
-    std::memcpy(&opaque, snapshot.raw + offsetof(SecurityOriginData, storage), sizeof(opaque));
-    return opaque;
 }
 
 bool EqualPorts(const PortSnapshot& a, const PortSnapshot& b) {
@@ -208,8 +215,8 @@ bool APS5_VABI _ZN7WebCoreeqERKNS_18SecurityOriginDataES2_(const SecurityOriginD
     if (index != Index(snapshotB)) return false;
     if (index == Valueless) return true;
     if (index == NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex)
-        return EqualTuples(ExtractTuple(snapshotA), ExtractTuple(snapshotB), __func__);
-    return EqualIdentifiers(ExtractOpaque(snapshotA), ExtractOpaque(snapshotB));
+        return EqualTuples(snapshotA.tuple, snapshotB.tuple, __func__);
+    return EqualIdentifiers(snapshotA.opaque, snapshotB.opaque);
 }
 
 }

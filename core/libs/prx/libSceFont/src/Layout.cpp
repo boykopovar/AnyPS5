@@ -625,7 +625,7 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
-    if (!TryGetState(glyph.owner)) return false;
+    if (!TryGetGlyphOwner(glyph)) return false;
     auto* font = GetNativeFont(glyph.owner);
     std::uint32_t previousFontLock = 0;
     if (!AcquireFontLock(font, previousFontLock)) return false;
@@ -636,7 +636,7 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     };
     const FontLock fontLock{font, previousFontLock};
 
-    FontState* state = TryGetState(glyph.owner);
+    FontState* state = TryGetGlyphOwner(glyph);
     if (!state || !state->face) return false;
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, glyph.codepoint, &glyphIndex);

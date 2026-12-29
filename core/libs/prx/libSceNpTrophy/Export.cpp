@@ -24,6 +24,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/RenameReplacing.hpp"
 
 namespace {
 
@@ -202,7 +203,7 @@ void SaveState(const Context& context, const TrophyFlagArray& flags) {
             throw std::runtime_error("sceNpTrophy: cannot write the unlock state " + temporary.string());
         }
     }
-    std::filesystem::rename(temporary, context.state);
+    File::RenameReplacing(temporary, context.state);
     RecordWrittenPath_nid_no_patch(context.state);
 }
 

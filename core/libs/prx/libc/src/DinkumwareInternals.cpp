@@ -69,7 +69,9 @@ float ScaleDecimalCoefficient(std::int64_t coefficient, std::int64_t exponent) {
     return LibcDetail::GetWide(value, Parts);
 }
 
-std::optional<float> DecimalFloat(const char* text, char** end, std::int64_t scale, int* error) {
+enum class DecimalTail { AnyNonzero, AtLeastHalf };
+
+std::optional<float> DecimalFloat(const char* text, char** end, std::int64_t scale, int* error, DecimalTail tail) {
     if (text == nullptr) return std::nullopt;
     const char* cursor = text;
     while (std::isspace(static_cast<unsigned char>(*cursor))) ++cursor;
@@ -84,7 +86,8 @@ std::optional<float> DecimalFloat(const char* text, char** end, std::int64_t sca
     std::int64_t coefficient = 0;
     unsigned digits = 0;
     bool fractional = false;
-    bool discardedNonzero = false;
+    bool discarded = false;
+    bool roundUp = false;
     while (digit(*cursor) || (!fractional && *cursor == point)) {
         if (*cursor == point) {
             fractional = true;
@@ -96,7 +99,8 @@ std::optional<float> DecimalFloat(const char* text, char** end, std::int64_t sca
                 if (fractional) --power;
             } else {
                 if (!fractional) ++power;
-                discardedNonzero |= next != 0;
+                if (tail == DecimalTail::AnyNonzero ? next != 0 : !discarded && next >= 5) roundUp = true;
+                discarded = true;
             }
         }
         ++cursor;
@@ -117,7 +121,7 @@ std::optional<float> DecimalFloat(const char* text, char** end, std::int64_t sca
     }
     if (end != nullptr) *end = const_cast<char*>(cursor);
     if (coefficient == 0) return negative ? -0.0f : 0.0f;
-    if (discardedNonzero) {
+    if (roundUp) {
         ++coefficient;
     } else {
         while (coefficient % 10 == 0) {
@@ -337,11 +341,18 @@ std::string DecimalCoefficient(const HexadecimalParts& subject) {
 
 template<typename TFloat>
 TFloat ScaledHexadecimal(const HexadecimalParts& subject, std::int64_t pten, bool& rangeLost, TFloat (*parse)(const char*, char**)) {
-    std::string number = subject.negative ? "-" : "";
-    number += DecimalCoefficient(subject);
-    number += 'e';
-    number += std::to_string(std::clamp<std::int64_t>(pten, -ExponentLimit, ExponentLimit));
-    const TFloat scaled = parse(number.c_str(), nullptr);
+    TFloat scaled;
+    if constexpr (std::is_same_v<TFloat, float>) {
+        std::int64_t coefficient = 0;
+        for (const char digit : subject.digits) coefficient = coefficient * 16 + HexadecimalDigit(digit);
+        scaled = std::copysign(ScaleDecimalCoefficient(coefficient + subject.carry, pten), subject.negative ? -1.0f : 1.0f);
+    } else {
+        std::string number = subject.negative ? "-" : "";
+        number += DecimalCoefficient(subject);
+        number += 'e';
+        number += std::to_string(std::clamp<std::int64_t>(pten, -ExponentLimit, ExponentLimit));
+        scaled = parse(number.c_str(), nullptr);
+    }
     rangeLost = scaled == 0 || std::isinf(scaled);
     if (rangeLost) return scaled;
     TFloat magnitude = std::fabs(scaled);
@@ -355,12 +366,13 @@ TFloat ScaledHexadecimal(const HexadecimalParts& subject, std::int64_t pten, boo
 }
 
 template<typename TFloat>
-TFloat ScaledFloat(const char* text, char** end, std::int64_t pten, int* error, TFloat (*parse)(const char*, char**)) {
+TFloat ScaledFloat(const char* text, char** end, std::int64_t pten, int* error, TFloat (*parse)(const char*, char**),
+                   DecimalTail tail = DecimalTail::AnyNonzero) {
     int& guestErrno = *__error_nid_postfix();
     const int saved = guestErrno;
     if (error != nullptr) *error = 0;
     if constexpr (std::is_same_v<TFloat, float>) {
-        if (const auto decimal = DecimalFloat(text, end, pten, error)) return *decimal;
+        if (const auto decimal = DecimalFloat(text, end, pten, error, tail)) return *decimal;
     }
     if (const char* stop = NanSubjectEnd_nid_no_patch(text)) {
         if (end != nullptr) *end = const_cast<char*>(stop);
@@ -557,6 +569,10 @@ short ScaleProduct(TFloat& value, TFloat product, std::int64_t offset, long powe
 
 }
 
+float SonyWideStofHost_nid_no_patch(const char* text, char** end, std::int64_t pten) {
+    return ScaledFloat<float>(text, end, pten, nullptr, SonyStrtofHost_nid_no_patch, DecimalTail::AtLeastHalf);
+}
+
 extern "C" {
 
 double APS5_VABI _Stodx_nid_postfix(const char* text, char** end, std::int64_t pten, int* error) {
@@ -584,6 +600,7 @@ long double APS5_VABI _Stold_nid_postfix(const char* text, char** end, std::int6
 }
 
 long long APS5_VABI _Stollx_nid_postfix(const char* text, char** end, int base, int* error) {
+    if (StopAtRejectedSign_nid_no_patch(text, end)) return 0;
     return ParsedInteger<long long>(text, end, base, error, strtoll_nid_postfix);
 }
 
@@ -596,6 +613,7 @@ std::uint64_t APS5_VABI _Stoulx_nid_postfix(const char* text, char** end, int ba
 }
 
 std::int64_t APS5_VABI _Stolx_nid_postfix(const char* text, char** end, int base, int* error) {
+    if (StopAtRejectedSign_nid_no_patch(text, end)) return 0;
     StoreError(error, 0);
     if (InvalidBase(text, end, base, error)) return 0;
     int& guestErrno = *__error_nid_postfix();
