@@ -1530,6 +1530,7 @@ using AmmPage = AmmPool::Page;
 struct AmmState : AmmPool::Records {
     std::mutex gift;
     std::mutex lock;
+    std::mutex pagesLock;
     std::uintptr_t base = 0;
     std::atomic<std::uintptr_t> publishedBase{0};
     std::set<std::uintptr_t> prt;
@@ -1598,7 +1599,7 @@ void _classifyDestination(
     std::uint64_t cur = info.begin;
     while (cur < info.end) {
         if (ammBase != 0 && cur >= ammBase && cur < ammEnd) {
-            std::lock_guard lock(_amm().lock);
+            std::lock_guard lock(_amm().pagesLock);
             while (cur < info.end && cur < ammEnd) {
                 const std::uint64_t page = (cur / PS5_PAGE_SIZE) * PS5_PAGE_SIZE;
                 const auto found = _amm().pages.find(page);
@@ -1679,6 +1680,7 @@ bool _tryTakePoolPages(AmmState& state, std::uint64_t bytes, std::uint64_t& offs
 }
 
 void _addPage(AmmState& state, std::uint64_t address, const AmmPage& page) {
+    const std::lock_guard pages(state.pagesLock);
     AmmPool::AddPage(state, address, page);
 }
 
@@ -1712,6 +1714,7 @@ private:
 };
 
 void _forgetPages(AmmState& state, std::uint64_t address, std::uint64_t size) {
+    const std::lock_guard pages(state.pagesLock);
     for (auto it = state.pages.lower_bound(address); it != state.pages.end() && it->first < address + size;) {
         _releasePage(state, it->second);
         it = state.pages.erase(it);
@@ -1806,16 +1809,22 @@ void _ammAllocatePrt(const Apr::AmmProtectCommand& command) {
         while (end < command.size && state.pages.contains(command.address + end) == backed) end += PS5_PAGE_SIZE;
         const auto bytes = end - offset;
         if (backed) {
-            for (std::uint64_t page = 0; page < bytes; page += PS5_PAGE_SIZE) {
-                auto& entry = state.pages[address + page];
-                entry.type = command.type;
-                entry.protection = command.protection;
+            {
+                const std::lock_guard pages(state.pagesLock);
+                for (std::uint64_t page = 0; page < bytes; page += PS5_PAGE_SIZE) {
+                    auto& entry = state.pages[address + page];
+                    entry.type = command.type;
+                    entry.protection = command.protection;
+                }
             }
             const GuestArena::MapperAccess access;
             if (DoMprotect(reinterpret_cast<void*>(address), bytes, _ammHostProtection(command.protection)) != 0) throw std::runtime_error("AMM: protection change failed");
         } else {
             try {
-                AmmPool::MapScattered(state, address, bytes, command.type, command.protection, [&](std::uint64_t at, std::uint64_t physical, std::uint64_t size) { _mapRun(at, physical, size, command.protection); });
+                AmmPool::MapScattered(state, address, bytes, command.type, command.protection, [&](std::uint64_t at, std::uint64_t physical, std::uint64_t size) { _mapRun(at, physical, size, command.protection); }, [&](auto&& change) {
+                    const std::lock_guard pages(state.pagesLock);
+                    change();
+                });
             } catch (...) {
                 _zeroPrt(address, bytes);
                 throw;
@@ -1835,7 +1844,10 @@ void _ammMap(const Apr::AmmMapCommand& command, bool direct) {
     std::uint64_t physical = direct ? command.directOffset : 0;
     if (!direct && !_tryTakePoolPages(state, command.size, physical)) {
         try {
-            AmmPool::MapScattered(state, command.address, command.size, command.type, command.protection, [&](std::uint64_t address, std::uint64_t physicalRun, std::uint64_t size) { _mapRun(address, physicalRun, size, command.protection); });
+            AmmPool::MapScattered(state, command.address, command.size, command.type, command.protection, [&](std::uint64_t address, std::uint64_t physicalRun, std::uint64_t size) { _mapRun(address, physicalRun, size, command.protection); }, [&](auto&& change) {
+                const std::lock_guard pages(state.pagesLock);
+                change();
+            });
         } catch (...) {
             _reserve(command.address, command.size);
             throw;
@@ -1882,6 +1894,7 @@ void _ammProtect(const Apr::AmmProtectCommand& command, bool type) {
         auto& page = pages[index];
         page.protection = (page.protection & ~command.mask) | (command.protection & command.mask);
         if (type) page.type = command.type;
+        const std::lock_guard view(state.pagesLock);
         state.pages[command.address + index * PS5_PAGE_SIZE] = page;
     }
     for (std::size_t first = 0; first < pages.size();) {
