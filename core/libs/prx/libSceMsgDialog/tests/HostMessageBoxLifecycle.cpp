@@ -54,31 +54,31 @@ struct Param {
 struct HostBoxGate {
     std::mutex mutex;
     std::condition_variable changed;
-    bool block = false;
-    bool entered = false;
-    bool release = false;
-    std::optional<MsgDialog::HostBoxAnswer> answer;
+    std::size_t enteredCount = 0;
+    bool release[2] = {};
+    std::optional<MsgDialog::HostBoxAnswer> answer[2];
 };
 
 HostBoxGate gate;
 
-void ResetGate(std::optional<MsgDialog::HostBoxAnswer> nextAnswer) {
+void ResetGate(std::optional<MsgDialog::HostBoxAnswer> firstAnswer, std::optional<MsgDialog::HostBoxAnswer> secondAnswer = std::nullopt) {
     std::lock_guard lock(gate.mutex);
-    gate.block = true;
-    gate.entered = false;
-    gate.release = false;
-    gate.answer = nextAnswer;
+    gate.enteredCount = 0;
+    gate.release[0] = false;
+    gate.release[1] = false;
+    gate.answer[0] = firstAnswer;
+    gate.answer[1] = secondAnswer;
 }
 
-void WaitEntered() {
+void WaitEntered(std::size_t count = 1) {
     std::unique_lock lock(gate.mutex);
-    gate.changed.wait(lock, [] { return gate.entered; });
+    gate.changed.wait(lock, [count] { return gate.enteredCount >= count; });
 }
 
-void ReleaseGate() {
+void ReleaseGate(std::size_t index = 0) {
     {
         std::lock_guard lock(gate.mutex);
-        gate.release = true;
+        gate.release[index] = true;
     }
     gate.changed.notify_all();
 }
@@ -119,12 +119,11 @@ namespace MsgDialog {
 
 std::optional<HostBoxAnswer> ShowHostMessageBox(std::string_view, const ModalDialogRequest&) {
     std::unique_lock lock(gate.mutex);
-    gate.entered = true;
+    const std::size_t index = gate.enteredCount++;
+    Require(index < 2, "host box gate index out of range");
     gate.changed.notify_all();
-    if (gate.block) {
-        gate.changed.wait(lock, [] { return gate.release; });
-    }
-    return gate.answer;
+    gate.changed.wait(lock, [index] { return gate.release[index]; });
+    return gate.answer[index];
 }
 
 }
@@ -256,6 +255,41 @@ void TestReplacementDuringHostBox(bool viaTerminate, std::optional<MsgDialog::Ho
     Require(sceMsgDialogTerminate() == 0, label);
 }
 
+void TestHostBoxReplacementDuringHostBox(bool viaTerminate, std::optional<MsgDialog::HostBoxAnswer> staleAnswer, const char* label) {
+    ResetAll();
+    Require(sceMsgDialogInitialize() == 0, label);
+    Param first(MsgDialog::ButtonTypeYesNo, "First?");
+    Param second(MsgDialog::ButtonTypeYesNo, "Second?");
+    ResetGate(staleAnswer, MsgDialog::HostBoxAnswer{1});
+    int firstOpenResult = -1;
+    std::thread firstOpener([&] { firstOpenResult = sceMsgDialogOpen(&first); });
+    WaitEntered(1);
+    RequireWaitingState(first, label);
+    if (viaTerminate) {
+        Require(sceMsgDialogTerminate() == 0, label);
+        Require(sceMsgDialogInitialize() == 0, label);
+    } else {
+        Require(sceMsgDialogClose() == 0, label);
+    }
+    int secondOpenResult = -1;
+    std::thread secondOpener([&] { secondOpenResult = sceMsgDialogOpen(&second); });
+    WaitEntered(2);
+    ReleaseGate(0);
+    firstOpener.join();
+    Require(firstOpenResult == 0, label);
+    for (int i = 0; i < 4; ++i) {
+        Require(sceMsgDialogGetStatus() == StatusRunning, "active host box replacement must keep running across status polls");
+        Require(sceMsgDialogUpdateStatus() == StatusRunning, "active host box replacement must keep running across update polls");
+    }
+    Require(PollSession() == ModalDialogState::Idle, "stale host box must not open overlay over active host box replacement");
+    ReleaseGate(1);
+    secondOpener.join();
+    Require(secondOpenResult == 0, label);
+    MsgDialogResult result{};
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == MsgDialog::ButtonIdNo, "active host box replacement answer must not be clobbered");
+    Require(sceMsgDialogTerminate() == 0, label);
+}
+
 }
 
 int main() {
@@ -273,6 +307,10 @@ int main() {
     TestReplacementDuringHostBox(true, std::nullopt, "terminate and reopen while host box unavailable");
     TestReplacementDuringHostBox(false, MsgDialog::HostBoxAnswer{1}, "close and reopen while host box answered");
     TestReplacementDuringHostBox(false, std::nullopt, "close and reopen while host box unavailable");
+    TestHostBoxReplacementDuringHostBox(true, MsgDialog::HostBoxAnswer{0}, "terminate and reopen host box while first answered");
+    TestHostBoxReplacementDuringHostBox(true, std::nullopt, "terminate and reopen host box while first unavailable");
+    TestHostBoxReplacementDuringHostBox(false, MsgDialog::HostBoxAnswer{0}, "close and reopen host box while first answered");
+    TestHostBoxReplacementDuringHostBox(false, std::nullopt, "close and reopen host box while first unavailable");
     ModalDialogSetPresenter_nid_postfix(false);
     return 0;
 }
