@@ -18,6 +18,10 @@ target_include_directories(agc_driver_recorder_tests PRIVATE
 
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/Recorder.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(agc_driver_recorder_tests PRIVATE $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_link_libraries(agc_driver_recorder_tests PRIVATE
         libSceAgc
         libkernel

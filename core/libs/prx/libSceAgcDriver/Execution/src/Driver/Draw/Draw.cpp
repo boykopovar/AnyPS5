@@ -415,6 +415,7 @@ void DecodeStageVertexInfo(DrawTail& tail, std::size_t i) {
     info->paClVsOutCntl = PositionExportLayout(exporter.snapshot.get(), exporter.codeOffset, exporter.binary.code, tail.reg207, exporter.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
     info->depthRemapMode = graphics.depthRemap.mode;
     Graphics::ApplyPointSize(graphics, *info);
+    Graphics::ApplyInstanceStepRate(graphics, *info);
 }
 
 bool EmptyIndirectSkip() {
@@ -1138,6 +1139,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(exporter.snapshot.get(), exporter.codeOffset, exporter.binary.code, tail.reg207, exporter.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
             Graphics::ApplyPointSize(graphics, *vertexInfos[i]);
+            Graphics::ApplyInstanceStepRate(graphics, *vertexInfos[i]);
         }
     };
     const auto fold = [&](const ShaderRecompiler::RecompileResult& main, Pm4::DrawParameters& parameters) { FoldDrawOffsets(main, programs.front(), parameters); };

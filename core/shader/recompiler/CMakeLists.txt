@@ -393,6 +393,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::PipelineCacheFileName
             ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::SwitchKey
+            RecompileCacheKey::Build
             PipelineSpecialization::RuntimeDescriptorFields
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit

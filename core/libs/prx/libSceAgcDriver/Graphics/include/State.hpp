@@ -51,6 +51,7 @@ struct ShaderStages {
     std::optional<ShaderRecompiler::MeshConfiguration> tessellationGeometry;
     bool legacyVertex = false;
     bool legacyTessellation = false;
+    std::uint32_t instanceStepRate = 1;
     std::optional<ShaderRecompiler::GeometryConfiguration> legacyGeometry;
 };
 
@@ -282,6 +283,7 @@ VkLogicOp LogicOpFromRop(std::uint8_t rop);
 
 ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup = false);
 void ApplyPointSize(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex);
+void ApplyInstanceStepRate(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex);
 State DecodeState(const QueueState& queue, bool vertexWorkgroup = false);
 void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyDepthRemap(const Context& context, State& state);

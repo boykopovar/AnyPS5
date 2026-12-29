@@ -1860,6 +1860,33 @@ void VerifyCoupledF16F64Denorms() {
     }
 }
 
+void VerifyInstanceStepRateField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const std::uint32_t rate : {1u, 2u, 7u, 0xffffffffu}) {
+        for (const auto gcn : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            for (const bool barycentrics : {false, true}) {
+                RecompileRequest request{};
+                request.context.vertex = ShaderVertexStageInfo{};
+                request.context.vertex->instanceStepRate = rate;
+                request.gcnGuestShaders = gcn;
+                if (barycentrics) {
+                    request.graphics.emplace();
+                    request.graphics->emulateBarycentrics = true;
+                }
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.vertex.has_value() && replay.request.context.vertex->instanceStepRate == rate);
+                Require(replay.vertex.has_value() && replay.vertex->instanceStepRate == rate);
+                Require(replay.request.gcnGuestShaders == gcn);
+                Require((replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics) == barycentrics);
+                Require(serializer.Serialize(replay.request) == encoded);
+                if (rate != 1u) Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+            }
+        }
+    }
+}
+
 void VerifySharedInt64AtomicsOption() {
     const ShaderRecompiler::RequestSerializer serializer;
     constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
@@ -2564,6 +2591,7 @@ int main(int argc, char** argv) {
     VerifyTexelOffsetLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
+    VerifyInstanceStepRateField();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     VerifySharedInt64AtomicsOption();
