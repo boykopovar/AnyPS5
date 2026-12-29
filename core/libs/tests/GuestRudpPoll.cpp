@@ -1,5 +1,6 @@
 #include "prx/libSceRudp/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "HighPriorityProcess.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@ static void Require(bool value) {
 static void APS5_VABI Handler(int, int, int, void*) {}
 
 int main() {
+    Require(RaiseProcessPriority());
     constexpr int notInitialized = static_cast<int>(0x80770001u);
     constexpr int invalidContext = static_cast<int>(0x80770003u);
     constexpr int invalidArgument = static_cast<int>(0x80770004u);

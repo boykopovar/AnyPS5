@@ -102,9 +102,10 @@ int APS5_VABI sceNpAuthGetAuthorizedAppCode(std::int32_t requestId, const NpAuth
  errno = copyErrno;
  if (!scopeCopied) return ORBIS_NP_AUTH_ERROR_INVALID_ARGUMENT;
  std::lock_guard lock(g_requestMutex);
- if (!g_requests.contains(requestId)) return ORBIS_NP_AUTH_ERROR_REQUEST_NOT_FOUND;
- if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) return SCE_NP_ERROR_SIGNED_OUT;
- throw std::logic_error("sceNpAuthGetAuthorizedAppCode: authorization backend is not implemented");
+ const auto request = g_requests.find(requestId);
+ if (request == g_requests.end()) return ORBIS_NP_AUTH_ERROR_REQUEST_NOT_FOUND;
+ if (!request->second.isAsync || std::getenv("APS5_NET_DISCONNECTED") != nullptr) return SCE_NP_ERROR_SIGNED_OUT;
+ throw std::logic_error("sceNpAuthGetAuthorizedAppCode: asynchronous authorization is not implemented");
 }
 
 int APS5_VABI sceNpAuthGetAuthorizationCodeV3(int req_id, const void* param, void* auth_code, int* issuer_id) {

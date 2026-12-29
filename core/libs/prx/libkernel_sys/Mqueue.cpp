@@ -6,6 +6,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -52,6 +53,7 @@ constexpr std::int64_t DefaultMessages = 10;
 constexpr std::int64_t DefaultMessageSize = 1024;
 constexpr unsigned PriorityMax = 64;
 constexpr std::size_t NameBytes = 256;
+constexpr std::int64_t MaxQueues = 100;
 constexpr std::size_t StackMessageBytes = 1024;
 constexpr std::size_t DirectOpenLimit = 4096;
 
@@ -67,7 +69,11 @@ struct Message {
     std::unique_ptr<char[]> data;
 };
 
+std::atomic<std::int64_t> g_liveQueues{0};
+
 struct Queue {
+    Queue() { ++g_liveQueues; }
+    ~Queue() { --g_liveQueues; }
     std::mutex lock;
     TimedWait::Condition readable;
     TimedWait::Condition writable;
@@ -196,23 +202,13 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
-struct QueueName {
-    std::array<char, NameBytes> storage{};
-    std::size_t length = 0;
-
-    std::string_view View() const {
-        return {storage.data(), length};
-    }
-};
-
-int CheckName(const char* path, QueueName& name) {
-    if (path == nullptr) return GuestEfault;
-    const std::size_t length = strnlen(path, NameBytes);
-    if (length == NameBytes) return GuestEnametoolong;
-    if (length > 0) std::memcpy(name.storage.data(), path, length);
-    name.length = length;
-    const std::string_view view = name.View();
-    if (length < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
+int CheckName(const char* path, std::string& name) {
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(path, NameBytes, name);
+    errno = savedErrno;
+    if (error != 0) return error;
+    const std::string_view view = name;
+    if (view.size() < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
     return 0;
 }
 
@@ -259,15 +255,15 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
         if (localAttr.maxmsg <= 0 || localAttr.maxmsg > MaxMessages) return Fail(GuestEinval);
         if (localAttr.msgsize <= 0 || localAttr.msgsize > MaxMessageSize) return Fail(GuestEinval);
     }
-    QueueName nameBuffer;
-    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
-    const std::string_view name = nameBuffer.View();
+    std::string name;
+    if (const int error = CheckName(path, name)) return Fail(error);
     std::lock_guard lock(g_mqueueLock);
     std::shared_ptr<Queue> queue;
     const auto found = FindQueueSlot(name);
     const bool exists = found != g_queues.end() && found->first == name;
     if (!exists) {
         if (!create) return Fail(GuestEnoent);
+        if (g_liveQueues.load() >= MaxQueues) return Fail(GuestEnfile);
         queue = std::make_shared<Queue>();
         if (attr != nullptr) {
             queue->maxmsg = localAttr.maxmsg;
@@ -279,6 +275,7 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
     }
     const int descriptor = ReserveDescriptor();
     if (descriptor < 0) return Fail(errno == ENFILE ? GuestEnfile : GuestEmfile);
+    RecordMessageQueueDescriptor_nid_no_patch(descriptor);
     if (!exists) g_queues.emplace(found, std::string(name), queue);
     auto open = std::make_shared<Open>();
     open->queue = std::move(queue);
@@ -289,9 +286,8 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
 }
 
 int APS5_VABI kmq_unlink_nid_postfix(const char* path) {
-    QueueName nameBuffer;
-    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
-    const std::string_view name = nameBuffer.View();
+    std::string name;
+    if (const int error = CheckName(path, name)) return Fail(error);
     std::lock_guard lock(g_mqueueLock);
     const auto found = FindQueueSlot(name);
     if (found == g_queues.end() || found->first != name) return Fail(GuestEnoent);

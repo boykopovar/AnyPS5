@@ -9,6 +9,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -92,6 +101,45 @@ bool IdIsNull(XmlNodeId node) {
     return node.first == nullptr && node.second == nullptr && node.flag == 0;
 }
 
+class GuardedPage {
+public:
+    char* data = nullptr;
+    std::size_t size = 0;
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        data = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr, "allocate two pages");
+        DWORD previous = 0;
+        Require(VirtualProtect(data + size, size, PAGE_NOACCESS, &previous) != 0, "make the second page inaccessible");
+#else
+        const auto pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0, "the page size");
+        size = static_cast<std::size_t>(pageSize);
+        auto* mapping = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "allocate two pages");
+        data = static_cast<char*>(mapping);
+        Require(mprotect(data + size, size, PROT_NONE) == 0, "make the second page inaccessible");
+#endif
+    }
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, size * 2);
+#endif
+    }
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+    char* End(const char* bytes, std::size_t count) {
+        char* start = data + size - count;
+        std::memcpy(start, bytes, count);
+        return start;
+    }
+};
+
 void TestElement() {
     Fixture f;
     Require(f.Parse("<r a=\"1\"><b/><c>t</c></r>") == 0, "parse");
@@ -150,6 +198,87 @@ void TestElement() {
     _ZN3sce3Xml3Dom8Document9terminateEv(&document);
 }
 
+void TestUnwritableStringResults() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\">text</root>") == 0, "parse for string result probes");
+    XmlHandle document{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    const XmlNodeId rootId = Root(&document);
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+    XmlNodeId textId{};
+    _ZNK3sce3Xml3Dom4Node13getFirstChildEv(&textId, &root);
+    XmlNode textNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&textNode, textId);
+    XmlNodeId attributeId{};
+    _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(&attributeId, &document, rootId);
+    XmlNode attribute{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&attribute, attributeId);
+    XmlNode unavailable{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&unavailable, XmlNodeId{nullptr, nullptr, 0});
+
+    GuardedPage page;
+    const XmlString blank{nullptr, 0};
+    auto* const writable = reinterpret_cast<XmlString*>(page.End(reinterpret_cast<const char*>(&blank), sizeof(XmlString)));
+    auto* const unwritable = reinterpret_cast<XmlString*>(page.data + page.size);
+    const auto rejected = [&](auto&& call) {
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "a string result that cannot be written throws instead of faulting");
+    };
+
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(writable, &root);
+    Require(writable->size == 4 && std::strncmp(writable->buffer, "root", 4) == 0, "Node::getNodeName fills a writable result");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node11getNodeNameEv(unwritable, &root); });
+
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(writable, &root);
+    Require(writable->size == 0, "Node::getNodeValue fills a writable result for an element");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node12getNodeValueEv(unwritable, &root); });
+
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(writable, &textNode);
+    Require(writable->size == 4 && std::strncmp(writable->buffer, "text", 4) == 0, "Node::getNodeValue fills a writable result for a text node");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node12getNodeValueEv(unwritable, &textNode); });
+
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(writable, &attribute);
+    Require(writable->size == 1 && writable->buffer[0] == 'a', "Node::getNodeName fills a writable result for an attribute");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node11getNodeNameEv(unwritable, &attribute); });
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(writable, &attribute);
+    Require(writable->size == 1 && writable->buffer[0] == '1', "Node::getNodeValue fills a writable result for an attribute");
+
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(writable, &unavailable);
+    Require(writable->size == 0, "Node::getNodeName fills a writable result for an unavailable node");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node11getNodeNameEv(unwritable, &unavailable); });
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(writable, &unavailable);
+    Require(writable->size == 0, "Node::getNodeValue fills a writable result for an unavailable node");
+    rejected([&] { _ZNK3sce3Xml3Dom4Node12getNodeValueEv(unwritable, &unavailable); });
+
+    auto* const unwritableId = reinterpret_cast<XmlNodeId*>(page.data + page.size);
+    const auto rejectedNode = [&](auto&& call) {
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "a NodeId result that cannot be written throws instead of faulting");
+    };
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getFirstChildEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node12getLastChildEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getParentNodeEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getFirstChildEv(unwritableId, &root); });
+
+    _ZN3sce3Xml3Dom4NodeD1Ev(&unavailable);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&attribute);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&textNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&root);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
+}
+
 void TestUnavailable() {
     XmlNode empty{};
     empty.document = reinterpret_cast<void*>(0x6666);
@@ -196,6 +325,21 @@ void TestUnavailable() {
     Require(threw, "reading a node after the builder parsed again throws");
     _ZN3sce3Xml3Dom4NodeD1Ev(&first);
     _ZN3sce3Xml3Dom8Document9terminateEv(&document);
+
+    XmlHandle orphanDocument{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&orphanDocument, &f.builder);
+    XmlNode orphan{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&orphan, Root(&orphanDocument));
+    _ZN3sce3Xml3Dom8Document9terminateEv(&orphanDocument);
+    Require(f.Parse("<t/>") == 0, "parse after the only document was terminated");
+    threw = false;
+    try {
+        _ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&orphan);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    Require(threw, "reading a node whose document and generation are both gone throws");
+    _ZN3sce3Xml3Dom4NodeD1Ev(&orphan);
 }
 
 using NodeGetter = XmlNodeId* (APS5_VABI*)(XmlNodeId*, const XmlNode*);
@@ -594,6 +738,7 @@ void TestWritableNodeMutations() {
 
 int main() {
     TestElement();
+    TestUnwritableStringResults();
     TestUnavailable();
     TestNavigation();
     TestTraversalAndOwnerDocument();

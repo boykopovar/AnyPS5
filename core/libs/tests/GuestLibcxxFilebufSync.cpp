@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string_view>
@@ -27,20 +28,20 @@ struct Filebuf;
 
 struct FilebufMethods {
     void* beforeSync[6]{};
-    int (APS5_VABI* sync)(Filebuf*){};
+    int (APS5_VABI* sync)(void*){};
     void* beforeOverflow[6]{};
-    int (APS5_VABI* overflow)(Filebuf*, int){};
+    int (APS5_VABI* overflow)(void*, int){};
 };
 
 struct CodecvtMethods {
-    void* beforeOut[3]{};
+    GuestLocale::LibcxxFacetVtable facet{};
     int (APS5_VABI* out)(const void*, ConversionState*, const char*, const char*, const char**,
                         char*, char*, char**){};
     int (APS5_VABI* in)(const void*, ConversionState*, const char*, const char*, const char**,
                        char*, char*, char**){};
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**){};
     int (APS5_VABI* encoding)(const void*){};
-    void* alwaysNoconv{};
+    bool (APS5_VABI* alwaysNoconv)(const void*){};
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t){};
 };
 
@@ -90,7 +91,8 @@ static_assert(offsetof(Filebuf, file) == 0x78);
 static_assert(offsetof(Filebuf, currentMode) == 0x18c);
 static_assert(offsetof(Filebuf, noConversion) == 0x192);
 
-int APS5_VABI Overflow(Filebuf* buffer, int character) {
+int APS5_VABI Overflow(void* self, int character) {
+    auto* const buffer = static_cast<Filebuf*>(self);
     Require(character == EOF, "sync must request an EOF overflow");
     Require(buffer->conversion.back() == std::byte{}, "pending output must precede unshift");
     const auto bytes = static_cast<std::size_t>(buffer->putCurrent - buffer->putBegin);
@@ -99,7 +101,7 @@ int APS5_VABI Overflow(Filebuf* buffer, int character) {
     return 0;
 }
 
-int APS5_VABI OverflowFailure(Filebuf*, int) {
+int APS5_VABI OverflowFailure(void*, int) {
     return EOF;
 }
 
@@ -186,7 +188,7 @@ constexpr auto Setbuf = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEP
 const FilebufMethods Methods{.overflow = Overflow};
 const CodecvtMethods ConversionMethods{.out = ConvertOut, .unshift = Unshift, .encoding = Encoding, .length = Length};
 
-int APS5_VABI ActualOverflow(Filebuf* buffer, int character) {
+int APS5_VABI ActualOverflow(void* buffer, int character) {
     return WriteOverflow(buffer, character);
 }
 
@@ -212,17 +214,58 @@ FileStream* MakeInput(const char* path, std::string_view data) {
 
 constexpr auto Seekoff = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix;
 constexpr auto Seekpos = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix;
+constexpr auto PutBack = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix;
 
-int APS5_VABI SyncSeek(Filebuf* buffer) {
+void CheckPutback(const char* path) {
+    char data[]{'a', 'b', 'c'};
+    Filebuf buffer{.getBegin = data, .getCurrent = data + 2, .getEnd = data + 3};
+    Require(PutBack(&buffer, EOF) == EOF && buffer.getCurrent == data + 2,
+            "a closed stream has no putback position");
+
+    auto* const file = MakeInput(path, "abc");
+    buffer.file = file;
+    buffer.openMode = In;
+    Require(PutBack(&buffer, 'x') == EOF && buffer.getCurrent == data + 2 && data[1] == 'b',
+            "read-only putback rejects a different byte without changing the get area");
+    Require(PutBack(&buffer, 'b') == 'b' && buffer.getCurrent == data + 1 && data[1] == 'b',
+            "read-only putback accepts the matching byte");
+    Require(PutBack(&buffer, EOF) == 0 && buffer.getCurrent == data && data[0] == 'a',
+            "unget moves back one byte without writing a character");
+    Require(PutBack(&buffer, EOF) == EOF && buffer.getCurrent == data,
+            "putback fails at the start of the get area");
+
+    buffer.openMode = In | Out;
+    buffer.getCurrent = data + 2;
+    Require(PutBack(&buffer, 0x1e2) == 0x1e2 && buffer.getCurrent == data + 1 &&
+            static_cast<unsigned char>(data[1]) == 0xe2 && buffer.getEnd == data + 3 && ftello_nid_postfix(file) == 0,
+            "update-mode putback replaces one byte and leaves the underlying file position alone");
+    Require(fclose_nid_postfix(file) == 0, "close the putback fixture");
+}
+
+void CheckPutbackAfterRefill(const char* path) {
+    auto* const file = MakeInput(path, "abcdefghij");
+    char external[8]{};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .file = file,
+                  .openMode = In, .noConversion = 1};
+    Require(ReadUnderflow(&input) == 'a', "fill the first get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'i', "refill the get area across the buffer boundary");
+    Require(PutBack(&input, EOF) == 0 && ReadUnderflow(&input) == 'h' && ftello_nid_postfix(file) == 10,
+            "unget reads the retained byte across the refill boundary without seeking the file");
+    Require(fclose_nid_postfix(file) == 0, "close the refill putback fixture");
+}
+
+int APS5_VABI SyncSeek(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
     buffer->conversion.back() = std::byte{0x51};
     return 0;
 }
 
-int APS5_VABI FailSeekSync(Filebuf*) {
+int APS5_VABI FailSeekSync(void*) {
     return -1;
 }
 
-int APS5_VABI SyncSeekFromInput(Filebuf* buffer) {
+int APS5_VABI SyncSeekFromInput(void* buffer) {
     return Sync(buffer);
 }
 
@@ -317,7 +360,7 @@ void CheckRawUnderflow(const char* path) {
     char put[4]{};
     const char data[]{static_cast<char>(0xff), 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'};
     auto* const file = MakeInput(path, {data, sizeof(data)});
-    Filebuf input{.putBegin = put, .putCurrent = put + 1, .putEnd = put + 3,
+    Filebuf input{.putBegin = put, .putCurrent = put, .putEnd = put + 3,
                   .external = storage, .externalSize = sizeof(storage),
                   .file = file, .currentMode = Out, .noConversion = 1};
     Require(ReadUnderflow(&input) == 255 && ReadUnderflow(&input) == 255,
@@ -431,7 +474,7 @@ void CheckRawOverflow(const char* path) {
     Filebuf buffer{.file = file, .currentMode = In, .noConversion = 1};
     Require(Setbuf(&buffer, external, sizeof(external)) == &buffer, "configure the borrowed output buffer");
     buffer.getBegin = input;
-    buffer.getCurrent = input;
+    buffer.getCurrent = input + 2;
     buffer.getEnd = input + 2;
     Require(WriteOverflow(&buffer, 0x141) == 0x141, "return the input int and write its character value");
     Require(buffer.currentMode == Out && buffer.getBegin == nullptr && buffer.getCurrent == nullptr &&
@@ -607,6 +650,64 @@ void CheckConvertedOverflow(const char* path, OutputConversion mode, std::string
     RequireBytes(file, expected);
 }
 
+int APS5_VABI ForwardOverflow(void* buffer, int character) {
+    return WriteOverflow(buffer, character);
+}
+
+void CheckMixedInputOutput(const char* path) {
+    const FilebufMethods realMethods{.overflow = ForwardOverflow};
+    const FilebufMethods failingMethods{.overflow = OverflowFailure};
+
+    auto* const writeThenRead = fopen_nid_postfix(path, "w+b");
+    Require(writeThenRead != nullptr, "open file for mixed write-then-read");
+    Require(fwrite_nid_postfix("123456", 1, 6, writeThenRead) == 6, "seed mixed write-then-read file");
+    Require(fseeko_nid_postfix(writeThenRead, 0, SEEK_SET) == 0, "rewind mixed write-then-read file");
+    char storage[16]{};
+    Filebuf outToIn{.methods = &failingMethods, .putBegin = storage, .putCurrent = storage, .putEnd = storage + 15,
+                    .external = storage, .externalSize = sizeof(storage),
+                    .file = writeThenRead, .currentMode = Out, .noConversion = 1};
+    storage[0] = 'a';
+    storage[1] = 'b';
+    outToIn.putCurrent = storage + 2;
+    Require(ReadUnderflow(&outToIn) == EOF, "underflow fails when output sync fails");
+    Require(outToIn.currentMode == Out && outToIn.putBegin == storage && outToIn.putCurrent == storage + 2 &&
+            outToIn.putEnd == storage + 15 && outToIn.getBegin == nullptr,
+            "failed output sync preserves prior output state");
+    outToIn.methods = &realMethods;
+    Require(ReadUnderflow(&outToIn) == '3', "underflow flushes buffered output and reads the next logical byte");
+    Require(outToIn.currentMode == In && outToIn.putBegin == nullptr && outToIn.getCurrent == storage &&
+            outToIn.getEnd == storage + 4 && std::string_view(storage, 4) == "3456",
+            "underflow switches to input mode at the flushed file position");
+    RequireBytes(writeThenRead, "ab3456");
+
+    auto* const readThenWrite = fopen_nid_postfix(path, "w+b");
+    Require(readThenWrite != nullptr, "open file for mixed read-then-write");
+    Require(fwrite_nid_postfix("abcdef", 1, 6, readThenWrite) == 6, "seed mixed read-then-write file");
+    Require(fseeko_nid_postfix(readThenWrite, 0, SEEK_SET) == 0, "rewind mixed read-then-write file");
+    char readStorage[16]{};
+    Filebuf inToOut{.methods = &realMethods, .external = readStorage, .externalSize = sizeof(readStorage),
+                    .file = readThenWrite, .noConversion = 1};
+    Require(ReadUnderflow(&inToOut) == 'a' && inToOut.currentMode == In && inToOut.getEnd == readStorage + 6,
+            "fill get area before switching to output");
+    inToOut.getCurrent += 2;
+    Require(WriteOverflow(&inToOut, 'X') == 'X', "overflow rewinds unread input before writing");
+    Require(inToOut.currentMode == Out && inToOut.getBegin == nullptr && inToOut.getCurrent == nullptr &&
+            inToOut.getEnd == nullptr, "overflow clears get area after synchronizing input");
+    RequireBytes(readThenWrite, "abXdef");
+
+    auto* const failedRewind = fopen_nid_postfix(path, "w+b");
+    Require(failedRewind != nullptr, "open file for failed input-to-output sync");
+    char fakeGet[2]{};
+    Filebuf stuckIn{.methods = &realMethods, .getBegin = fakeGet, .getCurrent = fakeGet, .getEnd = fakeGet + 2,
+                    .external = readStorage, .externalSize = sizeof(readStorage),
+                    .file = failedRewind, .currentMode = In, .noConversion = 1};
+    Require(WriteOverflow(&stuckIn, 'Y') == EOF, "overflow fails when input rewind fails");
+    Require(stuckIn.currentMode == In && stuckIn.getBegin == fakeGet && stuckIn.getCurrent == fakeGet &&
+            stuckIn.getEnd == fakeGet + 2 && stuckIn.putBegin == nullptr,
+            "failed input sync preserves prior input state");
+    Require(fclose_nid_postfix(failedRewind) == 0, "close failed input-to-output fixture");
+}
+
 void CheckSyncWithOverflow(const char* path) {
     char external[16]{};
     char internal[16]{'a', 'b'};
@@ -619,6 +720,99 @@ void CheckSyncWithOverflow(const char* path) {
                    .internalSize = sizeof(internal), .file = file, .codecvt = &codecvt, .currentMode = Out};
     Require(Sync(&buffer) == 0 && buffer.putCurrent == internal, "synchronize through concrete overflow");
     RequireBytes(file, "ABxy");
+}
+
+const Codecvt* FailedImbueCodecvt = nullptr;
+
+int APS5_VABI FailedImbueSync(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    FailedImbueCodecvt = buffer->codecvt;
+    buffer->conversion.back() = std::byte{0x64};
+    return -1;
+}
+
+bool APS5_VABI UsesConversion(const void*) { return false; }
+
+void APS5_VABI RetainImbueFixture(GuestLocale::LibcxxFacet*) {}
+
+void MarkAreas(Filebuf& buffer, char* bytes) {
+    buffer.getBegin = buffer.putBegin = bytes;
+    buffer.getCurrent = buffer.putCurrent = bytes + 1;
+    buffer.getEnd = buffer.putEnd = bytes + 2;
+}
+
+bool EmptyAreas(const Filebuf& buffer) {
+    return !buffer.getBegin && !buffer.getCurrent && !buffer.getEnd &&
+           !buffer.putBegin && !buffer.putCurrent && !buffer.putEnd;
+}
+
+void CheckImbue() {
+    const FilebufMethods methods{.sync = FailedImbueSync};
+    const CodecvtMethods conversion{.facet = {nullptr, nullptr, RetainImbueFixture}, .alwaysNoconv = UsesConversion};
+    GuestLocale::LibcxxFacet facet{&conversion.facet, 0};
+    const auto* const classic = _ZNSt3__16locale7classicEv_nid_postfix();
+    auto* const id = &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix;
+    const auto* const classicFacet = _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(classic, id);
+    GuestLocale::LibcxxLocale converted{};
+    _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(
+        &converted, classic, &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(id));
+    const auto imbue = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix;
+
+    char borrowed[16]{};
+    Filebuf buffer{.methods = &methods, .external = borrowed, .externalSize = sizeof(borrowed), .noConversion = 1};
+    MarkAreas(buffer, borrowed);
+    FailedImbueCodecvt = reinterpret_cast<const Codecvt*>(classicFacet);
+    imbue(&buffer, classic);
+    Require(FailedImbueCodecvt == nullptr &&
+            buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet) && buffer.noConversion &&
+            buffer.getCurrent == borrowed + 1 && buffer.putCurrent == borrowed + 1 &&
+            buffer.conversion.back() == std::byte{0x64},
+            "synchronize before installing the real classic facet and preserve areas with the same conversion mode");
+
+    imbue(&buffer, &converted);
+    Require(FailedImbueCodecvt == reinterpret_cast<const Codecvt*>(classicFacet) &&
+            buffer.codecvt == reinterpret_cast<const Codecvt*>(&facet) && !buffer.noConversion && EmptyAreas(buffer) &&
+            buffer.internal == borrowed && buffer.internalSize == sizeof(borrowed) && !buffer.ownsInternal &&
+            buffer.external && buffer.external != borrowed && buffer.externalSize == sizeof(borrowed) &&
+            buffer.ownsExternal, "move borrowed raw storage to the internal side when conversion begins");
+    MarkAreas(buffer, borrowed);
+    buffer.externalCurrent = buffer.external;
+    buffer.externalEnd = buffer.external + 1;
+    imbue(&buffer, classic);
+    Require(buffer.noConversion && EmptyAreas(buffer) && buffer.external == borrowed &&
+            buffer.externalSize == sizeof(borrowed) && !buffer.ownsExternal &&
+            !buffer.internal && !buffer.internalSize && !buffer.ownsInternal &&
+            !buffer.externalCurrent && !buffer.externalEnd,
+            "restore borrowed raw storage and drop pointers into the released conversion buffer");
+
+    for (bool embedded : {false, true}) {
+        Filebuf owned{.methods = &methods, .noConversion = 1};
+        Setbuf(&owned, nullptr, embedded ? 0 : 24);
+        auto* const original = owned.external;
+        imbue(&owned, &converted);
+        Require(owned.external == original && owned.internal && owned.internal != original &&
+                owned.internalSize == owned.externalSize && owned.ownsInternal && owned.ownsExternal == !embedded,
+                "keep the existing external buffer and allocate a separate internal buffer");
+        auto* const internal = owned.internal;
+        imbue(&owned, classic);
+        Require(owned.external == internal && owned.ownsExternal && !owned.internal && !owned.ownsInternal,
+                "transfer owned internal storage to the raw side");
+        Setbuf(&owned, nullptr, 0);
+    }
+
+    const auto failedCapacity = std::numeric_limits<std::size_t>::max();
+    buffer.externalSize = failedCapacity;
+    bool failed = false;
+    try {
+        imbue(&buffer, &converted);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Require(failed && buffer.external == borrowed && buffer.externalSize == failedCapacity &&
+            !buffer.internal && !buffer.ownsExternal &&
+            buffer.noConversion && buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet),
+            "allocation failure keeps the previous buffers and facet");
+    _ZNSt3__16localeD1Ev_nid_postfix(&converted);
 }
 
 void CheckSetbuf() {
@@ -795,6 +989,19 @@ void CheckInput(const char* path, const InputCase& fixture) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--imbue") {
+        ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+        CheckImbue();
+        std::puts("PASS: libc++ filebuf imbue");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--putback") {
+        CheckPutback(argv[1]);
+        CheckPutbackAfterRefill(argv[1]);
+        Require(std::remove(argv[1]) == 0, "remove the putback temporary file");
+        std::puts("PASS: libc++ filebuf putback");
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--position") {
         CheckFilePositions(argv[1]);
         CheckSeekAfterBufferedInput(argv[1]);
@@ -807,6 +1014,7 @@ int main(int argc, char** argv) {
         CheckConvertedUnderflow(argv[1]);
         CheckPendingInputAtEnd(argv[1]);
         CheckNoconvInputOwnership(argv[1]);
+        CheckMixedInputOutput(argv[1]);
         Require(std::remove(argv[1]) == 0, "remove the underflow temporary file");
         std::puts("PASS: libc++ filebuf input refill and conversion");
         return 0;

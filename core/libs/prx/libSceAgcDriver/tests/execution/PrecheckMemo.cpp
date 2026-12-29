@@ -210,7 +210,7 @@ void testRegisterWrites() {
     queue.shader.insert_or_assign(0x10fu, 0x4321u);
     queue.shader.insert_or_assign(0x083u, 7u);
     queue.userConfig.insert_or_assign(0x24au, 9u);
-    queue.context.insert_or_assign(0x001u, 5u);
+    queue.context.insert_or_assign(0x004u, 5u);
     expectHit(queue, plainDraw(), "writes outside the draw-key registers");
     auto rejected = queue;
     rejected.context.insert_or_assign(0x207u, 0x40000000u);
@@ -251,6 +251,12 @@ void testRestart() {
     expectHit(queue, indexedDraw(2), "reset index while restart is off");
     expectHit(queue, indexedDraw(4), "other index size while restart is off");
     expectHit(queue, plainDraw(), "non-indexed draw while restart is off");
+
+    DriverTestAccess::Reset();
+    auto matchAllBits = queue;
+    matchAllBits.userConfig.insert_or_assign(0x24bu, 2u);
+    const auto withoutReset = run(matchAllBits, indexedDraw(2));
+    check(allowed(withoutReset), "MATCH_ALL_BITS without RESET_EN was treated as primitive restart: " + describe(withoutReset));
 
     DriverTestAccess::Reset();
     auto restart = restartState();
@@ -349,7 +355,7 @@ const Registers& bankOf(const QueueState& queue, int bank) {
 }
 
 bool restartOn(const QueueState& queue) {
-    return queue.userConfig.contains(0x24bu) && queue.userConfig.at(0x24bu) != 0;
+    return queue.userConfig.contains(0x24bu) && (queue.userConfig.at(0x24bu) & 1u) != 0;
 }
 
 std::optional<std::uint32_t> resetIndexOf(const QueueState& queue) {

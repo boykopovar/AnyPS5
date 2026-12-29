@@ -133,6 +133,43 @@ bool HasUntouchedGap(const AbsoluteRecord& record) {
     return true;
 }
 
+void CheckCancelledRelativeMotion(ReadAbsoluteFn readAbsolute, AbsoluteRecord (&records)[64]) {
+    MouseData relative[MOUSE_MAX_DATA_NUM]{};
+    Button(1, true);
+    Button(1, false);
+    for (int i = 0; i < MOUSE_MAX_DATA_NUM; ++i) {
+        Motion(1, 1);
+        Motion(-1, -1);
+    }
+    Motion(5, 2);
+    Require(sceMouseRead(MOUSE_HANDLE, relative, MOUSE_MAX_DATA_NUM) == 3 &&
+                relative[0].buttons == 1 && relative[1].buttons == 0 && relative[1].x_axis == 0 &&
+                relative[2].buttons == 0 && relative[2].x_axis == 5 && relative[2].y_axis == 2,
+            "cancelled motion displaced a click or delayed the latest delta");
+    Require(readAbsolute(MOUSE_HANDLE, records, MOUSE_MAX_DATA_NUM) == MOUSE_MAX_DATA_NUM &&
+                records[MOUSE_MAX_DATA_NUM - 3].x == 1 && records[MOUSE_MAX_DATA_NUM - 2].x == 0 &&
+                records[MOUSE_MAX_DATA_NUM - 1].x == 5,
+            "relative cancellation changed individual absolute samples");
+
+    Motion(1, 0);
+    Motion(-1, 0);
+    MouseInputEvent wheel{};
+    wheel.wheel = 2;
+    wheel.tilt = -1;
+    MousePublishInput_nid_no_patch(wheel);
+    Motion(3, 0);
+    MouseInputEvent reset{};
+    reset.resetButtons = true;
+    MousePublishInput_nid_no_patch(reset);
+    Motion(INT32_MAX, INT32_MIN);
+    Motion(1, -1);
+    Require(sceMouseRead(MOUSE_HANDLE, relative, MOUSE_MAX_DATA_NUM) == 5 &&
+                relative[0].x_axis == 0 && relative[1].wheel == 2 && relative[1].tilt == -1 &&
+                relative[2].x_axis == 3 && relative[3].x_axis == 0 &&
+                relative[4].x_axis == INT32_MAX && relative[4].y_axis == INT32_MIN,
+            "motion crossed a wheel or reset report or failed to saturate");
+}
+
 void CheckGuardedAbsoluteReads(ReadAbsoluteFn readAbsolute, AbsoluteRecord (&records)[64]) {
     GuardedPages guarded;
     std::memset(guarded.base, 0xA5, guarded.pageSize);
@@ -280,6 +317,8 @@ int main() {
         Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK && sceMouseOpen(1, 0, 0, nullptr) == MOUSE_HANDLE, what);
         Require(readAbsolute(MOUSE_HANDLE, records, 64) == 1 && sceMouseRead(MOUSE_HANDLE, relative, 64) == 1, what);
     };
+    reopen("reopening for the relative cancellation check failed");
+    CheckCancelledRelativeMotion(readAbsolute, records);
     reopen("reopening for the queued precision check failed");
     Require(setMode(MOUSE_HANDLE, 1) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "turning high precision on failed");
     for (int i = 0; i < 10; ++i) Motion(1, 0);
@@ -301,6 +340,49 @@ int main() {
     Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 0, "motion past the left edge was not clamped");
     Motion(5, 0);
     Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 5, "motion read one at a time at the edge did not end where the queued motion did");
+
+    const auto fillAbsoluteQueue = [&](bool readEach) {
+        Motion(-5, 2);
+        if (readEach) Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1, "the first motion report was not read");
+        for (int i = 0; i < MOUSE_MAX_DATA_NUM + 7; ++i) {
+            Motion(1, 1);
+            if (readEach) Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1, "a motion report was not read");
+        }
+    };
+    for (int mode = 0; mode <= 1; ++mode) {
+        reopen("reopening for the incremental queue check failed");
+        Require(setMode(MOUSE_HANDLE, mode) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 0, 100) == MOUSE_OK,
+                "preparing the incremental queue check failed");
+        fillAbsoluteQueue(true);
+        const auto incremental = records[0];
+        reopen("reopening for the queued motion check failed");
+        Require(setMode(MOUSE_HANDLE, mode) == MOUSE_OK && sceMouseResetAbsolutePosition(MOUSE_HANDLE, 0, 100) == MOUSE_OK,
+                "preparing the queued motion check failed");
+        fillAbsoluteQueue(false);
+        Require(readAbsolute(MOUSE_HANDLE, records, MOUSE_MAX_DATA_NUM) == MOUSE_MAX_DATA_NUM,
+                "the absolute report queue did not keep its capacity");
+        Require(records[MOUSE_MAX_DATA_NUM - 1].x == incremental.x && records[MOUSE_MAX_DATA_NUM - 1].y == incremental.y,
+                "motion from evicted reports did not move the absolute pointer");
+    }
+
+    reopen("reopening for the reset after overflow check failed");
+    fillAbsoluteQueue(false);
+    Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 50, 50) == MOUSE_OK, "the reset after overflow failed");
+    Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 &&
+                records[0].x == 50 + MOUSE_MAX_DATA_NUM && records[0].y == 50 + MOUSE_MAX_DATA_NUM,
+            "evicted motion changed the reset position");
+
+    reopen("reopening for the disconnect after overflow check failed");
+    Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "the reset before overflow failed");
+    fillAbsoluteQueue(false);
+    MouseInputEvent overflowConnection{};
+    overflowConnection.connectionChange = true;
+    overflowConnection.connected = false;
+    MousePublishInput_nid_no_patch(overflowConnection);
+    overflowConnection.connected = true;
+    MousePublishInput_nid_no_patch(overflowConnection);
+    Require(readAbsolute(MOUSE_HANDLE, records, 1) == 1 && records[0].x == 100 && records[0].y == 100,
+            "a reconnect applied evicted motion before a successful read");
 
     Require(sceMouseResetAbsolutePosition(MOUSE_HANDLE, 100, 100) == MOUSE_OK, "the reset before the size check failed");
     Motion(10, 0);

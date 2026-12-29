@@ -1,11 +1,9 @@
 #pragma once
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
 
-union UHashTok {
-    void* pointer;
-    std::int32_t integer;
-};
+using UHashTok = Icu::Element;
 
 struct UHashElement {
     std::int32_t hashcode;

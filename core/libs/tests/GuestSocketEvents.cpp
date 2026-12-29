@@ -69,7 +69,6 @@ static void PipeReadEvents() {
     Require(sceKernelDeleteReadEvent(eq, pipe[0]) == SCE_OK);
     Require(sceKernelDeleteReadEvent(eq, pipe[0]) == SCE_KERNEL_ERROR_ENOENT);
 
-#ifndef __APPLE__
     int oneWay[2];
     Require(pipe_nid_postfix(oneWay) == 0);
     Require(sceKernelAddWriteEvent(eq, oneWay[1], 1, &marker) == SCE_OK);
@@ -86,7 +85,6 @@ static void PipeReadEvents() {
     Require(sceKernelDeleteWriteEvent(eq, oneWay[1]) == SCE_OK);
     Require(sceKernelAddWriteEvent(eq, oneWay[1], 1, nullptr) == SCE_KERNEL_ERROR_EPIPE);
     Require(close_nid_postfix(oneWay[1]) == 0);
-#endif
     Require(close_nid_postfix(pipe[0]) == 0);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
 }
@@ -231,7 +229,7 @@ int main() {
     Require(events[0].data == 1);
     const int second = socket_nid_postfix(2, 1, 0);
     Require(second >= 0 && connect_nid_postfix(second, address.data(), address.size()) == 0);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto queued = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     do {
         Require(sceKernelWaitEqueue(eq, events.data(), events.size(), &count, &timeout) == SCE_OK);

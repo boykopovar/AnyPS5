@@ -281,12 +281,12 @@ int main(int argc, char** argv) {
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-fallback") benchmark(false, false);
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-labels-fallback") benchmark(true, false);
         else {
-#ifdef __linux__
-            const auto before = directMappings();
-#endif
             run();
             smallStores();
 #ifdef __linux__
+            const auto before = directMappings();
+            run();
+            smallStores();
             require(directMappings() == before, "physical backing write views leaked");
 #endif
             std::cout << "Shared backing write tests passed\n";

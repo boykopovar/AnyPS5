@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,14 +35,14 @@ namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
     static void SetPendingRelocation(std::uint64_t key, std::uint64_t alias, std::uint64_t identity, const std::shared_ptr<DrawEntry>& donor) {
-        auto& pending = Driver::Get().drawRelocationPending;
+        auto& pending = Driver::Get().drawRelocationsPending[key];
         pending = {};
         pending.key = key;
         pending.alias = alias;
         pending.identity = identity;
         pending.donor = donor;
     }
-    static void LearnPendingRelocation() { Driver::Get().learnPendingRelocation(); }
+    static void LearnPendingRelocation(std::uint64_t key) { Driver::Get().learnPendingRelocation(key); }
     static std::shared_ptr<const DrawRelocation> Relocation(std::uint64_t identity) {
         const auto found = Driver::Get().drawRelocations.find(identity);
         return found == Driver::Get().drawRelocations.end() ? nullptr : found->second;
@@ -50,6 +51,11 @@ struct DriverTestAccess {
     static std::uint64_t AliasedKey(std::uint64_t alias) {
         const auto found = Driver::Get().drawAliases.find(alias);
         return found == Driver::Get().drawAliases.end() ? 0u : found->second;
+    }
+    static std::shared_ptr<DrawEntry> Relocate(const std::shared_ptr<DrawEntry>& donor, std::span<const DrawUserPatch> patches) {
+        std::uint64_t refused = 0;
+        auto relocated = Driver::relocateDrawEntry(donor, patches, refused);
+        return refused == 0 ? relocated : nullptr;
     }
     static void Forget(std::uint64_t key, std::uint64_t alias, std::uint64_t identity) {
         Driver::Get().drawCache.erase(key);
@@ -195,6 +201,21 @@ void BufferValueWordsArePatchedInTheirBinding() {
     Driver::tagUserValueWords(*pointer, program);
     Require((pointer->valueWords >> 4u & 1u) == 0u, "a user word relocated as a pointer was also tagged as a V# value");
 
+    const auto pointerUpperHalf = Variant(result(false));
+    pointerUpperHalf->relocatableWords = 1u << 3u;
+    Driver::tagUserValueWords(*pointerUpperHalf, program);
+    Require(pointerUpperHalf->valueWords == 0u, "the user word after a relocated pointer word, the pointer's upper half, was tagged as a V# value (mask " + std::to_string(pointerUpperHalf->valueWords) + "), so a pointer that moved only its upper half would reuse the draw with the memory under the old upper half");
+
+    const auto calleeUpperHalf = Variant(result(false));
+    calleeUpperHalf->calleeWords = 1u << 3u;
+    Driver::tagUserValueWords(*calleeUpperHalf, program);
+    Require(calleeUpperHalf->valueWords == 0u, "the user word after a fetch subroutine pointer word, the pointer's upper half, was tagged as a V# value (mask " + std::to_string(calleeUpperHalf->valueWords) + "), so a call target that moved only its upper half would reuse the draw keyed by the code under the old upper half");
+
+    const auto countUpperHalf = Variant(result(false));
+    countUpperHalf->relocatableWords = 1u << 5u;
+    Driver::tagUserValueWords(*countUpperHalf, program);
+    Require(countUpperHalf->valueWords == (1u << 4u) && countUpperHalf->valueSlots.size() == 1u && countUpperHalf->valueSlots[0] == std::array<std::uint32_t, 3>{4u, 0u, 0u}, "a record count that is also the upper half of a relocated pointer was tagged as a V# value (mask " + std::to_string(countUpperHalf->valueWords) + ")");
+
     const auto shared = [&](std::uint32_t otherRecords) {
         auto compiled = result(false);
         compiled->bindings.push_back(GuestBuffer({Low(Buffer.data()) + 0x100u, descriptor[1], otherRecords, descriptor[3]}, false));
@@ -222,6 +243,9 @@ alignas(256) constexpr std::array<std::uint32_t, 16> OwnCountPixelCode{
     0xbe880304u, 0xbe890305u, 0xbe8a0306u, 0xbe8b0307u, 0xf4200300u, 0xfa000000u, 0xf4200344u, 0xfa000004u,
     0xbf8cc07fu, 0x7e00020cu, 0x7e02020du, 0x7e040280u, 0x7e0602f2u, 0xf800180fu, 0x03020100u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 16> ForwardedPixelCode{
+    0x7e000200u, 0x7e020201u, 0x7e040280u, 0x7e0602f2u, 0xf800180fu, 0x03020100u, 0xbf810000u,
+};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
 
 struct Header {
@@ -232,6 +256,7 @@ struct Header {
 alignas(8) Header VertexHeader{};
 alignas(8) Header SharedCountHeader{};
 alignas(8) Header OwnCountHeader{};
+alignas(8) Header ForwardedHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -325,6 +350,72 @@ void MovedRecordCountsReachEveryDescriptor(bool sharedCount) {
     }
 }
 
+void ForwardedWordsExcludeEveryInterpretedWord() {
+    RecompileResult compiled{};
+    compiled.userDataRegisterReads = 0b01110u;
+    compiled.shaderDataUserWords = {1u, 3u};
+    const auto words = AgcDriver::DriverDetail::ForwardedUserWords(compiled, 0b01001u);
+    Require((words & 0b11111u) == 0b10010u, "of words 0 to 4 only word 1 (forwarded) and word 4 (never read) may move freely, got mask " + std::to_string(words & 0b11111u));
+    Require(AgcDriver::DriverDetail::ForwardedUserWords(compiled, ~std::uint64_t{0}) == 0u, "a stage whose user-data use is unknown let a word move freely");
+}
+
+void ForwardedWordsReachTheReusedDraw() {
+    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(ForwardedHeader, ForwardedPixelCode.data(), sizeof(ForwardedPixelCode), 1);
+    const auto start = Driver::Get().DrawCacheCounters();
+    for (std::uint32_t i = 0; i < 14; ++i) {
+        const auto red = static_cast<std::uint8_t>(i * 17u);
+        const auto green = static_cast<std::uint8_t>(255u - i * 17u);
+        const auto pixel = DrawWithUserData(ForwardedPixelCode.data(), {std::bit_cast<std::uint32_t>(red / 255.0f), std::bit_cast<std::uint32_t>(green / 255.0f), 0u, 0u, 0u, 0u, 0u, 0u});
+        Require(pixel == std::array<std::uint8_t, 4>{red, green, 0, 255}, "draw " + std::to_string(i) + " with its color in forwarded user words drew " + std::to_string(pixel[0]) + "," + std::to_string(pixel[1]) + "," + std::to_string(pixel[2]) + "," + std::to_string(pixel[3]) + " instead of " + std::to_string(red) + "," + std::to_string(green) + ",0,255");
+    }
+    const auto after = Driver::Get().DrawCacheCounters();
+    Require(after.hits > start.hits, "draws that differ only in forwarded user words never reused the cached draw (" + std::to_string(after.lookups - start.lookups) + " lookups)");
+}
+
+void RelocatedStagesKeepTheirRegisteredViews() {
+    alignas(4096) static std::array<std::byte, 8192> texels{};
+    GuestAllocations::Mutation().Add(texels.data(), texels.size(), true, false, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
+    ShaderRecompiler::RegisteredImageView view;
+    {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, false);
+        Require(range != nullptr, "the registered image range was not found");
+        view.address = address;
+        view.rangeAddress = range->address;
+        view.rangeBytes = range->bytes;
+        view.allocationAddress = range->allocationAddress;
+        view.allocationBytes = range->allocationBytes;
+        view.backingSerial = range->backingSerial;
+        view.hasRange = true;
+        view.readable = range->readable;
+        view.writable = range->writable;
+        view.gpu = range->gpu;
+    }
+
+    const auto variant = Variant(std::make_shared<RecompileResult>());
+    variant->forwardedWords = 1u;
+    variant->registeredViews = std::make_shared<const std::vector<ShaderRecompiler::RegisteredImageView>>(std::vector{view});
+    auto decode = std::make_shared<DrawDecode>();
+    decode->programs = {VertexProgram(SwappcCode.data())};
+    auto donor = std::make_shared<DrawEntry>();
+    donor->decode = decode;
+    donor->stages = {{variant}};
+    const std::array<AgcDriver::DriverDetail::DrawUserPatch, 1> patches{{{0u, 0u, decode->programs[0].userData[0] + 1u}}};
+    const auto relocated = DriverTestAccess::Relocate(donor, patches);
+    Require(relocated != nullptr && relocated->stages.size() == 1u && relocated->stages[0].size() == 1u && relocated->stages[0][0] != variant, "a forwarded word did not relocate the stage");
+    const auto& views = relocated->stages[0][0]->registeredViews;
+    Require(views != nullptr && views->size() == 1u, "the relocated stage lost its registered image views");
+    Require(AgcDriver::DriverDetail::CaptureRegisteredViewsCurrent(*views), "the relocated stage's registered image views are not current");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(texels.data());
+        mutation.Add(texels.data(), texels.size() / 2, true, false, true);
+    }
+    Require(!AgcDriver::DriverDetail::CaptureRegisteredViewsCurrent(*views), "the relocated stage's registered image views stayed current after their range was resized");
+    GuestAllocations::Mutation().Remove(texels.data());
+}
+
 void BufferValueWordsKeyByNothing() {
     const RelocatableUserWord word{4u, {}, true, 0u};
     bool readable = true;
@@ -390,7 +481,7 @@ void HighCalleeWordsLearnDeltaOffsets() {
 
     constexpr std::uint64_t DonorKey = 0x48494748ull, DonorAlias = 0x444f4e4f52ull, DonorIdentity = 0x5348415045ull;
     DriverTestAccess::SetPendingRelocation(DonorKey, DonorAlias, DonorIdentity, entry);
-    DriverTestAccess::LearnPendingRelocation();
+    DriverTestAccess::LearnPendingRelocation(DonorKey);
     const auto learned = DriverTestAccess::Relocation(DonorIdentity);
     Require(learned != nullptr, "the data donor did not teach a relocation shape");
     const auto& words = learned->words;
@@ -401,7 +492,7 @@ void HighCalleeWordsLearnDeltaOffsets() {
     constexpr std::uint64_t Keyed = 0x4b45594544ull, Aliased = 0x414c494153ull, Identity = 0x4944454e54ull;
     DriverTestAccess::InsertDraw(Keyed, entry);
     DriverTestAccess::SetPendingRelocation(Keyed, Aliased, Identity, {});
-    DriverTestAccess::LearnPendingRelocation();
+    DriverTestAccess::LearnPendingRelocation(Keyed);
     const auto keyed = DriverTestAccess::Relocation(Identity);
     Require(keyed != nullptr && keyed->words.size() == 1u && keyed->words[0].reads == expected, "the keyed entry learned different reads than the donor");
     Require(DriverTestAccess::AliasedKey(Aliased) == Keyed && DriverTestAccess::AliasedKey(DonorAlias) == DonorKey, "the learned aliases did not record their draw keys");
@@ -426,6 +517,8 @@ int main() {
         CalleeWordsAreKeyedByTheirCode();
         BufferValueWordsArePatchedInTheirBinding();
         BufferValueWordsKeyByNothing();
+        ForwardedWordsExcludeEveryInterpretedWord();
+        RelocatedStagesKeepTheirRegisteredViews();
         HighCalleeWordsLearnDeltaOffsets();
         {
             const auto device = OpenVulkanTestDevice();
@@ -433,6 +526,7 @@ int main() {
         }
         MovedRecordCountsReachEveryDescriptor(true);
         MovedRecordCountsReachEveryDescriptor(false);
+        ForwardedWordsReachTheReusedDraw();
         AgcDriverShutdown_nid_postfix();
         std::cout << "User-data V# values and fetch subroutine pointers relocate\n";
         return 0;

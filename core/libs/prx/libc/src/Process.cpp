@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include <csignal>
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +31,12 @@ namespace {
 
 std::mutex shutdownMutex;
 std::condition_variable shutdownChanged;
+struct ShutdownWaitHook {
+    void (*beforeWait)();
+    void (*afterWait)();
+};
 std::vector<void (*)()> shutdownCallbacks;
+std::vector<ShutdownWaitHook> shutdownWaitHooks;
 std::thread::id shutdownThread;
 bool shutdownStarted = false;
 bool shutdownFinished = false;
@@ -76,12 +82,45 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
     shutdownCallbacks.push_back(callback);
 }
 
+extern "C" bool LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(void (*callback)(), void (*beforeWait)(), void (*afterWait)()) {
+    std::lock_guard lock(shutdownMutex);
+    if (callback == nullptr || beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (shutdownStarted) return false;
+    shutdownWaitHooks.reserve(shutdownWaitHooks.size() + 1);
+    shutdownCallbacks.push_back(callback);
+    shutdownWaitHooks.push_back({beforeWait, afterWait});
+    return true;
+}
+
 extern "C" void LibcRunShutdown_nid_postfix() {
     std::unique_lock lock(shutdownMutex);
     if (shutdownStarted) {
         if (!shutdownFinished && shutdownThread == std::this_thread::get_id()) throw std::runtime_error("libc: recursive shutdown");
-        shutdownChanged.wait(lock, [] { return shutdownFinished; });
-        if (shutdownFailure) std::rethrow_exception(shutdownFailure);
+        if (!shutdownFinished) {
+            const auto hooks = shutdownWaitHooks;
+            lock.unlock();
+            std::size_t entered = 0;
+            struct RestoreHooks {
+                const std::vector<ShutdownWaitHook>& hooks;
+                std::size_t& entered;
+                ~RestoreHooks() {
+                    while (entered > 0) {
+                        --entered;
+                        hooks[entered].afterWait();
+                    }
+                }
+            } restore{hooks, entered};
+            for (; entered < hooks.size(); ++entered) hooks[entered].beforeWait();
+            lock.lock();
+            shutdownChanged.wait(lock, [] { return shutdownFinished; });
+            const auto failure = shutdownFailure;
+            lock.unlock();
+            if (failure) std::rethrow_exception(failure);
+            return;
+        }
+        const auto failure = shutdownFailure;
+        lock.unlock();
+        if (failure) std::rethrow_exception(failure);
         return;
     }
     shutdownStarted = true;
@@ -109,6 +148,7 @@ std::atomic<void (*)()> exitDrain{nullptr};
 void (*previousAbortHandler)(int) = SIG_DFL;
 
 void FlushOnAbort(int number) {
+    SyncTraceReportRing_nid_no_patch();
     LibcRunEndFlush_nid_no_patch();
     if (previousAbortHandler == SIG_IGN) return;
     if (previousAbortHandler != SIG_DFL && previousAbortHandler != SIG_ERR) {
@@ -171,13 +211,18 @@ void StartExit() {
 
 extern "C" {
 
-[[noreturn]] void APS5_VABI _Exit_nid_postfix(int code) {
+[[noreturn]] void APS5_VABI _Exit_nid_no_patch(int code) {
     static const bool trace = std::getenv("APS5_TRACE_EXIT") != nullptr;
     if (trace) {
         std::fprintf(stderr, "[libc] _Exit(%d) called from %p\n", code, __builtin_return_address(0));
         std::fflush(stderr);
     }
     LibcTerminate_nid_no_patch(code);
+}
+
+
+[[noreturn]] void APS5_VABI _Exit_nid_postfix(int code) {
+    _Exit_nid_no_patch(code);
 }
 
 [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
@@ -245,7 +290,7 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void abort_nid_postfix(
+[[noreturn]] void APS5_VABI abort_nid_no_patch(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
@@ -258,22 +303,40 @@ void APS5_VABI exit_nid_postfix(int code) {
     std::abort();
 }
 
+
+[[noreturn]] void APS5_VABI abort_nid_postfix(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
+    abort_nid_no_patch(arg0, arg1, arg2, arg3, arg4, arg5);
+}
+
 int* APS5_VABI libc_error_nid_postfix() {
     return &errno;
 }
 
-int* APS5_VABI __error_nid_postfix() {
+int* GuestError_nid_no_patch() {
     return &errno;
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+int* APS5_VABI __error_nid_postfix() {
+    return GuestError_nid_no_patch();
+}
+
+[[noreturn]] void GuestStackChkFail_nid_no_patch() {
     std::abort();
 }
 
-int APS5_VABI atexit_nid_postfix(GuestExitCallback func) {
+[[noreturn]] void __stack_chk_fail_nid_postfix() {
+    GuestStackChkFail_nid_no_patch();
+}
+
+int APS5_VABI atexit_nid_no_patch(GuestExitCallback func) {
     if (func == nullptr)
         return 0;
     return __cxa_atexit_nid_postfix(RunGuestExitCallback, reinterpret_cast<void*>(func), nullptr);
+}
+
+
+int APS5_VABI atexit_nid_postfix(GuestExitCallback func) {
+    return atexit_nid_no_patch(func);
 }
 
 namespace {
@@ -289,7 +352,7 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
     return 0;
 }
 
-[[noreturn]] void APS5_VABI quick_exit_nid_postfix(int status) {
+[[noreturn]] void APS5_VABI quick_exit_nid_no_patch(int status) {
     std::vector<GuestExitCallback> callbacks;
     {
         std::lock_guard lock(quickExitMutex);
@@ -298,6 +361,11 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
     for (auto it = callbacks.rbegin(); it != callbacks.rend(); ++it) (*it)();
     _Exit_nid_postfix(status);
 
+}
+
+
+[[noreturn]] void APS5_VABI quick_exit_nid_postfix(int status) {
+    quick_exit_nid_no_patch(status);
 }
 
 int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {

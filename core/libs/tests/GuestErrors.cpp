@@ -46,6 +46,11 @@ static const char* const freebsd[97] = {
     "Previous owner died"
 };
 int main() {
+    Require(libc_error_nid_postfix() == __error_nid_postfix());
+    *libc_error_nid_postfix() = 42;
+    Require(*__error_nid_postfix() == 42);
+    *__error_nid_postfix() = 7;
+    Require(*libc_error_nid_postfix() == 7);
     *__error_nid_postfix() = 13;
     Require(std::strcmp(strerror_nid_postfix(35), "Resource temporarily unavailable") == 0);
     Require(*__error_nid_postfix() == 13);

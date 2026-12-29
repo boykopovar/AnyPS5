@@ -6,11 +6,8 @@
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "SceTypes.hpp"
-#include <mutex>
-#include <condition_variable>
-#include <atomic>
-#include <thread>
-#include <string>
+#include <cstddef>
+#include <cstdint>
 
 struct KernelIovec {
     void* base;
@@ -115,24 +112,9 @@ struct GuestStack {
     int flags;
 };
 
-struct PthreadBarrierPrivate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    unsigned count;
-    unsigned arrived = 0;
-    unsigned active = 0;
-    std::uint64_t generation = 0;
-    std::string name;
-    bool named = false;
-};
-
-struct PthreadBarrierattrPrivate {
-    int pshared = 0;
-};
-
-struct PthreadSpinlockPrivate {
-    std::atomic<std::thread::id> owner{};
-};
+struct PthreadBarrierPrivate;
+struct PthreadBarrierattrPrivate;
+struct PthreadSpinlockPrivate;
 
 struct SceKernelProsperoSystemSwVersion {
     std::uint64_t size;
@@ -175,7 +157,7 @@ int APS5_VABI sceKernelStreamWriteDelete(void);
 int APS5_VABI sceKernelStreamWriteRead(void);
 int APS5_VABI sceKernelStreamWriteStat(void);
 int APS5_VABI sceKernelStreamWriteWrite(void);
-int APS5_VABI __Ux86_64_setcontext();
+int APS5_VABI __Ux86_64_setcontext(const UserUcontext* context);
 int APS5_VABI sceKernelAioDeleteRequest(int32_t id, int32_t* ret);
 int APS5_VABI sceKernelAioDeleteRequests(int32_t* id, int32_t num, int32_t* ret);
 int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state);
@@ -212,6 +194,7 @@ int APS5_VABI sceKernelCallIndirectBuffer2(std::uint32_t priority, void* base, s
 int APS5_VABI sceKernelCallIndirectBuffer3(std::uint32_t priority, void* base, std::uint64_t bytes, std::uint32_t* id);
 int APS5_VABI sceKernelGiveDirectMemoryToMapper(std::int64_t searchStart, std::int64_t searchEnd, std::size_t size, std::size_t alignment, int usage, std::int64_t* offset);
 int APS5_VABI sceKernelMapperGetParam(std::uint64_t* param);
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold(int threshold);
 int APS5_VABI sceKernelWaitCommandBufferCompletion(std::uint32_t id);
 int APS5_VABI sceKernelWriteEventQueueOnCompletionCommand(void* dst, std::uint64_t equeue, std::int32_t ident, std::uint64_t data, std::uint64_t* outSize);
 int APS5_VABI sceKernelWriteMapCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t* outSize);
@@ -518,6 +501,9 @@ int APS5_VABI ksem_trywait_nid_postfix(std::intptr_t id);
 int APS5_VABI ksem_timedwait_nid_postfix(std::intptr_t id, const KernelTimespec* abstime);
 int APS5_VABI ksem_getvalue_nid_postfix(std::intptr_t id, int* value);
 int APS5_VABI ksem_destroy_nid_postfix(std::intptr_t id);
+int APS5_VABI ksem_open_nid_postfix(std::intptr_t* idp, const char* name, int oflag, std::uint16_t mode, unsigned int value);
+int APS5_VABI ksem_close_nid_postfix(std::intptr_t id);
+int APS5_VABI ksem_unlink_nid_postfix(const char* name);
 int APS5_VABI sem_init_nid_postfix(void* sem, int pshared, unsigned int value);
 int APS5_VABI sem_destroy_nid_postfix(void* sem);
 int APS5_VABI sem_wait_nid_postfix(void* sem);
@@ -678,7 +664,7 @@ std::int64_t APS5_VABI _sendto_nid_postfix(int descriptor, const void* buffer, s
 std::int64_t APS5_VABI _recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length, int flags, void* address, std::uint32_t* addressLength);
 std::int64_t APS5_VABI _sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags);
 std::int64_t APS5_VABI _recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags);
-int APS5_VABI sceKernelSyncOnAddressWait(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name);
+int APS5_VABI sceKernelSyncOnAddressWait(std::uint64_t* address, std::uint64_t expected, KernelUseconds* timeout, const char* name);
 int APS5_VABI sceKernelSyncOnAddressWait8(std::uint8_t* address, std::uint8_t expected, KernelUseconds* timeout, const char* name);
 int APS5_VABI sceKernelSyncOnAddressWait16(std::uint16_t* address, std::uint16_t expected, KernelUseconds* timeout, const char* name);
 int APS5_VABI sceKernelSyncOnAddressWait32(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name);
@@ -704,8 +690,8 @@ std::int32_t APS5_VABI sceKernelError(std::int32_t posixError);
 int APS5_VABI sceKernelInstallExceptionHandler(int signum, void* handler);
 int APS5_VABI sceKernelRemoveExceptionHandler(int signum);
 int APS5_VABI sceKernelRaiseException(Pthread thread, int signum);
-void APS5_VABI sceKernelDebugRaiseException(int c1, int c2);
-void APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2);
+int APS5_VABI sceKernelDebugRaiseException(int c1, int c2);
+int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2);
 int APS5_VABI getlogin_r_nid_postfix(char* output, int size);
 char* APS5_VABI getlogin_nid_postfix(void);
 int SetLogin_nid_no_patch(const char* name);
@@ -739,6 +725,8 @@ int APS5_VABI execlp_nid_postfix(const char* file, const char* arg, ...);
 int APS5_VABI sceKernelGetCurrentCpu(void);
 int APS5_VABI sceKernelGetMainSocId(void);
 int APS5_VABI sceKernelGetCpumode(void);
+int KernelGetCpumodeGame_nid_no_patch();
+void KernelSetCpumodeGame_nid_no_patch(int mode);
 std::uint64_t APS5_VABI sceKernelGetGPI(void);
 void APS5_VABI sceKernelSetGPO(std::uint32_t bits);
 int APS5_VABI sceKernelGetOpenPsId(void* openPsIdOutput);
@@ -798,6 +786,8 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
 int APS5_VABI _sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous);
 int APS5_VABI raise_nid_postfix(int guest);
 int APS5_VABI kill_nid_postfix(int pid, int guest);
+int APS5_VABI GuestSigqueue_nid_no_patch(int pid, int guest, void* value);
+int APS5_VABI sigqueue_nid_disambig1_nid_postfix(int pid, int guest, void* value);
 int APS5_VABI killpg_nid_postfix(int pgrp, int guest);
 int APS5_VABI pthread_kill_nid_postfix(Pthread thread, int guest);
 int APS5_VABI sigaltstack_nid_postfix(const GuestStack* stack, GuestStack* previous);

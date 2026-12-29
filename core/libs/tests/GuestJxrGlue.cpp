@@ -366,6 +366,23 @@ void TestPixelFormatHash() {
                                     0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x08};
     const void* gray = GetPixelFormatFromHash_nid_postfix(0x08);
     Require(gray && std::memcmp(gray, gray8, sizeof(gray8)) == 0);
+    Require(gray == &GUID_PKPixelFormat8bppGray_nid_no_patch);
+}
+
+void TestPixelFormatLookupGuid() {
+    const JxrGuestGuid gray = GUID_PKPixelFormat8bppGray_nid_no_patch;
+    JxrPixelInfo forward{};
+    forward.guid = &gray;
+    Require(PixelFormatLookup_nid_postfix(&forward, 0) == 0);
+    Require(forward.guid == &GUID_PKPixelFormat8bppGray_nid_no_patch);
+
+    JxrPixelInfo reverse{};
+    reverse.interpretation = 1;
+    reverse.samplesPerPixel = 1;
+    reverse.bitsPerSample = 8;
+    reverse.sampleFormat = 1;
+    Require(PixelFormatLookup_nid_postfix(&reverse, 1) == 0);
+    Require(reverse.guid == &GUID_PKPixelFormat8bppGray_nid_no_patch);
 }
 
 template <typename Function>
@@ -842,11 +859,23 @@ void TestEnumConversions() {
     Require(PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0, &target) == 0);
     Require(target != nullptr);
     Require(std::memcmp(target, &GUID_PKPixelFormatDontCare_nid_no_patch, sizeof(JxrGuestGuid)) != 0);
+    Require(target == &GUID_PKPixelFormat24bppBGR_nid_no_patch);
 
     const JxrGuestGuid* missing = nullptr;
     Require(PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0xFFFF, &missing) == -108);
     Require(missing != nullptr);
     Require(std::memcmp(missing, &GUID_PKPixelFormatDontCare_nid_no_patch, sizeof(JxrGuestGuid)) == 0);
+    Require(missing == &GUID_PKPixelFormatDontCare_nid_no_patch);
+
+    for (int hash = 0; hash < 256; ++hash) {
+        const auto* source = static_cast<const JxrGuestGuid*>(GetPixelFormatFromHash_nid_postfix(static_cast<std::uint8_t>(hash)));
+        if (!source) continue;
+        for (std::uint32_t index = 0; index < 256; ++index) {
+            const JxrGuestGuid* converted = nullptr;
+            if (PKFormatConverter_EnumConversions_nid_postfix(source, index, &converted) != 0) break;
+            Require(converted != nullptr);
+        }
+    }
 
     RequireThrows([&target] { PKFormatConverter_EnumConversions_nid_postfix(nullptr, 0, &target); });
     RequireThrows([] { PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0, nullptr); });
@@ -857,6 +886,7 @@ void TestEnumConversions() {
 int main() {
     InitializeHeap();
     TestPixelFormatHash();
+    TestPixelFormatLookupGuid();
     TestImageIids();
     TestAlignedAllocation();
     TestInitializeConvert();

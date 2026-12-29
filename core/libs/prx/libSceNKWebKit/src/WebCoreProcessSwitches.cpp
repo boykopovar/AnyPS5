@@ -106,7 +106,11 @@
 
 #include "prx/libSceNKWebKit/include/WebCoreProcessSwitchesExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include <bit>
+#include <cstdint>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -166,8 +170,11 @@ void APS5_VABI _ZN7WebCore31MediaEngineConfigurationFactory11disableMockEv() {
     MockEnabled() = false;
 }
 
-NKWebKit::WebCoreAbi::OptionalUInt64 APS5_VABI _ZN7WebCore18PerformanceLogging17physicalFootprintEv() {
-    return {};
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZN7WebCore18PerformanceLogging17physicalFootprintEv(void* result) {
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return {};
+    if (!result) throw std::invalid_argument("null result of WebCore::PerformanceLogging::physicalFootprint");
+    std::construct_at(static_cast<NKWebKit::WebCoreAbi::OptionalUInt64*>(result));
+    return {std::bit_cast<std::uint64_t>(result), 0};
 }
 
 }

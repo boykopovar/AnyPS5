@@ -1,6 +1,7 @@
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/RenameReplacing.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 
 #include <algorithm>
@@ -83,7 +84,7 @@ void writeRecord(const std::filesystem::path& directory, const std::filesystem::
         }
         if (!file) throw std::runtime_error("cannot write the " + what + " " + temporary.string());
     }
-    std::filesystem::rename(temporary, path);
+    File::RenameReplacing(temporary, path);
     staged.pending = false;
     RecordWrittenPath_nid_no_patch(path);
 }
@@ -204,6 +205,20 @@ std::uint64_t StatStore::Raise(std::int32_t userId, std::uint32_t serviceLabel, 
     return value;
 }
 
+std::uint64_t StatStore::Increment(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t maximum) {
+    std::lock_guard lock(mutex);
+    auto& stats = record({userId, serviceLabel});
+    const auto found = stats.find(statId);
+    const auto previous = found == stats.end() ? initial : std::max(initial, found->second);
+    const auto value = previous < maximum ? previous + 1 : maximum;
+    if (found != stats.end() && found->second == value) return value;
+    auto updated = stats;
+    updated[statId] = value;
+    writeRecord(directory, RecordPath(userId, serviceLabel), updated, "stat record");
+    stats = std::move(updated);
+    return value;
+}
+
 std::optional<std::uint64_t> StatStore::Value(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId) {
     std::lock_guard lock(mutex);
     const auto& stats = record({userId, serviceLabel});
@@ -237,22 +252,26 @@ bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t 
     const auto title = GetAppTitleId_nid_postfix();
     const std::string_view titleId(title.value, static_cast<std::size_t>(std::find(std::begin(title.value), std::end(title.value), '\0') - std::begin(title.value)));
     const NpTrophy2Unlock unlock{std::string(titleId), userId, serviceLabel, trophyId, CurrentTick()};
-    if (!TitleStore().Unlock(userId, serviceLabel, trophyId, unlock.tick)) return false;
-    std::fprintf(stderr, "[trophy] %s unlocked trophy %d for user %d\n", unlock.titleId.c_str(), trophyId, userId);
+    const bool newlyUnlocked = TitleStore().Unlock(userId, serviceLabel, trophyId, unlock.tick);
+    if (newlyUnlocked) {
+        std::fprintf(stderr, "[trophy] %s unlocked trophy %d for user %d\n", unlock.titleId.c_str(), trophyId, userId);
+    }
     auto& registry = listeners();
     std::lock_guard dispatching(registry.dispatch);
-    std::vector<Listener> current;
-    {
-        std::lock_guard lock(registry.mutex);
-        current = registry.entries;
+    if (newlyUnlocked) {
+        std::vector<Listener> current;
+        {
+            std::lock_guard lock(registry.mutex);
+            current = registry.entries;
+        }
+        for (const auto& entry : current) {
+            if (registered(registry, entry.id)) entry.callback(entry.context, unlock);
+        }
     }
-    for (const auto& entry : current) {
-        if (registered(registry, entry.id)) entry.callback(entry.context, unlock);
+    if (const auto* package = Package(serviceLabel)) {
+        if (const auto platinum = PlatinumToUnlock(*package, trophyId, UnlockedBy(userId, serviceLabel))) RecordUnlock(userId, serviceLabel, *platinum);
     }
-    const auto* package = Package(serviceLabel);
-    if (package == nullptr) return true;
-    if (const auto platinum = PlatinumToUnlock(*package, trophyId, UnlockedBy(userId, serviceLabel))) RecordUnlock(userId, serviceLabel, *platinum);
-    return true;
+    return newlyUnlocked;
 }
 
 }

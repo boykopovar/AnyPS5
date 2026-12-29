@@ -85,12 +85,22 @@ void CheckMulDivNoRound() {
     Require(FT_MulDiv_No_Round_nid_postfix(0x7FFFFFFF, 3, 2) == 3221225470, "FT_MulDiv_No_Round accepts the largest operand");
     Require(FT_MulDiv_No_Round_nid_postfix(-0x7FFFFFFF, -0x7FFFFFFF, 0x7FFFFFFF) == 0x7FFFFFFF, "FT_MulDiv_No_Round accepts the largest negative operands");
     Require(FT_MulDiv_No_Round_nid_postfix(0xFFFF, 0x10001, 1) == 0xFFFFFFFF, "FT_MulDiv_No_Round returns the largest quotient");
-    Require(MulDivNoRoundThrows(0, 3, 0) && MulDivNoRoundThrows(5, 0, 0), "FT_MulDiv_No_Round throws for a zero divisor with a zero factor");
-    Require(MulDivNoRoundThrows(0x80000000LL, 1, 1) && MulDivNoRoundThrows(1, -0x80000000LL, 1) && MulDivNoRoundThrows(1, 1, 0x80000000LL),
-        "FT_MulDiv_No_Round throws for an operand outside 0x7FFFFFFF");
-    Require(MulDivNoRoundThrows(0x10000, 0x10000, 1) && MulDivNoRoundThrows(-0x7FFFFFFF, 0x7FFFFFFF, 1), "FT_MulDiv_No_Round throws for a quotient above 0xFFFFFFFF");
-    Require(MulDivNoRoundThrows(1LL << 40, 1LL << 20, 3), "FT_MulDiv_No_Round throws where the 32-bit build truncates operands");
-    Require(MulDivNoRoundThrows(INT64_MAX, 2, 1) && MulDivNoRoundThrows(INT64_MIN, 1, 1) && MulDivNoRoundThrows(1, 1, INT64_MIN), "FT_MulDiv_No_Round throws at the 64-bit limits");
+    Require(FT_MulDiv_No_Round_nid_postfix(0, 3, 0) == 0x7FFFFFFF && FT_MulDiv_No_Round_nid_postfix(5, 0, 0) == 0x7FFFFFFF &&
+            FT_MulDiv_No_Round_nid_postfix(0, -3, 0) == -0x7FFFFFFF,
+        "FT_MulDiv_No_Round saturates a zero divisor with a zero factor");
+    Require(FT_MulDiv_No_Round_nid_postfix(0x80000000LL, 1, 1) == 0x80000000LL && FT_MulDiv_No_Round_nid_postfix(1, -0x80000000LL, 1) == -0x80000000LL &&
+            FT_MulDiv_No_Round_nid_postfix(1, 1, 0x80000000LL) == 0,
+        "FT_MulDiv_No_Round takes operands outside 0x7FFFFFFF");
+    Require(FT_MulDiv_No_Round_nid_postfix(0x10000, 0x10000, 1) == 0x100000000LL &&
+            FT_MulDiv_No_Round_nid_postfix(-0x7FFFFFFF, 0x7FFFFFFF, 1) == -4611686014132420609LL,
+        "FT_MulDiv_No_Round returns quotients above 0xFFFFFFFF");
+    Require(FT_MulDiv_No_Round_nid_postfix(1LL << 40, 1LL << 20, 3) == 384307168202282325LL, "FT_MulDiv_No_Round multiplies in 64 bits");
+    Require(FT_MulDiv_No_Round_nid_postfix(INT64_MAX, 1, 1) == INT64_MAX && FT_MulDiv_No_Round_nid_postfix(INT64_MAX, -1, -7) == 1317624576693539401LL &&
+            FT_MulDiv_No_Round_nid_postfix(3037000499LL, 3037000499LL, 1) == 9223372030926249001LL,
+        "FT_MulDiv_No_Round accepts products up to INT64_MAX");
+    Require(MulDivNoRoundThrows(INT64_MAX, 2, 1) && MulDivNoRoundThrows(3037000500LL, 3037000500LL, 1) && MulDivNoRoundThrows(INT64_MIN, 1, 1) &&
+            MulDivNoRoundThrows(1, 1, INT64_MIN) && MulDivNoRoundThrows(INT64_MIN, 0, 0),
+        "FT_MulDiv_No_Round throws where FreeType overflows a signed 64-bit value");
 }
 
 void CheckMatrixMultiplyScaled() {
@@ -107,11 +117,17 @@ void CheckMatrixMultiplyScaled() {
     FreeType::GuestMatrix square{1 << 16, 2 << 16, 3 << 16, 4 << 16};
     FT_Matrix_Multiply_Scaled_nid_postfix(&square, &square, 1);
     Require(SameMatrix(square, {7 << 16, 10 << 16, 15 << 16, 22 << 16}), "FT_Matrix_Multiply_Scaled reads both matrices before writing b");
-    Require(MultiplyThrowsUnchanged(identity, matrix, 0), "FT_Matrix_Multiply_Scaled throws for scaling 0 with a zero factor");
-    Require(MultiplyThrowsUnchanged(identity, matrix, 32768) && MultiplyThrowsUnchanged(identity, matrix, -32768), "FT_Matrix_Multiply_Scaled throws for scaling outside 32767");
+    Require(SameMatrix(Multiplied(identity, matrix, 0), {0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE, 0xFFFFFFFE}), "FT_Matrix_Multiply_Scaled saturates scaling 0 with a zero factor");
+    Require(SameMatrix(Multiplied(identity, matrix, 32768), {4, 6, 8, 10}) && SameMatrix(Multiplied(identity, matrix, -32768), {-4, -6, -8, -10}),
+        "FT_Matrix_Multiply_Scaled accepts scaling outside 32767");
+    Require(SameMatrix(Multiplied(identity, matrix, (1LL << 47) - 1), {0, 0, 0, 0}), "FT_Matrix_Multiply_Scaled accepts the largest scaling");
+    Require(SameMatrix(Multiplied({0x10000, 0, 0, 0x7FFFFFFF}, {1, 2, 3, 0x7FFFFFFF}, 1), {1, 2, 0x18000, 0x3FFFFFFF0000LL}), "FT_Matrix_Multiply_Scaled returns terms above 0xFFFFFFFF");
+    Require(SameMatrix(Multiplied({0x80000000LL, 0, 0, 0x10000}, {1, 2, 3, 4}, 1), {0x8000, 0x10000, 3, 4}), "FT_Matrix_Multiply_Scaled takes an entry outside 0x7FFFFFFF");
+    Require(SameMatrix(Multiplied({1LL << 20, 0, 0, 1LL << 20}, {1LL << 40, 3, 5, 1LL << 40}, 1), {1LL << 44, 48, 80, 1LL << 44}), "FT_Matrix_Multiply_Scaled multiplies in 64 bits");
     Require(MultiplyThrowsUnchanged(identity, matrix, 1LL << 48), "FT_Matrix_Multiply_Scaled throws where 0x10000 * scaling overflows");
-    Require(MultiplyThrowsUnchanged({0x10000, 0, 0, 0x7FFFFFFF}, {1, 2, 3, 0x7FFFFFFF}, 1), "FT_Matrix_Multiply_Scaled checks the last term before writing b");
-    Require(MultiplyThrowsUnchanged({0x80000000LL, 0, 0, 0x10000}, {1, 2, 3, 4}, 1), "FT_Matrix_Multiply_Scaled throws for an entry outside 0x7FFFFFFF");
+    Require(MultiplyThrowsUnchanged(identity, matrix, -(1LL << 47)), "FT_Matrix_Multiply_Scaled throws for a divisor of INT64_MIN");
+    Require(MultiplyThrowsUnchanged({0x10000, 0, 0, 1LL << 47}, {1, 2, 3, 1LL << 32}, 1), "FT_Matrix_Multiply_Scaled checks the last term before writing b");
+    Require(MultiplyThrowsUnchanged({INT64_MIN, 0, 0, 0x10000}, {1, 2, 3, 4}, 1), "FT_Matrix_Multiply_Scaled throws for an entry of INT64_MIN");
     FreeType::GuestMatrix target = matrix;
     FT_Matrix_Multiply_Scaled_nid_postfix(nullptr, &target, 1);
     FT_Matrix_Multiply_Scaled_nid_postfix(nullptr, &target, 32768);
@@ -138,10 +154,14 @@ void CheckVectorTransformScaled() {
     Require(SameVector(Transformed({3, -5}, identity, 2), {2, -3}), "FT_Vector_Transform_Scaled rounds half away from zero");
     Require(SameVector(Transformed({2 << 16, 3 << 16}, identity, -1), {-(2 << 16), -(3 << 16)}), "FT_Vector_Transform_Scaled takes the scaling sign");
     Require(SameVector(Transformed({1 << 16, 1 << 16}, {1 << 16, -(1 << 16), 1 << 16, 1 << 16}, 0), {0, 0xFFFFFFFE}), "FT_Vector_Transform_Scaled adds saturated terms for scaling 0");
-    Require(TransformThrowsUnchanged(vector, identity, 0), "FT_Vector_Transform_Scaled throws for scaling 0 with a zero factor");
-    Require(TransformThrowsUnchanged(vector, identity, 32768) && TransformThrowsUnchanged(vector, identity, -32768), "FT_Vector_Transform_Scaled throws for scaling outside 32767");
-    Require(TransformThrowsUnchanged({1, 0x7FFFFFFF}, {1, 0, 0, 0x7FFFFFFF}, 1), "FT_Vector_Transform_Scaled checks the second coordinate before writing");
-    Require(TransformThrowsUnchanged({0x80000000LL, 1}, identity, 1), "FT_Vector_Transform_Scaled throws for a coordinate outside 0x7FFFFFFF");
+    Require(SameVector(Transformed(vector, identity, 0), {0, 0}), "FT_Vector_Transform_Scaled saturates scaling 0 with a zero factor");
+    Require(SameVector(Transformed(vector, identity, 32768), {6, -14}) && SameVector(Transformed(vector, identity, -32768), {-6, 14}),
+        "FT_Vector_Transform_Scaled accepts scaling outside 32767");
+    Require(SameVector(Transformed({1, 0x7FFFFFFF}, {1, 0, 0, 0x7FFFFFFF}, 1), {0, 0x3FFFFFFF0000LL}), "FT_Vector_Transform_Scaled returns coordinates above 0xFFFFFFFF");
+    Require(SameVector(Transformed({0x80000000LL, 1}, identity, 1), {0x80000000LL, 1}) && SameVector(Transformed({1LL << 46, 0}, identity, 1), {1LL << 46, 0}),
+        "FT_Vector_Transform_Scaled takes coordinates outside 0x7FFFFFFF");
+    Require(TransformThrowsUnchanged({1, 1LL << 47}, identity, 1), "FT_Vector_Transform_Scaled checks the second coordinate before writing");
+    Require(TransformThrowsUnchanged({INT64_MIN, 1}, identity, 1), "FT_Vector_Transform_Scaled throws for a coordinate of INT64_MIN");
     FreeType::GuestVector target = vector;
     FT_Vector_Transform_Scaled_nid_postfix(&target, nullptr, 1);
     FT_Vector_Transform_Scaled_nid_postfix(&target, nullptr, 32768);
@@ -338,6 +358,61 @@ struct CornerVector {
     int expected;
 };
 
+void CheckCornerIsFlatMeasured() {
+    const CornerVector vectors[] = {
+        {10, 0, 10, 0, 1},
+        {10, 0, 0, 10, 1},
+        {100, 0, 100, 1, 1},
+        {100, 0, 100, 10, 1},
+        {100, 0, 100, 25, 1},
+        {100, 0, -100, 0, 0},
+        {0, 0, 0, 0, 0},
+        {1099511627776, 0, 1099511627776, 0, 1},
+        {100, 0, 100, -1, 1},
+        {64, 0, 0, 64, 1},
+        {1000, 0, 1000, 3, 1},
+        {1, 0, 1, 1, 0},
+        {64, 0, 64, 0, 1},
+        {64, 0, 63, 11, 1},
+        {64, 0, 60, 22, 1},
+        {64, 0, 55, 32, 1},
+        {64, 0, 45, 45, 1},
+        {64, 0, 32, 55, 1},
+        {64, 0, 11, 63, 1},
+        {64, 0, -11, 63, 0},
+        {64, 0, -32, 55, 0},
+        {64, 0, -55, 32, 0},
+        {64, 0, -64, 0, 0},
+        {100, 0, 100, 0, 1},
+        {100, 0, 98, 17, 1},
+        {100, 0, 94, 34, 1},
+        {100, 0, 87, 50, 1},
+        {100, 0, 71, 71, 1},
+        {100, 0, 50, 87, 1},
+        {100, 0, 17, 98, 1},
+        {100, 0, 0, 100, 1},
+        {100, 0, -17, 98, 0},
+        {100, 0, -50, 87, 0},
+        {100, 0, -87, 50, 0},
+        {100000, 0, 100000, 0, 1},
+        {100000, 0, 98481, 17365, 1},
+        {100000, 0, 93969, 34202, 1},
+        {100000, 0, 86603, 50000, 1},
+        {100000, 0, 70711, 70711, 1},
+        {100000, 0, 50000, 86603, 1},
+        {100000, 0, 17365, 98481, 1},
+        {100000, 0, 0, 100000, 1},
+        {100000, 0, -17365, 98481, 0},
+        {100000, 0, -50000, 86603, 0},
+        {100000, 0, -86603, 50000, 0},
+        {100000, 0, -100000, 0, 0},
+    };
+    for (const CornerVector& vector : vectors) {
+        Require(ft_corner_is_flat_nid_postfix(vector.inX, vector.inY, vector.outX, vector.outY) == vector.expected,
+            "ft_corner_is_flat returns the value measured on a PS5");
+    }
+}
+
 void CheckCornerOrientationMeasured() {
     const CornerVector vectors[] = {
         {5, 0, 3, 7, 7},
@@ -391,18 +466,23 @@ int main() {
 
     Require(ft_corner_is_flat_nid_postfix(100, 0, 100, 0) == 1, "parallel vectors are flat");
     Require(ft_corner_is_flat_nid_postfix(1000, 1, 1000, -1) == 1, "nearly parallel vectors are flat");
-    Require(ft_corner_is_flat_nid_postfix(100, 0, 0, 100) == 0, "perpendicular vectors are not flat");
+    Require(ft_corner_is_flat_nid_postfix(100, 0, 0, 100) == 1, "perpendicular vectors are flat with lengths of |x| + |y|");
     Require(ft_corner_is_flat_nid_postfix(100, 0, -100, 0) == 0, "reversing vectors are not flat");
     Require(ft_corner_is_flat_nid_postfix(100000, 0, 1, 10) == 1, "dominant in vector is flat");
     Require(ft_corner_is_flat_nid_postfix(1, 10, 100000, 0) == 1, "dominant out vector is flat");
     Require(ft_corner_is_flat_nid_postfix(0, 0, 0, 0) == 0, "zero vectors are not flat");
     Require(ft_corner_is_flat_nid_postfix(-100, -50, -200, -100) == 1, "negative coordinates flat");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MAX, 0, 1, 0) == 1, "INT64_MAX boundary does not overflow");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MIN, 0, -1, 0) == 1, "INT64_MIN boundary does not overflow");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MAX, INT64_MAX, 1, 1) == 1, "large positive diagonal boundary");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX) == 1, "identical full-range vectors are flat");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MAX, 0, 0, INT64_MAX) == 0, "full-range perpendicular vectors are not flat");
-    Require(ft_corner_is_flat_nid_postfix(INT64_MAX, 1, 1, INT64_MAX) == 0, "full-range near-perpendicular vectors are not flat");
+    Require(ft_corner_is_flat_nid_postfix(INT64_MAX / 2, 0, -(INT64_MAX / 2 + 1), 0) == 0 && ft_corner_is_flat_nid_postfix(INT64_MAX, 0, 0, 0) == 1 &&
+            ft_corner_is_flat_nid_postfix(INT64_MAX / 2, 0, INT64_MAX / 2 + 1, 0) == 1,
+        "ft_corner_is_flat accepts lengths and sums up to INT64_MAX");
+    Require(Throws([] { ft_corner_is_flat_nid_postfix(INT64_MAX, 0, 1, 0); }) && Throws([] { ft_corner_is_flat_nid_postfix(INT64_MIN, 0, -1, 0); }) &&
+            Throws([] { ft_corner_is_flat_nid_postfix(INT64_MAX, 1, 0, 0); }) && Throws([] { ft_corner_is_flat_nid_postfix(INT64_MAX, 0, 0, INT64_MAX); }) &&
+            Throws([] { ft_corner_is_flat_nid_postfix(0, 0, INT64_MAX, INT64_MAX); }) && Throws([] { ft_corner_is_flat_nid_postfix(INT64_MIN + 1, 0, -1, 0); }),
+        "ft_corner_is_flat throws where FreeType overflows a signed 64-bit value");
+    Require(ft_corner_is_flat_nid_postfix(100, 0, -10, 100) == 0 && ft_corner_is_flat_nid_postfix(100, 0, -10, 230) == 0 &&
+            ft_corner_is_flat_nid_postfix(100, 0, -10, 246) == 1,
+        "ft_corner_is_flat is flat only below d_corner >> 4");
+    CheckCornerIsFlatMeasured();
 
     CheckMulDivNoRound();
     CheckMatrixMultiplyScaled();

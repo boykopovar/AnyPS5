@@ -17,8 +17,11 @@
 /* Adapted from FreeBSD release/11.4.0 lib/libc/inet/inet_neta.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/inet/inet_neta.c */
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,35 +29,75 @@
 
 namespace {
 
-// FreeBSD EMSGSIZE, as the guest reads it.
 constexpr int MessageTooLong = 40;
+
+bool WriteGuestOutput(char* destination, const char* source, std::size_t length) {
+    const int savedHostErrno = errno;
+    const int savedGuestErrno = *__error_nid_postfix();
+    bool copied = false;
+    {
+        const GuestArena::HostWrite write(destination, length);
+        copied = destination != nullptr && write.Open() && GuestWritable_nid_no_patch(destination, length) &&
+            GuestCopyOut_nid_no_patch(destination, source, length);
+    }
+    errno = savedHostErrno;
+    *__error_nid_postfix() = savedGuestErrno;
+    return copied;
+}
 
 }
 
 extern "C" char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* destination, std::size_t size) {
-    char* const origin = destination;
+    char local[16]{};
+    std::size_t pos = 0;
+    std::size_t remaining = size;
     while (source != 0) {
         const auto octet = static_cast<unsigned char>(source >> 24);
         source <<= 8;
         if (octet == 0) continue;
-        if (size < sizeof "255.") {
+        if (remaining < sizeof "255.") {
+            if (pos > 0) {
+                local[pos] = '\0';
+                if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+            }
             *__error_nid_postfix() = MessageTooLong;
             return nullptr;
         }
-        char* const start = destination;
-        destination += std::snprintf(destination, size, "%u", static_cast<unsigned int>(octet));
+        const int written = std::snprintf(local + pos, sizeof(local) - pos, "%u", static_cast<unsigned int>(octet));
+        if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(local) - pos) {
+            if (pos > 0) {
+                local[pos] = '\0';
+                if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+            }
+            *__error_nid_postfix() = MessageTooLong;
+            return nullptr;
+        }
+        std::size_t step = static_cast<std::size_t>(written);
         if (source != 0) {
-            *destination++ = '.';
-            *destination = '\0';
+            if (pos + step + 1 >= sizeof(local)) {
+                if (pos > 0) {
+                    local[pos] = '\0';
+                    if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+                }
+                *__error_nid_postfix() = MessageTooLong;
+                return nullptr;
+            }
+            local[pos + step] = '.';
+            ++step;
         }
-        size -= static_cast<std::size_t>(destination - start);
+        pos += step;
+        remaining -= step;
     }
-    if (destination == origin) {
-        if (size < sizeof "0.0.0.0") {
+    if (pos == 0) {
+        if (remaining < sizeof "0.0.0.0") {
             *__error_nid_postfix() = MessageTooLong;
             return nullptr;
         }
-        std::strcpy(destination, "0.0.0.0");
+        constexpr char zeroAddress[] = "0.0.0.0";
+        std::memcpy(local, zeroAddress, sizeof(zeroAddress) - 1);
+        pos = sizeof(zeroAddress) - 1;
     }
-    return origin;
+    local[pos] = '\0';
+    if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+    return destination;
 }

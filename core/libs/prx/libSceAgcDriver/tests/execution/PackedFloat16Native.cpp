@@ -153,7 +153,8 @@ int main() {
             std::puts("packed f16 native: skipped, the device has no native f16 with RTE rounding and kept denormals");
             return VulkanTestSkipped;
         }
-        const bool fused = supports(spv::CapabilityFMAKHR);
+        const bool fused = supports(spv::CapabilityFMAKHR) && target.fmaFloat16;
+        const bool probed = !fused && target.float16FusedFma;
         std::vector<std::uint32_t> withoutFloat16;
         std::ranges::copy_if(target.supportedCapabilities, std::back_inserter(withoutFloat16), [](std::uint32_t capability) { return capability != spv::CapabilityFloat16; });
         auto emulatedTarget = target;
@@ -165,6 +166,7 @@ int main() {
         unfusedTarget.fmaFloat16 = false;
         auto fmaFeatureOffTarget = target;
         fmaFeatureOffTarget.fmaFloat16 = false;
+        unfusedTarget.float16FusedFma = false;
 
         const std::span<const std::uint32_t> code(Code);
         std::vector<std::uint32_t> userData(8, 0u);
@@ -203,7 +205,7 @@ int main() {
             const F16x2Math emulatedMath = FindF16x2Math(emulated.spirv.Words());
             const F16x2Math fmaFeatureOffMath = FindF16x2Math(fmaFeatureOff.spirv.Words());
             Require(nativeMath.add && nativeMath.mul && unfusedMath.add && unfusedMath.mul, std::string("packed f16 native: ") + mode.name + " does not use f16vec2 add and mul");
-            Require(!nativeMath.fma && !unfusedMath.fma, std::string("packed f16 native: ") + mode.name + " uses an f16vec2 Fma, which Vulkan does not require to be fused");
+            Require(nativeMath.fma == probed && !unfusedMath.fma, std::string("packed f16 native: ") + mode.name + (probed ? " does not use f16vec2 Fma exactly where the probe found it fused" : " uses an f16vec2 Fma, which Vulkan does not require to be fused"));
             Require(nativeMath.fusedFma == fused, std::string("packed f16 native: ") + mode.name + (fused ? " does not use OpFmaKHR on f16vec2 with FMAKHR" : " uses OpFmaKHR without FMAKHR"));
             Require(!unfusedMath.fusedFma, std::string("packed f16 native: ") + mode.name + " uses OpFmaKHR without FMAKHR");
             Require(!fused || !fmaFeatureOffMath.fusedFma, std::string("packed f16 native: ") + mode.name + " fuses f16 fma when the FMAKHR capability is present but the f16 fma feature is off");
@@ -225,11 +227,11 @@ int main() {
                     }
                     compared += Threads * Results * 2u;
                 };
-                check(native, fused ? "OpFmaKHR" : "native");
-                if (fused) check(unfused, "native without FMAKHR");
+                check(native, fused ? "OpFmaKHR" : probed ? "Fma" : "native");
+                if (fused || probed) check(unfused, "native without a fused f16 fma");
             }
         }
-        std::printf("packed f16 native tests passed (%llu halves, %s)\n", static_cast<unsigned long long>(compared), fused ? "fused f16 fma" : "no FMAKHR");
+        std::printf("packed f16 native tests passed (%llu halves, %s)\n", static_cast<unsigned long long>(compared), fused ? "fused f16 fma" : probed ? "f16 Fma probed as fused" : "no FMAKHR");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

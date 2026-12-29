@@ -40,7 +40,6 @@ static void TestGet0Data() {
     Require(ASN1_STRING_get0_data_nid_postfix(&string) == nullptr);
     string = {-1, 0x102, bytes, 0x010};
     Require(ASN1_STRING_get0_data_nid_postfix(&string) == bytes);
-    RequireThrows([] { ASN1_STRING_get0_data_nid_postfix(nullptr); });
 }
 
 static void InitializeHeap() {
@@ -116,7 +115,8 @@ template<typename TAction> static void RequireFault(TAction action, std::source_
 
 static void TestGuestPointers() {
     auto* unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
-    RequireRejected([&] { ASN1_STRING_get0_data_nid_postfix(unmapped); });
+    RequireFault([&] { ASN1_STRING_get0_data_nid_postfix(nullptr); });
+    RequireFault([&] { ASN1_STRING_get0_data_nid_postfix(unmapped); });
     RequireRejected([&] { ASN1_INTEGER_free_nid_postfix(unmapped); });
 
 #ifdef _WIN32

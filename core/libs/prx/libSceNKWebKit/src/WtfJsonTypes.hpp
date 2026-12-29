@@ -27,6 +27,7 @@ enum class ValueType : int {
 };
 
 void Deref(const Value* value);
+void AppendDoubleQuotedString_nid_no_patch(StringBuilder& builder, const NKWebKit::WtfAbi::StringImpl* string);
 
 template<typename T>
 struct Ref {
@@ -246,7 +247,7 @@ static_assert(sizeof(ArrayBase) == 40);
 static_assert(alignof(ArrayBase) == 8);
 static_assert(sizeof(Array) == 40);
 static_assert(alignof(Array) == 8);
-static_assert(sizeof(StringBuilder) == 40);
+static_assert(sizeof(StringBuilder) == 24);
 static_assert(alignof(StringBuilder) == 8);
 
 }  // namespace NKWebKit::JsonAbi

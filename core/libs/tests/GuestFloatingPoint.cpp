@@ -408,8 +408,8 @@ void CheckHoldExcept(HoldExcept hold) {
     }
     WriteEnvironment(original);
     bool threw = false;
-    try { hold(nullptr); } catch (const std::invalid_argument&) { threw = true; }
-    Require(threw, "feholdexcept rejects null storage");
+    try { hold(nullptr); } catch (const std::runtime_error& error) { threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(threw, "feholdexcept reports null storage as a guest fault");
     const auto afterNull = ReadEnvironment();
     Require(SameEnvironment(original, afterNull), "null feholdexcept preserves the environment");
 #ifdef _WIN32

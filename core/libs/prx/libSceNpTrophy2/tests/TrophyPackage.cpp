@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -286,6 +287,29 @@ void testPackage() {
     check(thrown, "language 31 has a tag");
 }
 
+void testIcons() {
+    using Icons = std::map<std::int32_t, std::string>;
+    Files files{{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMetaEnglish}, {"tropmeta_fr-FR.json", TropMetaFrench}};
+    for (const auto& icon : Files{{"icon0_en-US.png", "game en"}, {"icon0_fr-FR.png", "game fr"}, {"gr0001_en-US.png", "group en"}, {"gr0009_en-US.png", "unused group"},
+                                  {"trop0001.png", "trophy 1"}, {"trop0006.png", "trophy 6"}, {"reward0006.png", "reward 6"}, {"trop0042.png", "not a trophy"},
+                                  {"icon0.png", "no language"}, {"trop1.png", "short name"}, {"TROP0002.PNG", "upper case"}}) {
+        files.push_back(icon);
+    }
+    const auto data = ucp(files);
+    const auto english = NpTrophy2::ParseTrophyPackage(data, "en-US");
+    check(english.gameIcon == std::optional<std::string>("game en") && english.groupIcons == Icons{{1, "group en"}} && english.trophyIcons == Icons{{1, "trophy 1"}, {6, "trophy 6"}} &&
+              english.rewardIcons == Icons{{6, "reward 6"}},
+          "the icons were not read by their names, or a file that is not the icon of the game, a group in use or a trophy was kept");
+    const auto french = NpTrophy2::ParseTrophyPackage(data, "fr-FR");
+    check(french.gameIcon == std::optional<std::string>("game fr") && french.groupIcons == Icons{{1, "group en"}}, "the system language's icon was not preferred, or English was not the fallback");
+    std::string conf = TropConf;
+    conf.replace(conf.find("en-US"), 5, "ja-JP");
+    const auto japanese = NpTrophy2::ParseTrophyPackage(ucp({{"tropconf.json", conf}, {"tropmeta_ja-JP.json", TropMetaEnglish}, {"icon0_ja-JP.png", "game ja"}}), "de-DE");
+    check(japanese.gameIcon == std::optional<std::string>("game ja"), "the default language's icon was not the last fallback");
+    const auto withoutIcons = NpTrophy2::ParseTrophyPackage(ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMetaEnglish}}), "en-US");
+    check(!withoutIcons.gameIcon && withoutIcons.groupIcons.empty() && withoutIcons.trophyIcons.empty() && withoutIcons.rewardIcons.empty(), "a package without icons reported one");
+}
+
 void testProgressAndPlatinum() {
     const auto package = NpTrophy2::ParseTrophyPackage(trophyPackage(), "en-US");
     std::set<std::int32_t> unlocked;
@@ -322,6 +346,76 @@ void testProgressAndPlatinum() {
     check(NpTrophy2::CountTrophies(package, 5, isUnlocked).trophies == 0 && NpTrophy2::CountTrophies(package, 5, isUnlocked).Percentage() == 0, "an empty group has trophies");
 }
 
+NpTrophy2Event event(const char* name, std::vector<NpTrophy2EventProperty> properties);
+
+void testEnumStats() {
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":10,"dataType":"enum","aggregation":"latest","enumDefinition":{"sourceId":"colors","enumId":1},"initialValue":"0"},
+        {"statId":20,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"sourceId":"colors","enumId":1},"initialValueArray":[]},
+        {"statId":30,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"sourceId":"statuses","enumId":2},"initialValueArray":[]}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"COLOR"},"action":{"input":"$.color","output":{"statId":10}}},
+        {"condition":{"eventName":"COLLECT"},"action":{"input":"$.items","output":{"statId":20}}},
+        {"condition":{"eventName":"COLLECT_REVERSE"},"action":{"input":"$.items","convert":"reverse","output":{"statId":20}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.available","convert":"default","output":{"statId":30}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.unavailable","convert":"reverse","output":{"statId":30}}}]})";
+    const char enums[] = R"({"enumArray":[
+        {"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]},
+        {"enumId":2,"enumValueArray":[{"id":1,"name":"on"},{"id":2,"name":"off"}]}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues->at("blue") == 2,
+          "enum definitions or enum statistics were not read");
+    NpTrophy2::StatStore stats("enum");
+    const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "\"blue\"", true, {}, "blue"}}), stats, InitialUser, 0);
+    check(color.problems.empty() && color.updates.size() == 1 && color.updates[0].value == 2, "an enum value was not stored");
+    const auto collected = NpTrophy2::ApplyStatRules(rules, event("COLLECT", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(collected.problems.empty() && collected.updates.size() == 1 && collected.updates[0].value == 6 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(6), "a collection set was not stored");
+    const auto added = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"available", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(added.problems.empty() && added.updates.size() == 1 && added.updates[0].value == 4, "a status set was not stored");
+    const auto removed = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"unavailable", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(removed.problems.empty() && removed.updates.size() == 1 && removed.updates[0].value == 0 && stats.Value(InitialUser, 0, 30) == std::optional<std::uint64_t>(0), "a reverse status set was not cleared");
+    const auto inverse = NpTrophy2::ApplyStatRules(rules, event("COLLECT_REVERSE", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(inverse.problems.empty() && inverse.updates.size() == 1 && inverse.updates[0].value == 0 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(0), "a reverse collection did not clear its ids");
+    const char numericDefinitions[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"collection"}]})";
+    const char emptyRules[] = R"({"statsExtractionRuleArray":[]})";
+    const auto numericRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericDefinitions}, {"stats_extraction.json", emptyRules}}));
+    bool numericRejected = false;
+    for (const auto& message : numericRules.skipped) if (message.find("stat 40 has aggregation \"collection\" for a non-enum data type") != std::string::npos) numericRejected = true;
+    check(numericRejected, "a numeric collection statistic was accepted");
+    const char scalarMax[] = R"({"statDefinitionArray":[{"statId":50,"dataType":"enum","aggregation":"max","enumDefinition":{"sourceId":"colors","enumId":1}}]})";
+    const auto scalarRules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", scalarMax}, {"stats_extraction.json", emptyRules}}));
+    bool scalarRejected = false;
+    for (const auto& message : scalarRules.skipped) if (message.find("stat 50 has aggregation \"max\" for a scalar enum data type") != std::string::npos) scalarRejected = true;
+    check(scalarRejected, "a scalar enum with the max aggregation was accepted");
+    const char numericLatest[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"latest"}]})";
+    const char numericReverse[] = R"({"statsExtractionRuleArray":[{"condition":{"eventName":"MOVE"},"action":{"input":"$.points","convert":"reverse","output":{"statId":40}}}]})";
+    const auto reverseRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericLatest}, {"stats_extraction.json", numericReverse}}));
+    bool reverseRejected = false;
+    for (const auto& message : reverseRules.skipped) if (message.find("for MOVE has convert \"reverse\" for a stat that is not an enum set") != std::string::npos) reverseRejected = true;
+    check(reverseRejected && reverseRules.events.empty(), "a reverse conversion on a numeric statistic was accepted");
+}
+
+void testSharedEnumValues() {
+    constexpr std::size_t Names = 256;
+    constexpr std::size_t Stats = 256;
+    std::string enums = R"({"enumArray":[{"enumId":1,"enumValueArray":[)";
+    for (std::size_t name = 0; name < Names; ++name) enums += (name == 0 ? "" : ",") + std::string(R"({"id":)") + std::to_string(name) + R"(,"name":"value)" + std::to_string(name) + "\"}";
+    enums += R"(]},{"enumId":2,"enumValueArray":[{"id":1,"name":"value1"}]}]})";
+    std::string definitions = R"({"statDefinitionArray":[)";
+    for (std::size_t stat = 0; stat < Stats; ++stat)
+        definitions += (stat == 0 ? "" : ",") + std::string(R"({"statId":)") + std::to_string(stat + 1) + R"(,"dataType":"enum","aggregation":"latest","enumDefinition":{"enumId":1}})";
+    definitions += R"(,{"statId":1000,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":2}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", R"({"statsExtractionRuleArray":[]})"}}));
+    check(rules.skipped.empty() && rules.stats.size() == Stats + 1, "the enum statistics were not read");
+    const auto& first = rules.stats.at(1).enumValues;
+    check(first != nullptr && first->size() == Names && first->at("value255") == 255, "the enum values of a statistic were not read");
+    bool shared = true;
+    for (std::size_t stat = 1; stat <= Stats; ++stat) shared = shared && rules.stats.at(stat).enumValues == first;
+    check(shared && first.use_count() == static_cast<long>(Stats), "statistics that name one enum hold separate copies of its values");
+    const auto& other = rules.stats.at(1000).enumValues;
+    check(other != nullptr && other != first && other->size() == 1 && other->at("value1") == 1, "a statistic shares the values of an enum it does not name");
+}
+
 void testStatRules() {
     const auto rules = NpTrophy2::ParseStatRules(statPackage());
     check(rules.stats.size() == 7 && rules.stats.at(10).type == NpTrophy2::StatType::UInt64 && rules.stats.at(30).type == NpTrophy2::StatType::UInt32 && rules.stats.at(30).maximum == UINT32_MAX &&
@@ -341,7 +435,7 @@ void testStatRules() {
         return false;
     };
     check(rules.skipped.size() == 13, "unsupported definitions and rules were not all reported");
-    check(reported("stat 50 has aggregation \"sum\"; only \"latest\" and \"max\" are supported") && reported("stat 70 has maxValue \"5000000000\"") && reported("statDefinitionArray[7] has no unsigned statId") &&
+    check(reported("stat 50 has aggregation \"sum\"; only \"latest\", \"max\" and \"count\" are supported") && reported("stat 70 has maxValue \"5000000000\"") && reported("statDefinitionArray[7] has no unsigned statId") &&
               reported("stat 100 has initialValue \"-1\"") && reported("stat 110 has minValue \"-5\", which is not from 0 to its int32 limit"),
           "unsupported definitions were not reported");
     check(reported("for SUM writes stat 50") && reported("filters FILTERED") && reported("for COUNT reads no input") && reported("for BRACKETS reads \"$['counter']\"") && reported("[8] has no condition") &&
@@ -581,6 +675,35 @@ void testGreaterFilters() {
           "a value not above the bound changed a latest statistic");
 }
 
+void testCountStatistics() {
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":10,"dataType":"uint32","aggregation":"count","initialValue":2,"maxValue":4},
+        {"statId":20,"dataType":"uint64","aggregation":"count","initialValue":"18446744073709551614"}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"MATCH","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"output":{"statId":10}}},
+        {"condition":{"eventName":"ITEM"},"action":{"input":"$.category","output":{"statId":20}}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    check(rules.skipped.empty() && rules.stats.at(10).aggregation == NpTrophy2::StatAggregation::Count, "count definitions or rules were not read");
+
+    NpTrophy2::StatStore stats("count");
+    const auto apply = [&](const NpTrophy2Event& posted, std::uint32_t serviceLabel = 0) {
+        return NpTrophy2::ApplyStatRules(rules, posted, stats, InitialUser, serviceLabel);
+    };
+    check(apply(event("MATCH", {{"mode", 2, "2"}})).updates.empty() && !stats.Value(InitialUser, 0, 10), "an excluded event counted");
+    const auto match = event("MATCH", {{"mode", 1, "1"}});
+    check(apply(match).updates.at(0).value == 3 && apply(match).updates.at(0).value == 4, "matching events did not increment the initial count");
+    check(apply(match).updates.at(0).value == 4 && apply(match, 1).updates.at(0).value == 3, "a count exceeded its limit or crossed service labels");
+    check(apply(event("ITEM", {})).problems.size() == 1 && !stats.Value(InitialUser, 0, 20), "a missing count input was counted");
+    const auto arrayItem = apply(event("ITEM", {{"category", std::nullopt, "[1]", false}}));
+    check(arrayItem.updates.empty() && arrayItem.problems.size() == 1 && arrayItem.problems.at(0).reason == "[1] is not a scalar property" && !stats.Value(InitialUser, 0, 20),
+          "an array count input was counted");
+    const auto item = event("ITEM", {{"category", std::nullopt, "collectible"}});
+    check(apply(item).updates.at(0).value == UINT64_MAX && apply(item).updates.at(0).value == UINT64_MAX, "the count of a present input failed or wrapped");
+    NpTrophy2::StatStore restarted("count");
+    check(restarted.Value(InitialUser, 0, 10) == 4 && restarted.Value(InitialUser, 1, 10) == 3 && restarted.Value(InitialUser, 0, 20) == UINT64_MAX,
+          "counts were not persisted");
+}
+
 int main() {
     const auto previous = std::filesystem::current_path();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-package-" + std::to_string(std::random_device{}()));
@@ -589,7 +712,10 @@ int main() {
     testContainer();
     testJson();
     testPackage();
+    testIcons();
     testProgressAndPlatinum();
+    testEnumStats();
+    testSharedEnumValues();
     testStatRules();
     testConditions();
     testStatStore();
@@ -598,6 +724,7 @@ int main() {
     testApplyStatRules();
     testProgressRules();
     testGreaterFilters();
+    testCountStatistics();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
     std::puts("Trophy package tests passed");

@@ -97,6 +97,7 @@ private:
     StickInput stickInput() const;
     std::array<double, 2> triggerTargets() const;
     bool advanceAxes(Clock::time_point now);
+    void clearMouseGyroMotion();
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;
     bool turboOn(std::size_t index) const;
@@ -123,7 +124,9 @@ private:
     int viewportWidth = 0;
     int viewportHeight = 0;
     std::optional<PadTouchPoint> mouseTouch;
+    bool mouseTouchChanged = false;
     std::optional<PadTouchPoint> touchAt(int x, int y) const;
+    void setMouseTouch(std::optional<PadTouchPoint> next);
     std::uint32_t padButtons = 0;
 };
 

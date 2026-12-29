@@ -1,7 +1,10 @@
 #include "FontFixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+
+#include FT_PARAMETER_TAGS_H
 
 #include <algorithm>
 #include <cerrno>
@@ -11,9 +14,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace FreeType;
@@ -47,6 +52,140 @@ static std::uint64_t APS5_VABI ReadStream(GuestStreamRec* stream, std::uint64_t 
 
 static void APS5_VABI CloseStream(GuestStreamRec*) {
     ++streamCloses;
+}
+
+static void CheckUnsupportedOpen(GuestLibrary& library, const std::vector<unsigned char>& font) {
+    GuestParameter parameter{FT_PARAM_TAG_IGNORE_SBIX, nullptr};
+    void* driver = FT_Get_Module_nid_postfix(&library, "truetype");
+    Require(driver);
+    const auto before = NotImplementedCalls_nid_no_patch();
+    for (const std::uint32_t flag : {FT_OPEN_DRIVER, FT_OPEN_PARAMS}) {
+        GuestOpenArgs args{FT_OPEN_MEMORY | flag, font.data(), static_cast<std::int64_t>(font.size()),
+                           nullptr, nullptr, driver, 1, &parameter};
+        GuestFaceRec* face = nullptr;
+        bool rejected = false;
+        try {
+            FT_Open_Face_nid_postfix(&library, &args, 0, &face);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected && !face);
+    }
+    Require(NotImplementedCalls_nid_no_patch() == before + 2);
+}
+
+static void CheckOpenParameters(GuestLibrary& library, FT_Library native) {
+    constexpr int nameIds[] = {1, 2, 16, 17};
+    constexpr std::string_view names[] = {"Legacy Family", "Regular", "Typographic Family", "Typographic Style"};
+    auto nameTable = FontFixture::Words({0, 4, 54});
+    std::vector<unsigned char> strings;
+    for (std::size_t i = 0; i < std::size(nameIds); ++i) {
+        const auto record = FontFixture::Words({3, 1, 0x0409, nameIds[i], static_cast<int>(2 * names[i].size()), static_cast<int>(strings.size())});
+        nameTable.insert(nameTable.end(), record.begin(), record.end());
+        for (const unsigned char c : names[i]) FontFixture::Put16(strings, c);
+    }
+    nameTable.insert(nameTable.end(), strings.begin(), strings.end());
+    const auto font = FontFixture::BuildFont(3, {{"name", nameTable}});
+    GuestParameter guestParameters[] = {{FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY, nullptr}, {FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY, nullptr}};
+    FT_Parameter nativeParameters[] = {{FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY, nullptr}, {FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY, nullptr}};
+    for (const int count : {1, 2, 0, -1}) {
+        const auto flags = FT_OPEN_MEMORY | (count >= 0 ? FT_OPEN_PARAMS : 0u);
+        GuestOpenArgs guest{flags, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr, nullptr, count, guestParameters};
+        FT_Open_Args host{flags, font.data(), static_cast<FT_Long>(font.size()), nullptr, nullptr, nullptr, count, nativeParameters};
+        GuestFaceRec* face = nullptr;
+        FT_Face expected = nullptr;
+        Require(FT_Open_Face(native, &host, 0, &expected) == 0);
+        Require(expected->family_name && std::string_view(expected->family_name) == names[count >= 1 ? 0 : 2]);
+        Require(expected->style_name && std::string_view(expected->style_name) == names[count >= 2 ? 1 : 3]);
+        Require(FT_Open_Face_nid_postfix(&library, &guest, 0, &face) == 0 && face);
+        Require(face->family_name && std::string_view(face->family_name) == expected->family_name);
+        Require(face->style_name && std::string_view(face->style_name) == expected->style_name);
+        Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
+    }
+
+    GuestOpenArgs invalid{FT_OPEN_MEMORY | FT_OPEN_PARAMS, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr, nullptr, 1, nullptr};
+    GuestFaceRec* face = nullptr;
+    errno = 71;
+    Require(FT_Open_Face_nid_postfix(&library, &invalid, 0, &face) == FT_Err_Invalid_Argument);
+    Require(!face && errno == 71);
+    invalid.params = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    Require(FT_Open_Face_nid_postfix(&library, &invalid, 0, &face) == FT_Err_Invalid_Argument);
+    Require(!face && errno == 71);
+    invalid.params = guestParameters;
+    invalid.num_params = -1;
+    Require(FT_Open_Face_nid_postfix(&library, &invalid, 0, &face) == FT_Err_Invalid_Argument);
+    Require(!face && errno == 71);
+}
+
+struct SeekScript {
+    int seeks = 0;
+    int reads = 0;
+    int rejected = -1;
+    std::uint64_t failure = 1;
+};
+
+static std::uint64_t ScriptedRead(SeekScript& script, const unsigned char* data, std::uint64_t size, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    if (!count) return script.seeks++ == script.rejected ? script.failure : 0;
+    ++script.reads;
+    if (offset >= size) return 0;
+    const auto length = std::min(count, size - offset);
+    std::memcpy(output, data + offset, static_cast<std::size_t>(length));
+    return length;
+}
+
+static std::uint64_t APS5_VABI GuestScriptedRead(GuestStreamRec* stream, std::uint64_t offset, unsigned char* output, std::uint64_t count) {
+    return ScriptedRead(*static_cast<SeekScript*>(stream->descriptor), static_cast<const unsigned char*>(stream->pathname), stream->size, offset, output, count);
+}
+
+static unsigned long NativeScriptedRead(FT_Stream stream, unsigned long offset, unsigned char* output, unsigned long count) {
+    return static_cast<unsigned long>(ScriptedRead(*static_cast<SeekScript*>(stream->descriptor.pointer), static_cast<const unsigned char*>(stream->pathname.pointer),
+                                                   stream->size, offset, output, count));
+}
+
+static bool OpensWithSameSeekResult(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, int rejected, std::uint64_t failure, int& seeks) {
+    SeekScript guestScript{0, 0, rejected, failure};
+    SeekScript nativeScript{0, 0, rejected, 1};
+    GuestStreamRec guestStream{};
+    guestStream.size = font.size();
+    guestStream.descriptor = &guestScript;
+    guestStream.pathname = const_cast<unsigned char*>(font.data());
+    guestStream.read = GuestScriptedRead;
+    FT_StreamRec nativeStream{};
+    nativeStream.size = static_cast<unsigned long>(font.size());
+    nativeStream.descriptor.pointer = &nativeScript;
+    nativeStream.pathname.pointer = const_cast<unsigned char*>(font.data());
+    nativeStream.read = NativeScriptedRead;
+    GuestOpenArgs guestArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &guestStream, nullptr, 0, nullptr};
+    FT_Open_Args nativeArgs{FT_OPEN_STREAM, nullptr, 0, nullptr, &nativeStream, nullptr, 0, nullptr};
+    GuestFaceRec* face = nullptr;
+    FT_Face expected = nullptr;
+    const FT_Error error = FT_Open_Face(native, &nativeArgs, 0, &expected);
+    Require(FT_Open_Face_nid_postfix(&library, &guestArgs, 0, &face) == error);
+    Require((face != nullptr) == (expected != nullptr) && (error == 0) == (face != nullptr));
+    if (face) {
+        SameFace(face, expected, true);
+        const FT_Error loadError = FT_Load_Glyph(expected, 1, FT_LOAD_NO_SCALE);
+        Require(rejected >= 0 || loadError == 0);
+        Require(FT_Load_Glyph_nid_postfix(face, 1, FT_LOAD_NO_SCALE) == loadError);
+        Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
+    }
+    Require(guestScript.seeks == nativeScript.seeks && guestScript.reads == nativeScript.reads && guestScript.reads > 0);
+    seeks = nativeScript.seeks;
+    return error == 0;
+}
+
+static void CheckStreamSeeks(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font) {
+    int total = 0;
+    Require(OpensWithSameSeekResult(library, native, font, -1, 1, total) && total > 0);
+    for (const std::uint64_t failure : {std::uint64_t{1}, std::uint64_t{1} << 32, ~std::uint64_t{0}}) {
+        int openFailures = 0;
+        for (int rejected = 0; rejected < total; ++rejected) {
+            int seeks = 0;
+            if (!OpensWithSameSeekResult(library, native, font, rejected, failure, seeks)) ++openFailures;
+            Require(seeks > rejected);
+        }
+        Require(openFailures > 0);
+    }
 }
 
 int main() {
@@ -169,6 +308,9 @@ int main() {
     Require(masked && nativeMasked);
     Require(FT_Done_Face_nid_postfix(masked) == 0 && FT_Done_Face(nativeMasked) == 0);
 
+    CheckOpenParameters(library, native);
+    CheckUnsupportedOpen(library, font);
+    CheckStreamSeeks(library, native, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);

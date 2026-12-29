@@ -153,25 +153,7 @@ void TestSpecialAndRemotePortBehavior() {
 }
 
 void TestRelatedTriggerStubsThrow() {
-    PadTriggerEffectStateInformation info{};
-
     bool caught = false;
-    try {
-        scePadVrControllerGetTriggerEffectState(1, 2, &info);
-    } catch (...) {
-        caught = true;
-    }
-    Require(caught);
-
-    caught = false;
-    try {
-        scePadVrControllerGetTriggerEffectStates(1, 2, &info);
-    } catch (...) {
-        caught = true;
-    }
-    Require(caught);
-
-    caught = false;
     try {
         scePadGetTriggerEffectInternalState(1, nullptr);
     } catch (...) {

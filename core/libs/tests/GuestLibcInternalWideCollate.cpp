@@ -1,4 +1,6 @@
 #include "prx/libSceLibcInternal/include/WideCollate.hpp"
+#include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <type_traits>
 
 extern "C" {
 extern GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix;
@@ -162,6 +165,74 @@ void CheckVirtualDispatch(const GuestLocale::CollateFacet* classic) {
     Require(Throws([&] { sceLibcInternalWideCollateTransform_nid_no_patch(&result, &empty, left.data(), left.data() + 3); }), "transform rejects a missing facet");
 }
 
+void CheckWideLStrcoll() {
+    static_assert(std::is_same_v<
+        decltype(&_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix),
+        int (APS5_VABI*)(const char16_t*, const char16_t*, const char16_t*, const char16_t*, const void*)>);
+    const char16_t empty[] = u"";
+    const char16_t alpha[] = u"alpha";
+    const char16_t beta[] = u"beta";
+    const char16_t embeddedLeft[] = {u'a', u'\0', u'b'};
+    const char16_t embeddedRight[] = {u'a', u'\0', u'c'};
+    const char16_t nonAscii[] = {0x00e9};
+    const char16_t highUnit[] = {0x8000};
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(empty, empty, empty, empty, nullptr) == 0, "_LStrcoll<wchar_t> empty ranges are equal");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, alpha, alpha + 5, nullptr) == 0, "_LStrcoll<wchar_t> equal ranges return zero");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, beta, beta + 4, nullptr) == -1, "_LStrcoll<wchar_t> orders alpha before beta");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(beta, beta + 4, alpha, alpha + 5, nullptr) == 1, "_LStrcoll<wchar_t> orders beta after alpha");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 2, alpha, alpha + 3, &alpha) == -1, "_LStrcoll<wchar_t> orders shorter prefix before longer string");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 3, alpha, alpha + 2, &alpha) == 1, "_LStrcoll<wchar_t> orders longer string after shorter prefix");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(embeddedLeft, embeddedLeft + 3, embeddedRight, embeddedRight + 3, nullptr) == -1, "_LStrcoll<wchar_t> compares past embedded nul units");
+    Require(_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(highUnit, highUnit + 1, nonAscii, nonAscii + 1, nullptr) == 1, "_LStrcoll<wchar_t> compares 16-bit code units unsigned");
+    Require(Throws([&] { (void)_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(nullptr, alpha, alpha, alpha + 5, nullptr); }), "_LStrcoll<wchar_t> rejects null first1");
+    Require(Throws([&] { (void)_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha + 2, alpha, alpha, alpha + 5, nullptr); }), "_LStrcoll<wchar_t> rejects inverted first range");
+    Require(Throws([&] { (void)_ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, beta + 2, beta, nullptr); }), "_LStrcoll<wchar_t> rejects inverted second range");
+}
+
+void CheckConstruction() {
+    using Construct = void (APS5_VABI*)(GuestLocale::CollateFacet*, std::size_t);
+    using ConstructNamed = void (APS5_VABI*)(GuestLocale::CollateFacet*, const char*, std::size_t);
+    using ConstructFromLocinfo = void (APS5_VABI*)(GuestLocale::CollateFacet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    const auto* vtable = &GuestWideCollateVtable_nid_no_patch()->facet;
+    const std::size_t references = 0x200000001ULL;
+    GuestLocale::LocinfoStorage locinfo{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&locinfo, "C");
+    int marker = 0;
+    const auto dirty = [&marker] { return GuestLocale::CollateFacet{{nullptr, 9, 9}, &marker, &marker}; };
+    const auto constructed = [&](const GuestLocale::CollateFacet& facet) {
+        return facet.base.vtable == vtable && facet.base.references == 1 && facet.base.reserved == 2 && facet.collation == nullptr && facet.wideCollation == nullptr;
+    };
+    for (Construct construct : {&_ZNSt7collateIwEC1Em_nid_postfix, &_ZNSt7collateIwEC2Em_nid_postfix}) {
+        auto facet = dirty();
+        construct(&facet, references);
+        Require(constructed(facet), "the default constructor builds a collate<wchar_t>");
+        Require(Compare(&facet, u"a", u"b") == -1, "a constructed facet compares code units");
+        Require(Throws([&] { construct(nullptr, 0); }), "the default constructor rejects a null object");
+    }
+    for (ConstructNamed construct : {&_ZNSt7collateIwEC1EPKcm_nid_postfix, &_ZNSt7collateIwEC2EPKcm_nid_postfix}) {
+        auto facet = dirty();
+        construct(&facet, "C", references);
+        Require(constructed(facet), "the named constructor builds a collate<wchar_t>");
+        Require(Throws([&] { construct(&facet, nullptr, 0); }), "the named constructor rejects a null name");
+    }
+    for (ConstructFromLocinfo construct : {&_ZNSt7collateIwEC1ERKSt8_Locinfom_nid_postfix, &_ZNSt7collateIwEC2ERKSt8_Locinfom_nid_postfix}) {
+        auto facet = dirty();
+        construct(&facet, &locinfo, references);
+        Require(constructed(facet), "the _Locinfo constructor builds a collate<wchar_t>");
+        Require(Throws([&] { construct(&facet, nullptr, 0); }), "the _Locinfo constructor rejects a null _Locinfo");
+    }
+    for (auto initialize : {&_ZNSt7collateIcE5_InitERKSt8_Locinfo_nid_postfix, &_ZNSt7collateIwE5_InitERKSt8_Locinfo_nid_postfix}) {
+        auto facet = dirty();
+        facet.base.vtable = vtable;
+        initialize(&facet, &locinfo);
+        Require(facet.base.references == 9 && facet.base.reserved == 9 && facet.base.vtable == vtable, "_Init keeps the facet header");
+        Require(facet.collation == nullptr && facet.wideCollation == nullptr, "_Init loads the classic collation");
+        Require(Throws([&] { initialize(nullptr, &locinfo); }), "_Init rejects a null object");
+        Require(Throws([&] { initialize(&facet, nullptr); }), "_Init rejects a null _Locinfo");
+    }
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
+}
+
 }
 
 int main() {
@@ -175,6 +246,8 @@ int main() {
 
     CheckClassicFacet(classic);
     CheckVirtualDispatch(classic);
+    CheckWideLStrcoll();
+    CheckConstruction();
     reinterpret_cast<const GuestLocale::CollateVtable*>(facet->vtable)->facet.deleteObject(facet);
 
     std::puts("libc internal collate<wchar_t> member checks passed");

@@ -213,18 +213,18 @@ int main() {
     try {
         initstate_nid_postfix(1, nullptr, 128);
 
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "initstate with a null state must throw");
+    Require(threw, "initstate with a null state must report a guest fault");
     threw = false;
     try {
         setstate_nid_postfix(nullptr);
 
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "setstate with a null state must throw");
+    Require(threw, "setstate with a null state must report a guest fault");
     const std::uint16_t knownSeed[3] = {1, 2, 3};
     std::uint16_t knownCopy[3] = {1, 2, 3};
     const double knownNext = erand48_nid_postfix(knownCopy);
@@ -232,17 +232,17 @@ int main() {
     threw = false;
     try {
         seed48_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10));
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "seed48 with an unreadable seed must throw");
+    Require(threw, "seed48 with an unreadable seed must report a guest fault");
     threw = false;
     try {
         lcong48_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10));
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(threw, "lcong48 with unreadable parameters must throw");
+    Require(threw, "lcong48 with unreadable parameters must report a guest fault");
     Require(drand48_nid_postfix() == knownNext, "unreadable seed48 and lcong48 input must keep the rand48 state");
 
     constexpr std::size_t threadCount = 4;

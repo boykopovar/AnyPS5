@@ -1,0 +1,9 @@
+# libSceJxr
+
+## change [PixelFormatLookup]
+
+- [PixelFormatLookup](../../../core/libs/prx/libSceJxr/src/PixelFormatLookup.cpp): Sony ABI, other firmware and valid-mode null arguments are unverified; null records and forward null GUIDs throw. It runs pinned jxrlib through a C bridge on a 56-byte LP64 record. [BunnyFl's firmware 13.42 comparisons](https://github.com/boykopovar/AnyPS5/pull/9954#issuecomment-6406356097) match the 68 table entries, results and fields over 802 cases, except that the module clears padding bytes 28..31 on success, which is done here. Modes 0/1 are forward GUID/reverse TIFF lookups; other modes and misses leave the record unchanged. Success stores the exported `GUID_PKPixelFormat*` object the [pixel table](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L112-L253) names, inferred from the export names. Closes when: the Sony ABI and invalid-argument behavior are measured or disassembled
+
+## change [GetPixelFormatFromHash, GetImageEncodeIID and GetImageDecodeIID]
+
+- [GetPixelFormatFromHash, GetImageEncodeIID and GetImageDecodeIID](../../../core/libs/prx/libSceJxr/src/GlueHelpers.cpp) call jxrlib's [JXRGlue.c](https://github.com/4creators/jxrlib/blob/f7521879862b9085318e814c6157490dd9dbbdb4/jxrgluelib/JXRGlue.c#L256-L329), built from `3rdparty/jxrlib`, through a C bridge. That the console's module is jxrlib with these prototypes is inferred from the export names. The hash lookup, like `PixelFormatLookup` and `PKFormatConverter_EnumConversions`, returns the module's exported GUID object for the format jxrlib finds. IID values map to the module's exported IID objects; `.wdp` and `.hdp` encoding return a private `IID_PKImageUnsupported` (100), which the module does not export. A null extension, or a null output for a known extension, throws where jxrlib dereferences it. Closes when: the console's functions are disassembled or measured on a PS5

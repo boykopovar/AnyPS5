@@ -1,5 +1,7 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 
 #include <algorithm>
@@ -211,6 +213,37 @@ void UseAllocator(const NpAllocator& allocator) {
     Require(block != nullptr && block[63] == 0x5A, "reallocation keeps the contents");
     allocator.release(block, allocator.context);
     allocator.release(nullptr, allocator.context);
+}
+
+std::size_t AvailableFlexibleMemory() {
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0, "the flexible memory budget is readable");
+    return available;
+}
+
+void TestRefusedMemoryHeaps() {
+    const auto available = AvailableFlexibleMemory();
+    void* other = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&other, 0x4000, 3, 0, "np-other") == 0, "another mapping is made");
+    *static_cast<int*>(other) = 71;
+    const auto remaining = AvailableFlexibleMemory();
+    const std::string longName(32, 'n');
+    for (void* const address : {static_cast<void*>(nullptr), other}) {
+        NpMemoryHeap heap {};
+        heap.memory.address = address;
+        const auto refused = [&](std::uint64_t size, const char* name, int error, int code) {
+            errno = 0;
+            Require(sceNpMemoryHeapInit(&heap, size, name) == error && errno == code, "a memory heap reports why it was refused");
+            Require(heap.memory.address == address && heap.memory.size == 0 && heap.heap.mspace == nullptr, "a refused memory heap is left alone");
+            Require(AvailableFlexibleMemory() == remaining, "a refused memory heap keeps no memory");
+            Require(*static_cast<int*>(other) == 71, "a refused memory heap leaves other mappings alone");
+        };
+        refused(0x10000, longName.c_str(), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+        refused(0x10000, nullptr, SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(0x10000, reinterpret_cast<const char*>(0x10), SCE_KERNEL_ERROR_EFAULT, 14);
+        refused(remaining + 0x4000, "np-test", SCE_KERNEL_ERROR_ENOMEM, 0);
+    }
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(other), 0x4000) == 0 && AvailableFlexibleMemory() == available, "the other mapping is released");
 }
 
 void TestHeaps() {
@@ -521,7 +554,7 @@ PanicChildResult RunSemaphorePanicChild(const char* program, const char* mode, c
     const pid_t child = ::fork();
     Require(child >= 0, "the panic child forks");
     if (child == 0) {
-        const rlimit core {0, 0};
+        const rlimit core {1, 1};
         setrlimit(RLIMIT_CORE, &core);
         ::execl(std::filesystem::absolute(program).c_str(), program, mode, marker.c_str(), static_cast<char*>(nullptr));
         ::_exit(127);
@@ -842,11 +875,13 @@ void TestRingBuf() {
 }
 
 template <typename Call>
-bool RefusesGuestMemory(Call call) {
+bool FaultsOnGuestMemory(Call call) {
     try {
         call();
     } catch (const std::invalid_argument&) {
-        return true;
+        return false;
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "sce::np::RingBuf") != nullptr && std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
 }
@@ -859,58 +894,58 @@ void TestRingBufGuestPointers() {
     std::size_t blockSize = 0;
     char out[8] = {};
     errno = 71;
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
-        "an unmapped ring buffer is refused by its lifecycle members");
-    Require(RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
-            && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
-        "an unmapped ring buffer is refused by its queries");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
-            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
-        "an unmapped ring buffer is refused by its data members");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
-            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
-        "an unmapped memory ring buffer is refused");
-    Require(errno == 71, "refusing unmapped ring buffers keeps errno");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
+        "an unmapped ring buffer faults in its lifecycle members");
+    Require(FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
+            && FaultsOnGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
+        "an unmapped ring buffer faults in its queries");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
+        "an unmapped ring buffer faults in its data members");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
+            && FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
+        "an unmapped memory ring buffer faults");
+    Require(errno == 71, "faulting on unmapped ring buffers keeps errno");
 
     std::uint8_t storage[8] = {};
     NpRingBuf local {};
     _ZN3sce2np7RingBufC1Ev(&local);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&local, storage, sizeof(storage)) == 0, "a ring buffer takes host storage");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
-        "an unmapped source is refused before anything is queued");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
-        "an unmapped write block size is refused");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
+        "an unmapped source faults before anything is queued");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
+        "an unmapped write block size faults");
     Require(_ZN3sce2np7RingBuf5WriteEPKvm(&local, "abc", 3) == 0, "a ring buffer queues three bytes");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
-        "an unmapped destination is refused before anything is consumed");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination is refused");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
-        "an unmapped read block size is refused");
-    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the refused calls left the data in place");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
+        "an unmapped destination faults before anything is consumed");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination faults");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
+        "an unmapped read block size faults");
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the faulting calls left the data in place");
 
     NpRingBuf unmappedStorage {};
     _ZN3sce2np7RingBufC1Ev(&unmappedStorage);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&unmappedStorage, bytes, 8) == 0, "a ring buffer records storage without touching it");
-    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
             && _ZNK3sce2np7RingBuf7IsEmptyEv(&unmappedStorage),
-        "unmapped storage is refused before anything is queued");
+        "unmapped storage faults before anything is queued");
 
     NpRingBufMemory unmappedAllocator {};
     _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&unmappedAllocator, reinterpret_cast<NpAllocatorEx*>(0x10));
-    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
-        "an unmapped allocator is refused");
-    Require(errno == 71, "refusing unmapped guest memory keeps errno");
+    Require(FaultsOnGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
+        "an unmapped allocator faults");
+    Require(errno == 71, "faulting on unmapped guest memory keeps errno");
 }
 
 void TestRingBufBounds() {
@@ -963,6 +998,49 @@ void TestRingBufBounds() {
     Require(refused && expanding.ringBuf.bufSize == 4 && expanding.ringBuf.buf == original,
         "an expansion whose new size overflows is refused before the storage is reallocated");
     _ZN3sce2np13RingBufMemory7DestroyEv(&expanding);
+    NpRingBuf wrapping {};
+    _ZN3sce2np7RingBufC1Ev(&wrapping);
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 3), 8);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && wrapping.buf == nullptr && wrapping.bufSize == 0,
+        "storage whose end wraps the address space is refused and not recorded");
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 8), 8) == 0
+            && _ZNK3sce2np7RingBuf11GetFreeSizeEv(&wrapping) == 8,
+        "storage that ends at the last address is accepted");
+    _ZN3sce2np7RingBuf7DestroyEv(&wrapping);
+
+    std::uint8_t ringStorage[8] = {};
+    const auto offsetOf = [&](std::uintptr_t offset) {
+        return reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(ringStorage) + offset);
+    };
+    NpRingBuf corrupted {};
+    _ZN3sce2np7RingBufC1Ev(&corrupted);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&corrupted, ringStorage, sizeof(ringStorage)) == 0,
+        "a ring buffer takes storage for the pointer checks");
+    corrupted.writePointer = offsetOf(9);
+    std::size_t corruptedBlock = 77;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.writePointer == offsetOf(9),
+        "a write pointer past the storage is refused before a block is handed out");
+    corrupted.readPointer = offsetOf(9);
+    corrupted.writePointer = ringStorage;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.readPointer == offsetOf(9) && corrupted.writePointer == ringStorage,
+        "a write block that would pass the storage is refused before a block is handed out");
     sceNpMemoryHeapDestroy(&memoryHeap);
 }
 
@@ -1841,6 +1919,18 @@ void TestJid() {
         "a refused jid is cleared");
     Require(sceNpUtilParseJid(&jid, nullptr, buffer, sizeof(buffer), &length) == NpUtilInvalid, "parsing needs text");
     Require(sceNpUtilParseJid(&jid, "a@b", nullptr, 0, nullptr) == NpUtilInvalid, "parsing needs a buffer or a length");
+    errno = 71;
+    Require(sceNpUtilParseJid(&jid, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer), &length) == NpUtilInvalid && errno == 71,
+        "unreadable jid text is refused and errno is kept");
+    Require(sceNpUtilParseJid(reinterpret_cast<NpJid*>(0x10), "a@b", buffer, sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", reinterpret_cast<char*>(0x10), sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", buffer, sizeof(buffer), reinterpret_cast<std::size_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unwritable jid, buffer or length is refused");
+    alignas(4096) static char pages[8192];
+    std::memcpy(pages + 4090, "user@dom/res", 13);
+    Require(sceNpUtilParseJid(&jid, pages + 4090, buffer, sizeof(buffer), &length) == 0 && Equals(jid.user, "user") && Equals(jid.domain, "dom")
+            && Equals(jid.resource, "res") && length == 13,
+        "jid text across a page boundary is read whole");
 
     NpIdFull npId{};
     std::memset(&npId, 0xCC, sizeof(npId));
@@ -2034,6 +2124,40 @@ private:
     std::size_t guard = 0;
 };
 
+template <class Call>
+bool FaultsLikeTheConsole(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void RequireAtomicFaults(std::int32_t* counter, const char* what) {
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicInc32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicDec32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 0, 1); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 7, 1); }), what);
+}
+
+void TestAtomicGuestPointers() {
+    RequireAtomicFaults(nullptr, "a null counter faults like the console");
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), "an unmapped counter faults like the console");
+
+    GuardedPage noAccess;
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(noAccess.End()), "a counter on a no-access page faults like the console");
+
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    auto* locked = reinterpret_cast<std::int32_t*>(readOnly.End() - sizeof(std::int32_t));
+    RequireAtomicFaults(locked, "a counter on a read-only page faults like the console, also for a compare-and-swap that would not store");
+    Require(*locked == 0, "a read-only counter is left unchanged");
+
+    std::int32_t value = 5;
+    Require(sceNpAtomicInc32(&value) == 5 && value == 6, "a writable counter is still incremented");
+}
+
 void TestUtilGuestPointers() {
     constexpr int NullArgument = static_cast<int>(0x80550003);
     const auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
@@ -2076,6 +2200,62 @@ void TestUtilGuestPointers() {
         "a source larger than one chunk is encoded whole");
     Require(sceNpUtilHttpUrlEncode(nullptr, 0, page.End() - 2, SIZE_MAX, &length) == NpUtilInvalid,
         "an oversized source length is refused without allocating it");
+    std::uint32_t encodeSize = 71;
+    errno = 71;
+    Require(sceNpJwsHs256GetEncodeSize(4, &encodeSize) == 0 && encodeSize == 0x66 && errno == 71, "a writable encode size is stored and keeps errno");
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unmapped encode size is refused and keeps errno");
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(readOnly.End() - sizeof(std::uint32_t))) == NpUtilInvalid && errno == 71,
+        "a read-only encode size is refused and keeps errno");
+
+    alignas(std::size_t) char overlapPrefix[32]{};
+    Require(sceNpUtilJsonUnescape(overlapPrefix, sizeof(overlapPrefix), "0123456789", 10,
+                reinterpret_cast<std::size_t*>(overlapPrefix)) == 0,
+        "overlapping length at output start succeeds");
+    std::size_t observedPrefixLen = 0;
+    std::memcpy(&observedPrefixLen, overlapPrefix, sizeof(observedPrefixLen));
+    Require(observedPrefixLen == 11 && overlapPrefix[8] == '8' && overlapPrefix[9] == '9' && overlapPrefix[10] == '\0',
+        "overlapping length at output start preserves byte then length then terminator order");
+
+    const std::string longPlain(264, 'a');
+    alignas(std::size_t) char overlapTail[280]{};
+    std::memset(overlapTail, 0x5A, sizeof(overlapTail));
+    Require(sceNpUtilJsonUnescape(overlapTail, sizeof(overlapTail), longPlain.data(), longPlain.size(),
+                reinterpret_cast<std::size_t*>(overlapTail + 264)) == 0,
+        "overlapping length at terminator boundary succeeds");
+    Require(std::memcmp(overlapTail, longPlain.data(), 264) == 0 && overlapTail[264] == '\0' &&
+                static_cast<unsigned char>(overlapTail[265]) == 0x01,
+        "terminator overwrites low byte of overlapping reported length after length publication");
+
+    char* const termGuardDst = page.End() - 3;
+    std::memset(termGuardDst, 'X', 3);
+    length = 0;
+    Require(sceNpUtilJsonUnescape(termGuardDst, 8, "abc", 3, &length) == NpUtilInvalid &&
+                std::memcmp(termGuardDst, "abc", 3) == 0 && length == 4,
+        "protected terminator still publishes decoded bytes and reported length");
+
+    char lenGuardBuf[8]{};
+    std::memset(lenGuardBuf, 0x5A, sizeof(lenGuardBuf));
+    Require(sceNpUtilJsonUnescape(lenGuardBuf, sizeof(lenGuardBuf), "abc", 3,
+                reinterpret_cast<std::size_t*>(page.End())) == NpUtilInvalid &&
+                std::memcmp(lenGuardBuf, "abc", 3) == 0 && static_cast<unsigned char>(lenGuardBuf[3]) == 0x5A,
+        "protected length publishes decoded bytes without writing terminator");
+
+    char* const bodyGuardDst = page.End() - 2;
+    std::memset(bodyGuardDst, 'X', 2);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(bodyGuardDst, 10, "abcd", 4, &length) == NpUtilInvalid &&
+                std::memcmp(bodyGuardDst, "ab", 2) == 0 && length == 99,
+        "protected body boundary publishes writable prefix without updating length");
+
+    char* const smallGuardDst = page.End() - 3;
+    std::memset(smallGuardDst, 'X', 3);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(smallGuardDst, 3, "abc", 3, &length) == NpUtilBufferTooSmall &&
+                std::memcmp(smallGuardDst, "abc", 3) == 0 && length == 99,
+        "exact non-terminated capacity near guard page reports buffer too small and leaves length untouched");
 }
 
 void TestGuestHexPointers() {
@@ -2755,12 +2935,15 @@ int main(int argc, char** argv) {
         PanicOnUninitializedSemaphore(argv[1], argv[2]);
         return 0;
     }
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     TestAtomics();
+    TestAtomicGuestPointers();
     TestSemaphoresAndFlags();
     TestEventFlagClearAndCancel();
     TestSharedEventFlags();
     TestThreads();
     TestConditionWakeups();
+    TestRefusedMemoryHeaps();
     TestHeaps();
     TestObjects();
     TestAllocatorEx();

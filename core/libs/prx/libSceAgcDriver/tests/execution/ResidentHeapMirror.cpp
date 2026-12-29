@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -225,7 +227,7 @@ std::uint32_t Pattern(std::uint32_t thread) {
     return 0x5a000000u + thread * 0x00010203u + 1u;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool wait = true) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -237,10 +239,10 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, c
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
+    if (wait) device.WaitIdle();
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t written, const OutputBlock& output) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t written, const OutputBlock& output, bool wait = true) {
     std::fill(output.Data(), output.Data() + Threads, 0xdeadbeefu);
     std::vector<std::uint32_t> userData(12, 0u);
     userData[0] = static_cast<std::uint32_t>(read);
@@ -249,11 +251,11 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t
     const auto store = BufferDescriptor(written + StoreBlock, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
     std::copy(out.begin(), out.end(), userData.begin() + 4);
     std::copy(store.begin(), store.end(), userData.begin() + 8);
-    Run(device, Code, userData);
+    Run(device, Code, userData, wait);
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, const GuestHeap& read, const GuestHeap& written, const OutputBlock& output) {
-    Dispatch(device, read.Address(), written.Address(), output);
+void Dispatch(AgcDriver::VulkanDevice& device, const GuestHeap& read, const GuestHeap& written, const OutputBlock& output, bool wait = true) {
+    Dispatch(device, read.Address(), written.Address(), output, wait);
 }
 
 void Copy(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlock& output) {
@@ -298,7 +300,24 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+struct TransferRecording {
+    TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(true); }
+    ~TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    TransferRecording(const TransferRecording&) = delete;
+    TransferRecording& operator=(const TransferRecording&) = delete;
+};
+
+void CheckResidentBytes(const AgcDriver::TransferBytes& before, std::uint64_t expected, const std::string& step) {
+#ifndef _WIN32
+    expected = 0;
+#endif
+    const auto index = static_cast<std::size_t>(AgcDriver::TransferReason::ResidentMirror);
+    const auto counted = AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
+    Require(counted == expected, "resident heap mirror: " + step + ": resident_mirror counted " + std::to_string(counted) + " bytes, expected " + std::to_string(expected) + " (each refreshed block once, when it reaches the device)");
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
+    const TransferRecording recording;
     GuestHeap read(false);
     GuestHeap written(true);
     const OutputBlock output;
@@ -306,7 +325,9 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     written.Store(16, 0x77u);
     const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
     const auto before = AgcDriver::Graphics::MirrorCounters();
+    auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 3 * Block, "first dispatch");
     const auto made = AgcDriver::Graphics::MirrorCounters();
     Require(made.heapMirrors == before.heapMirrors + 2, "resident heap mirror: the two heaps were not heap mirrored (" + std::to_string(made.heapMirrors - before.heapMirrors) + " mirrors made)");
     CheckHeld(before.heapBytes, 3 * Block, "first dispatch");
@@ -315,21 +336,52 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     Require(written.Load(16) == 0x77u, "resident heap mirror: the written heap's guest bytes changed");
     read.Store(LateThread * ThreadStride, Pattern(LateThread));
     std::memset(read.Data() + ZeroedBlock, 0, Block);
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, Block, "after a guest write into a never-written block and zeros written into another");
     CheckHeld(before.heapBytes, 4 * Block, "after a guest write into a never-written block and zeros written into another");
     CheckReads(output, "after a guest write into a never-written block", true);
     const auto steady = AgcDriver::Graphics::MirrorCounters();
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 0, "unchanged dispatch");
     const auto again = AgcDriver::Graphics::MirrorCounters();
     Require(again.rebuilds == steady.rebuilds && again.heapBytes == steady.heapBytes, "resident heap mirror: an unchanged dispatch rebuilt or grew the heap mirrors");
     CheckReads(output, "unchanged dispatch", true);
     CheckStores(written, "unchanged dispatch");
     const auto settled = AgcDriver::Graphics::MirrorCounters();
     AgcDriver::GuestMemory::MarkWritten(read.Address() + 8, 16);
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 0, "a stamped block that did not change");
     Require(AgcDriver::Graphics::MirrorCounters().blocksCopied == settled.blocksCopied, "resident heap mirror: a block stamped without a byte change was copied into its mirror again");
     CheckReads(output, "a stamped block that did not change", true);
     CheckStores(written, "a stamped block that did not change");
+}
+
+void DiscardedBatchTests(AgcDriver::VulkanDevice& device) {
+    GuestHeap read(false);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    Dispatch(device, read, written, output);
+    CheckReads(output, "before the discarded batch", false);
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + HeapBytes).resident != 0, "resident heap mirror: discarded batch: the read heap has no resident mirror");
+    constexpr std::uint32_t Rewritten = 0x13572468u;
+    read.Store(0, Rewritten);
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
+    Dispatch(device, read, written, output, false);
+    bool discarded = false;
+    try {
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        discarded = std::string(error.what()).find("injected failure") != std::string::npos;
+    }
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
+    Require(discarded, "resident heap mirror: discarded batch: the batch was not discarded");
+    Dispatch(device, read, written, output);
+    Require(output.Data()[0] == Rewritten, "resident heap mirror: after a discarded batch: thread 0 read " + Hex(output.Data()[0]) + " at heap offset 0x0, expected " + Hex(Rewritten));
 }
 
 void StagingChunkTests(AgcDriver::VulkanDevice& device) {
@@ -349,6 +401,73 @@ void StagingChunkTests(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         Require(output.Data()[thread] == Pattern(thread), "resident heap mirror: an upload split into staging chunks: thread " + std::to_string(thread) + " read " + Hex(output.Data()[thread]) + " at heap offset " + Hex(First + thread * ThreadStride) + ", expected " + Hex(Pattern(thread)));
     }
+}
+
+struct DeviceHeapFull {
+    DeviceHeapFull() { AgcDriver::Graphics::SetDeviceHeapFullForTests(true); }
+    ~DeviceHeapFull() { AgcDriver::Graphics::SetDeviceHeapFullForTests(false); }
+    DeviceHeapFull(const DeviceHeapFull&) = delete;
+    DeviceHeapFull& operator=(const DeviceHeapFull&) = delete;
+};
+
+void FullDeviceHeapTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint64_t FilledBlocks = 300;
+    GuestHeap read(false, 1, JoinedBytes * 2);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint64_t block = 1; block < FilledBlocks; ++block) read.Store(block * Block + 8, 0x11u);
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const DeviceHeapFull full;
+    Dispatch(device, read, written, output);
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + JoinedBytes * 2);
+    Require(held.mirrors == 1 && held.bytes == FilledBlocks * Block, "resident heap mirror: a device heap reported full refused the new slab of a heap mirror while the heap mirrors held far less than there is to evict (" + std::to_string(held.mirrors) + " mirrors holding " + std::to_string(held.bytes >> 10u) + " KiB, expected 1 holding " + std::to_string((FilledBlocks * Block) >> 10u) + " KiB)");
+    CheckReads(output, "a device heap reported full", false);
+}
+
+struct HeapMirrorSlabReserve {
+    explicit HeapMirrorSlabReserve(std::uint64_t bytes) { AgcDriver::Graphics::SetHeapMirrorSlabReserveForTests(bytes); }
+    ~HeapMirrorSlabReserve() { AgcDriver::Graphics::SetHeapMirrorSlabReserveForTests(0); }
+    HeapMirrorSlabReserve(const HeapMirrorSlabReserve&) = delete;
+    HeapMirrorSlabReserve& operator=(const HeapMirrorSlabReserve&) = delete;
+};
+
+void FullDeviceHeapPastReserveTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint64_t FilledBlocks = 300;
+    GuestHeap read(false, 1, JoinedBytes * 2);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint64_t block = 1; block < FilledBlocks; ++block) read.Store(block * Block + 8, 0x22u);
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const HeapMirrorSlabReserve reserve(1);
+    const DeviceHeapFull full;
+    Dispatch(device, read, written, output);
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + JoinedBytes * 2);
+    Require(held.mirrors == 1 && held.bytes == FilledBlocks * Block, "resident heap mirror: a device heap reported full refused the new slab of a heap mirror while the live slabs were past the refusal gate and the heap mirrors held less than the shrink step (" + std::to_string(held.mirrors) + " mirrors holding " + std::to_string(held.bytes >> 10u) + " KiB, expected 1 holding " + std::to_string((FilledBlocks * Block) >> 10u) + " KiB)");
+    CheckReads(output, "a device heap reported full past the slab refusal gate", false);
+}
+
+void StagingWaveTests(AgcDriver::VulkanDevice& device, std::uint64_t heldElsewhere) {
+    constexpr std::uint64_t Chunk = 32u << 20u;
+    constexpr std::uint64_t LargeBytes = 112u << 20u;
+    constexpr std::uint64_t First = 3 * Chunk - Threads / 2 * ThreadStride;
+    GuestHeap read(false, 1, LargeBytes);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint64_t block = 0; block < LargeBytes; block += Block) read.Store(block + 8, 0x11u);
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) read.Store(First + thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    AgcDriver::Graphics::HoldHeapMirrorStagingForTests(heldElsewhere);
+    AgcDriver::Graphics::SetHeapMirrorStagingWaveForTests(Chunk);
+    Dispatch(device, read.Address() + First, written.Address(), output);
+    const auto peak = AgcDriver::Graphics::HeapMirrorStagingPeak() - heldElsewhere;
+    AgcDriver::Graphics::SetHeapMirrorStagingWaveForTests(0);
+    AgcDriver::Graphics::HoldHeapMirrorStagingForTests(0);
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        Require(output.Data()[thread] == Pattern(thread), "resident heap mirror: an upload split into staging waves: thread " + std::to_string(thread) + " read " + Hex(output.Data()[thread]) + " at heap offset " + Hex(First + thread * ThreadStride) + ", expected " + Hex(Pattern(thread)));
+    }
+    Require(peak <= Chunk, "resident heap mirror: the upload of a " + std::to_string(LargeBytes >> 20u) + " MiB heap mirror held " + std::to_string(peak >> 20u) + " MiB of staging buffers at once with a wave of " + std::to_string(Chunk >> 20u) + " MiB, beside " + std::to_string(heldElsewhere >> 20u) + " MiB counted as held by another recorder");
 }
 
 void StorageImageZeroStoreTests(AgcDriver::VulkanDevice& device) {
@@ -1099,6 +1218,78 @@ void ReusedBuildPublishTests(AgcDriver::VulkanDevice& device) {
     Require(close(third, colour(1.0f)), name + "a reused build (build 2: it takes the cached address space and writes new texels) read colour " + std::to_string(third) + " from the heap mirror, expected " + std::to_string(colour(1.0f)) + "; the previous build's colour is " + std::to_string(colour(0.25f)));
 }
 
+void PublishKeptBytesTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("heap mirror publishes in one batch: ");
+    constexpr std::uint64_t ImageBytes = static_cast<std::uint64_t>(ImageSide) * ImageSide * sizeof(std::uint32_t);
+    constexpr std::uint64_t Ranges = HeapBytes / Block;
+    const auto recorder = []() -> Recorder& {
+        auto* active = Recorder::Active();
+        Require(active != nullptr, "heap mirror publishes in one batch: no active recorder");
+        return *active;
+    };
+    {
+        GuestHeap heap(true, Ranges, Block);
+        GuestHeap written(true);
+        std::memset(heap.Data(), 0, HeapBytes);
+        const OutputBlock output;
+        const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + 1);
+        Dispatch(device, heap, written, output);
+        device.WaitIdle();
+        Dispatch(device, heap, written, output, false);
+        const auto baseline = recorder().OpenKeptBytes();
+        device.WaitIdle();
+        StoreImage(device, heap.Address());
+        const auto before = StorageTexture::MirrorPublishTotals();
+        Dispatch(device, heap, written, output, false);
+        Require(recorder().Recording(), name + "the publishing build was not left in the open batch");
+        const auto kept = recorder().OpenKeptBytes();
+        const auto published = StorageTexture::MirrorPublishTotals().published - before.published;
+        device.WaitIdle();
+        Require(output.Data()[0] == Stored, name + "an address-based read after the image store read " + Hex(output.Data()[0]));
+        Require(published >= 2, name + "a " + std::to_string(ImageBytes >> 10u) + " KiB image over " + std::to_string(ImageBytes / Block) + " registered 64 KiB ranges was published into " + std::to_string(published) + " heap mirrors; the test needs at least two");
+        const auto added = kept > baseline ? kept - baseline : 0;
+        const auto bound = 2 * ImageBytes + published * Block;
+        Require(added <= bound, name + "publishing one " + std::to_string(ImageBytes >> 10u) + " KiB image into " + std::to_string(published) + " heap mirrors kept " + std::to_string(added >> 10u) + " KiB more in its batch than the same build without a publish, expected at most " + std::to_string(bound >> 10u) + " KiB: one linear and one tiled scratch for the batch and the mirrors");
+    }
+}
+
+void PublishSharedBlockLayerTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("heap mirror publish of a block two array layers share: ");
+    constexpr std::uint32_t Width = 128;
+    constexpr std::uint32_t Height = 96;
+    constexpr std::uint32_t Layers = 2;
+    constexpr std::uint32_t TileS4KB = 0x05;
+    constexpr std::uint32_t Type2DArray = 13;
+    constexpr std::uint64_t LayerBytes = static_cast<std::uint64_t>(Width) * Height * sizeof(std::uint32_t);
+    static_assert(LayerBytes < Block && LayerBytes % ThreadStride == 0 && (Layers * LayerBytes + Block - 1) / Block == Layers);
+    alignas(256) static constexpr std::array<std::uint32_t, 8> StoreLayerCode{
+        0x7e040300, 0x7e060280, 0x7e080281, 0x7e0202ff, Stored, 0xf0200128, 0x00020102, 0xbf810000,
+    };
+    GuestHeap heap(true, HeapBytes / Block, Block);
+    GuestHeap written(true);
+    std::memset(heap.Data(), 0, HeapBytes);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + 1);
+    Dispatch(device, heap, written, output);
+    Require(output.Data()[LayerBytes / ThreadStride] == 0u, name + "the read before the image store returned " + Hex(output.Data()[LayerBytes / ThreadStride]) + " at heap offset " + Hex(LayerBytes) + ", expected 0x0");
+    std::vector<std::uint32_t> userData(16, 0u);
+    userData[8] = static_cast<std::uint32_t>(heap.Address() >> 8u);
+    userData[9] = static_cast<std::uint32_t>((heap.Address() >> 40u) & 0xffu) | (Format32UInt << 20u) | (((Width - 1u) & 3u) << 30u);
+    userData[10] = ((Width - 1u) >> 2u) | ((Height - 1u) << 14u);
+    userData[11] = 0xfacu | (TileS4KB << 20u) | (Type2DArray << 28u);
+    userData[12] = Layers - 1u;
+    Run(device, StoreLayerCode, userData);
+    const auto before = StorageTexture::MirrorPublishTotals().published;
+    Dispatch(device, heap, written, output);
+    const auto published = StorageTexture::MirrorPublishTotals().published - before;
+    Require(published >= Layers, name + "the read after the image store published into " + std::to_string(published) + " heap mirrors, expected at least one for each of the " + std::to_string(Layers) + " registered 64 KiB blocks the image covers");
+    Require(heap.Load(LayerBytes) == 0u, name + "the image store reached guest memory (" + Hex(heap.Load(LayerBytes)) + " at heap offset " + Hex(LayerBytes) + ") instead of only the heap mirrors");
+    Require(output.Data()[LayerBytes / ThreadStride] == Stored, name + "an address-based read of array layer 1 texel 0,0 returned " + Hex(output.Data()[LayerBytes / ThreadStride]) + " at heap offset " + Hex(LayerBytes) + ", expected the stored " + Hex(Stored));
+}
+
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
@@ -1121,6 +1312,8 @@ int main() {
         if (sparse) {
             ResidentTests(*device);
             StagingChunkTests(*device);
+            StagingWaveTests(*device, 0);
+            StagingWaveTests(*device, 96u << 20u);
             ReusedAddressTests(*device);
             JoinedImportTests(*device);
         } else {
@@ -1133,7 +1326,11 @@ int main() {
             BudgetEvictionTests(*device, false);
         }
         if (sparse) StorageImageTests(*device, AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled() || std::getenv("ANYPS5_TEST_EXPECT_MIRROR_PUBLISH") != nullptr, false);
-        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) ReusedBuildPublishTests(*device);
+        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) {
+            ReusedBuildPublishTests(*device);
+            PublishKeptBytesTests(*device);
+            PublishSharedBlockLayerTests(*device);
+        }
         {
             const AddressSpaceLimit limit(1);
             StorageImageTests(*device, false, true);
@@ -1143,6 +1340,9 @@ int main() {
             if (!copied && !sparse) continue;
             for (const bool readFirst : {false, true}) PartialImportTests(*device, copied, readFirst);
         }
+        if (sparse) FullDeviceHeapTests(*device);
+        if (sparse) FullDeviceHeapPastReserveTests(*device);
+        if (sparse) DiscardedBatchTests(*device);
         std::puts("resident heap mirror tests passed");
         return 0;
     } catch (const std::exception& error) {

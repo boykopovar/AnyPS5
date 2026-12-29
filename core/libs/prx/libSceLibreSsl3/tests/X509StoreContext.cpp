@@ -432,6 +432,48 @@ LibreSslX509VerifyParam& Param(LibreSslX509StoreContext* context) {
     return *param;
 }
 
+void TestInheritPolicies() {
+    static const unsigned char policyData[] = {0x55, 0x1d, 0x20};
+    Asn1Object_nid_no_patch builtin{};
+    builtin.shortName = "policy";
+    builtin.longName = "policy";
+    builtin.length = sizeof(policyData);
+    builtin.data = policyData;
+    auto* store = X509_STORE_new_nid_postfix();
+    Require(store != nullptr);
+    auto* dynamic = DuplicateObject_nid_no_patch(&builtin);
+    auto* policies = sk_new_nid_postfix(nullptr);
+    Require(dynamic != nullptr && policies != nullptr);
+    Require(sk_push_nid_postfix(policies, &builtin) == 1 && sk_push_nid_postfix(policies, dynamic) == 2);
+    store->param->policies = policies;
+    const auto before = allocations.size();
+
+    auto* context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, store, nullptr, nullptr) == 1);
+    const auto* copied = static_cast<const LibreSslStack*>(Param(context).policies);
+    Require(copied != nullptr && copied != policies && sk_num_nid_postfix(copied) == 2);
+    Require(sk_value_nid_postfix(copied, 0) == &builtin);
+    const auto* duplicate = static_cast<const Asn1Object_nid_no_patch*>(sk_value_nid_postfix(copied, 1));
+    Require(duplicate != dynamic && duplicate->length == 3 && std::memcmp(duplicate->data, policyData, 3) == 0);
+    X509_STORE_CTX_free_nid_postfix(context);
+    Require(allocations.size() == before);
+
+    Require(sk_push_nid_postfix(policies, nullptr) == 3);
+    context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, store, nullptr, nullptr) == 0);
+    Require(Param(context).policies == nullptr);
+    while (ERR_get_error_nid_postfix() != 0) {}
+    X509_STORE_CTX_free_nid_postfix(context);
+    Require(allocations.size() == before);
+    store->param->policies = nullptr;
+    ASN1_OBJECT_free_nid_postfix(dynamic);
+    sk_free_nid_postfix(policies);
+    X509_STORE_free_nid_postfix(store);
+    Require(allocations.empty());
+}
+
 void TestInitDefaults() {
     const auto defaults = ReadDefaults();
     for (std::size_t first = 0; first < 4; ++first) {
@@ -720,6 +762,131 @@ void TestTimeNewBorrowedData() {
     Require(allocations.size() == baseline);
 }
 
+struct IssuedBufMem {
+    std::size_t length;
+    char* data;
+    std::size_t max;
+};
+
+struct IssuedCertFixture {
+    std::vector<unsigned char> rootCanon{0x31, 0x0b, 0x30, 0x09};
+    std::vector<unsigned char> otherCanon{0x31, 0x0b, 0x30, 0x0a};
+    IssuedBufMem encoding{13, nullptr, 0};
+    LibreSslX509Name rootName{nullptr, 0, &encoding, rootCanon.data(), 4};
+    LibreSslX509Name subjectIssuerName{nullptr, 0, &encoding, rootCanon.data(), 4};
+    LibreSslX509Name grandparentName{nullptr, 0, &encoding, otherCanon.data(), 4};
+    LibreSslX509Name leafName{nullptr, 0, &encoding, otherCanon.data(), 4};
+    LibreSslX509CertInfo issuerInfo{};
+    LibreSslX509CertInfo subjectInfo{};
+    LibreSslX509 issuer{};
+    LibreSslX509 subject{};
+
+    IssuedCertFixture() {
+        issuerInfo.issuer = &grandparentName;
+        issuerInfo.subject = &rootName;
+        subjectInfo.issuer = &subjectIssuerName;
+        subjectInfo.subject = &leafName;
+        issuer.certificateInfo = &issuerInfo;
+        subject.certificateInfo = &subjectInfo;
+        issuer.extensionFlags = 0x100;
+        subject.extensionFlags = 0x100;
+    }
+};
+
+struct VerifyCallbackState {
+    int calls = 0;
+    int lastOk = -1;
+    int lastError = 0;
+    LibreSslX509StoreContext* lastContext = nullptr;
+    void* lastCert = nullptr;
+    void* lastIssuer = nullptr;
+    int returnValue = 1;
+};
+
+VerifyCallbackState gVerifyCallbackState;
+
+int APS5_VABI TestVerifyCallback(int ok, LibreSslX509StoreContext* context) {
+    ++gVerifyCallbackState.calls;
+    gVerifyCallbackState.lastOk = ok;
+    gVerifyCallbackState.lastContext = context;
+    gVerifyCallbackState.lastError = context->error;
+    gVerifyCallbackState.lastCert = context->currentCert;
+    gVerifyCallbackState.lastIssuer = context->currentIssuer;
+    return gVerifyCallbackState.returnValue;
+}
+
+void TestCheckIssued() {
+    using CheckIssuedFn = int (APS5_VABI*)(LibreSslX509StoreContext*, LibreSsl3X509*, LibreSsl3X509*);
+    IssuedCertFixture certs;
+    auto* const subject = reinterpret_cast<LibreSsl3X509*>(&certs.subject);
+    auto* const issuer = reinterpret_cast<LibreSsl3X509*>(&certs.issuer);
+
+    auto* context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, nullptr, subject, nullptr) == 1);
+    const auto checkIssued = reinterpret_cast<CheckIssuedFn>(context->callbacks[3]);
+    Require(checkIssued != nullptr);
+
+    Require(checkIssued(context, subject, issuer) == 1);
+    Require(checkIssued(nullptr, subject, issuer) == 1);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    certs.issuer.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+    certs.issuer.extensionFlags &= ~std::uint64_t{0x80};
+
+    certs.subject.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+    certs.subject.extensionFlags &= ~std::uint64_t{0x80};
+
+    certs.subjectIssuerName.canonEnc = certs.otherCanon.data();
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(checkIssued(nullptr, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    Param(context).flags |= 0x1;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    Require(Throws([&] { checkIssued(context, nullptr, issuer); }));
+    Require(Throws([&] { checkIssued(context, subject, nullptr); }));
+
+    void* const savedCallback = context->callbacks[1];
+    context->callbacks[1] = nullptr;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65);
+    context->callbacks[1] = savedCallback;
+
+    void* const savedParam = context->param;
+    context->param = nullptr;
+    Require(checkIssued(context, subject, issuer) == 0);
+    context->param = savedParam;
+    X509_STORE_CTX_free_nid_postfix(context);
+
+    auto* store = X509_STORE_new_nid_postfix();
+    Require(store != nullptr);
+    store->callbacks[1] = reinterpret_cast<void*>(TestVerifyCallback);
+    context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, store, subject, nullptr) == 1);
+    Param(context).flags |= 0x1;
+    gVerifyCallbackState = VerifyCallbackState{};
+    gVerifyCallbackState.returnValue = 1;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(gVerifyCallbackState.calls == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    certs.subjectIssuerName.canonEnc = certs.rootCanon.data();
+    certs.issuer.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(gVerifyCallbackState.calls == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+    X509_STORE_CTX_free_nid_postfix(context);
+    X509_STORE_free_nid_postfix(store);
+}
+
 }
 
 int main() {
@@ -740,10 +907,12 @@ int main() {
     TestStoreCallbacks();
     TestInheritStoreParam();
     TestInheritFailures();
+    TestInheritPolicies();
     TestAllocationFailures();
     TestSetBytesNulTermination();
     TestTimeNewBorrowedData();
     TestGuestPointers();
+    TestCheckIssued();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509_STORE_CTX tests passed");
     return 0;

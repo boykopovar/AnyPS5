@@ -13,6 +13,7 @@
 #include <set>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -108,6 +109,18 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
     } catch (const std::runtime_error&) {
         return;
     } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, location);
+}
+
+template <typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
         return;
     }
     Require(false, location);
@@ -398,7 +411,7 @@ void TestContextReferences() {
 }
 
 void TestSetSslCtx() {
-    RequireThrows([] { SSL_set_SSL_CTX_nid_postfix(nullptr, nullptr); });
+    RequireFault([] { SSL_set_SSL_CTX_nid_postfix(nullptr, nullptr); }, "SSL_set_SSL_CTX_nid_postfix");
     LibreSslCtx* initial = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslCtx* other = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(initial);
@@ -655,11 +668,33 @@ void TestDescriptors() {
     LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
     Require(SSL_get_fd_nid_postfix(ssl) == -1);
-    RequireThrows([] { SSL_get_fd_nid_postfix(nullptr); });
-    RequireThrows([] { SSL_set_fd_nid_postfix(nullptr, 3); });
+    RequireFault([] { SSL_get_fd_nid_postfix(nullptr); }, "SSL_get_fd_nid_postfix");
+    RequireFault([] { SSL_set_fd_nid_postfix(nullptr, 3); }, "SSL_set_fd_nid_postfix");
 
     Require(SSL_set_fd_nid_postfix(ssl, 7) == 1);
     RequireSocketBio(ssl, 7);
+    auto* socketBio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    int fd = 0;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == 7 && fd == 7);
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, nullptr) == 7);
+    fd = 13;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 13);
+    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, nullptr); });
+    RequireSocketBio(ssl, 13);
+    fd = 14;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
+    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    fd = 15;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
+    Require(socketBio->shutdown == 1 && socketBio->number == 15 && socketBio->initialized == 1);
+    socketBio->initialized = 0;
+    socketBio->flags = 1;
+    fd = 99;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == -1 && fd == 99);
+    fd = 16;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 16);
     Require(SSL_set_fd_nid_postfix(ssl, 12) == 1);
     RequireSocketBio(ssl, 12);
     Require(SSL_set_fd_nid_postfix(ssl, 0) == 1);
@@ -671,6 +706,14 @@ void TestDescriptors() {
     const auto* bio = static_cast<const LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
     Require(bio != nullptr && bio->initialized == 1 && bio->number == -1);
     Require(SSL_get_fd_nid_postfix(ssl) == -1);
+    auto* unconnected = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    char byte = 0;
+    Require(unconnected->method->read(unconnected, &byte, 1) == -1);
+    Require(unconnected->method->write(unconnected, "x", 1) == -1);
+    Require(BIO_puts_nid_postfix(unconnected, "x") == -1);
+    LibreSsl::Bio* created = BIO_new_nid_postfix(unconnected->method);
+    Require(created != nullptr && created->method == unconnected->method && created->initialized == 0);
+    Require(BIO_free_nid_postfix(created) == 1);
     Require(SSL_set_fd_nid_postfix(ssl, -5) == 1);
     Require(SSL_get_fd_nid_postfix(ssl) == -5);
 
@@ -693,7 +736,7 @@ void RequireBios(const LibreSslSsl* ssl, const void* read, const void* write) {
 }
 
 void TestSetBio() {
-    RequireThrows([] { SSL_set_bio_nid_postfix(nullptr, nullptr, nullptr); });
+    RequireFault([] { SSL_set_bio_nid_postfix(nullptr, nullptr, nullptr); }, "SSL_set_bio_nid_postfix");
     LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
     LibreSsl::Bio* first = LibreSslNewSocketBio_nid_no_patch(3);
@@ -735,6 +778,22 @@ void TestSetBio() {
     SSL_CTX_free_nid_postfix(ctx);
 }
 
+void TestNewSocketBioDescriptor() {
+    LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+    auto* bio = BIO_new_socket_nid_postfix(9, 0);
+    Require(bio != nullptr && IsLive(bio) && bio->method != nullptr && bio->method->type == BioTypeSocket);
+    SSL_set_bio_nid_postfix(ssl, bio, bio);
+    RequireBios(ssl, bio, bio);
+    Require(SSL_get_fd_nid_postfix(ssl) == 9);
+    int fd = 11;
+    Require(BIO_ctrl_nid_postfix(bio, 104, 0, &fd) == 1);
+    Require(SSL_get_fd_nid_postfix(ssl) == 11);
+    SSL_free_nid_postfix(ssl);
+    Require(!IsLive(bio));
+    SSL_CTX_free_nid_postfix(ctx);
+}
+
 }
 
 int main() {
@@ -754,6 +813,7 @@ int main() {
     Run(TestInheritedLists);
     Run(TestDescriptors);
     Run(TestSetBio);
+    Run(TestNewSocketBioDescriptor);
     Require(live.empty());
     std::puts("libSceLibreSsl SSL lifecycle tests passed");
     return 0;

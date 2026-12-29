@@ -273,10 +273,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     }
     if (!pixelResult.stencilReferences.empty()) {
         Require(pixelResult.stencilReferenceDword * sizeof(std::uint32_t) + sizeof(std::uint32_t) == pixelResult.pushConstants.size(), "dynamic reference is not reserved after the stage payload");
-        for (std::size_t cursor = 5; cursor < pixelResult.spirv.size();) {
-            const auto count = pixelResult.spirv[cursor] >> 16u;
-            Require(count != 0u && count <= pixelResult.spirv.size() - cursor, "invalid materialized replay module");
-            Require((pixelResult.spirv[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
+        const auto words = pixelResult.spirv.Words();
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            Require(count != 0u && count <= words.size() - cursor, "invalid materialized replay module");
+            Require((words[cursor] & 0xffffu) != spv::OpSpecConstant, "expected reference remains a pipeline specialization");
             cursor += count;
         }
     }
@@ -360,10 +361,9 @@ int main() {
         };
         Draw(*device, alternating, exported, replace(), 6u, 2u, false, largeDepth, {}, followingVertices, VertexCode, {}, {}, true);
         Check(all, "a vertex buffer right after the stencil plane of a 512x256 depth target is replayed as a plain read");
-        // The draw puts a one-sample color target beside the four-sample depth target, which also needs truncated coverage reduction.
-        const auto& deviceContext = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        const auto limits = deviceContext.limits;
-        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & deviceContext.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const auto limits = context.limits;
+        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & context.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
             const auto ps4Depth = [&](AgcDriver::Graphics::State& state) {
                 largeDepth(state);
                 state.samples = 4u;
