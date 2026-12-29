@@ -110,6 +110,20 @@ static AllocationResult TestPlacement(Forward forward, const char* name) {
     }
 }
 
+static void TestImplementedDestructors() {
+    const NKWebKit::WtfAbi::String text = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>("text"));
+    const unsigned references = text.impl->refCount;
+
+    alignas(NKWebKit::IsoAbi::WebVTTCue) std::byte cueStorage[sizeof(NKWebKit::IsoAbi::WebVTTCue)];
+    auto* const cue = reinterpret_cast<NKWebKit::IsoAbi::WebVTTCue*>(cueStorage);
+    const NKWebKit::MediaAbi::MediaTime time{};
+    _ZN7WebCore12ISOWebVTTCueC1ERKN3WTF9MediaTimeES4_(cue, time, time);
+    cue->cueText = text;
+    Require(text.impl->refCount == references + 2);
+    reinterpret_cast<Release>(&_ZN7WebCore12ISOWebVTTCueD1Ev)(cue);
+    Require(text.impl->refCount == references);
+}
+
 static int FinishAllocationResults(const AllocationResult* results, std::size_t count) {
     std::size_t expectedStubs = 0;
     std::size_t implemented = 0;
@@ -145,7 +159,6 @@ int main() {
     RequireStub(&_ZN3JSC22FullGCActivityCallbackD2Ev);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC1ERNS_2VME);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC2ERNS_2VME);
-    RequireStub(&_ZN7WebCore12ISOWebVTTCueD1Ev);
     RequireStub(&_ZN7WebCore13MIMETypeCacheD1Ev);
     RequireStub(&_ZN7WebCore16HTMLMediaElement15clearMediaCacheERKN3WTF6StringENS1_8WallTimeE);
     RequireStub(&_ZN7WebCore26ISOProtectionSchemeInfoBoxD1Ev);
@@ -182,6 +195,8 @@ int main() {
     Require(reinterpret_cast<Value>(&WKUserMediaPermissionRequestAudioDeviceUIDs)() != nullptr);
     Require(reinterpret_cast<Value>(&WKUserMediaPermissionRequestVideoDeviceUIDs)() != nullptr);
     Require(WKMutableArrayCreate() != nullptr);
+
+    TestImplementedDestructors();
 
     const AllocationResult allocationResults[] = {
         TestAllocation(&_ZN7WebCore9GLContextnwEm, &_ZN7WebCore9GLContextdlEPv, "_ZN7WebCore9GLContextnwEm"),
