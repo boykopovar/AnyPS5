@@ -715,8 +715,8 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+void RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    if (self->state == 0) GuestFault_nid_no_patch(function);
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
@@ -2220,7 +2220,7 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERK16SceNpTitleSecret(NpTitleSecretObj
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1EPKvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
     const void* const* const vtable = &NpTitleSecretVtable[2];
     StoreObjectBytes(&self->vtable, &vtable, sizeof(vtable), __func__);
-    if (size != NP_TITLE_SECRET_SIZE) throw std::invalid_argument("sce::np::NpTitleSecret: the size is not 128");
+    if (size != NP_TITLE_SECRET_SIZE) GuestFault_nid_no_patch("sce::np::NpTitleSecret::NpTitleSecret");
     const auto secret = LoadSecret(data, __func__);
     StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
 }
@@ -2589,28 +2589,28 @@ void APS5_VABI _ZN3sce2np9EventFlag7DestroyEv(NpEventFlagObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag3SetEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Set: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Set");
     return NpResult(sceKernelSetEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4PollEmjPm(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Poll: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
     return NpResult(sceNpPollEventFlag(self->flag, pattern, mode, result));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4WaitEmjPmj(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result, std::uint32_t usec) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Wait: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
     KernelUseconds timeout = usec;
     return sceNpWaitEventFlag(self->flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag5ClearEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Clear: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
     return NpResult(sceKernelClearEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CancelEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
     int waiting = 0;
     return sceNpCancelEventFlag(self->flag, pattern, &waiting);
 }
