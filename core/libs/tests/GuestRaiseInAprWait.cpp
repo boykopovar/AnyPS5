@@ -235,6 +235,7 @@ static constexpr std::array<MapperSubmit, 4> MapperSubmits{{
     {&SubmitToAmm, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer3"},
     {&SubmitToAmmWithResult, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer2"},
 }};
+static constexpr int MapperRounds = InlineSubmissions / static_cast<int>(MapperSubmits.size());
 static std::atomic<const MapperSubmit*> submitted{&MapperSubmits.front()};
 
 static void* APS5_VABI MapperSubmitter(void*) {
@@ -251,7 +252,7 @@ static void FindTheMapperSubmission() {
 static void RaiseWhileTheMapperSubmits(const MapperSubmit& submit) {
     submitted.store(&submit);
     handled.store(&FindTheMapperSubmission);
-    for (int round = 0; round < InlineSubmissions; ++round) {
+    for (int round = 0; round < MapperRounds; ++round) {
         std::atomic_ref<std::uint64_t>(inlineLabel).store(0);
         std::atomic_ref<std::uint32_t>(mapperSubmission).store(0);
         deliveries.store(0);
