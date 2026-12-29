@@ -372,6 +372,10 @@ ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
 }
 
+bool HasStyleSheets(const Object* userContent) {
+    return userContent && !static_cast<const UserContentController*>(userContent)->userStyleSheets.empty();
+}
+
 void ThrowOnMainRunLoop(const FirstError& error) {
     if (error) DispatchOnMainRunLoop([error] { error.Throw(); });
 }
@@ -454,9 +458,11 @@ void PageLoader::Link::ForgetDocuments() {
     Drop(page->loader->provisionalLoad);
 }
 
-void PageLoader::Link::Deliver(std::function<void()> message) {
-    heldMessages.push_back(std::move(message));
-    DeliverHeldMessage();
+void PageLoader::Link::Dispatch(std::shared_ptr<Link> link, std::function<void()> message) {
+    DispatchOnMainRunLoop([link = std::move(link), message = std::move(message)] {
+        link->heldMessages.push_back(message);
+        link->DeliverHeldMessage();
+    });
 }
 
 void PageLoader::Link::DeliverHeldMessage() {
@@ -466,15 +472,27 @@ void PageLoader::Link::DeliverHeldMessage() {
     message();
 }
 
-PageLoader::MessageHold::MessageHold(std::shared_ptr<Link> link) : link(std::move(link)) {
-    if (!_ZN3WTF13isMainRunLoopEv()) DispatchOnMainRunLoop([link = this->link] { ++link->messageHolds; });
+void PageLoader::Link::Release(const std::shared_ptr<Link>& link) {
+    if (--link->messageHolds) return;
+    for (; link->pendingDeliveries < link->heldMessages.size(); ++link->pendingDeliveries) {
+        DispatchOnMainRunLoop([link] {
+            --link->pendingDeliveries;
+            link->DeliverHeldMessage();
+        });
+    }
+}
+
+PageLoader::MessageHold::MessageHold(std::vector<std::shared_ptr<Link>> links) : links(std::move(links)) {
+    if (_ZN3WTF13isMainRunLoopEv()) return;
+    DispatchOnMainRunLoop([links = this->links] {
+        for (const auto& link : links) ++link->messageHolds;
+    });
 }
 
 PageLoader::MessageHold::~MessageHold() noexcept(false) {
     if (_ZN3WTF13isMainRunLoopEv()) return;
-    DispatchOnMainRunLoop([link = std::move(link)] {
-        if (--link->messageHolds) return;
-        for (std::size_t index = 0; index < link->heldMessages.size(); ++index) DispatchOnMainRunLoop([link] { link->DeliverHeldMessage(); });
+    DispatchOnMainRunLoop([links = std::move(links)] {
+        for (const auto& link : links) Link::Release(link);
     });
 }
 
@@ -512,7 +530,9 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 
 void PageLoader::InitializeWebPage() {
     if (!hasRunningProcess()) return;
-    post([isFocused = page.view && page.view->isFocused](PageLoader& loader) { loader.didCreateMainFrame(isFocused); });
+    post([isFocused = page.view && page.view->isFocused, defaultEncoding = documentSettings().defaultEncoding](PageLoader& loader) {
+        loader.didCreateMainFrame(isFocused, defaultEncoding);
+    });
 }
 
 void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function) {
@@ -536,7 +556,7 @@ void PageLoader::LoadData(const std::vector<std::uint8_t>& data, const std::stri
     const bool isOnMainRunLoop = _ZN3WTF13isMainRunLoopEv();
     if (isOnMainRunLoop) Read(*load, baseURL, function);
 
-    const MessageHold hold(link);
+    const MessageHold hold({link});
     if (!hasRunningProcess()) launchProcess(function);
     load->navigation = Make<Navigation>(++lastNavigationID);
 
@@ -591,8 +611,13 @@ void PageLoader::Terminate() {
     if (!ended->running) return;
     const auto protectedPage = Retained<Page>::Share(&page);
     std::vector<Retained<Page>> pages;
-    for (auto* attached : ended->pages) pages.push_back(Retained<Page>::Share(attached));
+    std::vector<std::shared_ptr<Link>> links;
+    for (auto* attached : ended->pages) {
+        pages.push_back(Retained<Page>::Share(attached));
+        links.push_back(attached->loader->link);
+    }
 
+    const MessageHold hold(std::move(links));
     FirstError error;
     error.Keep([&ended] { ended->End(); });
     for (const auto& attached : pages) error.Keep([&attached] { attached->loader->disconnectFrame(); });
@@ -637,24 +662,25 @@ void PageLoader::AskWebPage(WebProcess::Answer answer, bool endsWithCommit) {
     if (!process->running) return DispatchOnMainRunLoop([answer = std::move(answer)] { answer(false); });
     const auto question = process->Ask(std::move(answer));
     if (isWebPageClosed) return;
-    dispatchInOrder([asked = std::weak_ptr(process), question] {
-        DispatchOnMainRunLoop([asked, question] {
+    dispatchInOrder([link = link, asked = std::weak_ptr(process), question] {
+        Link::Dispatch(link, [asked, question] {
             if (const auto answering = asked.lock()) answering->AnswerQuestion(question);
         });
     });
 }
 
-void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer) {
-    const bool isInProcess = shown && shown->process == process;
-    AskWebPage([shown = isInProcess ? shown->link : nullptr, answer = std::move(answer)](bool isFromWebPage) {
-        answer(isFromWebPage, isFromWebPage && shown ? shown->document.get() : nullptr);
-    }, true);
+bool PageLoader::HasUserStyle() const {
+    return HasStyleSheets(page.configuration->userContentController.Get());
 }
 
-void PageLoader::AskForCommittedDocument(DocumentAnswer answer) {
-    const auto committed = std::make_shared<Load>();
-    dispatchInOrder([link = link, committed] { *committed = link->document; });
-    AskWebPage([committed, answer = std::move(answer)](bool isFromWebPage) { answer(isFromWebPage, isFromWebPage ? committed->get() : nullptr); }, false);
+void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer, bool endsWithCommit) {
+    const auto read = std::make_shared<AskedDocument>();
+    if (shown && shown->process == process) {
+        dispatchInOrder([shown = shown->link, userContent = shown->page.configuration->userContentController, read] {
+            *read = {shown->document, shown->page ? shown->page->loader->provisionalLoad : nullptr, shown->emptyDocument, HasStyleSheets(userContent.Get())};
+        });
+    }
+    AskWebPage([read, answer = std::move(answer)](bool isFromWebPage) { answer(isFromWebPage, isFromWebPage ? *read : AskedDocument()); }, endsWithCommit);
 }
 
 void PageLoader::AskWebPageForText(std::function<void()> answerEmpty, const char* function) {
@@ -712,7 +738,7 @@ bool PageLoader::HasReadableWebPage() const {
 }
 
 void PageLoader::dispatchInOrder(std::function<void()> message) {
-    DispatchOnMainRunLoop([link = link, message = std::move(message)] { link->Deliver(message); });
+    Link::Dispatch(link, std::move(message));
 }
 
 void PageLoader::post(std::function<void(PageLoader&)> message) {
@@ -870,7 +896,7 @@ void PageLoader::setUpPolicyListener(const Load& load, FramePolicyListener& list
     if (activeListener) activeListener->Answer(FramePolicyListener::Decision::Ignore);
     activeListener = Retained<FramePolicyListener>::Share(&listener);
     listener.completionHandler = [link = link, load](FramePolicyListener& answered) {
-        const MessageHold hold(link);
+        const MessageHold hold({link});
         const auto protectedPage = Retained<Page>::Share(link->page);
         const auto protectedListener = Retained<FramePolicyListener>::Share(&answered);
         auto& loader = *protectedPage->loader;
@@ -909,7 +935,8 @@ void PageLoader::callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::
     if (function) function(&page, frame.Get(), nullptr, loaderClient->base.clientInfo);
 }
 
-void PageLoader::didCreateMainFrame(bool isFocused) {
+void PageLoader::didCreateMainFrame(bool isFocused, const std::u16string& defaultEncoding) {
+    link->emptyDocument = DecodeDocument({}, {}, defaultEncoding, true);
     page.mainFrame = Make<Frame>();
     page.mainFrame->frameID = NextFrameIdentifier();
     page.mainFrame->loadState = kFrameFinished;

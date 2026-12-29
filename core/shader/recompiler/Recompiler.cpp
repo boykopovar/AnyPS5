@@ -1149,6 +1149,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.supportedCapabilities = request.target.supportedCapabilities;
     targetOptions.supportedExtensions = request.target.supportedExtensions;
     targetOptions.nonConstantImageOffsets = request.target.nonConstantImageOffsets;
+    targetOptions.texelOffsetLimits = request.target.texelOffsetLimits;
     targetOptions.shaderImageMinLod = request.target.shaderImageMinLod;
     targetOptions.narrowSubgroupClock = request.target.narrowSubgroupClock;
     targetOptions.float64DenormPreserve = request.target.float64DenormPreserve;
@@ -1289,6 +1290,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
+    result.orderedAppend = emitted.orderedAppend;
     result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
@@ -1610,6 +1612,10 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(target.maxWorkgroupInvocations);
     put(target.maxWorkgroupSharedMemoryBytes);
     put(target.nonConstantImageOffsets);
+    if (target.texelOffsetLimits != TexelOffsetLimits{}) {
+        for (const auto limit : {target.texelOffsetLimits.minSample, target.texelOffsetLimits.maxSample, target.texelOffsetLimits.minGather, target.texelOffsetLimits.maxGather}) put(static_cast<std::uint32_t>(limit));
+        put(std::bit_cast<std::uint32_t>(target.texelOffsetLimits.maxLodBias));
+    }
     const auto features = RecompileCacheKey::FeatureDigest(target);
     put(features[0]);
     put(features[1]);
@@ -2097,6 +2103,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,
+        .orderedAppend = artifact.orderedAppend,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,

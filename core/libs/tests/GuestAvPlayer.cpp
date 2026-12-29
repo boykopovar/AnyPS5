@@ -1850,6 +1850,53 @@ std::vector<std::size_t> FindBoxes(std::span<const std::uint8_t> movie, std::str
     return found;
 }
 
+void TestVariableDurationVideoSeek() {
+    std::vector<std::uint8_t> movie(AnamorphicMovie.begin(), AnamorphicMovie.end());
+    const auto box = [&](std::string_view name) {
+        const auto boxes = FindBoxes(movie, name);
+        Check(boxes.size() == 1, "unexpected variable-duration fixture layout");
+        return boxes.front();
+    };
+    const auto read = [&](std::size_t at) {
+        return std::uint32_t{movie[at]} << 24 | std::uint32_t{movie[at + 1]} << 16 | std::uint32_t{movie[at + 2]} << 8 | movie[at + 3];
+    };
+    const auto write = [&](std::size_t at, std::uint32_t value) {
+        for (std::size_t byte = 0; byte < 4; ++byte) movie[at + byte] = static_cast<std::uint8_t>(value >> (24 - 8 * byte));
+    };
+    const auto stts = box("stts");
+    Check(box("mdat") < box("moov") && read(box("mdhd") + 20) == 15360, "unexpected video time base or layout");
+    Check(read(stts) == 24 && read(stts + 12) == 1 && read(stts + 16) == 3 && read(stts + 20) == 512, "unexpected video sample timing");
+    const std::array containers{box("moov"), box("trak"), box("mdia"), box("minf"), box("stbl"), stts};
+    movie.insert(movie.begin() + stts + 24, 8, 0);
+    for (const auto at : containers) write(at, read(at) + 8);
+    write(stts + 12, 2);
+    write(stts + 16, 1);
+    write(stts + 20, 768);
+    write(stts + 24, 2);
+    write(stts + 28, 384);
+    {
+        std::ofstream file("app0/avplayer-variable.mp4", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write variable-duration movie");
+    }
+    for (const auto position : {40u, 50u, 74u, 75u}) {
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "variable-duration init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer-variable.mp4") == 0, "variable-duration add source failed");
+        Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "variable-duration enable video failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "variable-duration no-sync mode rejected");
+        Check(sceAvPlayerJumpToTime(player, position) == 0, "variable-duration jump failed");
+        Check(sceAvPlayerStart(player) == 0, "variable-duration start failed");
+        AvPlayerFrameInfoEx frame{};
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after variable-duration jump");
+        const auto expected = position < 50 ? 0u : position < 75 ? 50u : 75u;
+        Check(frame.timestamp == expected, "jump to " + std::to_string(position) + " ms returned frame at " + std::to_string(frame.timestamp));
+        Check(sceAvPlayerClose(player) == 0, "variable-duration close failed");
+    }
+}
+
 void TestCoarseVideoTimeBaseOrigin() {
     auto movie = Movie;
     const auto read = [&](std::size_t at) {
@@ -2180,6 +2227,52 @@ void TestLoopWarningSharedByStreams() {
     Check(WaitFor([&] { return events.Seen(EventPause); }), "shared loop timing pause event missing");
     Check(events.Count(EventWarning, LoopingBack) == 1, "audio and video reported the same loop more than once");
     Check(sceAvPlayerClose(player) == 0, "shared loop timing close failed");
+}
+
+void TestAudioJoinsLoopingVideo(std::uint32_t syncMode) {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "late audio init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "late audio source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "late audio ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "late audio video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "late audio audio failed");
+    Check(sceAvPlayerSetAvSyncMode(player, syncMode) == 0, "late audio sync mode failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "late audio looping failed");
+    Check(sceAvPlayerStart(player) == 0, "late audio start failed");
+    AvPlayerFrameInfoEx frame{};
+    AvPlayerFrameInfo sound{};
+    std::uint64_t lastVideo = 0;
+    int passes = 0;
+    const auto pullVideo = [&] {
+        if (!sceAvPlayerGetVideoDataEx(player, &frame)) return false;
+        CheckVideoFrame(frame);
+        if (frame.timestamp < lastVideo) ++passes;
+        lastVideo = frame.timestamp;
+        return true;
+    };
+    constexpr int skippedPasses = 4;
+    Check(WaitFor([&] {
+        pullVideo();
+        return passes == skippedPasses && FrameIndex(lastVideo) >= FrameCount / 2;
+    }, 15000), "late audio video did not loop");
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "late audio missing");
+    CheckEnglishAudio(sound);
+    if (syncMode == 0) Check(sound.timestamp + 150 >= lastVideo, "audio of a skipped pass was handed out at " + std::to_string(sound.timestamp) + " ms with the picture at " + std::to_string(lastVideo) + " ms");
+    std::uint64_t lastSound = sound.timestamp;
+    int soundPasses = 0;
+    Check(WaitFor([&] {
+        if (soundPasses <= passes - skippedPasses && sceAvPlayerGetAudioData(player, &sound)) {
+            CheckEnglishAudio(sound);
+            if (sound.timestamp < lastSound) ++soundPasses;
+            lastSound = sound.timestamp;
+        }
+        pullVideo();
+        return passes >= skippedPasses + 2;
+    }, 4000), "picture stopped after audio joined a looping video");
+    Check(soundPasses >= 1 && soundPasses <= 3, "audio did not stay with the looping video");
+    Check(sceAvPlayerClose(player) == 0, "late audio close failed");
 }
 
 void TestLoopWarningWaitsForOldPassAudio() {
@@ -3601,6 +3694,13 @@ int main(int argc, char** argv) {
             std::puts("AvPlayer paused first video tests passed");
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--audio-joins-loop") == 0) {
+            WriteMovie();
+            TestAudioJoinsLoopingVideo(0);
+            TestAudioJoinsLoopingVideo(1);
+            std::puts("AvPlayer audio joining a loop tests passed");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--buffer-wait-accuracy") == 0) {
             WriteMovie();
             TestBufferWaitAccuracy();
@@ -3623,6 +3723,7 @@ int main(int argc, char** argv) {
         TestSeekDuringStreamChange();
         TestExtendedExports();
         TestSampleAspect();
+        TestVariableDurationVideoSeek();
         TestFullRangeVideo();
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();

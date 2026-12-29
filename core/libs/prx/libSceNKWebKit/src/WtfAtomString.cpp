@@ -75,6 +75,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceNKWebKit/include/WtfAtomStringExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
@@ -149,7 +150,8 @@ struct AtomEqual {
     }
 };
 
-thread_local bool hasTableEnded = false;
+struct HasTableEndedTag;
+using HasTableEnded = HostThreadSlot<bool, HasTableEndedTag>;
 
 class AtomTable {
 public:
@@ -162,7 +164,7 @@ public:
             for (StringImpl* impl : released) FreeStringImpl(impl);
         }
         unmarkAtoms();
-        hasTableEnded = true;
+        HasTableEnded::Set(true);
     }
 
     StringImpl* Find(const StringView& view) const {
@@ -212,11 +214,13 @@ private:
 };
 
 struct AtomTableTag;
+struct LateAtomTableTag;
+using LateAtomTable = HostThreadSlot<AtomTable*, LateAtomTableTag>;
 
 AtomTable& CurrentAtomTable() {
-    if (!hasTableEnded) return HostThreadLocal<AtomTable, AtomTableTag>();
-    thread_local AtomTable* const lateTable = new AtomTable;
-    return *lateTable;
+    if (!HasTableEnded::Get()) return HostThreadLocal<AtomTable, AtomTableTag>();
+    if (!LateAtomTable::Get()) LateAtomTable::Set(new AtomTable);
+    return *LateAtomTable::Get();
 }
 
 String Retained(StringImpl* impl) {
