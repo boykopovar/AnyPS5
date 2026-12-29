@@ -433,10 +433,8 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
     FontRenderSurface localSurface{};
     FontStyleFrame localFrame{};
     bool hasFrame = false;
-    bool inputValid = true;
-    if (!surface || !Font::CopyInGuest(localSurface, surface)) {
-        inputValid = false;
-    } else if ((localSurface.styleFlag & 0x1) != 0) {
+    bool inputValid = !surface || Font::CopyInGuest(localSurface, surface);
+    if (inputValid && (localSurface.styleFlag & 0x1) != 0) {
         const auto* systemUse = reinterpret_cast<const RenderSurfaceSystemUse*>(localSurface.reserved_q);
         if (systemUse->styleframe != nullptr) {
             if (!ReadStyleFramePrefix(systemUse->styleframe, localFrame)) {
