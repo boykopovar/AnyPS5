@@ -247,6 +247,8 @@ void TreeBuilder::processStartTagInBody(Token& token) {
     case TagName::frameset: {
         if (!tree.OpenElements().HasBodyElement() || tree.OpenElements().HasOnlyOneElement() || !isFramesetAllowed) return;
         Dom::Element& body = tree.OpenElements().BodyElement();
+        const Dom::Document& document = Dom::DocumentOf(body);
+        if (const auto& willRemoveBody = Dom::ParserEnvironmentOf(document).willRemoveBody) willRemoveBody(document);
         if (body.parentNode) Dom::ParserRemoveChild(*body.parentNode, body);
         tree.OpenElements().PopUntil(body);
         tree.OpenElements().PopBody();

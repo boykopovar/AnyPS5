@@ -447,6 +447,34 @@ void TestThreadExit() {
     Require(atom.impl == survivor.impl && IsAtom(atom, "survivor"));
 }
 
+struct AtomsAfterTheTable {
+    ~AtomsAfterTheTable() {
+        if (!late) return;
+        static_cast<void>(ThreadExitMemory());
+        for (int index = 0; index < 2000; ++index) {
+            const auto text = "late" + std::to_string(index);
+            const String atom = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes(text.c_str()), text.size());
+            Require(IsAtom(atom, text));
+            Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(Bytes(text.c_str()), text.size()).impl == atom.impl);
+        }
+        *late = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("survivor"), 8);
+        Require(late->impl != early.impl && IsAtom(*late, "survivor"));
+    }
+
+    String early;
+    String* late = nullptr;
+};
+
+void TestAtomsAfterTheTable() {
+    String late;
+    std::thread([&] {
+        auto& atoms = HostThreadLocal<AtomsAfterTheTable, AtomsAfterTheTable>();
+        atoms.early = _ZN3WTF14AtomStringImpl3addEPKhj(Bytes("survivor"), 8);
+        atoms.late = &late;
+    }).join();
+    Require(EqualsLiteral(late.impl, "survivor") && late.impl->refCount == 2);
+}
+
 void TestStaticString() {
     static const StringImpl literal{1, 12, "static atom!", StringImplIs8Bit};
     const String atom = _ZN3WTF14AtomStringImpl3addEPKNS_10StringImpl16StaticStringImplE(&literal);
@@ -510,6 +538,7 @@ int main() {
     TestTextAtTheEndOfMemory("end of a page");
     TestTextAtTheEndOfMemory(std::string(300, 'x') + "end of a page");
     TestThreadExit();
+    TestAtomsAfterTheTable();
     TestStaticString();
     TestSymbol();
     TestNumbers();

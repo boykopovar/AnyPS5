@@ -69,9 +69,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -109,6 +111,7 @@ struct WebProcess {
     }
 
 private:
+    std::mutex questionsMutex;
     std::map<std::uint64_t, Answer> openQuestions;
     std::uint64_t lastQuestion = 0;
 };
@@ -121,6 +124,7 @@ struct DocumentLoad {
     DocumentSettings settings;
     LoadedDocument content;
     bool usesNetwork = false;
+    bool isBlobOfShownDocument = false;
 };
 
 class PageLoader {
@@ -168,10 +172,12 @@ private:
         Page* page;
         Load document;
         std::size_t messageHolds = 0;
-        std::vector<std::function<void()>> heldMessages;
+        std::deque<std::function<void()>> heldMessages;
 
         void Show(Load load);
         void ForgetDocuments();
+        void Deliver(std::function<void()> message);
+        void DeliverHeldMessage();
     };
 
     class MessageHold {
@@ -193,6 +199,7 @@ private:
 
     DocumentSettings documentSettings() const;
     bool hasRunningProcess() const;
+    void dispatchInOrder(std::function<void()> message);
     void post(std::function<void(PageLoader&)> message);
     void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
@@ -204,7 +211,7 @@ private:
     void resetStateAfterProcessExited();
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
-    bool swapsProcess(const std::string& address) const;
+    bool swapsProcess(const DocumentLoad& load) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
@@ -242,6 +249,7 @@ private:
     std::shared_ptr<Link> link;
     Retained<FramePolicyListener> activeListener;
     std::uint64_t lastNavigationID = 0;
+    std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
 
