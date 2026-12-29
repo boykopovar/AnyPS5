@@ -4650,7 +4650,7 @@ void ShaderResources::reportDescriptorCaches() const {
     const auto descriptors = context.descriptorCache != nullptr ? context.descriptorCache->Counters() : DescriptorCache::Stats{};
     const auto samplerHits = context.samplerCache != nullptr ? context.samplerCache->Hits() : 0;
     const auto samplerMisses = context.samplerCache != nullptr ? context.samplerCache->Misses() : 0;
-    AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
+    AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu (%llu released ones again) from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.releasedHits), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
 }
 
 constexpr std::size_t CompactTableKeyWords = 8192;
@@ -7526,6 +7526,8 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     };
     if (!fits) return allocateDedicated();
     auto& chain = updateAfterBind ? updateAfterBindPools : pools;
+    const auto chainLayout = layoutFlags.contains(layout) ? layout : VK_NULL_HANDLE;
+    if (SetAllocation taken; takeReleased({chainLayout, variableCount, updateAfterBind}, taken)) return taken;
     for (std::size_t index = chain.size(); index != 0; --index) {
         auto& pool = chain[index - 1];
         if (pool.exhausted) continue;
@@ -7535,7 +7537,7 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
         if (result == VK_SUCCESS) {
             ++stats.sets;
             ++pool.liveSets;
-            return {set, pool.handle, index - 1, updateAfterBind, VK_NULL_HANDLE, {}, variableCount, {}};
+            return {set, pool.handle, index - 1, updateAfterBind, VK_NULL_HANDLE, {}, variableCount, {}, chainLayout};
         }
         if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) Check(result, "vkAllocateDescriptorSets");
         pool.exhausted = true;
@@ -7565,7 +7567,44 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     Check(allocate(context.device, &allocation, &set), "vkAllocateDescriptorSets");
     chain.back().liveSets = 1;
     ++stats.sets;
-    return {set, pool, chain.size() - 1, updateAfterBind, VK_NULL_HANDLE, {}, variableCount, {}};
+    return {set, pool, chain.size() - 1, updateAfterBind, VK_NULL_HANDLE, {}, variableCount, {}, chainLayout};
+}
+
+std::size_t DescriptorCache::ReleasedKeyHash::operator()(const ReleasedKey& key) const noexcept {
+    const std::uint64_t variant = (key.variableCount.has_value() ? std::uint64_t{*key.variableCount} + 1u : 0u) * 2u + (key.updateAfterBind ? 1u : 0u);
+    return std::hash<VkDescriptorSetLayout>{}(key.layout) ^ static_cast<std::size_t>(variant * 0x9e3779b97f4a7c15ull);
+}
+
+bool DescriptorCache::takeReleased(const ReleasedKey& key, SetAllocation& taken) noexcept {
+    if (key.layout == VK_NULL_HANDLE || RuntimeSwitches::Set(RuntimeSwitch::NoReleasedSets)) return false;
+    const auto found = released.find(key);
+    if (found == released.end()) return false;
+    auto& chain = key.updateAfterBind ? updateAfterBindPools : pools;
+    while (!found->second.empty()) {
+        const auto candidate = found->second.back();
+        found->second.pop_back();
+        auto& pool = chain[candidate.poolIndex];
+        if (pool.resets != candidate.resets) continue;
+        ++pool.liveSets;
+        ++stats.sets;
+        ++stats.releasedHits;
+        taken.set = candidate.set;
+        taken.pool = pool.handle;
+        taken.poolIndex = candidate.poolIndex;
+        taken.updateAfterBind = key.updateAfterBind;
+        taken.variableCount = key.variableCount;
+        taken.chainLayout = key.layout;
+        return true;
+    }
+    return false;
+}
+
+void DescriptorCache::keepReleased(const SetAllocation& allocation, std::uint64_t resets) noexcept {
+    if (allocation.chainLayout == VK_NULL_HANDLE || freeDescriptorSets != nullptr || RuntimeSwitches::Set(RuntimeSwitch::NoReleasedSets)) return;
+    try {
+        released[{allocation.chainLayout, allocation.variableCount, allocation.updateAfterBind}].push_back({allocation.set, allocation.poolIndex, resets});
+    } catch (const std::bad_alloc&) {
+    }
 }
 
 bool DescriptorCache::TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken) {
@@ -7686,9 +7725,13 @@ void DescriptorCache::release(const SetAllocation& allocation, std::shared_ptr<c
     auto& pool = chain[allocation.poolIndex];
     if (pool.handle != allocation.pool || pool.liveSets == 0) std::terminate();
     if (freeDescriptorSets != nullptr && freeDescriptorSets(context.device, allocation.pool, 1, &allocation.set) != VK_SUCCESS) std::terminate();
-    if (--pool.liveSets != 0) return;
+    if (--pool.liveSets != 0) {
+        keepReleased(allocation, pool.resets);
+        return;
+    }
     if (resetPool(context.device, pool.handle, 0) != VK_SUCCESS) std::terminate();
     pool.exhausted = false;
+    ++pool.resets;
 }
 
 DescriptorCache::Stats DescriptorCache::Counters() const {

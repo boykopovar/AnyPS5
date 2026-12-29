@@ -176,6 +176,7 @@ public:
         std::vector<VkDescriptorPoolSize> sizes;
         std::optional<std::uint32_t> variableCount;
         std::shared_ptr<const TableDescriptors> table;
+        VkDescriptorSetLayout chainLayout = VK_NULL_HANDLE;
     };
     SetAllocation Allocate(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
@@ -191,6 +192,7 @@ public:
         std::uint64_t dedicatedPools = 0;
         std::uint64_t keptSets = 0;
         std::uint64_t reusedSets = 0;
+        std::uint64_t releasedHits = 0;
         std::size_t liveDedicatedPools = 0;
         std::size_t liveKept = 0;
         std::size_t recycledSets = 0;
@@ -212,7 +214,25 @@ private:
         VkDescriptorPool handle = VK_NULL_HANDLE;
         std::size_t liveSets = 0;
         bool exhausted = false;
+        std::uint64_t resets = 0;
     };
+    struct ReleasedKey {
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        std::optional<std::uint32_t> variableCount;
+        bool updateAfterBind = false;
+        bool operator==(const ReleasedKey&) const = default;
+    };
+    struct ReleasedKeyHash {
+        std::size_t operator()(const ReleasedKey& key) const noexcept;
+    };
+    struct ReleasedSet {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        std::size_t poolIndex = 0;
+        std::uint64_t resets = 0;
+    };
+    bool takeReleased(const ReleasedKey& key, SetAllocation& taken) noexcept;
+    void keepReleased(const SetAllocation& allocation, std::uint64_t resets) noexcept;
+    std::unordered_map<ReleasedKey, std::vector<ReleasedSet>, ReleasedKeyHash> released;
     std::vector<Pool> pools;
     std::vector<Pool> updateAfterBindPools;
     std::unordered_set<VkDescriptorPool> dedicated;

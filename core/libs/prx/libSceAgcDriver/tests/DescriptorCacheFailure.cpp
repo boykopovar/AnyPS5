@@ -45,7 +45,8 @@ struct VulkanObjects {
     bool failAfterLayout = false;
     bool failAfterPool = false;
     bool rejectChainPool = false;
-    std::array<bool, 32> poolUsed{};
+    std::uint32_t poolSets = 1;
+    std::array<std::uint32_t, 32> poolUsed{};
 } objects;
 
 void RequireTest(bool condition, const char* message) {
@@ -84,14 +85,14 @@ VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkDescriptorPool, const VkAlloc
 
 VKAPI_ATTR VkResult VKAPI_CALL AllocateSets(VkDevice, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* set) {
     auto& used = objects.poolUsed.at(reinterpret_cast<std::uintptr_t>(info->descriptorPool));
-    if (used) return VK_ERROR_OUT_OF_POOL_MEMORY;
-    used = true;
+    if (used == objects.poolSets) return VK_ERROR_OUT_OF_POOL_MEMORY;
+    ++used;
     *set = reinterpret_cast<VkDescriptorSet>(objects.next++);
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ResetPool(VkDevice, VkDescriptorPool pool, VkDescriptorPoolResetFlags) {
-    objects.poolUsed.at(reinterpret_cast<std::uintptr_t>(pool)) = false;
+    objects.poolUsed.at(reinterpret_cast<std::uintptr_t>(pool)) = 0;
     return VK_SUCCESS;
 }
 
@@ -217,6 +218,38 @@ bool KeptSetFailure() {
     std::printf("kept set: unowned=%u\n", objects.pools);
     return objects.layouts == 0 && objects.pools == 0;
 }
+
+bool ReleasedSetFailure() {
+    objects = {};
+    objects.poolSets = 2;
+    {
+        DescriptorCache cache(TestContext());
+        const auto layout = cache.Layout(key, std::span(&binding, 1));
+        const auto held = cache.Allocate(layout, std::span(&size, 1));
+        const auto released = cache.Allocate(layout, std::span(&size, 1));
+        const auto previous = std::set_terminate([] {
+            std::fputs("failed to recover from a released set allocation failure\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        });
+        failNextAllocation = true;
+        cache.Free(released);
+        const bool injected = !failNextAllocation;
+        failNextAllocation = false;
+        std::set_terminate(previous);
+        RequireTest(injected && objects.createdPools == 1, "keeping a released set did not meet the injected allocation failure");
+        const auto next = cache.Allocate(layout, std::span(&size, 1));
+        RequireTest(next.set != released.set && next.pool != held.pool && objects.createdPools == 2, "a released set that could not be kept was handed out");
+        cache.Free(held);
+        const auto recovered = cache.Allocate(layout, std::span(&size, 1));
+        cache.Free(recovered);
+        const auto again = cache.Allocate(layout, std::span(&size, 1));
+        RequireTest(again.set == recovered.set && cache.Counters().releasedHits == 1 && objects.createdPools == 2, "released sets were not kept once the list could allocate");
+        cache.Free(again);
+        cache.Free(next);
+    }
+    std::printf("released set: unowned=%u\n", objects.pools);
+    return objects.layouts == 0 && objects.pools == 0;
+}
 }
 
 int main() {
@@ -240,6 +273,7 @@ int main() {
         for (const bool grow : {false, true}) if (!PoolFailure(updateAfterBind, grow)) ++failures;
     }
     if (!KeptSetFailure()) ++failures;
+    if (!ReleasedSetFailure()) ++failures;
     if (!LayoutBindingFlags()) ++failures;
     return failures == 0 ? 0 : 1;
 }
