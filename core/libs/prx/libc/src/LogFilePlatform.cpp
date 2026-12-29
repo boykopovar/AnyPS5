@@ -22,8 +22,6 @@ namespace log_file {
 
 namespace {
 
-constexpr const char VariableName[] = "ANYPS5_LOG_FILE";
-
 #ifdef _WIN32
 
 HANDLE g_diverted[3] = {nullptr, nullptr, nullptr};
@@ -171,7 +169,38 @@ void WriteStandardDirect(int standard, const char* text, std::size_t length) {
     WriteFile(handle, text, static_cast<DWORD>(length), &written, nullptr);
 }
 
-bool ReadVariable(std::string& value) {
+extern "C" bool LogFileWriteStreamWhole_nid_no_patch(std::FILE* stream, const char* text, std::size_t length) {
+    const int descriptor = _fileno(stream);
+    if (descriptor < 0) return false;
+    std::string translated;
+    translated.reserve(length + static_cast<std::size_t>(std::count(text, text + length, '\n')));
+    for (std::size_t index = 0; index < length; ++index) {
+        if (text[index] == '\n') translated.push_back('\r');
+        translated.push_back(text[index]);
+    }
+    _lock_file(stream);
+    const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(descriptor));
+    const bool binary = Translation(descriptor) == _O_BINARY;
+    const bool written = std::fflush(stream) == 0 && Valid(handle) && (binary ? WriteAll(reinterpret_cast<Handle>(handle), text, length) : WriteAll(reinterpret_cast<Handle>(handle), translated.data(), translated.size()));
+    _unlock_file(stream);
+    return written;
+}
+
+bool ReadVariable(const char* name, std::string& value) {
+    const std::wstring wideName(name, name + std::strlen(name));
+    const DWORD size = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0);
+    if (size <= 1) return false;
+    std::wstring wide(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(wideName.c_str(), wide.data(), size);
+    if (length == 0 || length >= size) return false;
+    wide.resize(length);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    value.assign(static_cast<std::size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), value.data(), bytes, nullptr, nullptr);
+    return true;
+}
+
+bool ReadPathVariable(std::string& value) {
     const DWORD size = GetEnvironmentVariableW(L"ANYPS5_LOG_FILE", nullptr, 0);
     if (size <= 1) return false;
     std::wstring wide(size, L'\0');
@@ -216,7 +245,7 @@ bool WriteAll(Handle destination, const char* data, std::size_t length) {
     std::size_t done = 0;
     while (done < length) {
         DWORD written = 0;
-        if (!WriteFile(reinterpret_cast<HANDLE>(destination), data + done, static_cast<DWORD>(std::min<std::size_t>(length - done, 1u << 20)), &written, nullptr) || written == 0) return false;
+        if (!WriteFile(reinterpret_cast<HANDLE>(destination), data + done, static_cast<DWORD>(std::min<std::size_t>(length - done, MAXDWORD)), &written, nullptr) || written == 0) return false;
         done += written;
     }
     return true;
@@ -224,6 +253,20 @@ bool WriteAll(Handle destination, const char* data, std::size_t length) {
 
 void Close(Handle handle) {
     if (handle != NoHandle) CloseHandle(reinterpret_cast<HANDLE>(handle));
+}
+
+std::uint64_t FileSize(Handle file) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(reinterpret_cast<HANDLE>(file), &size)) return 0;
+    return static_cast<std::uint64_t>(size.QuadPart);
+}
+
+bool RenameFile(const std::string& from, const std::string& to) {
+    return MoveFileExW(Widen(from).c_str(), Widen(to).c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+bool RemoveFile(const std::string& path) {
+    return DeleteFileW(Widen(path).c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 #else
@@ -285,6 +328,21 @@ void PauseMicroseconds(long microseconds) {
     ::nanosleep(&pause, nullptr);
 }
 
+extern "C" bool LogFileWriteStreamWhole_nid_no_patch(std::FILE* stream, const char* text, std::size_t length) {
+    flockfile(stream);
+    const int descriptor = fileno(stream);
+    bool written = std::fflush(stream) == 0 && descriptor >= 0;
+    std::size_t done = 0;
+    while (written && done < length) {
+        const ssize_t result = ::write(descriptor, text + done, length - done);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) written = false;
+        else done += static_cast<std::size_t>(result);
+    }
+    funlockfile(stream);
+    return written;
+}
+
 void WriteStandardDirect(int standard, const char* text, std::size_t length) {
     const int kept = standard == StandardError ? HostStandardError_nid_no_patch() : -1;
     const int descriptor = kept >= 0 ? kept : standard;
@@ -297,8 +355,15 @@ void WriteStandardDirect(int standard, const char* text, std::size_t length) {
     }
 }
 
-bool ReadVariable(std::string& value) {
-    const char* text = std::getenv(VariableName);
+bool ReadVariable(const char* name, std::string& value) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return false;
+    value = text;
+    return true;
+}
+
+bool ReadPathVariable(std::string& value) {
+    const char* text = std::getenv("ANYPS5_LOG_FILE");
     if (text == nullptr || *text == '\0') return false;
     value = text;
     return true;
@@ -348,6 +413,20 @@ bool WriteAll(Handle destination, const char* data, std::size_t length) {
 
 void Close(Handle handle) {
     if (handle != NoHandle) ::close(static_cast<int>(handle));
+}
+
+std::uint64_t FileSize(Handle file) {
+    struct stat information{};
+    if (::fstat(static_cast<int>(file), &information) != 0) return 0;
+    return static_cast<std::uint64_t>(information.st_size);
+}
+
+bool RenameFile(const std::string& from, const std::string& to) {
+    return ::rename(from.c_str(), to.c_str()) == 0;
+}
+
+bool RemoveFile(const std::string& path) {
+    return ::unlink(path.c_str()) == 0 || errno == ENOENT;
 }
 
 #endif

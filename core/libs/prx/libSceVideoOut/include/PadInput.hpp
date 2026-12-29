@@ -25,6 +25,9 @@ class DisplayWindow;
 
 class PadInput {
 public:
+    static constexpr std::size_t HostOutputs = SDL_CONTROLLER_BUTTON_MAX + SDL_CONTROLLER_AXIS_MAX;
+    static_assert(HostOutputs <= 32);
+
     PadInput();
     ~PadInput();
     PadInput(const PadInput&) = delete;
@@ -41,6 +44,9 @@ private:
         SDL_GameController* controller = nullptr;
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
+        std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;
         PadOutputState outputState{};
         bool outputPending = false;
@@ -49,6 +55,7 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
+        bool touchFromButton = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
         AgcDriver::PadKind kind = AgcDriver::PadKind::Unknown;
@@ -65,10 +72,15 @@ private:
     void watchInputMapping(std::string titleId, Pad::InputMappingWatch watch);
     void publish(std::uint64_t frame, int slot);
     void setMouseMode(bool enabled);
+    void pauseMouseMode();
+    void showMouseModeStatus() const;
     void openAvailableControllers();
     void openController(int deviceIndex);
     void closeController(int slot);
-    PadInputState sampleController(int slot) const;
+    PadInputState sampleController(int slot);
+    void readHost(int slot);
+    void readBindings(int slot);
+    void readPolled(int slot, std::uint32_t outputs);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
@@ -94,6 +106,8 @@ private:
     Port0Presence::Mode port0Mode;
     Port0Presence::Presence port0;
     bool padCaptured = false;
+    bool controllerSubsystem = false;
+    bool mouseModePaused = false;
     bool hostFocusSynced = false;
     SDL_hid_device* haptics = nullptr;
     std::atomic<bool> hapticsRunning{false};

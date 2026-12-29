@@ -19,13 +19,8 @@ static void Require(bool condition) {
     }
 }
 
-static bool ThrowsSetFlipRate(int handle, int rate) {
-    try {
-        sceVideoOutSetFlipRate(handle, rate);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+static bool RefusesSetFlipRate(int handle, int rate) {
+    return sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
 static bool ThrowsVrrPeg(int handle, uint64_t arg1, uint64_t arg2) {
@@ -37,39 +32,10 @@ static bool ThrowsVrrPeg(int handle, uint64_t arg1, uint64_t arg2) {
     return false;
 }
 
-static bool ThrowsVrrUnpeg(int handle) {
-    try {
-        sceVideoOutVrrUnpegFromFixedRate(handle);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 int main() {
     VideoOutTestEnvironment environment;
 
     Require(sceVideoOutAddVrrStatusFlagsPrivilege() == 0);
-
-    const int unopenedHandles[] = {-1, 0, 42, 9999, 0x7FFFFFFF};
-    for (const int unopened : unopenedHandles) {
-        for (const int rate : {-1, 0, 1, 2, 3, 60}) {
-            Require(ThrowsSetFlipRate(unopened, rate));
-        }
-        if (unopened == -1) {
-            Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
-            Require(sceVideoOutVrrPegToFixedRate(unopened, 1, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
-            Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 1) == VIDEO_OUT_ERROR_INVALID_HANDLE);
-            Require(sceVideoOutVrrPegToFixedRate(unopened, 60, 60) == VIDEO_OUT_ERROR_INVALID_HANDLE);
-            Require(sceVideoOutVrrUnpegFromFixedRate(unopened) == VIDEO_OUT_ERROR_INVALID_HANDLE);
-        } else {
-            Require(ThrowsVrrPeg(unopened, 0, 0));
-            Require(ThrowsVrrPeg(unopened, 1, 0));
-            Require(ThrowsVrrPeg(unopened, 0, 1));
-            Require(ThrowsVrrPeg(unopened, 60, 60));
-            Require(ThrowsVrrUnpeg(unopened));
-        }
-    }
 
     int handle = 0;
     try {
@@ -81,11 +47,23 @@ int main() {
     }
     Require(handle > 0);
 
-    for (const int rate : {0, 1, 2}) {
+    const int unopenedHandles[] = {-1, 0, 42, 9999, 0x7FFFFFFF};
+    for (const int unopened : unopenedHandles) {
+        for (const int rate : {-1, 0, 1, 2, 3, 60}) {
+            Require(RefusesSetFlipRate(unopened, rate));
+        }
+        Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+        Require(sceVideoOutVrrPegToFixedRate(unopened, 1, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+        Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 1) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+        Require(sceVideoOutVrrPegToFixedRate(unopened, 60, 60) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+        Require(sceVideoOutVrrUnpegFromFixedRate(unopened) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+    }
+
+    for (const int rate : {0, 1, 2, 3}) {
         Require(sceVideoOutSetFlipRate(handle, rate) == 0);
     }
 
-    const int invalidRates[] = {-100, -60, -1, 3, 4, 5, 10, 30, 59, 60, 119, 120, 240, 1000, 0x7FFFFFFF};
+    const int invalidRates[] = {-100, -60, -1, 4, 5, 10, 30, 59, 60, 119, 120, 240, 1000, 0x7FFFFFFF};
     for (const int badRate : invalidRates) {
         Require(sceVideoOutSetFlipRate(handle, badRate) == VIDEO_OUT_ERROR_INVALID_VALUE);
     }
@@ -111,7 +89,7 @@ int main() {
     Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
     Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
 
-    for (const int rate : {0, 1, 2}) {
+    for (const int rate : {0, 1, 2, 3}) {
         Require(sceVideoOutSetFlipRate(handle, rate) == 0);
         Require(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == 0);
         Require(sceVideoOutVrrUnpegFromFixedRate(handle) == 0);
@@ -120,11 +98,11 @@ int main() {
     Require(sceVideoOutClose(handle) == 0);
 
     for (const int rate : {-1, 0, 1, 2, 3, 60}) {
-        Require(ThrowsSetFlipRate(handle, rate));
+        Require(RefusesSetFlipRate(handle, rate));
     }
-    Require(ThrowsVrrPeg(handle, 0, 0));
-    Require(ThrowsVrrPeg(handle, 1, 0));
-    Require(ThrowsVrrUnpeg(handle));
+    Require(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+    Require(sceVideoOutVrrPegToFixedRate(handle, 1, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
+    Require(sceVideoOutVrrUnpegFromFixedRate(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE);
 
     LibcRunShutdown_nid_postfix();
     return 0;

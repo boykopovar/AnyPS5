@@ -13,6 +13,8 @@ static const SharedExport SharedExports[] = {
     {"RSA_new", "kADEz2eAE7c"},
     {"RSA_free", "5zpup0URQoc"},
     {"RSA_size", "UukOy6kz+VM"},
+    {"EVP_CIPHER_CTX_init", "t3HY010u9lI"},
+    {"EVP_MD_CTX_init", "nxCPeDBLP5U"},
     {"RSA_flags", "7Qe-v+V94Ic"},
     {"RSA_public_encrypt", "VcKj43HAQDk"},
     {"RSA_public_decrypt", "X-ncAvI14sg"},
@@ -25,6 +27,17 @@ static const SharedExport SharedExports[] = {
     {"d2i_RSA_PUBKEY", "PFxpQ6lkQP0"},
     {"EVP_PKEY_get1_RSA", "5RBpaKVkWRQ"},
     {"PEM_read_RSAPrivateKey", "psMmvmdPKds"},
+    {"OBJ_create", "VvDiRHz3WQk"},
+    {"OBJ_cleanup", "ufDDnJvofro"},
+    {"CONF_modules_load_file", "88QdTuQS0oc"},
+    {"X509_print_ex", "CSQDgq2Ziug"},
+    {"ENGINE_ctrl_cmd", "6LCn0yJSOo0"},
+    {"ENGINE_finish", "dMbPuG5+zI4"},
+    {"ENGINE_free", "AzuirRhvygA"},
+    {"ENGINE_get_id", "s6NIjUCdhnM"},
+    {"ENGINE_init", "O1i2y1YXwew"},
+    {"ENGINE_load_private_key", "8WTNYVcLNFA"},
+    {"ENGINE_set_default", "nPlaotGlNnk"},
 };
 
 static bool EndsWith(const char* value, const char* suffix) {

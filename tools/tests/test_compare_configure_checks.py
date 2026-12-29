@@ -35,6 +35,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(before,{p.name:(p.read_bytes(),p.stat().st_mtime_ns) for p in self.root.iterdir()})
         self.assertEqual(self.run_tool(a,a).returncode,0)
 
+    def test_ignores_build_settings_when_probes_match(self):
+        before, after = self.root / "before.txt", self.root / "after.txt"
+        probe = "//Have include stdint.h\nHAVE_STDINT_H:INTERNAL=1\n"
+        before.write_text(probe + "CMAKE_C_COMPILER:FILEPATH=/opt/gcc\nBUILD_TESTING:BOOL=ON\n", encoding="utf-8")
+        after.write_text(probe + "CMAKE_C_COMPILER:FILEPATH=/opt/clang\nBUILD_TESTING:BOOL=OFF\n", encoding="utf-8")
+        result = self.run_tool(before, after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
+
     def test_empty_and_invalid_inputs(self):
         a,b=self.root/"a",self.root/"b"
         a.write_text("OPT:BOOL=ON\n",encoding="utf-8")
@@ -86,6 +95,17 @@ class Tests(unittest.TestCase):
             "after": {"value": "1", "help": "Test new help"},
         }])
 
+    def test_multiline_probe_help_change(self):
+        a, b = self.root / "a", self.root / "b"
+        for path, detail in ((a, "old"), (b, "new")):
+            path.write_text(f"//Test FEATURE\n//\\n{detail}\nFEATURE:INTERNAL=1\n", encoding="utf-8")
+        result = self.run_tool(a, b)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FEATURE", "before": {"value": "1", "help": "Test FEATURE\nold"},
+            "after": {"value": "1", "help": "Test FEATURE\nnew"},
+        }])
+
     def test_variable_probe_change_is_reported(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         for cache, value in ((baseline, "1"), (candidate, "")):
@@ -96,6 +116,36 @@ class Tests(unittest.TestCase):
         self.assertEqual((change["name"], change["before"]["value"], change["after"]["value"]),
                          ("HAVE_TIMEZONE", "1", ""))
 
+    def test_architecture_dependent_sizes_do_not_hide_compile_result_changes(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value in ((baseline, "TRUE"), (candidate, "FALSE")):
+            cache.write_text("//CHECK_TYPE_SIZE: sizeof(architecture_type)\nARCH_SIZE:INTERNAL=0\n"
+                             f"//Result of TRY_COMPILE\nCOMPILE_RESULT:INTERNAL={value}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "removed": [], "changed": [{
+                "name": "COMPILE_RESULT", "before": {"value": "TRUE", "help": "Result of TRY_COMPILE"},
+                "after": {"value": "FALSE", "help": "Result of TRY_COMPILE"},
+            }],
+        })
+        self.assertEqual(self.run_tool(baseline, baseline).returncode, 0)
+
+    def test_seed_omissions_can_be_added_or_removed(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_text("", encoding="utf-8")
+        candidate.write_text("//CHECK_TYPE_SIZE: sizeof(architecture_type)\nARCH_SIZE:INTERNAL=0\n"
+                             "//Result of TRY_COMPILE\nHAVE_ARCH_SIZE:INTERNAL=TRUE\n", encoding="utf-8")
+        entries = [{"name": "ARCH_SIZE", "value": "0", "help": "CHECK_TYPE_SIZE: sizeof(architecture_type)"},
+                   {"name": "HAVE_ARCH_SIZE", "value": "TRUE", "help": "Result of TRY_COMPILE"}]
+        for before, after, kind in ((baseline, candidate, "added"), (candidate, baseline, "removed")):
+            with self.subTest(kind=kind):
+                result = self.run_tool(before, after)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                expected = {"added": [], "removed": [], "changed": []}
+                expected[kind] = entries
+                self.assertEqual(json.loads(result.stdout), expected)
+
     def test_added_and_removed_are_sorted_by_name(self):
         a, b = self.root / "a", self.root / "b"
         a.write_text("//Test Z\nZ:INTERNAL=1\n//Test M\nM:INTERNAL=1\n//Test A\nA:INTERNAL=1\n", encoding="utf-8")
@@ -103,6 +153,55 @@ class Tests(unittest.TestCase):
         data = json.loads(self.run_tool(a, b).stdout)
         self.assertEqual([c["name"] for c in data["added"]], ["B", "Y"])
         self.assertEqual([c["name"] for c in data["removed"]], ["A", "M", "Z"])
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        a, b = self.root / "a", self.root / "b"
+        a.write_text("//Test A\nA:INTERNAL=1\n", encoding="utf-8")
+        b.write_text("//Test A\nA:INTERNAL=2\n", encoding="utf-8")
+        for before, after, code in ((a, b, 1), (a, a, 0)):
+            with self.subTest(code=code):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(before), str(after)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_prototype_definition_result_changes_are_compared(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value, control in ((baseline, "1", "before"), (candidate, "0", "after")):
+            cache.write_text("//Have correct prototype for puts\n"
+                             f"PUTS_PROTOTYPE:INTERNAL={value}\n"
+                             f"//Control\nSTRING_CONTROL:STRING={control}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "removed": [], "changed": [{
+                "name": "PUTS_PROTOTYPE",
+                "before": {"value": "1", "help": "Have correct prototype for puts"},
+                "after": {"value": "0", "help": "Have correct prototype for puts"},
+            }],
+        })
+
+    def test_nul_cache_input_is_rejected_in_either_operand(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        valid = b"//Test FIRST\nFIRST:INTERNAL=1\n"
+        invalid = valid + b"//Test SECOND\nSECOND:INTERNAL=a\0b\n"
+        for path in (baseline, candidate):
+            with self.subTest(path=path):
+                baseline.write_bytes(valid)
+                candidate.write_bytes(valid)
+                path.write_bytes(invalid)
+                result = self.run_tool(baseline, candidate)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{path}:4", result.stderr)
+                self.assertIn("NUL byte", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

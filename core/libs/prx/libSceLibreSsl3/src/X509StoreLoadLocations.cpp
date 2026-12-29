@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FileStream.hpp"
@@ -53,6 +54,7 @@ constexpr int IntegerType = 2;
 constexpr int BitStringType = 3;
 constexpr int OctetStringType = 4;
 constexpr int Utf8StringType = 12;
+constexpr int SequenceType = 16;
 constexpr int NumericStringType = 18;
 constexpr int PrintableStringType = 19;
 constexpr int T61StringType = 20;
@@ -317,7 +319,7 @@ void FreeString(Asn1String* value) {
 void FreeObject(const LibreSslAsn1Object* object) {
     if (!object) return;
     if (object->flags & ObjectDynamicData) free_nid_postfix(const_cast<unsigned char*>(object->data));
-    free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
+    if (object->flags & ObjectDynamic) free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
 }
 
 void FreeParameter(LibreSsl3Asn1Type* parameter) {
@@ -360,10 +362,7 @@ void FreeStack(const LibreSsl3Stack* stack, void (*release)(void*)) {
 void FreeExtension(void* element);
 
 void FreeName(LibreSslX509Name* name) {
-    if (!name) return;
-    FreeStack(reinterpret_cast<const LibreSsl3Stack*>(reinterpret_cast<const LibreSslStack*>(name->entries)), FreeNameEntry);
-    free_nid_postfix(name->canonEnc);
-    free_nid_postfix(name);
+    X509_NAME_free_nid_no_patch(name);
 }
 
 void FreeValidity(LibreSsl3X509Validity* validity) {
@@ -410,6 +409,18 @@ void FreeCertificate(CertificateObject* certificate) {
     free_nid_postfix(certificate);
 }
 
+}
+
+void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
+    FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
+}
+
+void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
+}
+
+namespace {
+
 LibreSsl3Stack* NewStack() {
     auto* stack = reinterpret_cast<LibreSsl3Stack*>(sk_new_nid_postfix(nullptr));
     if (!stack) PutAsn1Error(MallocFailure);
@@ -439,6 +450,7 @@ Asn1String* DecodeNameValue(const Tlv& value) {
 
 LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
     void* decoded = nullptr;
+    int typeId = value.tag;
     if (value.tag == NullTag) {
         if (!value.content.empty()) {
             PutAsn1Error(SequenceLengthMismatch);
@@ -452,6 +464,9 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         decoded = NewString(OctetStringType, value.content);
     } else if (value.tag == ObjectTag) {
         decoded = NewObject(value.content);
+    } else if (value.tag == SequenceTag) {
+        typeId = SequenceType;
+        decoded = NewString(SequenceType, value.encoded);
     } else if (IsStringTag(value.tag)) {
         decoded = NewString(value.tag, value.content);
     } else {
@@ -468,7 +483,7 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         PutAsn1Error(MallocFailure);
         return nullptr;
     }
-    type->type = value.tag;
+    type->type = typeId;
     type->value = decoded;
     return type;
 }
@@ -498,7 +513,12 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
             FreeAlgor(algor);
             return nullptr;
         }
-        algor->parameter = DecodeAnyType(parameter);
+        try {
+            algor->parameter = DecodeAnyType(parameter);
+        } catch (...) {
+            FreeAlgor(algor);
+            throw;
+        }
         if (!algor->parameter) {
             FreeAlgor(algor);
             return nullptr;
@@ -557,7 +577,12 @@ LibreSsl3X509Pubkey* DecodePubkey(std::span<const unsigned char>& input) {
         return nullptr;
     }
     std::span<const unsigned char> body = sequence.content;
-    pubkey->algor = DecodeAlgor(body);
+    try {
+        pubkey->algor = DecodeAlgor(body);
+    } catch (...) {
+        free_nid_postfix(pubkey);
+        throw;
+    }
     if (!pubkey->algor) {
         free_nid_postfix(pubkey);
         return nullptr;
@@ -972,142 +997,147 @@ LibreSsl3CertificateInfo* DecodeCertificateInfo(const Tlv& tbs) {
         PutAsn1Error(MallocFailure);
         return nullptr;
     }
-    std::span<const unsigned char> body = tbs.content;
-    if (!body.empty() && body.front() == VersionTag) {
-        Tlv version;
-        if (!Next(body, VersionTag, version)) {
-            free_nid_postfix(info);
-            return nullptr;
+    try {
+        std::span<const unsigned char> body = tbs.content;
+        if (!body.empty() && body.front() == VersionTag) {
+            Tlv version;
+            if (!Next(body, VersionTag, version)) {
+                free_nid_postfix(info);
+                return nullptr;
+            }
+            std::span<const unsigned char> versionBody = version.content;
+            Tlv integer;
+            if (!Next(versionBody, IntegerTag, integer)) {
+                free_nid_postfix(info);
+                return nullptr;
+            }
+            info->version = NewInteger(integer.encoded);
+            if (!info->version || !versionBody.empty()) {
+                if (info->version) PutAsn1Error(SequenceLengthMismatch);
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
         }
-        std::span<const unsigned char> versionBody = version.content;
-        Tlv integer;
-        if (!Next(versionBody, IntegerTag, integer)) {
-            free_nid_postfix(info);
-            return nullptr;
-        }
-        info->version = NewInteger(integer.encoded);
-        if (!info->version || !versionBody.empty()) {
-            if (info->version) PutAsn1Error(SequenceLengthMismatch);
+        Tlv serial;
+        if (!Next(body, IntegerTag, serial)) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-    }
-    Tlv serial;
-    if (!Next(body, IntegerTag, serial)) {
-        free_nid_postfix(info);
-        return nullptr;
-    }
-    info->serialNumber = NewInteger(serial.encoded);
-    if (!info->serialNumber) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    info->signature = DecodeAlgor(body);
-    if (!info->signature) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    Tlv issuer;
-    if (!Next(body, SequenceTag, issuer)) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    info->issuer = DecodeName(issuer.content);
-    if (!info->issuer) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    if (!StoreCanonicalName(static_cast<LibreSslX509Name*>(info->issuer), __func__)) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    info->validity = DecodeValidity(body);
-    if (!info->validity) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    Tlv subject;
-    if (!Next(body, SequenceTag, subject)) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    info->subject = DecodeName(subject.content);
-    if (!info->subject) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    if (!StoreCanonicalName(static_cast<LibreSslX509Name*>(info->subject), __func__)) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    info->key = DecodePubkey(body);
-    if (!info->key) {
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    if (!body.empty() && body.front() == IssuerUniqueIdTag) {
-        Tlv identifier;
-        if (!Next(body, IssuerUniqueIdTag, identifier)) {
+        info->serialNumber = NewInteger(serial.encoded);
+        if (!info->serialNumber) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-        info->issuerUid = NewBitString(identifier.content);
-        if (!info->issuerUid) {
+        info->signature = DecodeAlgor(body);
+        if (!info->signature) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-    }
-    if (!body.empty() && body.front() == SubjectUniqueIdTag) {
-        Tlv identifier;
-        if (!Next(body, SubjectUniqueIdTag, identifier)) {
+        Tlv issuer;
+        if (!Next(body, SequenceTag, issuer)) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-        info->subjectUid = NewBitString(identifier.content);
-        if (!info->subjectUid) {
+        info->issuer = DecodeName(issuer.content);
+        if (!info->issuer) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-    }
-    if (!body.empty() && body.front() == ExtensionsTag) {
-        Tlv wrapper;
-        if (!Next(body, ExtensionsTag, wrapper)) {
+        if (!StoreCanonicalName(static_cast<LibreSslX509Name*>(info->issuer), __func__)) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-        Tlv extensions;
-        std::span<const unsigned char> wrapperBody = wrapper.content;
-        if (!Next(wrapperBody, SequenceTag, extensions) || !wrapperBody.empty()) {
-            if (wrapperBody.empty()) PutAsn1Error(SequenceLengthMismatch);
+        info->validity = DecodeValidity(body);
+        if (!info->validity) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-        info->extensions = DecodeExtensions(extensions.content);
-        if (!info->extensions) {
+        Tlv subject;
+        if (!Next(body, SequenceTag, subject)) {
             FreeCertificateInfo(info);
             return nullptr;
         }
-    }
-    if (!body.empty()) {
-        PutAsn1Error(SequenceLengthMismatch);
+        info->subject = DecodeName(subject.content);
+        if (!info->subject) {
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        if (!StoreCanonicalName(static_cast<LibreSslX509Name*>(info->subject), __func__)) {
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        info->key = DecodePubkey(body);
+        if (!info->key) {
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        if (!body.empty() && body.front() == IssuerUniqueIdTag) {
+            Tlv identifier;
+            if (!Next(body, IssuerUniqueIdTag, identifier)) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+            info->issuerUid = NewBitString(identifier.content);
+            if (!info->issuerUid) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+        }
+        if (!body.empty() && body.front() == SubjectUniqueIdTag) {
+            Tlv identifier;
+            if (!Next(body, SubjectUniqueIdTag, identifier)) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+            info->subjectUid = NewBitString(identifier.content);
+            if (!info->subjectUid) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+        }
+        if (!body.empty() && body.front() == ExtensionsTag) {
+            Tlv wrapper;
+            if (!Next(body, ExtensionsTag, wrapper)) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+            Tlv extensions;
+            std::span<const unsigned char> wrapperBody = wrapper.content;
+            if (!Next(wrapperBody, SequenceTag, extensions) || !wrapperBody.empty()) {
+                if (wrapperBody.empty()) PutAsn1Error(SequenceLengthMismatch);
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+            info->extensions = DecodeExtensions(extensions.content);
+            if (!info->extensions) {
+                FreeCertificateInfo(info);
+                return nullptr;
+            }
+        }
+        if (!body.empty()) {
+            PutAsn1Error(SequenceLengthMismatch);
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        if (tbs.encoded.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            PutAsn1Error(TooLong);
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        auto* encoding = static_cast<unsigned char*>(malloc_nid_postfix(tbs.encoded.size()));
+        if (!encoding) {
+            PutAsn1Error(MallocFailure);
+            FreeCertificateInfo(info);
+            return nullptr;
+        }
+        std::memcpy(encoding, tbs.encoded.data(), tbs.encoded.size());
+        auto& stored = *reinterpret_cast<Encoding*>(info->encoding);
+        stored = {encoding, static_cast<std::int64_t>(tbs.encoded.size()), 0, 0};
+        return info;
+    } catch (...) {
         FreeCertificateInfo(info);
-        return nullptr;
+        throw;
     }
-    if (tbs.encoded.size() > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
-        PutAsn1Error(TooLong);
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    auto* encoding = static_cast<unsigned char*>(malloc_nid_postfix(tbs.encoded.size()));
-    if (!encoding) {
-        PutAsn1Error(MallocFailure);
-        FreeCertificateInfo(info);
-        return nullptr;
-    }
-    std::memcpy(encoding, tbs.encoded.data(), tbs.encoded.size());
-    auto& stored = *reinterpret_cast<Encoding*>(info->encoding);
-    stored = {encoding, static_cast<std::int64_t>(tbs.encoded.size()), 0, 0};
-    return info;
 }
 
 CertificateObject* DecodeCertificate(std::span<const unsigned char>& input) {
@@ -1121,38 +1151,43 @@ CertificateObject* DecodeCertificate(std::span<const unsigned char>& input) {
         PutAsn1Error(MallocFailure);
         return nullptr;
     }
-    certificate->certInfo = DecodeCertificateInfo(tbs);
-    if (!certificate->certInfo) {
-        free_nid_postfix(certificate);
-        return nullptr;
-    }
-    certificate->sigAlg = DecodeAlgor(body);
-    if (!certificate->sigAlg) {
-        FreeCertificateInfo(certificate->certInfo);
-        free_nid_postfix(certificate);
-        return nullptr;
-    }
-    Tlv signature;
-    if (!Next(body, BitStringTag, signature)) {
-        FreeCertificateInfo(certificate->certInfo);
-        FreeAlgor(certificate->sigAlg);
-        free_nid_postfix(certificate);
-        return nullptr;
-    }
-    certificate->signature = reinterpret_cast<LibreSsl3Asn1String*>(NewBitString(signature.content));
-    if (!certificate->signature) {
-        FreeCertificateInfo(certificate->certInfo);
-        FreeAlgor(certificate->sigAlg);
-        free_nid_postfix(certificate);
-        return nullptr;
-    }
-    if (!body.empty()) {
-        PutAsn1Error(SequenceLengthMismatch);
+    try {
+        certificate->certInfo = DecodeCertificateInfo(tbs);
+        if (!certificate->certInfo) {
+            free_nid_postfix(certificate);
+            return nullptr;
+        }
+        certificate->sigAlg = DecodeAlgor(body);
+        if (!certificate->sigAlg) {
+            FreeCertificateInfo(certificate->certInfo);
+            free_nid_postfix(certificate);
+            return nullptr;
+        }
+        Tlv signature;
+        if (!Next(body, BitStringTag, signature)) {
+            FreeCertificateInfo(certificate->certInfo);
+            FreeAlgor(certificate->sigAlg);
+            free_nid_postfix(certificate);
+            return nullptr;
+        }
+        certificate->signature = reinterpret_cast<LibreSsl3Asn1String*>(NewBitString(signature.content));
+        if (!certificate->signature) {
+            FreeCertificateInfo(certificate->certInfo);
+            FreeAlgor(certificate->sigAlg);
+            free_nid_postfix(certificate);
+            return nullptr;
+        }
+        if (!body.empty()) {
+            PutAsn1Error(SequenceLengthMismatch);
+            FreeCertificate(certificate);
+            return nullptr;
+        }
+        certificate->references = 1;
+        return certificate;
+    } catch (...) {
         FreeCertificate(certificate);
-        return nullptr;
+        throw;
     }
-    certificate->references = 1;
-    return certificate;
 }
 
 constexpr int SystemLibrary = 2;
@@ -1286,7 +1321,7 @@ bool ReadFile(const char* path, std::string& contents, LoadReport& report) {
 void AddCertificate(LibreSslX509Store* store, CertificateObject* certificate) {
     int added = 0;
     try {
-        added = X509_STORE_add_cert_nid_postfix(
+        added = LibreSslX509StoreAddCertificateStrict_nid_no_patch(
             store, reinterpret_cast<LibreSslX509*>(reinterpret_cast<LibreSsl3X509*>(certificate)));
     } catch (...) {
         FreeCertificate(certificate);
@@ -1545,7 +1580,7 @@ extern "C" {
 
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory) {
     if (!file && !directory) return 0;
-    if (!store) throw std::invalid_argument(std::string(__func__) + ": null store");
+    if (!store) GuestFault_nid_no_patch(__func__);
     if (file) {
         if (!X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix())) return 0;
         if (LoadCertificateFile(store, file) == 0) return 0;

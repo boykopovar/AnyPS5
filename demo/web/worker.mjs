@@ -1,5 +1,5 @@
-import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT } from "./batch.mjs";
-import { Archive, CONVERSION_LIMIT, createPackageWriter, packageArchive } from "./archive.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
+import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
 
 let archive;
@@ -92,6 +92,14 @@ async function convertInput(item, index, native, libraries, data, destination, d
     const itemReport = reportFor(item, index);
     if (inputs.length > 1) await current.inspect(itemReport);
     const input = await current.conversionInput(data.target, data.toIntel, itemReport);
+    if (data.mode === "memory" && summaries[index].pendingSelf) {
+      const summary = summaries[index];
+      const key = data.target === "windows" ? "windowsSelectedBytes" : "selectedBytes";
+      const measured = { ...summary, [key]: input.selectedBytes };
+      data.memoryBytes += batchMemoryEstimate([measured], data.target, 0, locale) - batchMemoryEstimate([summary], data.target, 0, locale);
+      if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+    }
+    if (data.patch !== undefined) input.patch = data.patch;
     const converted = native.Convert(input, itemReport);
     if (!converted.ok) throw new Error(converted.error);
     const { revision, release: { tag } } = libraries;
@@ -137,7 +145,8 @@ self.onmessage = async ({ data }) => {
           }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
         } finally {
           if (!keepOpen) await current.close();
         }
@@ -149,16 +158,27 @@ self.onmessage = async ({ data }) => {
       if (data.target === "windows" && data.mode === "disk") throw new Error(translate(locale, "windowsFolderUnavailable"));
       if (!inputs.length || summaries.length !== inputs.length) throw new Error(translate(locale, "inspectBeforeConvert"));
       if (inputs.length > 1 && data.mode === "disk") throw new Error(translate(locale, "batchRequiresZip"));
+      if (data.patchFile !== undefined) {
+        if (inputs.length !== 1) throw new Error(translate(locale, "patchRequiresSingleApp"));
+        if (data.patchFile.size > PATCH_LIMIT) throw new Error(translate(locale, "patchTooLarge"));
+        try {
+          data.patch = new TextDecoder("utf-8", { fatal: true }).decode(await data.patchFile.arrayBuffer());
+        } catch {
+          throw new Error(translate(locale, "patchReadError"));
+        }
+      }
       for (const summary of summaries) {
         const selectedBytes = data.target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes;
         if (data.target === "windows" && summary.windowsIconTooLarge) throw new Error(translate(locale, "iconTooLargeHint"));
         if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target: data.target }));
       }
       const libraries = await downloadLibraries(data.target, locale);
-      if (data.mode === "memory" && batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale) > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+      if (data.mode === "memory") {
+        data.memoryBytes = batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale);
+        if (data.memoryBytes > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
+      }
       report({ phase: translate(locale, "phaseLoadingConverter"), phaseKey: "phaseLoadingConverter" });
-      const { default: createRelinker } = await import("./native/relinker_wasm.mjs");
-      const native = await createRelinker();
+      const native = await loadRelinker();
       const chunks = [];
       let size = 0;
       let outputName = "anyps5-apps";

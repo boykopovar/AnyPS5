@@ -26,6 +26,10 @@ static constexpr std::size_t R12Offset = 0xa0;
 static constexpr std::size_t R13Offset = 0xa8;
 static constexpr std::size_t Xmm8Offset = 0x140 + 160 + 8 * 16;
 static constexpr std::size_t MxcsrOffset = 0x140 + 24;
+static constexpr std::size_t FpformatOffset = 0x110;
+static constexpr std::size_t OwnedfpOffset = 0x118;
+static constexpr std::uint64_t MC_FPFMT_XMM = 0x10002;
+static constexpr std::uint64_t MC_FPOWNED_FPU = 0x20001;
 static constexpr std::uint32_t FlushToZero = 0x8000;
 static constexpr std::uint32_t ReservedMxcsrBit = 0x10000;
 static constexpr int StartingRounds = 50;
@@ -45,12 +49,18 @@ static std::atomic<bool> patchContext{false};
 static std::atomic<std::uint64_t> observedR13{0};
 static std::atomic<std::uint64_t> observedXmm8{0};
 static std::atomic<std::uint32_t> observedMxcsr{0};
+static std::atomic<int> unexpectedFpDescriptors{0};
 
 static void APS5_VABI Handler(int signum, void* context) {
     Require(signum == GUEST_SIGUSR1);
     auto* bytes = static_cast<unsigned char*>(context);
     std::uint64_t rsp = 0;
     std::memcpy(&rsp, bytes + 0xf8, sizeof(rsp));
+    std::uint64_t fpformat = 0;
+    std::uint64_t ownedfp = 0;
+    std::memcpy(&fpformat, bytes + FpformatOffset, sizeof(fpformat));
+    std::memcpy(&ownedfp, bytes + OwnedfpOffset, sizeof(ownedfp));
+    if (fpformat != MC_FPFMT_XMM || ownedfp != MC_FPOWNED_FPU) unexpectedFpDescriptors.fetch_add(1);
     if (patchContext.load()) {
         std::uint64_t value = 0;
         std::memcpy(&value, bytes + R13Offset, sizeof(value));
@@ -340,7 +350,7 @@ static void* APS5_VABI Finished(void*) {
     return nullptr;
 }
 
-static std::uint32_t nestedWord = 0;
+static std::uint64_t nestedWord = 0;
 static KernelUseconds nestedTimeout = 0;
 static std::atomic<bool> nestedEntered{false};
 static std::atomic<int> nestedResult{0};
@@ -429,7 +439,7 @@ static void NestedWaitKeepsOuterWake() {
 }
 
 static constexpr int AddressRounds = 50;
-static std::uint32_t addressWord = 0;
+static std::uint64_t addressWord = 0;
 static std::uint32_t otherAddressWord = 0;
 static std::atomic<bool> holdingEntered{false};
 static std::atomic<bool> holdingRelease{false};
@@ -507,7 +517,7 @@ static void HandlerLeavesAddressLock(PthreadEntry entry, const char* name) {
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
 
-static std::uint32_t idleWord = 0;
+static std::uint64_t idleWord = 0;
 
 static void* APS5_VABI AddressIdle(void* arg) {
     auto& worker = *static_cast<Worker*>(arg);
@@ -531,7 +541,7 @@ static void HandlerRunsInUnboundedAddressWait() {
     RequireInRound(holdingThread.load() == worker.id, "address idle", 0, "the handler ran on another thread");
     holdingRelease.store(true);
     RequireInRound(AwaitWithin(holdingLeft, std::chrono::seconds(5)), "address idle", 0, "the handler did not return within 5 s of its release");
-    std::atomic_ref<std::uint32_t>(idleWord).store(1);
+    std::atomic_ref<std::uint64_t>(idleWord).store(1);
     Require(sceKernelSyncOnAddressWake(&idleWord, 1) >= 0);
     Require(scePthreadJoin(thread, nullptr) == 0);
     Require(worker.waitResult == 0);
@@ -834,6 +844,7 @@ int main() {
     ExpectDelivery(spinBefore, spinningId.load());
     Require(scePthreadJoin(spinningThread, nullptr) == 0);
     patchContext.store(false);
+    Require(unexpectedFpDescriptors.load() == 0);
     Require(observedR13.load() == SpinMarker && observedXmm8.load() == SpinMarker);
     Require(spin.r12 == PatchedR12 && spin.xmm8 == PatchedXmm8);
     Require(spin.mxcsr == (observedMxcsr.load() | FlushToZero));

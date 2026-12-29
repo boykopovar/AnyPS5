@@ -280,22 +280,13 @@ struct Case {
 
 enum class Outcome { Kept, Lost, Missed };
 
-// The surface is outside the write watch from the start. Its first results are stored, which
-// leaves their bytes saved for the next store to compare with; the CPU writes another block, then
-// the next results land and are stored: the CPU's block was written after the first store, so it
-// keeps the CPU's bytes as the write watch would keep them.
 Outcome RunSecondStore(const char* name) {
-    Surface surface(true);
+    Surface surface;
     struct WaitForWork {
         ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
     } waitForWork;
     const auto address = surface.Address();
-    if (!AgcDriver::GuestMemory::Watched(address, SurfaceBytes)) {
-        std::fprintf(stderr, "[store over untracked] %s: not run, the surface is not write-watched\n", name);
-        return Outcome::Kept;
-    }
-    AgcDriver::GuestMemory::Unwatch(address, SurfaceBytes);
-    Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the surface is still write-watched");
+    Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the second-store surface is write-watched");
     std::unique_lock hold(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
     const auto heldLive = [&](std::uint32_t result) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -319,6 +310,7 @@ Outcome RunSecondStore(const char* name) {
     }
     Require(static_cast<const volatile std::uint32_t*>(surface.Texels())[0] == Stored, "store over untracked: the first result was not stored");
     hold.lock();
+    Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the surface regained the write watch after its first store");
     const auto image = StorageTexture::FindLive(address, SurfaceBytes);
     const bool saved = image != nullptr && image->GuestSnapshotValid();
     hold.unlock();
@@ -339,6 +331,36 @@ Outcome RunSecondStore(const char* name) {
     const auto lost = LostBytes(written);
     if (lost == 0) return Outcome::Kept;
     std::fprintf(stderr, "[store over untracked] %s: of 0x%zx bytes the CPU wrote between the two stores, %zu were lost\n", name, Page, lost);
+    return Outcome::Lost;
+}
+
+Outcome RunFillAfterKeptBlock(const char* name) {
+    Surface surface;
+    struct WaitForWork {
+        ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
+    } waitForWork;
+    const auto address = surface.Address();
+    Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the surface filled after a kept block is write-watched");
+    std::unique_lock hold(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+    Store(surface.Texels());
+    if (!HoldPending(hold, surface, Stored)) return Outcome::Missed;
+    auto* written = surface.Bytes() + 2 * Block;
+    for (std::size_t offset = 0; offset < Page; ++offset) static_cast<volatile std::uint8_t*>(written)[offset] = Pattern(offset);
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    std::vector<std::byte> whole(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(address, whole);
+    Require(LostBytes(written) == 0, "store over untracked: the block the CPU wrote before the fill was lost");
+    Fill(surface.Texels());
+    if (!HoldPending(hold, surface, Filled)) return Outcome::Missed;
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    AgcDriver::GuestMemory::Read(address, whole);
+    const auto* words = static_cast<const volatile std::uint32_t*>(surface.Texels());
+    std::size_t missing = 0;
+    for (std::size_t index = 0; index < SurfaceBytes / 4u; ++index) missing += words[index] == Filled ? 0u : 4u;
+    if (missing == 0) return Outcome::Kept;
+    std::fprintf(stderr, "[store over untracked] %s: %zu of 0x%zx filled bytes did not reach guest memory\n", name, missing, SurfaceBytes);
     return Outcome::Lost;
 }
 
@@ -391,6 +413,39 @@ Outcome RunStoredThenLeftWatch(const char* name, bool cpuWrites, bool landed) {
     return Outcome::Lost;
 }
 
+Outcome RunWrittenBeforeResults() {
+    Surface surface(true, 0, 28 * Block);
+    struct WaitForWork {
+        ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
+    } waitForWork;
+    const auto address = surface.Address();
+    auto* written = surface.Bytes() + 2 * Block;
+    const auto watched = [&] { return AgcDriver::GuestMemory::Watched(address + Block, SurfaceBytes - Block) && !AgcDriver::GuestMemory::Watched(address, Block); };
+    AgcDriver::GuestMemory::Unwatch(address, Block);
+    Require(watched(), "store over untracked: the surface did not leave the write watch in part");
+    std::unique_lock hold(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+    Store(surface.Texels());
+    if (!HoldPending(hold, surface, Stored)) return Outcome::Missed;
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    std::vector<std::byte> whole(SurfaceBytes);
+    AgcDriver::GuestMemory::Read(address, whole);
+    hold.lock();
+    const auto image = StorageTexture::FindLive(address, SurfaceBytes);
+    Require(image != nullptr && watched(), "store over untracked: the store changed what is write-watched");
+    image->MarkDirty();
+    Require(StorageTexture::DiscardPendingInside(address, SurfaceBytes) == 1 && !image->GuestSnapshotValid(), "store over untracked: the image kept its copy of the guest bytes");
+    for (std::size_t offset = 0; offset < Page; ++offset) static_cast<volatile std::uint8_t*>(written)[offset] = Pattern(offset);
+    image->MarkDirty();
+    Require(StorageTexture::FindPending(address, SurfaceBytes) == image, "store over untracked: the results are not pending");
+    AgcDriver::GuestMemory::Unwatch(address, SurfaceBytes);
+    StorageTexture::FlushAllPending("store over untracked fixture");
+    hold.unlock();
+    AgcDriver::GuestMemory::Read(address, whole);
+    Require(static_cast<const volatile std::uint32_t*>(surface.Texels())[0] == Stored, "store over untracked: the results did not reach a block the CPU left alone");
+    return LostBytes(written) == 0 ? Outcome::Kept : Outcome::Lost;
+}
+
 Outcome Run(const Case& test) {
     std::optional<Surface> output;
     std::optional<Surface> source;
@@ -398,7 +453,7 @@ Outcome Run(const Case& test) {
     const bool neighbour = test.kind == Kind::NeighbourLeftWatch;
     const bool leaves = test.kind == Kind::LeftWatch || test.kind == Kind::WrittenThenLeftWatch || test.kind == Kind::ImportLeftWatch || neighbour;
     surfaceTile = neighbour ? TileLinear : TileR64KBX;
-    Surface surface(leaves, neighbour ? Page : 0);
+    Surface surface(leaves, neighbour ? Page : 0, leaves ? 16 * Block : 0);
     struct WaitForWork {
         ~WaitForWork() { AgcDriverWaitIdle_nid_postfix(); }
     } waitForWork;
@@ -500,7 +555,7 @@ Outcome Run(const Case& test) {
         const auto image = StorageTexture::FindLive(address, SurfaceBytes);
         Require(image != nullptr, "store over untracked: the surface has no storage image");
         Require(!image->GuestSnapshotValid(), "store over untracked: the pending result had saved guest bytes while its memory was write-watched");
-        if (test.kind == Kind::ImportLeftWatch) Require(AgcDriver::GuestMemory::ImportWatched(address, SurfaceBytes, [] { return true; }, false), "store over untracked: the import that leaves the write watch failed");
+        if (test.kind == Kind::ImportLeftWatch) Require(AgcDriver::GuestMemory::ImportWatched(address, SurfaceBytes, [] { return true; }, false, false), "store over untracked: the import that leaves the write watch failed");
         else if (neighbour) Require(AgcDriver::GuestMemory::ImportWatched(address - Page, Page, [] { return true; }, false), "store over untracked: the import of the page before the surface failed");
         else AgcDriver::GuestMemory::Unwatch(address, SurfaceBytes);
         if (!neighbour) Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes), "store over untracked: the surface is still write-watched");
@@ -524,7 +579,7 @@ Outcome Run(const Case& test) {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--pending-identity"), "store over untracked: unknown test argument");
+        Require(argc == 1 || (argc == 2 && (std::string_view(argv[1]) == "--pending-identity" || std::string_view(argv[1]) == "--written-before-results")), "store over untracked: unknown test argument");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -532,6 +587,19 @@ int main(int argc, char** argv) {
         struct ShutdownGuard {
             ~ShutdownGuard() { try { AgcDriverShutdown_nid_postfix(); } catch (...) {} }
         } shutdown;
+        if (argc == 2 && std::string_view(argv[1]) == "--written-before-results") {
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("skipped, no guest write watch");
+                return VulkanTestSkipped;
+            }
+            auto outcome = Outcome::Missed;
+            for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunWrittenBeforeResults();
+            Require(outcome != Outcome::Missed, "store over untracked: the result was never held pending");
+            Require(outcome == Outcome::Kept, "results were stored over a block the CPU wrote before they became pending");
+            AgcDriverShutdown_nid_postfix();
+            std::puts("written before results test passed");
+            return 0;
+        }
         if (argc == 2) {
             PendingIdentity();
             AgcDriverShutdown_nid_postfix();
@@ -567,6 +635,13 @@ int main(int argc, char** argv) {
             for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunSecondStore(name);
             Require(outcome != Outcome::Missed, "store over untracked: the result was never held pending");
             kept = outcome == Outcome::Kept && kept;
+        }
+        {
+            constexpr auto name = "a fill of a surface with a block kept for the CPU";
+            auto outcome = Outcome::Missed;
+            for (std::uint32_t attempt = 0; attempt < 256u && outcome == Outcome::Missed; ++attempt) outcome = RunFillAfterKeptBlock(name);
+            Require(outcome != Outcome::Missed, "store over untracked: the fill was never held pending");
+            Require(outcome == Outcome::Kept, "a fill after a write-back that kept a block for the CPU did not reach guest memory");
         }
         for (const auto tile : {TileR64KBX, TileLinear}) {
             for (const auto& [cpuWrites, landed] : {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}}) {

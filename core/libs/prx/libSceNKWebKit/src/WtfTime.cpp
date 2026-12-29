@@ -145,16 +145,6 @@ static bool isLeapYear(int year) {
     return (year % 400 == 0);
 }
 
-static int dayInYear(int year, int month, int day) {
-    static const int firstDayOfMonth[2][12] = {
-        {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334},
-        {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335}
-    };
-    bool leap = isLeapYear(year);
-    int m = (month >= 0 && month < 12) ? month : 0;
-    return firstDayOfMonth[leap ? 1 : 0][m] + day - 1;
-}
-
 static double daysFrom1970ToYear(int year) {
     const double yMinus1 = static_cast<double>(year) - 1.0;
     const double by4 = std::floor(yMinus1 / 4.0) - (1970 / 4);
@@ -573,6 +563,10 @@ double APS5_VABI _ZNK3WTF7CPUTime23percentageCPUUsageSinceERKS0_(const WTF::CPUT
     return cpuUsageDelta * 100.0 / cpuTimeDelta;
 }
 
+static std::int64_t UtcOffsetSeconds(std::int64_t time, GuestTm local) {
+    return timegm_nid_postfix(&local) - time;
+}
+
 void APS5_VABI _ZN3WTF17GregorianDateTime21setToCurrentLocalTimeEv(WTF::GregorianDateTime* self) {
     const std::int64_t localTime = time_nid_postfix(nullptr);
     GuestTm localTM{};
@@ -589,7 +583,7 @@ void APS5_VABI _ZN3WTF17GregorianDateTime21setToCurrentLocalTimeEv(WTF::Gregoria
     date.m_minute = localTM.tm_min;
     date.m_second = localTM.tm_sec;
     date.m_isDST = localTM.tm_isdst;
-    date.m_utcOffsetInMinute = static_cast<int>(localTM.tm_gmtoff / 60);
+    date.m_utcOffsetInMinute = static_cast<int>(UtcOffsetSeconds(localTime, localTM) / 60);
     if (!GuestCopyOut_nid_no_patch(self, &date, sizeof(date))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
@@ -625,7 +619,7 @@ WTF::LocalTimeOffset APS5_VABI _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(
     if (localtime_r_nid_postfix(&localTime, &localTM) == nullptr) {
         throw std::overflow_error("calculateLocalTimeOffset: localtime_r failed");
     }
-    return WTF::LocalTimeOffset{localTM.tm_isdst > 0, static_cast<int>(localTM.tm_gmtoff * 1000)};
+    return WTF::LocalTimeOffset{localTM.tm_isdst > 0, static_cast<int>(UtcOffsetSeconds(localTime, localTM) * 1000)};
 }
 
 double APS5_VABI _ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb(const char* dateString, bool& isLocalTime) {

@@ -66,6 +66,27 @@ struct Cursor {
     void* platformCursor{nullptr};
 };
 
+struct ImageOrientation {
+    std::int32_t orientation;
+};
+
+struct ImageSize613 {
+    std::uint8_t hasIntrinsicWidth;
+    std::uint8_t hasIntrinsicHeight;
+    float width;
+    float height;
+};
+
+struct OptionalIntPoint610 {
+    std::uint8_t hasValue{0};
+    WebCore::IntPoint value{};
+};
+
+struct OptionalIntPoint {
+    WebCore::IntPoint value{};
+    std::uint8_t hasValue{0};
+};
+
 static_assert(StandardCursorCount == 43);
 static_assert(CursorTypeValueCount == 64);
 static_assert(sizeof(CursorType) == 4);
@@ -76,6 +97,15 @@ static_assert(offsetof(Cursor, image) == 8);
 static_assert(offsetof(Cursor, hotSpot) == 16);
 static_assert(offsetof(Cursor, platformCursor) == 24);
 static_assert(std::is_standard_layout_v<Cursor>);
+static_assert(sizeof(ImageOrientation) == 4);
+static_assert(sizeof(ImageSize613) == 12);
+static_assert(offsetof(ImageSize613, width) == 4);
+static_assert(sizeof(OptionalIntPoint) == 12);
+static_assert(offsetof(OptionalIntPoint, value) == 0);
+static_assert(offsetof(OptionalIntPoint, hasValue) == 8);
+static_assert(sizeof(OptionalIntPoint610) == 12);
+static_assert(offsetof(OptionalIntPoint610, hasValue) == 0);
+static_assert(offsetof(OptionalIntPoint610, value) == 4);
 
 const Cursor& StandardCursor(CursorType type);
 

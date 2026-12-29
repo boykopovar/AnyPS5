@@ -1,7 +1,9 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -43,10 +45,71 @@ void ExpectThrows(Function function, std::source_location location = std::source
     Require(false, location);
 }
 
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 std::string Format(const DoubleToStringConverter* converter, double value, int digits, bool expectedSuccess = true) {
-    std::array<char, 256> buffer;
+    MappedObject<std::array<char, 256>> bufferObj;
+    auto& buffer = bufferObj.ref();
     buffer.fill('#');
-    DoubleConversionStringBuilder builder{{buffer.data(), static_cast<int>(buffer.size())}, 3};
+    MappedObject<DoubleConversionStringBuilder> builderObj;
+    auto& builder = builderObj.ref();
+    builder = {{buffer.data(), static_cast<int>(buffer.size())}, 3};
     Require(toFixed(converter, value, digits, &builder) == expectedSuccess);
     Require(std::string_view(buffer.data(), 3) == "###");
     Require(builder.position >= 3 && builder.position < static_cast<int>(buffer.size()));
@@ -130,9 +193,12 @@ void TestFormatting() {
 
 void TestBuffers() {
     const auto* ecma = _ZN3WTF17double_conversion23DoubleToStringConverter19EcmaScriptConverterEv();
-    std::array<char, 8> buffer;
+    MappedObject<std::array<char, 8>> bufferObj;
+    auto& buffer = bufferObj.ref();
     buffer.fill('#');
-    DoubleConversionStringBuilder builder{{buffer.data(), 5}, 0};
+    MappedObject<DoubleConversionStringBuilder> builderObj;
+    auto& builder = builderObj.ref();
+    builder = {{buffer.data(), 5}, 0};
     Require(toFixed(ecma, 1.25, 2, &builder));
     Require(builder.position == 4 && std::string_view(buffer.data(), buffer.size()) == "1.25####");
     buffer.fill('#');
@@ -189,10 +255,26 @@ void TestBuffers() {
 #else
     Require(mprotect(pages, pageSize, PROT_READ) == 0);
 #endif
-    ExpectThrows<std::invalid_argument>([&] { toFixed(ecma, 1.25, 2, reinterpret_cast<DoubleConversionStringBuilder*>(pages)); });
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(pages) + offsetof(DoubleConversionStringBuilder, position);
+        g_expectedHostWriteSize = sizeof(builder.position);
+        g_expectedHostWriteHits = 0;
+        errno = 31;
+        ExpectThrows<std::invalid_argument>([&] { toFixed(ecma, 1.25, 2, reinterpret_cast<DoubleConversionStringBuilder*>(pages)); });
+        Require(g_expectedHostWriteHits == 1 && errno == 31);
+    }
     Require(buffer[0] == '#');
     builder.buffer.start = pages;
-    ExpectThrows<std::invalid_argument>([&] { toFixed(ecma, 1.25, 2, &builder); });
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(pages);
+        g_expectedHostWriteSize = 4;
+        g_expectedHostWriteHits = 0;
+        errno = 32;
+        ExpectThrows<std::invalid_argument>([&] { toFixed(ecma, 1.25, 2, &builder); });
+        Require(g_expectedHostWriteHits == 1 && errno == 32);
+    }
     Require(builder.position == 0);
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);

@@ -2,7 +2,9 @@
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <typeinfo>
@@ -31,6 +33,111 @@ std::atomic<int> destructorCalls{0};
 void APS5_VABI TestDestructor(void*) {
     ++destructorCalls;
 }
+
+#ifndef __APPLE__
+constexpr std::size_t UnwindVecCount = 3;
+constexpr std::size_t UnwindVecStride = 16;
+constexpr std::size_t UnwindVecPadding = 16;
+constexpr std::size_t UnwindVecTotalBytes = UnwindVecCount * UnwindVecStride + UnwindVecPadding;
+
+alignas(16) std::array<std::byte, UnwindVecTotalBytes> unwindVecStorage{};
+unsigned char* unwindVecBase = nullptr;
+std::size_t unwindVecOrder[UnwindVecCount]{};
+std::size_t unwindVecDestroyed = 0;
+std::size_t unwindVecDeallocated = 0;
+void* unwindVecDeallocPtr = nullptr;
+
+void ResetUnwindVec(unsigned char* base) {
+    unwindVecBase = base;
+    for (std::size_t index = 0; index < UnwindVecCount; ++index) unwindVecOrder[index] = UnwindVecCount;
+    unwindVecDestroyed = 0;
+    unwindVecDeallocated = 0;
+    unwindVecDeallocPtr = nullptr;
+}
+
+void APS5_VABI UnwindVecConstruct(void* element) {
+    (void)element;
+}
+
+void APS5_VABI UnwindVecDestroyThrowIndex2(void* element) {
+    auto* ptr = static_cast<unsigned char*>(element);
+    Require(unwindVecBase != nullptr && ptr >= unwindVecBase, "unexpected array element pointer");
+    const auto offset = static_cast<std::size_t>(ptr - unwindVecBase);
+    Require(offset % UnwindVecStride == 0, "unaligned array element pointer");
+    const std::size_t index = offset / UnwindVecStride;
+    Require(index < UnwindVecCount && unwindVecDestroyed < UnwindVecCount, "array destructor out of range");
+    unwindVecOrder[unwindVecDestroyed++] = index;
+    if (index == 2) throw 73;
+}
+
+void* APS5_VABI UnwindVecAlloc(std::size_t bytes) {
+    Require(bytes == UnwindVecTotalBytes, "unexpected __cxa_vec_new2 allocation size");
+    return unwindVecStorage.data();
+}
+
+void APS5_VABI UnwindVecDealloc(void* pointer) {
+    ++unwindVecDeallocated;
+    unwindVecDeallocPtr = pointer;
+}
+
+void TestVecDtorDuringStackUnwinding() {
+    struct OuterException {
+        int code;
+    };
+
+    struct ScopeGuard {
+        bool& dtorChecked;
+        bool& delete2Checked;
+        ~ScopeGuard() {
+            Require(__cxa_uncaught_exceptions_nid_postfix() == 1, "expected active uncaught exception during stack unwinding");
+
+            alignas(16) std::array<std::byte, UnwindVecCount * UnwindVecStride> directArray{};
+            ResetUnwindVec(reinterpret_cast<unsigned char*>(directArray.data()));
+            int caughtDtor = 0;
+            try {
+                __cxa_vec_dtor_nid_postfix(directArray.data(), UnwindVecCount, UnwindVecStride, UnwindVecDestroyThrowIndex2);
+            } catch (int value) {
+                caughtDtor = value;
+            }
+            Require(caughtDtor == 73, "__cxa_vec_dtor did not rethrow element destructor exception during unwinding");
+            Require(unwindVecDestroyed == 3 && unwindVecOrder[0] == 2 && unwindVecOrder[1] == 1 && unwindVecOrder[2] == 0,
+                "__cxa_vec_dtor did not destroy remaining elements in reverse order during unwinding");
+            dtorChecked = true;
+
+            unwindVecStorage.fill(std::byte{0});
+            void* allocatedArray = __cxa_vec_new2_nid_postfix(
+                UnwindVecCount, UnwindVecStride, UnwindVecPadding, UnwindVecConstruct, UnwindVecDestroyThrowIndex2, UnwindVecAlloc, UnwindVecDealloc);
+            Require(allocatedArray == unwindVecStorage.data() + UnwindVecPadding, "__cxa_vec_new2 returned unexpected array pointer");
+            ResetUnwindVec(static_cast<unsigned char*>(allocatedArray));
+            int caughtDelete2 = 0;
+            try {
+                __cxa_vec_delete2_nid_postfix(allocatedArray, UnwindVecStride, UnwindVecPadding, UnwindVecDestroyThrowIndex2, UnwindVecDealloc);
+            } catch (int value) {
+                caughtDelete2 = value;
+            }
+            Require(caughtDelete2 == 73, "__cxa_vec_delete2 did not rethrow element destructor exception during unwinding");
+            Require(unwindVecDestroyed == 3 && unwindVecOrder[0] == 2 && unwindVecOrder[1] == 1 && unwindVecOrder[2] == 0,
+                "__cxa_vec_delete2 did not destroy remaining elements in reverse order during unwinding");
+            Require(unwindVecDeallocated == 1 && unwindVecDeallocPtr == unwindVecStorage.data(),
+                "__cxa_vec_delete2 did not invoke custom deallocator during unwinding");
+            delete2Checked = true;
+        }
+    };
+
+    bool dtorChecked = false;
+    bool delete2Checked = false;
+    int outerCaught = 0;
+    try {
+        ScopeGuard guard{dtorChecked, delete2Checked};
+        throw OuterException{17};
+    } catch (const OuterException& outer) {
+        outerCaught = outer.code;
+    }
+    Require(outerCaught == 17, "outer exception was not caught cleanly");
+    Require(dtorChecked && delete2Checked, "scope guard did not complete array destructor checks");
+    Require(__cxa_uncaught_exceptions_nid_postfix() == 0, "uncaught exception count did not return to zero");
+}
+#endif
 
 void TestCurrentExceptionInCatch() {
     destructorCalls.store(0);
@@ -78,6 +185,9 @@ void TestCurrentExceptionInCatch() {
 }
 
 int main() {
+#ifndef __APPLE__
+    TestVecDtorDuringStackUnwinding();
+#endif
     TestCurrentExceptionInCatch();
 
     void* object = __cxa_allocate_exception_nid_postfix(sizeof(int));

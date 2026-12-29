@@ -1,6 +1,9 @@
 import argparse
+import errno
 import hashlib
+import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -19,6 +22,32 @@ def describe(path):
     return {"name": path.name, "selector": selector, "size": size, "sha256": digest.hexdigest()}
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Describe the files of a flat relinker fuzz corpus as JSON")
     parser.add_argument("corpus", type=Path)
@@ -27,7 +56,7 @@ def main(argv=None):
         seeds = [describe(path) for path in sorted(args.corpus.iterdir(), key=lambda path: path.name)]
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(json.dumps({"seeds": seeds}, sort_keys=True))
+    write_stdout(json.dumps({"seeds": seeds}, sort_keys=True) + "\n")
     return 0
 
 

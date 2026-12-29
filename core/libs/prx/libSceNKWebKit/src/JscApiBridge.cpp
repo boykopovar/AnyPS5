@@ -2,7 +2,7 @@
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/Jsc.hpp"
-#include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
 #include <utility>
 
@@ -46,7 +46,8 @@ bool HasPropertyForKey(const void* context, const void* objectRef, const void* k
 }
 
 void ResizeStringBuilder(Jsc::WtfAbi::StringBuilder* builder, unsigned newSize) {
-    WtfAbi::Resize(*reinterpret_cast<WtfAbi::StringBuilder*>(builder), newSize);
+    WtfAbi::StringBuilderScope scope(*reinterpret_cast<WtfAbi::StringBuilder*>(builder));
+    WtfAbi::Resize(scope.builder, newSize);
 }
 
 static_assert(sizeof(Jsc::WtfAbi::URL) == sizeof(WtfAbi::URL));
@@ -78,8 +79,13 @@ void SetPassword(Jsc::WtfAbi::URL* url, Jsc::WtfAbi::StringView password) {
     WtfAbi::SetUrlPassword(reinterpret_cast<WtfAbi::URL*>(url), WtfAbi::StringView{password.characters, password.length, password.is8Bit});
 }
 
+void* CreateWeakObjectMapBridge(const void* context, void* privateData, Jsc::WeakMapDestroyedCallback callback) {
+    return NKWebKit::CreateWeakObjectMap(Context(context), privateData,
+        reinterpret_cast<JSWeakMapDestroyedCallback>(callback));
+}
+
 constexpr Jsc::ApiBridge bridge{&MakeString, &HasPropertyForKey, &ResizeStringBuilder, &RemoveUrlFragmentIdentifier,
-    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword};
+    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword, &CreateWeakObjectMapBridge};
 const bool bridgeRegistered = (RegisterApiBridge_nid_no_patch(&bridge), true);
 
 }

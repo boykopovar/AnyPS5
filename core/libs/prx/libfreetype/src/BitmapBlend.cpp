@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -16,9 +18,20 @@ static_assert(sizeof(FT_Bitmap) == sizeof(FreeType::GuestBitmap) && offsetof(FT_
 
 namespace {
 
-FT_Vector Vector(const FreeType::GuestVector& vector, const char* function) {
-    if (!std::in_range<FT_Pos>(vector.x) || !std::in_range<FT_Pos>(vector.y)) NotImplemented_nid_no_patch(function);
-    return {static_cast<FT_Pos>(vector.x), static_cast<FT_Pos>(vector.y)};
+FT_Pos HostPosition(std::int64_t value) {
+    return static_cast<FT_Pos>(std::clamp<std::int64_t>(value, std::numeric_limits<FT_Pos>::min(), std::numeric_limits<FT_Pos>::max()));
+}
+
+FT_Vector HostVector(const FreeType::GuestVector& vector) {
+    return {HostPosition(vector.x), HostPosition(vector.y)};
+}
+
+bool FitsHost(const FreeType::GuestVector& vector) {
+    return std::in_range<FT_Pos>(vector.x) && std::in_range<FT_Pos>(vector.y);
+}
+
+std::int64_t WholePixels(std::int64_t value) {
+    return value & ~std::int64_t{63};
 }
 
 FT_Bitmap Native(const FreeType::GuestBitmap& bitmap) {
@@ -41,6 +54,18 @@ bool CopyPixels(const unsigned char* buffer, std::size_t bytes, std::vector<unsi
     return true;
 }
 
+FT_Library ReadLibraryHost(const FreeType::GuestLibrary* library) {
+    FT_Library host = nullptr;
+    if (!library || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) return nullptr;
+    return host;
+}
+
+void SyncLibraryGlyphSlot(FreeType::GuestLibrary* library, const FreeType::GuestBitmap* target, const FT_Bitmap& nativeTarget) {
+    for (const auto& face : library->faces) {
+        if (target == &face->slot.bitmap && face->host != nullptr && face->host->glyph != nullptr) face->host->glyph->bitmap = nativeTarget;
+    }
+}
+
 }
 
 extern "C" {
@@ -48,7 +73,7 @@ extern "C" {
 int APS5_VABI freetypeLegacyBitmapBlend_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestBitmap* source, FreeType::GuestVector sourceOffset,
                                                      FreeType::GuestBitmap* target, FreeType::GuestVector* targetOffset, LegacyFreeType::Color color) {
     const FT_Color nativeColor{color.blue, color.green, color.red, color.alpha};
-    const FT_Library host = library ? library->host : nullptr;
+    const FT_Library host = ReadLibraryHost(library);
     if (!host || !source || !target || !targetOffset) return FT_Bitmap_Blend(nullptr, nullptr, {}, nullptr, nullptr, nativeColor);
     FreeType::GuestBitmap sourceRecord{};
     FreeType::GuestBitmap targetRecord{};
@@ -57,8 +82,10 @@ int APS5_VABI freetypeLegacyBitmapBlend_nid_no_patch(FreeType::GuestLibrary* lib
         !GuestCopyIn_nid_no_patch(&offset, targetOffset, sizeof(offset))) {
         return FT_Err_Invalid_Argument;
     }
-    const FT_Vector nativeSourceOffset = Vector(sourceOffset, __func__);
-    FT_Vector nativeTargetOffset = Vector(offset, __func__);
+    const bool emptyTarget = !targetRecord.width || !targetRecord.rows;
+    const FreeType::GuestVector shift = emptyTarget ? FreeType::GuestVector{WholePixels(sourceOffset.x), WholePixels(sourceOffset.y)} : FreeType::GuestVector{};
+    const FT_Vector nativeSourceOffset = HostVector({sourceOffset.x - shift.x, sourceOffset.y - shift.y});
+    FT_Vector nativeTargetOffset = HostVector(offset);
     FT_Bitmap nativeSource = Native(sourceRecord);
     FT_Bitmap nativeTarget = Native(targetRecord);
     std::vector<unsigned char> sourcePixels;
@@ -76,10 +103,9 @@ int APS5_VABI freetypeLegacyBitmapBlend_nid_no_patch(FreeType::GuestLibrary* lib
         return FT_Err_Invalid_Argument;
     }
     const FT_Error error = FT_Bitmap_Blend(host, &nativeSource, nativeSourceOffset, &nativeTarget, &nativeTargetOffset, nativeColor);
-    for (const auto& face : library->faces) {
-        if (target == &face->slot.bitmap && face->host != nullptr && face->host->glyph != nullptr) face->host->glyph->bitmap = nativeTarget;
-    }
-    const FreeType::GuestVector resultOffset{nativeTargetOffset.x, nativeTargetOffset.y};
+    SyncLibraryGlyphSlot(library, target, nativeTarget);
+    const bool written = emptyTarget ? error == FT_Err_Ok && nativeTarget.width && nativeTarget.rows : FitsHost(offset);
+    const FreeType::GuestVector resultOffset = written ? FreeType::GuestVector{nativeTargetOffset.x + shift.x, nativeTargetOffset.y + shift.y} : offset;
     if (!FreeTypeSyncBitmap_nid_no_patch(target, nativeTarget) || !GuestCopyOut_nid_no_patch(targetOffset, &resultOffset, sizeof(resultOffset))) return FT_Err_Invalid_Argument;
     return error;
 }

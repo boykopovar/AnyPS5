@@ -1,5 +1,6 @@
 #include "Optimization/ShaderInfoCollector.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -300,6 +301,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
                 }
                 read[input] = true;
                 interpolated[input] = true;
+                if (program.Metadata().pixelIteratesSamples && input < 32u && (program.Metadata().pixelSampleInputs >> input & 1u) != 0u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
             } else if (inst->Opcode() == IrOpcode::GetInterpolationParameter) {
                 const auto input = inst->Argument(0)->Resolve()->ImmediateU32();
                 const auto mode = inst->Argument(2)->Resolve()->ImmediateU32();
@@ -347,7 +349,9 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
         if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input])) {
             continue;
         }
-        const bool vertexInput = slotPerVertex[pixel->InputSlot(input)];
+        const bool flatAlias = program.Metadata().barycentricEmulation &&
+            IsPixelParameterFlat(*pixel, input) && !perVertex[input];
+        const bool vertexInput = !flatAlias && slotPerVertex[pixel->InputSlot(input)];
         AddInput(info, StageInputKind::Parameter, input, 4, "in_param_" + std::to_string(input), vertexInput);
         if (vertexInput && interpolated[input] && !IsPixelParameterFlat(*pixel, input)) {
             (linear(input) ? noPerspective : smooth) = true;
@@ -428,18 +432,20 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     break;
                 case StageInputKind::BaryCoordSmooth:
                     AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
-                    if (program.Metadata().barycentricBuiltinsUnnormalized) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
+                    if (program.Metadata().barycentricBuiltinsUnnormalized || program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     break;
                 case StageInputKind::BaryCoordSmoothCenter:
                 case StageInputKind::BaryCoordSmoothSample:
                     info.smoothOffsetBarycentrics = true;
                     AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
+                    if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     if (kind == StageInputKind::BaryCoordSmoothSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
                     break;
                 case StageInputKind::BaryCoordNoPerspective:
                 case StageInputKind::BaryCoordNoPerspectiveCenter:
                 case StageInputKind::BaryCoordNoPerspectiveSample:
                     AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
+                    if (program.Metadata().barycentricBuiltinsReadFragCoord) AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
                     if (kind == StageInputKind::BaryCoordNoPerspectiveSample && program.Metadata().pixelIteratesSamples) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
                     break;
                 case StageInputKind::WorkgroupId:
@@ -472,6 +478,7 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
 }
 
 void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, ShaderInfo& info) {
+    bool stereoX = false;
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
             if (inst->Opcode() != IrOpcode::SetAttribute) {
@@ -506,7 +513,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if ((exportInfo.en & (1u << component)) == 0u) {
                             continue;
                         }
-                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component);
+                        const auto output = DecodePositionExportComponent(inputInfo.vertex->paClVsOutCntl, exportInfo.index, component, GcnGuestShaders());
                         if (output.viewport) {
                             AddOutput(info, StageOutputKind::ViewportIndex, 0, 0, "gl_ViewportIndex");
                         }
@@ -516,6 +523,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if (output.layer) {
                             AddOutput(info, StageOutputKind::Layer, 0, 0, "gl_Layer");
                         }
+                        stereoX = stereoX || (output.stereoX && program.Resources().stage == IrShaderStage::Vertex);
                         if (output.clipDistance != std::numeric_limits<std::uint32_t>::max()) {
                             AddOutput(info, StageOutputKind::ClipDistance, output.clipDistance, 0, "gl_ClipDistance");
                         }
@@ -535,16 +543,23 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
             }
         }
     }
+    if (!stereoX) return;
+    std::uint32_t location = 0;
+    for (const auto& output : info.outputs) {
+        if (output.kind == StageOutputKind::Parameter) location = std::max(location, output.location + 1u);
+    }
+    if (location <= MaxStereoXLocation) AddOutput(info, StageOutputKind::StereoX, location, location, "out_stereo_x");
 }
 
-std::uint16_t SamplerUseOf(IrOpcode opcode, std::uint32_t flags, IrShaderStage stage) {
+std::uint16_t SamplerUseOf(IrOpcode opcode, const IrProgram& program, const MemoryInfo& memory) {
+    const auto flags = memory.imageSampleFlags;
     if (opcode == IrOpcode::ImageGatherRaw) {
         return static_cast<std::uint16_t>((flags & RdnaImageSampleFlagLod) != 0u ? SamplerUseGather | SamplerUseGatherLod : SamplerUseGather);
     }
     if (opcode == IrOpcode::ImageQueryLod) {
         return SamplerUseQueryLod;
     }
-    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : ImageSampleExplicitLod(flags, stage) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
+    std::uint32_t use = (flags & RdnaImageSampleFlagDerivative) != 0u ? SamplerUseGradient : SampleExplicitLod(program, memory) ? SamplerUseExplicitLod : SamplerUseImplicitLod;
     if (use == SamplerUseExplicitLod && (flags & RdnaImageSampleFlagLevelZero) == 0u) {
         use |= SamplerUseNonZeroLod;
     }
@@ -575,7 +590,7 @@ void AddTargetMerge(const ShaderPixelInputInfo& pixel, ShaderInfo& info) {
         image.numericClass = merge.blend.enabled ? IrTextureNumericClass::Float : IrTextureNumericClass::Uint;
         image.dimension = pixel.mergeSamples > 1u ? RdnaImageDimension::Dim2DMsaa : merge.layered ? RdnaImageDimension::Dim2DArray : RdnaImageDimension::Dim2D;
         info.images.push_back(image);
-        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        info.runtimeImageModes.push_back(ResourceMaterializer::SharedRuntimeImageModes(image));
     }
     AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
     if (pixel.mergeSamples > 1u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
@@ -601,7 +616,7 @@ void CollectSamplerUses(const IrProgram& program, ShaderInfo& info) {
                 return Fail("image instruction references an unknown sampler");
             }
             auto& sampler = info.samplers[memory.sampler];
-            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), memory.imageSampleFlags, program.Resources().stage));
+            sampler.uses = static_cast<std::uint16_t>(sampler.uses | SamplerUseOf(inst->Opcode(), program, memory) | (memory.imagePacked ? SamplerUsePackedGather : 0u));
         }
     }
 }
@@ -656,6 +671,15 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     if (program.Resources().stage == IrShaderStage::Pixel && !inputInfo.pixel->merges.empty()) AddTargetMerge(*inputInfo.pixel, next);
     if ((program.Resources().stage == IrShaderStage::Vertex || program.Resources().stage == IrShaderStage::Mesh) && inputInfo.vertex != nullptr && inputInfo.vertex->pointList) AddOutput(next, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
     CollectSamplerUses(program, next);
+    bool cubeOffsetsOnly = false;
+    for (const auto& pair : next.sampledPairs) {
+        auto& image = next.images.at(pair.image);
+        const auto& sampler = next.samplers.at(pair.sampler);
+        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler) || SamplesBaseLevelIfUnnormalized(sampler)) continue;
+        image.cubeTexelOffsetsOnly = true;
+        cubeOffsetsOnly = true;
+    }
+    if (cubeOffsetsOnly) ResourceMaterializer::PrepareImageModes(next);
     program.Info() = std::move(next);
     program.Metadata().shaderInfoComplete = true;
 }

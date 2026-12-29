@@ -1,10 +1,12 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceAjm.native/include/InventoryExports.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
+#include "prx/libSceAjm.native/include/WVorbisSetup.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +37,7 @@ constexpr std::size_t WVORBIS_SETUP_MIN_SIZE = 9;
 constexpr std::size_t WVORBIS_SETUP_PART1_LENGTH_OFFSET = 7;
 constexpr std::size_t WVORBIS_LENGTH_FIELD_MAX = 0xFFFF;
 constexpr std::size_t WVORBIS_SETUP_MAX_SIZE = 2 * WVORBIS_LENGTH_FIELD_MAX;
+constexpr std::size_t WVORBIS_SETUP_INPUT_MAX = 0x10000;
 constexpr std::int32_t VORBIS_BLOCK_SIZE_MIN = 64;
 constexpr std::int32_t VORBIS_BLOCK_SIZE_MAX = 8192;
 constexpr std::uint8_t VORBIS_MAGIC[] {'v', 'o', 'r', 'b', 'i', 's'};
@@ -160,17 +163,23 @@ int APS5_VABI sceAjmDecWVorbisCreateHeaderPacket(WVorbisHeaderPacketParameter* p
 }
 
 int APS5_VABI sceAjmDecWVorbisCreateSetupPacket(WVorbisSetupPacketParameter* parameter) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAjmBatchGetLog() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAjmInstanceAvailable() {
-    NotImplemented_nid_no_patch(__func__);
+    if (parameter == nullptr) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    WVorbisSetupPacketParameter p{};
+    if (!GuestCopyIn_nid_no_patch(&p, parameter, sizeof(p))) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    if (p.size != sizeof(WVorbisSetupPacketParameter)) return AJM_WVORBIS_ERROR_INVALID_SIZE;
+    if (p.channels < 0 || p.input == nullptr || p.output == nullptr) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    std::vector<std::uint8_t> input(std::min(p.inputSize, WVORBIS_SETUP_INPUT_MAX));
+    if (!GuestCopyIn_nid_no_patch(input.data(), p.input, input.size())) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    std::vector<std::uint8_t> packet;
+    const int result = AjmWVorbisBuildSetupPacket_nid_no_patch(p.channels, input.data(), input.size(), p.outputCapacity, packet);
+    if (result != 0) return result;
+    const std::size_t outputSize = packet.size();
+    const std::size_t previousOutputSize = p.outputSize;
+    if (!GuestCopyOut_nid_no_patch(&parameter->outputSize, &outputSize, sizeof(outputSize))) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    if (!GuestCopyOut_nid_no_patch(p.output, packet.data(), outputSize)) {
+        GuestCopyOut_nid_no_patch(&parameter->outputSize, &previousOutputSize, sizeof(previousOutputSize));
+        return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 
@@ -178,15 +187,6 @@ uint32_t APS5_VABI sceAjmInstanceCodecType(uint32_t instance_id) {
     return instance_id >> 14;
 }
 
-int APS5_VABI sceAjmInstanceExtend(uint32_t context, uint32_t codec, uint64_t flags, uint32_t instance) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAjmInstanceSwitch(uint32_t context, uint32_t codec, uint64_t flags, uint32_t instance) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 }
 
@@ -228,3 +228,85 @@ int APS5_VABI libSceAjm_nativeUnknown_qkuXdR4_minus_Ihc_nid_no_patch() {
 APS5_EXPORT("qkuXdR4-Ihc", libSceAjm_nativeUnknown_qkuXdR4_minus_Ihc_nid_no_patch);
 
 }
+
+extern "C" {
+
+int APS5_VABI sceAjmBatchCancel_nid_no_patch(uint32_t context, uint32_t batch) {
+    return sceAjmBatchCancel(context, batch);
+}
+
+int APS5_VABI sceAjmBatchErrorDump_nid_no_patch(const AjmBatchInfo* info, AjmBatchError* error) {
+    return sceAjmBatchErrorDump(info, error);
+}
+
+int APS5_VABI sceAjmBatchStartBuffer_nid_no_patch(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id) {
+    return sceAjmBatchStartBuffer(context, batch, batch_size, priority, error, batch_id);
+}
+
+int APS5_VABI sceAjmBatchWait_nid_no_patch(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
+    return sceAjmBatchWait(context, batch, timeout, error);
+}
+
+int APS5_VABI sceAjmDecAt9ParseConfigData_nid_no_patch(const void* configData, AjmDecAt9ConfigDataInfo* configInfo) {
+    return sceAjmDecAt9ParseConfigData(configData, configInfo);
+}
+
+int APS5_VABI sceAjmDecMp3ParseFrame_nid_no_patch(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
+    return sceAjmDecMp3ParseFrame(stream, streamSize, parseOfl, frame);
+}
+
+int APS5_VABI sceAjmFinalize_nid_no_patch(uint32_t context) {
+    return sceAjmFinalize(context);
+}
+
+int APS5_VABI sceAjmInitialize_nid_no_patch(int64_t reserved, uint32_t* context) {
+    return sceAjmInitialize(reserved, context);
+}
+
+int APS5_VABI sceAjmInstanceCreate_nid_no_patch(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
+    return sceAjmInstanceCreate(context, codec, flags, instance);
+}
+
+int APS5_VABI sceAjmInstanceDestroy_nid_no_patch(uint32_t context, uint32_t instance) {
+    return sceAjmInstanceDestroy(context, instance);
+}
+
+int APS5_VABI sceAjmMemoryRegister_nid_no_patch(uint32_t context, void* ptr, size_t pages) {
+    return sceAjmMemoryRegister(context, ptr, pages);
+}
+
+int APS5_VABI sceAjmMemoryUnregister_nid_no_patch(uint32_t context, void* ptr) {
+    return sceAjmMemoryUnregister(context, ptr);
+}
+
+int APS5_VABI sceAjmModuleRegister_nid_no_patch(uint32_t context, uint32_t codec, int64_t reserved) {
+    return sceAjmModuleRegister(context, codec, reserved);
+}
+
+int APS5_VABI sceAjmModuleUnregister_nid_no_patch(uint32_t context, uint32_t codec) {
+    return sceAjmModuleUnregister(context, codec);
+}
+
+const char* APS5_VABI sceAjmStrError_nid_no_patch(int error) {
+    return sceAjmStrError(error);
+}
+
+}
+
+#if defined(__ELF__)
+__asm__(".protected sceAjmBatchCancel");
+__asm__(".protected sceAjmBatchErrorDump");
+__asm__(".protected sceAjmBatchStartBuffer");
+__asm__(".protected sceAjmBatchWait");
+__asm__(".protected sceAjmDecAt9ParseConfigData");
+__asm__(".protected sceAjmDecMp3ParseFrame");
+__asm__(".protected sceAjmFinalize");
+__asm__(".protected sceAjmInitialize");
+__asm__(".protected sceAjmInstanceCreate");
+__asm__(".protected sceAjmInstanceDestroy");
+__asm__(".protected sceAjmMemoryRegister");
+__asm__(".protected sceAjmMemoryUnregister");
+__asm__(".protected sceAjmModuleRegister");
+__asm__(".protected sceAjmModuleUnregister");
+__asm__(".protected sceAjmStrError");
+#endif

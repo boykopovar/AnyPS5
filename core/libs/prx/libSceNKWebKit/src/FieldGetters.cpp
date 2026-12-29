@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cstdint>
 
@@ -432,6 +433,7 @@ std::uint32_t APS5_VABI _ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(const v
 }
 
 std::uint32_t APS5_VABI _ZNK7WebCore22DefaultFilterOperation15representedTypeEv(const void* self) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616) return *(static_cast<const std::uint8_t*>(self) + 0x0D);
     return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x10);
 }
 
@@ -516,44 +518,8 @@ std::uint64_t APS5_VABI WKBundlePageGetMainFrame(const void* self) {
     return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x38);
 }
 
-std::uint64_t APS5_VABI WKFrameGetCertificateInfo(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0xe0);
-}
-
-std::uint64_t APS5_VABI WKInspectorGetPage(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x28);
-}
-
 std::uint64_t APS5_VABI WKNotificationGetSecurityOrigin(const void* self) {
     return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x48);
-}
-
-std::uint64_t APS5_VABI WKPageGetBackForwardList(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x1b0);
-}
-
-std::uint64_t APS5_VABI WKPageGetFocusedFrame(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x110);
-}
-
-std::uint64_t APS5_VABI WKPageGetMainFrame(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x108);
-}
-
-std::uint32_t APS5_VABI WKPageGetPageCount(const void* self) {
-    return *reinterpret_cast<const std::uint32_t*>(static_cast<const char*>(self) + 0x624);
-}
-
-std::uint64_t APS5_VABI WKPageGetPageGroup(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0xe0);
-}
-
-std::uint64_t APS5_VABI WKPageGetRenderTreeSize(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x638);
-}
-
-std::uint64_t APS5_VABI WKViewGetPage(const void* self) {
-    return *reinterpret_cast<const std::uint64_t*>(static_cast<const char*>(self) + 0x28);
 }
 
 std::uint64_t APS5_VABI _ZThn64_NK7WebCore10ScrollView12contentsSizeEv(const void* self) {

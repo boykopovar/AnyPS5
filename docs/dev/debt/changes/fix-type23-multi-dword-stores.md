@@ -1,0 +1,5 @@
+# shader
+
+## change [Buffer descriptor type]
+
+- [Buffer descriptor type](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) - a buffer V# whose TYPE (word 3 bits 30-31) is not 0 throws `buffer descriptor uses an unsupported type`, except for vector stores and atomics without a used result through TYPE 2 or 3, which are dropped, and the indexed TYPE 3 entry below. Vector loads and atomics with a result keep the destination VGPR through TYPE 2 or 3, which a null V# can't reproduce, so they throw. Measured on a PS5 (CFI-1115B, firmware 12.20) for one-dword loads, stores and GLC atomics, also with an unmapped base, and on gfx1010 and gfx1036 ([hardware oracle](../HW_ORACLE.md)) for one to four dwords, sub-dword, D16, formatted and `tbuffer_*` forms and 32- and 64-bit atomics, with FORMAT 0, 22 and 77, every OOB_SELECT, swizzle on and off. Scalar loads ignore TYPE there. On the PS5 TYPE 1 faults for every access. Unmeasured and throwing for TYPE 2 and 3: FORMAT above 77, GCN shaders and V#s loaded at run time.
