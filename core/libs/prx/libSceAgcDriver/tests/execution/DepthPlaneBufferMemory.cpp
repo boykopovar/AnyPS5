@@ -537,6 +537,45 @@ void DrawBesideQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearH
     Require(held >= whole - LoadThreads, std::to_string(held) + " of " + std::to_string(whole) + " bytes in memory hold the draw that came between two plain stores into the stencil plane of slice " + std::to_string(slice) + " while a queued draw read the memory");
 }
 
+enum class LeftBefore { Nothing, NextBlock, FirstPage, FirstPageAfterDraw, FirstPageAfterWrite };
+
+void DrawAfterLeavingWatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil, bool written, LeftBefore left, bool imported) {
+    auto* depths = static_cast<float*>(AllocateWatched(2u * Block));
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(2u * Block));
+    const auto fill = [&] {
+        std::fill_n(depths, Block / sizeof(float), 0.25f);
+        std::fill_n(stencils, Block, std::uint8_t{1});
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    fill();
+    const Surface target{reinterpret_cast<std::uintptr_t>(depths), reinterpret_cast<std::uintptr_t>(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, any.swizzle};
+    const auto draw = [&](std::uint8_t value, VkCompareOp compare) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil, .depthCompare = compare, .stencilTest = stencil};
+        options.stencil = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, value};
+        options.minDepth = options.maxDepth = static_cast<float>(value) / 4.0f;
+        return Draw(device, shaders, target, options);
+    };
+    const auto base = stencil ? target.stencil : target.depth;
+    const auto name = std::string(stencil ? "stencil" : "depth") + " plane" + (imported ? " that left the write watch " : " of which a part left the write watch ") + (written ? "after a CPU write" : "without a CPU write") + ", case " + std::to_string(static_cast<int>(left));
+    const auto leave = [](std::uint64_t from, std::size_t bytes) { return AgcDriver::GuestMemory::ImportWatched(from, bytes, [] { return true; }, false) && !AgcDriver::GuestMemory::Watched(from, bytes); };
+    if (left == LeftBefore::NextBlock) Require(leave(base + Block, Block), "an import left the write watch on the memory beside the " + name);
+    if (left == LeftBefore::FirstPage) Require(leave(base, 4096u), "an import left the write watch on the first page of the " + name);
+    Require(draw(3u, VK_COMPARE_OP_ALWAYS) == Covered, "the first draw did not cover the " + name);
+    if (left == LeftBefore::FirstPageAfterWrite) {
+        for (const std::size_t page : {std::size_t{0}, std::size_t{5}}) {
+            *reinterpret_cast<volatile std::uint8_t*>(base + page * 4096u) = *reinterpret_cast<const volatile std::uint8_t*>(base + page * 4096u);
+            if (page == 0) Require(leave(base, 4096u), "an import left the write watch on the first page of the " + name);
+        }
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(draw(3u, VK_COMPARE_OP_ALWAYS) == Covered, "the second draw did not cover the " + name);
+    }
+    if (left == LeftBefore::FirstPageAfterDraw) Require(leave(base, 4096u), "an import left the write watch on the first page of the " + name);
+    if (written) fill();
+    if (imported) Require(leave(base, 2u * Block) && !AgcDriver::GuestMemory::Watched(base + Block - 4096u, 4096u), "an import left the write watch on the " + name);
+    const auto raised = draw(2u, VK_COMPARE_OP_GREATER);
+    Require(raised == (written ? Covered : 0u), "a draw raised " + std::to_string(raised) + " texels of the " + name + ", expected " + std::to_string(written ? Covered : 0u));
+}
+
 void ReadBetweenStoreAndDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool drawnBefore) {
     constexpr VkExtent2D extent{256, 256};
     constexpr std::uint32_t whole = extent.width * extent.height;
@@ -784,6 +823,16 @@ int main(int argc, char** argv) {
         }
 
         for (const bool stencil : {false, true}) DrawBeforeRewatch(*device, shaders, depth, stencil);
+        if (AgcDriver::GuestMemory::WriteWatched()) {
+            for (const bool stencil : {false, true}) {
+                for (const bool written : {false, true}) {
+                    for (const auto left : {LeftBefore::Nothing, LeftBefore::NextBlock, LeftBefore::FirstPage, LeftBefore::FirstPageAfterDraw, LeftBefore::FirstPageAfterWrite}) {
+                        if (left == LeftBefore::FirstPageAfterWrite && written) continue;
+                        for (const bool imported : {false, true}) DrawAfterLeavingWatch(*device, shaders, depth, stencil, written, left, imported);
+                    }
+                }
+            }
+        }
         drawBesideQueuedReads();
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
 

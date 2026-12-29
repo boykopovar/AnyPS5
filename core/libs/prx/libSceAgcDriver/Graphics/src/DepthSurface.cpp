@@ -2421,6 +2421,7 @@ public:
                     if (GuestMemory::CollectWritesUncached(pageAddress, pageLength) != 0u && unitGeneration[unit] != 0u && writtenSince(pageAddress, pageLength, unitGeneration[unit])) mark(unit);
                     page += pageLength;
                 }
+                if (GuestMemory::CpuStoredSince(address, length, unitGeneration[unit])) mark(unit);
             }
             generation = GuestMemory::TrackerGeneration();
         } else if (unitGeneration.size() == 1u) {
@@ -2555,6 +2556,7 @@ public:
         if (!watched) {
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
+            GuestMemory::CollectWatchedParts(resource.baseAddress, bytes);
         }
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
@@ -2615,7 +2617,7 @@ public:
             Syncing guard{syncing};
             GuestMemory::FlushGpuWrites(begin, bytes);
         }
-        return compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline);
+        return (compared && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline)) || GuestMemory::CpuStoredSince(begin, bytes, stencilGeneration);
     }
 
     void NoteStencilStored(std::uint64_t generation) {
@@ -5716,6 +5718,7 @@ bool storeMirror(const StorageTexture& mirror, std::uint64_t begin, std::uint64_
 
 bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std::size_t bytes) {
     if (GuestMemory::Watched(begin, bytes)) GuestMemory::CollectWritesUncached(begin, bytes);
+    else GuestMemory::CollectWatchedParts(begin, bytes);
     return surface.StencilWrittenSinceBaseline(begin, bytes);
 }
 
