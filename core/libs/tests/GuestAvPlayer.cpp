@@ -1408,6 +1408,13 @@ void TestExtendedExports() {
     Check(sceAvPlayerStartEx(player, &startInfo) == 0, "extended restart failed");
     Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after extended restart");
     Check(frame.timestamp <= 67, "zero-position start did not restart playback");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 0.0);
+    Check(sceAvPlayerJumpToTime(player, 313) == 0, "playing jump failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "playing jump completion missing");
+    Check(sceAvPlayerCurrentTime(player) == 313, "playing jump missed the target");
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "missing video after playing jump");
+    Check(frame.timestamp == 300, "playing jump missed the overlapping picture");
+    Check(sceAvPlayerCurrentTime(player) == 313, "reading video rewound the playing clock");
     Check(sceAvPlayerClose(player) == 0, "close failed");
     Check(sceAvPlayerAddSourceEx(nullptr, 0, nullptr) == InvalidParams, "null player add source rejected");
     Check(sceAvPlayerDisableStream(nullptr, 0) == InvalidParams, "null player disable stream rejected");

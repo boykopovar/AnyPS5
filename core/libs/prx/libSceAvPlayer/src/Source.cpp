@@ -193,6 +193,7 @@ struct Frame {
     AvPlayerFrameInfoEx info{};
     std::uint64_t epoch = 0;
     bool seamless = false;
+    std::uint64_t skipBefore = 0;
 };
 
 struct Decoder {
@@ -702,7 +703,7 @@ private:
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
             if (holdForLoopWarning(front.epoch)) return false;
-            const auto timestamp = static_cast<double>(front.info.timestamp);
+            const auto timestamp = static_cast<double>(std::max(front.info.timestamp, front.skipBefore));
             const bool pausedPreview = paused && front.epoch == minEpoch;
             presentationClock.Rebase(pausedPreview ? std::max(presentationClock.Now(), timestamp) : timestamp);
             const bool nextPass = clockEpoch >= minEpoch;
@@ -1362,6 +1363,7 @@ private:
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};
+        output.skipBefore = skipBefore;
         auto& info = output.info;
         const auto alignedWidth = AlignUp(width, VideoHeightAlignment);
         info.p_data = buffer;
