@@ -374,6 +374,7 @@ function(add_shader_recompiler target runtimeTarget)
             SampledTextureNumericClass
             IsConvertedSignedTextureFormat
             IsConvertedScaledTextureFormat
+            StoreTableMissName
             SetDebugProbeActive
             SrtEvaluatingBranch
             ShaderCacheDirectory
