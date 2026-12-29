@@ -159,10 +159,12 @@ void CheckLayout(const Layout& layout, const std::uint32_t* context, int rate) {
         REQUIRE(sceOpusMultistreamDecDecode(state.data(), data, static_cast<std::uint32_t>(bytes), pcm.data(), static_cast<std::int32_t>(samples * sizeof(std::int16_t))) == static_cast<int>(samples * sizeof(std::int16_t)));
         REQUIRE(sceOpusMultistreamDecDecodeFloat(floatState.data(), data, static_cast<std::uint32_t>(bytes), floats.data(), static_cast<std::int32_t>(samples * sizeof(float))) == static_cast<int>(samples * sizeof(float)));
         if (pcm != expected || floats != expectedFloats) throw std::runtime_error("PCM differs from libopus");
-        opus_uint32 range = 0;
-        std::int32_t reported = 0;
-        REQUIRE(opus_multistream_decoder_ctl(references[0].get(), OPUS_GET_FINAL_RANGE(&range)) == OPUS_OK);
-        REQUIRE(sceOpusMultistreamDecCtl(state.data(), OPUS_GET_FINAL_RANGE_REQUEST, &reported) == 0 && static_cast<opus_uint32>(reported) == range);
+        for (const bool usesFloat : {false, true}) {
+            opus_uint32 range = 0;
+            std::int32_t reported = 0;
+            REQUIRE(opus_multistream_decoder_ctl(references[usesFloat ? 1 : 0].get(), OPUS_GET_FINAL_RANGE(&range)) == OPUS_OK);
+            REQUIRE(sceOpusMultistreamDecCtl(usesFloat ? floatState.data() : state.data(), OPUS_GET_FINAL_RANGE_REQUEST, &reported) == 0 && static_cast<opus_uint32>(reported) == range);
+        }
     };
     const auto packets = EncodeTones(layout.streams, layout.coupled, 8);
     for (std::size_t index = 0; index < packets.size(); ++index) {
