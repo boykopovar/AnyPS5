@@ -9,6 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <chrono>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -114,6 +120,162 @@ inline constexpr std::uint32_t DeviceFaultBracketTokensListed = 8;
 inline constexpr std::uint32_t DeviceFaultMaxInfos = 64;
 inline constexpr std::uint32_t DeviceFaultMaxLiveResources = 4;
 inline constexpr std::size_t DeviceFaultLiveResourceCapacity = 128;
+
+class BindingReportRing {
+public:
+    static BindingReportRing& Instance() noexcept {
+        static BindingReportRing store;
+        return store;
+    }
+    static bool Requested() noexcept {
+        static const bool requested = std::getenv("APS5_BIND_REPORT") != nullptr;
+        return requested;
+    }
+    void Note(std::uint64_t address, std::uint64_t size, bool bound, std::uint32_t objectType, std::uint64_t handle) noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& entry = entries[next % Capacity];
+        entry = {address, size, handle, objectType, bound, ++serial, std::chrono::steady_clock::now()};
+        ++next;
+    }
+    struct Creator {
+        std::array<void*, 10> frames{};
+        unsigned count = 0;
+    };
+    void Label(std::uint64_t handle, std::string text) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            labels[handle] = std::move(text);
+        } catch (...) {
+        }
+    }
+    void Tag(std::uint64_t handle, const Creator& creator) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            creators[handle] = creator;
+        } catch (...) {
+        }
+    }
+    std::vector<std::string> LinesFor(std::uint64_t va) const noexcept {
+        std::vector<std::string> lines;
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            std::vector<Entry> hits;
+            const auto count = std::min<std::uint64_t>(next, Capacity);
+            for (std::uint64_t index = 0; index < count; ++index) {
+                const auto& entry = entries[index];
+                if (entry.size != 0 && va >= entry.address && va - entry.address < entry.size) hits.push_back(entry);
+            }
+            std::sort(hits.begin(), hits.end(), [](const Entry& left, const Entry& right) { return left.serial > right.serial; });
+            const auto now = std::chrono::steady_clock::now();
+            for (std::size_t index = 0; index < hits.size() && index < 8; ++index) {
+                char line[200];
+                const auto& hit = hits[index];
+                std::snprintf(line, sizeof(line), "[device-fault] binding %s 0x%llx size 0x%llx object type %u handle 0x%llx, %.1f ms ago (event %llu of %llu)", hit.bound ? "bound" : "UNBOUND", static_cast<unsigned long long>(hit.address), static_cast<unsigned long long>(hit.size), hit.objectType, static_cast<unsigned long long>(hit.handle), std::chrono::duration<double, std::milli>(now - hit.time).count(), static_cast<unsigned long long>(hit.serial), static_cast<unsigned long long>(serial));
+                lines.emplace_back(line);
+                if (hit.objectType == 9u) {
+                    if (const auto label = labels.find(hit.handle); label != labels.end()) lines.emplace_back("[device-fault]   " + label->second);
+                    const auto found = creators.find(hit.handle);
+                    if (found != creators.end()) {
+                        for (unsigned frame = 0; frame < found->second.count; ++frame) {
+                            char text[200];
+                            std::snprintf(text, sizeof(text), "[device-fault]   created from %s", DescribeCodeAddress(found->second.frames[frame]).c_str());
+                            lines.emplace_back(text);
+                        }
+                    }
+                }
+            }
+            if (hits.empty()) lines.emplace_back("[device-fault] no recorded binding covers the address");
+        } catch (...) {
+        }
+        return lines;
+    }
+private:
+    struct Entry {
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+        std::uint64_t handle = 0;
+        std::uint32_t objectType = 0;
+        bool bound = false;
+        std::uint64_t serial = 0;
+        std::chrono::steady_clock::time_point time{};
+    };
+    static constexpr std::uint64_t Capacity = 1u << 18u;
+    static std::string DescribeCodeAddress(void* address) {
+        char text[160];
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(address), &module) && module != nullptr) {
+            char path[MAX_PATH]{};
+            GetModuleFileNameA(module, path, MAX_PATH);
+            const char* name = path;
+            for (const char* cursor = path; *cursor != 0; ++cursor) {
+                if (*cursor == '\\' || *cursor == '/') name = cursor + 1;
+            }
+            std::snprintf(text, sizeof(text), "%s+0x%llx", name, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(module)));
+            return text;
+        }
+#endif
+        std::snprintf(text, sizeof(text), "%p", address);
+        return text;
+    }
+    std::unordered_map<std::uint64_t, Creator> creators;
+    std::unordered_map<std::uint64_t, std::string> labels;
+    mutable std::mutex mutex;
+    std::vector<Entry> entries = std::vector<Entry>(Capacity);
+    std::uint64_t next = 0;
+    std::uint64_t serial = 0;
+};
+
+class FreedRangeRing {
+public:
+    static FreedRangeRing& Instance() noexcept {
+        static FreedRangeRing ring;
+        return ring;
+    }
+    void Note(std::uint64_t address, std::uint64_t size, std::uint64_t guest, const char* kind) noexcept {
+        if (address == 0 || size == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& entry = entries[next % Capacity];
+        entry.address = address;
+        entry.size = size;
+        entry.guest = guest;
+        entry.kind = kind;
+        entry.time = std::chrono::steady_clock::now();
+        entry.serial = ++next;
+    }
+    std::vector<std::string> LinesFor(std::uint64_t va) const noexcept {
+        std::vector<std::string> lines;
+        try {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto now = std::chrono::steady_clock::now();
+            const auto count = next < Capacity ? next : Capacity;
+            std::size_t listed = 0;
+            for (std::uint64_t back = 0; back < count && listed < 8; ++back) {
+                const auto& entry = entries[(next - 1 - back) % Capacity];
+                if (va < entry.address || va - entry.address >= entry.size) continue;
+                char line[220];
+                std::snprintf(line, sizeof(line), "[device-fault] freed %s device 0x%llx size 0x%llx guest 0x%llx, %.1f ms ago (event %llu of %llu)", entry.kind, static_cast<unsigned long long>(entry.address), static_cast<unsigned long long>(entry.size), static_cast<unsigned long long>(entry.guest), std::chrono::duration<double, std::milli>(now - entry.time).count(), static_cast<unsigned long long>(entry.serial), static_cast<unsigned long long>(next));
+                lines.emplace_back(line);
+                ++listed;
+            }
+        } catch (...) {
+        }
+        return lines;
+    }
+private:
+    struct Entry {
+        std::uint64_t address = 0;
+        std::uint64_t size = 0;
+        std::uint64_t guest = 0;
+        const char* kind = "";
+        std::chrono::steady_clock::time_point time{};
+        std::uint64_t serial = 0;
+    };
+    static constexpr std::uint64_t Capacity = 1u << 14u;
+    mutable std::mutex mutex;
+    std::array<Entry, Capacity> entries{};
+    std::uint64_t next = 0;
+};
 
 class LiveResourceRing {
 public:
@@ -401,6 +563,12 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
             }
             const auto live = LiveResourceRing::Instance().LinesFor(address.reportedAddress);
             lines.insert(lines.end(), live.begin(), live.end());
+            const auto freed = FreedRangeRing::Instance().LinesFor(address.reportedAddress);
+            lines.insert(lines.end(), freed.begin(), freed.end());
+            if (BindingReportRing::Requested()) {
+                const auto bindings = BindingReportRing::Instance().LinesFor(address.reportedAddress);
+                lines.insert(lines.end(), bindings.begin(), bindings.end());
+            }
         }
         for (const auto& vendor : vendors) {
             std::snprintf(line, sizeof(line), "[device-fault] vendor: %s (code 0x%llx, data 0x%llx)", DeviceFaultText(vendor.description).c_str(), static_cast<unsigned long long>(vendor.vendorFaultCode), static_cast<unsigned long long>(vendor.vendorFaultData));
@@ -836,6 +1004,12 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
             }
             const auto live = LiveResourceRing::Instance().LinesFor(address.reportedAddress);
             lines.insert(lines.end(), live.begin(), live.end());
+            const auto freed = FreedRangeRing::Instance().LinesFor(address.reportedAddress);
+            lines.insert(lines.end(), freed.begin(), freed.end());
+            if (BindingReportRing::Requested()) {
+                const auto bindings = BindingReportRing::Instance().LinesFor(address.reportedAddress);
+                lines.insert(lines.end(), bindings.begin(), bindings.end());
+            }
             try {
                 DeviceFaultResidencyProbe probe{};
                 bool hasProbe = false;
