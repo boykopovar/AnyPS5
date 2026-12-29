@@ -385,6 +385,11 @@ void LeavePage(const DocumentLoad& load) {
     if (load.content.document) Dom::LeavePage(*load.content.document);
 }
 
+void Drop(std::shared_ptr<DocumentLoad>& load) {
+    if (load) LeavePage(*load);
+    load = nullptr;
+}
+
 std::shared_ptr<DocumentLoad> MakeLoad() {
     return {new DocumentLoad, [](DocumentLoad* load) {
         RunOnMainRunLoop([load] {
@@ -445,8 +450,8 @@ void PageLoader::Link::Show(Load load) {
 void PageLoader::Link::ForgetDocuments() {
     Show(nullptr);
     if (!page) return;
-    page->loader->policyLoad = nullptr;
-    page->loader->provisionalLoad = nullptr;
+    Drop(page->loader->policyLoad);
+    Drop(page->loader->provisionalLoad);
 }
 
 void PageLoader::Link::Deliver(std::function<void()> message) {
@@ -1035,19 +1040,21 @@ void PageLoader::webPageLoadData(const Load& load) {
     if (shown && load->url.find('#') != std::string::npos && WithoutFragment(load->url) == WithoutFragment(shown->url))
         NotImplemented_nid_no_patch("NKWebKit page load: a fragment of the address the page shows");
     load->isBlobOfShownDocument = shown && IsBlobOf(ParseURL(load->url), ParseURL(shown->url));
+    Drop(policyLoad);
     policyLoad = load;
     webPageCancelProvisionalLoad();
     post([load](PageLoader& loader) { loader.decidePolicyForNavigationAction(load); });
 }
 
 void PageLoader::webPageStopLoading() {
-    policyLoad = nullptr;
+    Drop(policyLoad);
     webPageCancelProvisionalLoad();
 }
 
 void PageLoader::webPageCancelProvisionalLoad() {
-    const auto load = std::exchange(provisionalLoad, nullptr);
+    const auto load = provisionalLoad;
     if (!load) return;
+    Drop(provisionalLoad);
     if (load->usesNetwork) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load](PageLoader& loader) { loader.didFailProvisionalLoad(load); });
     post(&PageLoader::didFinishProgress);
@@ -1055,8 +1062,8 @@ void PageLoader::webPageCancelProvisionalLoad() {
 
 void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     if (policyLoad != load) return;
+    if (!use) return Drop(policyLoad);
     policyLoad = nullptr;
-    if (!use) return;
     provisionalLoad = load;
     post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });

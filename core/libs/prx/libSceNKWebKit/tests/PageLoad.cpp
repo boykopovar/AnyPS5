@@ -1633,6 +1633,36 @@ void TestDocumentsAProgramCanFind() {
     RunUntilIdle();
     Require(typeOf(last) == "text/html");
 
+    const Scene::Hook drops[] = {
+        [](Scene& scene) { WKPageStopLoading(scene.page); },
+        [](Scene& scene) { LoadBytes(scene, "other", "text/plain", nullptr); },
+        [](Scene& scene) { WKPageTerminate(scene.page); },
+        [](Scene& scene) { WKPageClose(scene.page); },
+        [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); },
+    };
+    for (const bool isFirstLoad : {true, false}) {
+        for (const auto& drop : drops) {
+            Scene scene("the content type of a document that waits for a policy answer");
+            if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
+            scene.Turn();
+            const auto before = AllDocuments();
+            scene.ListenToNavigation(true);
+            const void* listener = nullptr;
+            scene.hooks[Policy] = [&](Scene& at) { listener = WKRetain(at.listener); };
+            LoadBytes(scene, "hello", "text/plain", nullptr);
+            scene.Turn();
+            const Owned kept(listener);
+            auto waiting = AllDocuments();
+            std::erase_if(waiting, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
+            Require(waiting.size() == 1 && kept.Get());
+            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> document(waiting.front());
+            Require(typeOf(document) == "text/plain");
+            drop(scene);
+            scene.Turn();
+            Require(typeOf(document) == "text/html");
+        }
+    }
+
     const auto encodingOf = [&](const char* defaultEncoding) {
         Scene scene("the encoding that a document gets by default");
         WKPreferencesSetDefaultTextEncodingName(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), Text(defaultEncoding).Get());
