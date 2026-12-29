@@ -121,6 +121,7 @@ int main() {
         Buffer tiled(context, static_cast<std::size_t>(mip.tiledSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         Buffer reference(context, static_cast<std::size_t>(mip.linearSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         Buffer linear(context, static_cast<std::size_t>(mip.linearSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer recovered(context, static_cast<std::size_t>(mip.linearSize), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         for (std::size_t index = 0; index < tiled.Bytes().size(); ++index) tiled.Bytes()[index] = static_cast<std::byte>(index * 7u + index / 251u + 1u);
         std::memset(reference.Bytes().data(), 0, reference.Bytes().size());
 
@@ -129,8 +130,8 @@ int main() {
             detiler.Dispatch(commands, TextureTileMode::kGcnThin1D, 1u, tiled.Handle(), 0, output.Handle(), 0, mip);
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+            context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
         };
         const auto run = [&](TextureDetiler& detiler, Buffer& output) {
             {
@@ -168,10 +169,19 @@ int main() {
             Expect("releases after a refused pool", Hooks::reclaims, 1);
             Expect("pools after a refused pool", TextureDetilerTestAccess::DescriptorPoolCount(detiler), 1);
         }
+        {
+            TextureDetiler detiler(context);
+            Hooks::Reset(0);
+            Hooks::failingPools = 1;
+            runRecovered(detiler, "a refused first pool with nothing to release");
+            Expect("releases after a refused first pool", Hooks::reclaims, 1);
+            Expect("pools after a refused first pool", TextureDetilerTestAccess::DescriptorPoolCount(detiler), 1);
+        }
         for (const bool poolRefused : {true, false}) {
             const std::string what = poolRefused ? "a refused pool with an older batch in flight" : "refused sets of a new pool with an older batch in flight";
             TextureDetiler detiler(context);
             Hooks::Reset(0);
+            std::memset(recovered.Bytes().data(), 0, recovered.Bytes().size());
             BatchHold hold(recorder->Device());
             std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
             hold.Arm(*recorder);
@@ -189,7 +199,7 @@ int main() {
             std::string error;
             try {
                 detiler.BeginBatch();
-                dispatch(detiler, linear);
+                dispatch(detiler, recovered);
             } catch (const std::exception& failure) {
                 error = failure.what();
             }
@@ -201,6 +211,7 @@ int main() {
             recorder->Submit();
             gpuLock.unlock();
             device->WaitIdle();
+            Require(std::memcmp(recovered.Bytes().data(), reference.Bytes().data(), reference.Bytes().size()) == 0, "detiler memory full: wrong texels from the dispatch after " + what);
             Hooks::workingPool = VK_NULL_HANDLE;
             runRecovered(detiler, what);
         }
