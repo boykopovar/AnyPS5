@@ -9,7 +9,7 @@ public:
     static int AbsoluteTimedwait(PthreadCond* cond, PthreadMutex* mutex, const KernelTimespec* abstime);
     static int SetName(PthreadCond* cond, const char* name);
     static int LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& handle);
-    static std::size_t WaiterCount(const PthreadCond* cond);
+    static std::size_t WaiterCount(PthreadCond* cond);
 };
 
 extern "C" {

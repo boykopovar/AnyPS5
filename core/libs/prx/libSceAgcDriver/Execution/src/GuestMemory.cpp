@@ -3196,13 +3196,16 @@ void CollectWritesForGpuUse(const UnchangedQuery& range, GpuUseObservation& obse
     const auto epoch = CollectEpoch();
     const auto unwatched = UnwatchSerial();
     const auto mapping = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (proofThread && epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.epoch == epoch && observation.unwatched == unwatched && observation.mapping == mapping) return;
+    const auto since = CollectSince();
+    const bool observed = proofThread && epoch != 0 && observation.epoch != 0 && observation.address == range.address && observation.bytes == range.bytes && observation.generation == range.generation && observation.unwatched == unwatched && observation.mapping == mapping;
+    if (observed && (observation.epoch == epoch || (CollectWalksShared() && since != 0 && observation.walked > since))) return;
+    const auto walked = SteadyNanoseconds();
     const auto collected = CollectWritesUncached(range.address, range.bytes);
     if (!proofThread || epoch == 0 || collected == 0) {
         observation = {};
         return;
     }
-    observation = {range.address, range.bytes, range.generation, epoch, unwatched, mapping};
+    observation = {range.address, range.bytes, range.generation, epoch, unwatched, mapping, walked};
 }
 
 std::uint64_t CollectEpoch() {
