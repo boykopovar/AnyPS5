@@ -22,9 +22,9 @@ void TranslationContext::sSubvectorLoop(const RdnaInstruction& inst, bool begin)
     if (begin) {
         const IrU1 lowZero(ir.IEqual(execLo.Value(), zero.Value()));
         const IrU1 execZero(ir.IEqual(ir.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&execLo.Value(), &execHi.Value()}), zero.Value()));
-        const IrU32 entered(ir.Select(lowZero.Value(), execLo.Value(), execHi.Value()));
-        newCounter = IrU32(ir.Select(execZero.Value(), counter.Value(), entered.Value()));
-        newExecHi = IrU32(ir.Select(ir.LogicalOr(execZero.Value(), lowZero.Value()), execHi.Value(), zero.Value()));
+        const IrU32 lowZeroCounter(ir.Select(execZero.Value(), counter.Value(), execLo.Value()));
+        newCounter = IrU32(ir.Select(lowZero.Value(), lowZeroCounter.Value(), execHi.Value()));
+        newExecHi = IrU32(ir.Select(lowZero.Value(), execHi.Value(), zero.Value()));
         instructionBranchCondition = execZero;
     } else {
         const IrU1 highSet(ir.INotEqual(execHi.Value(), zero.Value()));
@@ -241,8 +241,8 @@ void TranslationContext::emitControlNop() {
     (void)ir.Emit(IrOpcode::ControlNop, IrType::Void, {});
 }
 
-void TranslationContext::emitWaitcnt() {
-    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {});
+void TranslationContext::emitWaitcnt(bool stores) {
+    (void)ir.Emit(IrOpcode::Waitcnt, IrType::Void, {}, WaitcntFlags{stores});
 }
 
 void TranslationContext::sBarrier() {
@@ -559,6 +559,26 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
             }
             slot += RegisterSlots(reg);
         }
+        return;
+    }
+    case Action::SavePick:
+        store(PickSlot(), ir.GetVectorReg(static_cast<VectorReg>(plan.pickRegister)), ir.GetExec());
+        return;
+    case Action::LoadPick:
+        ir.SetVectorReg(static_cast<VectorReg>(plan.pickRegister), load(PickSlot()));
+        return;
+    case Action::SaveMarker:
+        store(MarkerSlot(), ir.Constant(plan.markerSlot), always);
+        return;
+    case Action::Repeat: {
+        IrValue& calling = ir.INotEqual(ir.BitwiseOr(load(target), load(target + 1u)), ir.Constant(0u));
+        IrValue& slot = load(MarkerSlot());
+        IrValue& marker = ir.Emit(IrOpcode::LoadSplitState, IrType::U32, {&slot});
+        IrValue& again = ir.LogicalAnd(calling, ir.INotEqual(marker, ir.Constant(0u)));
+        (void)ir.Emit(IrOpcode::StoreSplitState, IrType::Void, {&slot, &ir.Constant(0u), &again});
+        IrValue& done = ir.LogicalNot(again);
+        store(target, ir.Constant(0u), done);
+        store(target + 1u, ir.Constant(0u), done);
         return;
     }
     case Action::LoadTarget:

@@ -14,6 +14,7 @@
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libSceAudioOut/include/HostPause.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
 #include <algorithm>
 #include <array>
@@ -249,6 +250,18 @@ void testReopenMemoryWait(bool overlaps) {
     LibcRunShutdown_nid_postfix();
 }
 
+void checkFlipTimes(int handle, std::uint64_t beforeSubmit, std::uint64_t afterSubmit) {
+    std::uint64_t submitted = 0;
+    std::uint64_t flipped = 0;
+    alignas(VideoOutFlipStatus) std::array<std::uint8_t, sizeof(VideoOutFlipStatus)> raw{};
+    check(sceVideoOutGetFlipStatus(handle, reinterpret_cast<VideoOutFlipStatus*>(raw.data())) == 0, "reading the flip status failed");
+    const auto afterFlip = sceKernelReadTsc();
+    std::memcpy(&flipped, raw.data() + 16, sizeof(flipped));
+    std::memcpy(&submitted, raw.data() + 32, sizeof(submitted));
+    check(beforeSubmit <= submitted && submitted <= afterSubmit, "the flip status does not hold the time counter of the submission");
+    check(submitted < flipped && flipped <= afterFlip, "the flip status does not hold the time counter of the flip");
+}
+
 void checkPs4FlipStatus(int handle) {
     alignas(VideoOutFlipStatus) std::array<std::uint8_t, sizeof(VideoOutFlipStatus)> raw{};
     raw.fill(0xaa);
@@ -270,6 +283,10 @@ void testPs4InitialStatus() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     checkPs4FlipStatus(handle);
     checkPs4VblankStatus(handle);
+    for (const int rate : {0, 1, 2}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == 0, "a PS4 flip rate within 0..2 was refused");
+    }
+    check(sceVideoOutSetFlipRate(handle, 3) == VIDEO_OUT_ERROR_INVALID_VALUE, "a PS4 flip rate outside 0..2 was accepted");
     check(sceVideoOutClose(handle) == 0, "closing the PS4 video out handle failed");
     LibcRunShutdown_nid_postfix();
 }
@@ -290,7 +307,10 @@ void testPs4Buffers() {
     ps5.pitch_in_pixel = 64;
     ps5.pixel_format = 0x8000000000000000ull;
     check(expectFailure([&] { sceVideoOutRegisterBuffers2(handle, 3, 5, &second, 1, &ps5, 0, nullptr); }).find("64 KiB alignment") != std::string::npos, "a PS5 buffer was accepted at 4 KiB alignment");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "flip rate 3 was refused before PS4 buffers were registered");
     check(sceVideoOutRegisterBuffers(handle, 0, pair, 2, &attribute) == 0, "the first PS4 set index is not 0");
+    check(sceVideoOutSetFlipRate(handle, 3) == 0, "registering PS4 buffers changed the range of the flip rate");
+    check(sceVideoOutSetFlipRate(handle, 0) == 0, "flip rate 0 was refused after PS4 buffers were registered");
     void* const third[1] = {storage.data() + 49152};
     auto neighbour = attribute;
     neighbour.width = 48;
@@ -343,11 +363,18 @@ void testPs4Buffers() {
     checkPs4VblankStatus(handle);
     {
         const auto cfg = VideoOutDriver::Get().GetConfig(handle);
+        const auto beforeSubmit = sceKernelReadTsc();
         check(sceVideoOutSubmitFlip(handle, 1, 1, 7) == 0, "the PS4 flip was not accepted");
+        const auto afterSubmit = sceKernelReadTsc();
         std::unique_lock lock(cfg->mutex);
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return (cfg->failure && cfg->flipStatus.flipPendingNum == 0) || cfg->flipStatus.count == 1; }), "the PS4 flip did not complete");
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(cfg->flipStatus.flipArg == 7 && cfg->flipStatus.currentBuffer == 1, "the PS4 flip status is wrong");
+        lock.unlock();
+        checkFlipTimes(handle, beforeSubmit, afterSubmit);
+        check(sceVideoOutWaitVblank(handle) == 0, "waiting for the PS4 vblank failed");
+        VideoOutVblankStatusPs4 vblank;
+        check(sceVideoOutGetVblankStatus(handle, reinterpret_cast<VideoOutVblankStatus*>(&vblank)) == 0 && vblank.count > 0 && vblank.tsc > 0 && vblank.tsc <= sceKernelReadTsc(), "the PS4 vblank status does not hold the time counter of the vblank");
     }
     const auto cfg = VideoOutDriver::Get().GetConfig(handle);
     auto changed = attribute;
@@ -699,15 +726,15 @@ void testDecode() {
     sceVideoOutAddBufferAttributeOption(&group.attribute, 0x20);
     check(group.attribute.option == 0x28, "an added buffer option did not keep the existing bits");
     check(expectFailure([&] { DescribeVideoOutBuffer(registered, group); }).find("buffer option 40") != std::string::npos, "an unsupported added buffer option was accepted");
-    check(expectFailure([&] { sceVideoOutAddBufferAttributeOption(nullptr, 0x20); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutAddBufferAttributeOption(nullptr, 0x20); }).find("faults on") != std::string::npos, "a null attribute was accepted");
     sceVideoOutRemoveBufferAttributeOption(&group.attribute, 0x21);
     check(group.attribute.option == VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY && group.attribute.width == 259 && group.attribute.height == 137, "a removed buffer option was not cleared alone");
     check(DescribeVideoOutBuffer(registered, group).address == plain.address, "a buffer whose unsupported option was removed was rejected");
     sceVideoOutRemoveBufferAttributeOption(&group.attribute, VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY);
     check(group.attribute.option == VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE, "removing the last buffer option did not clear it");
-    check(expectFailure([&] { sceVideoOutRemoveBufferAttributeOption(nullptr, 0x20); }).find("null attribute") != std::string::npos, "a null attribute was accepted for removal");
-    check(expectFailure([&] { sceVideoOutSetBufferAttribute(nullptr, 0x80000000u, 0, 0, 1920, 1080, 0); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
-    check(expectFailure([&] { sceVideoOutSetBufferAttribute2(nullptr, 0x8000000000000000ull, 0, 1920, 1080, 0, 0, 0); }).find("null attribute") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutRemoveBufferAttributeOption(nullptr, 0x20); }).find("faults on") != std::string::npos, "a null attribute was accepted for removal");
+    check(expectFailure([&] { sceVideoOutSetBufferAttribute(nullptr, 0x80000000u, 0, 0, 1920, 1080, 0); }).find("faults on") != std::string::npos, "a null attribute was accepted");
+    check(expectFailure([&] { sceVideoOutSetBufferAttribute2(nullptr, 0x8000000000000000ull, 0, 1920, 1080, 0, 0, 0); }).find("faults on") != std::string::npos, "a null attribute was accepted");
     VideoOutBuffer dccBuffer{0, reinterpret_cast<uint64_t>(tiled.data()), 0x7f0000};
     sceVideoOutSetBufferAttribute2(&group.attribute, 0x8000000000000000ull, 0, 259, 137, VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE, 0x208, 0x11223344);
     group.category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED;
@@ -783,12 +810,12 @@ void testControls() {
     for (const std::pair<int, int> margins : {std::pair{-1, -1}, std::pair{4096, 0}, std::pair{0, 4096}, std::pair{65536, 0}, std::pair{0, 65536}, std::pair{100000, 0}, std::pair{0, 100000}}) {
         check(sceVideoOutSetWindowModeMargins(handle, margins.first, margins.second) == VIDEO_OUT_ERROR_INVALID_VALUE, "window mode margins outside the measured range were accepted");
     }
-    for (int rate = 0; rate <= 2; ++rate) {
+    for (int rate = 0; rate <= 3; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
-    for (const int rate : {3, 60, -1}) {
-        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..2 was accepted");
-        check(cfg->flipRate == 2, "a rejected flip rate changed the stored rate");
+    for (const int rate : {30, 60, -1, std::numeric_limits<int>::max()}) {
+        check(sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_VALUE, "flip rate outside 0..3 was accepted");
+        check(cfg->flipRate == 3, "a rejected flip rate changed the stored rate");
     }
     VideoOutColorSettings settings{};
     expectFailure([&] { sceVideoOutColorSettingsSetGamma(&settings, std::numeric_limits<float>::quiet_NaN()); });
@@ -905,7 +932,7 @@ void testControls() {
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "VRR status event triggered without a VRR change");
     KernelEvent vrrStatus{};
-    vrrStatus.ident = VIDEO_OUT_EVENT_VRR_STATUS;
+    vrrStatus.ident = VideoOutEventIdent(VIDEO_OUT_EVENT_VRR_STATUS, handle);
     vrrStatus.filter = EVFILT_VIDEO_OUT;
     check(sceVideoOutGetEventId(&vrrStatus) == VIDEO_OUT_EVENT_VRR_STATUS, "VRR status event id rejected");
     check(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == 0, "VRR peg on an open handle failed");
@@ -925,8 +952,8 @@ void testControls() {
     check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 was not refused");
     check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 was not refused");
     sceVideoOutClose(handle);
-    expectFailure([&] { sceVideoOutVrrPegToFixedRate(handle, 0, 0); });
-    expectFailure([&] { sceVideoOutVrrUnpegFromFixedRate(handle); });
+    check(sceVideoOutVrrPegToFixedRate(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on a closed handle was not refused");
+    check(sceVideoOutVrrUnpegFromFixedRate(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on a closed handle was not refused");
     check(sceVideoOutSetWindowModeMargins(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "window mode margins on a closed handle were not refused");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "closed port retained pending events");
     check(sceKernelDeleteEqueue(queue) == 0, "event queue deletion failed");
@@ -956,13 +983,16 @@ void testPresentation() {
             target = cfg->flipStatus.count + 1;
             previousVblank = cfg->lastFlipVblank;
         }
+        const auto beforeSubmit = sceKernelReadTsc();
         sceVideoOutSubmitFlip(handle, index, 1, -123456789);
+        const auto afterSubmit = sceKernelReadTsc();
         std::unique_lock lock(cfg->mutex);
         check(cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return (cfg->failure && cfg->flipStatus.flipPendingNum == 0) || cfg->flipStatus.count == target; }), "presentation did not complete");
         if (cfg->failure) std::rethrow_exception(cfg->failure);
         check(cfg->flipStatus.flipArg == -123456789 && cfg->flipStatus.currentBuffer == index && cfg->flipStatus.flipPendingNum == 0, "presentation status is wrong");
         check(cfg->lastFlipVblank >= previousVblank + 3, "flip rate did not wait for its interval");
         lock.unlock();
+        checkFlipTimes(handle, beforeSubmit, afterSubmit);
         attribute.width = 65;
         attribute.height = 33;
         sceVideoOutSubmitChangeBufferAttribute2(handle, 0, &attribute, nullptr);
@@ -1108,6 +1138,8 @@ void testOverlay() {
 }
 
 void testUnavailable() {
+    check(sceVideoOutVrrPegToFixedRate(-1, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR peg on handle -1 needs a display");
+    check(sceVideoOutVrrUnpegFromFixedRate(-1) == VIDEO_OUT_ERROR_INVALID_HANDLE, "VRR unpeg on handle -1 needs a display");
     const auto message = expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); });
     check(expectFailure([] { sceVideoOutOpen(255, 0, 0, nullptr); }) == message, "a second open lost the presentation failure");
     std::printf("presentation unavailable: %s\n", message.c_str());
@@ -1197,6 +1229,95 @@ void testFrameLimit() {
     const auto elapsed = std::chrono::steady_clock::now() - begin;
     lock.unlock();
     check(elapsed >= std::chrono::milliseconds(245), "six flips under ANYPS5_FPS_LIMIT=20 completed in under five periods of 50 ms");
+    sceVideoOutUnregisterBuffers(handle, 0);
+    sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+}
+
+unsigned displayWindowId() {
+    for (unsigned id = 1; id < 64; ++id) {
+        if (SDL_GetWindowFromID(id) != nullptr) return id;
+    }
+    throw std::runtime_error("the display window was not found");
+}
+
+void pushKey(unsigned windowId, SDL_Scancode key) {
+    SDL_Event event{};
+    event.type = SDL_KEYDOWN;
+    event.key.windowID = windowId;
+    event.key.keysym.scancode = key;
+    check(SDL_PushEvent(&event) == 1, "the key event was not queued");
+}
+
+bool waitForAudioPause(bool paused) {
+    for (int i = 0; i < 500; ++i) {
+        if (AudioOutHostPaused_nid_no_patch() == paused) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+void testHostPause() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    std::vector<std::byte> allocation(6 * 65536 + 65535);
+    const auto storage = alignedBuffer(allocation);
+    fillBuffer(storage, 259, 137);
+    VideoOutBuffers buffer{storage.data(), nullptr, {nullptr, nullptr}};
+    VideoOutBufferAttribute2 attribute{};
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 259, 137, 0, 0, 0);
+    sceVideoOutRegisterBuffers2(handle, 0, 0, &buffer, 1, &attribute, 0, nullptr);
+    const auto flipCount = [&] {
+        std::lock_guard lock(cfg->mutex);
+        return cfg->flipStatus.count;
+    };
+    const auto waitForCount = [&](std::uint64_t target) {
+        std::unique_lock lock(cfg->mutex);
+        const bool reached = cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || cfg->flipStatus.count == target; });
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+        return reached;
+    };
+    check(sceVideoOutSubmitFlip(handle, 0, 1, 1) == 0, "the first flip was refused");
+    check(waitForCount(1), "the first flip did not present");
+    const unsigned windowId = displayWindowId();
+    check(!AudioOutHostPaused_nid_no_patch(), "the audio is paused before any key");
+
+    pushKey(windowId, SDL_SCANCODE_F7);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(!AudioOutHostPaused_nid_no_patch(), "a key other than the pause key paused the audio");
+    check(sceVideoOutSubmitFlip(handle, 0, 1, 2) == 0 && waitForCount(2), "a flip did not present after an unrelated key");
+
+    pushKey(windowId, SDL_SCANCODE_F9);
+    check(waitForAudioPause(true), "the pause key did not pause the audio");
+    const auto held = flipCount();
+    std::uint64_t submitted = 0;
+    for (int i = 0; i < static_cast<int>(VIDEO_OUT_FLIP_QUEUE_CAPACITY); ++i) {
+        check(sceVideoOutSubmitFlip(handle, 0, 1, 100 + i) == 0, "a flip within the queue capacity was refused during the pause");
+        ++submitted;
+    }
+    check(submitted == VIDEO_OUT_FLIP_QUEUE_CAPACITY, "the flip queue did not fill to its capacity during the pause");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    check(flipCount() == held, "a flip presented during the pause");
+    {
+        std::lock_guard lock(cfg->mutex);
+        check(cfg->flipStatus.flipPendingNum == static_cast<int>(submitted), "the queued flips are not all pending during the pause");
+    }
+    std::atomic<int> waitingResult{-1};
+    std::thread waiting([&] { waitingResult.store(sceVideoOutSubmitFlip(handle, 0, 1, 100 + static_cast<int>(submitted))); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    check(waitingResult.load() == -1, "a flip past the queue capacity returned during the pause");
+
+    pushKey(windowId, SDL_SCANCODE_F9);
+    check(waitForAudioPause(false), "the pause key did not resume the audio");
+    waiting.join();
+    check(waitingResult.load() == 0, "the flip that waited for room during the pause was refused after the resume");
+    ++submitted;
+    check(waitForCount(held + submitted), "the queued flips did not present after the resume");
+    {
+        std::lock_guard lock(cfg->mutex);
+        check(cfg->flipStatus.flipPendingNum == 0 && cfg->flipStatus.flipArg == static_cast<std::int64_t>(100 + submitted - 1), "the resumed flips left the wrong status");
+    }
+    check(sceVideoOutSubmitFlip(handle, 0, 1, 3) == 0 && waitForCount(held + submitted + 1), "a flip did not present after the resume");
     sceVideoOutUnregisterBuffers(handle, 0);
     sceVideoOutClose(handle);
     LibcRunShutdown_nid_postfix();
@@ -1754,6 +1875,8 @@ void testFlipMaster() {
     check(waitFor(mainCfg, 1, 20), "the first master flip did not complete");
     check(waitFor(overlayCfg, 1, 11), "the newest overlay slave flip did not complete with the master flip");
     check(waitFor(subCfg, 1, 30), "the sub slave flip did not complete with the master flip");
+    check(status(overlayCfg).processTime == status(mainCfg).processTime, "an overlay slave flip that was ready before the master flip's vblank carries another time than the master flip");
+    check(status(subCfg).processTime == status(mainCfg).processTime, "a sub slave flip that was ready before the master flip's vblank carries another time than the master flip");
 
     check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 12) == 0, "a later overlay slave flip was not accepted");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1944,6 +2067,7 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "resolution") testOutputResolution();
         else if (argc == 2 && std::string(argv[1]) == "resolution_override") testOutputResolutionOverride();
         else if (argc == 2 && std::string(argv[1]) == "fresh") testFreshHandleCalls();
+        else if (argc == 2 && std::string(argv[1]) == "hostpause") testHostPause();
         else if (argc == 2 && std::string(argv[1]) == "flipmaster") testFlipMaster();
         else testLifetime(argc == 2 && std::string(argv[1]) == "reopen");
         std::puts("VideoOut flip tests passed");

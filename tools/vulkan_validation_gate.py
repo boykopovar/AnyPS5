@@ -1,8 +1,10 @@
 import argparse
 import collections
 import contextlib
+import errno
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -290,19 +292,28 @@ def artifact_hashes(build, tests, runtime):
                 path = working / path
             if path.is_file():
                 paths.add(path.resolve())
+    visited = set()
     for relative in runtime:
         path = (build / relative).resolve()
         if not path.is_relative_to(build) or not path.exists():
             raise GateError(f"runtime path must exist inside the build: {relative}")
-        if path.is_dir():
-            for entry in path.rglob("*"):
+        if not path.is_dir():
+            paths.add(path)
+            continue
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            if directory in visited:
+                continue
+            visited.add(directory)
+            for entry in directory.iterdir():
                 resolved = entry.resolve()
                 if not resolved.is_relative_to(build):
                     raise GateError(f"runtime path resolves outside the build: {entry}")
-                if resolved.is_file():
+                if resolved.is_dir():
+                    pending.append(resolved)
+                elif resolved.is_file():
                     paths.add(resolved)
-        else:
-            paths.add(path)
     hashes = {}
     for path in sorted(paths):
         digest = hashlib.sha256()
@@ -376,6 +387,32 @@ def compare(iterations):
 
 def save(output, report):
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -495,7 +532,7 @@ def main(argv=None):
         report.update(compare(report["iterations"]))
         report["status"] = "complete"
         save(output, report)
-        print(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}")
+        write_stdout(f"{len(names)} tests, {args.repeat} iterations per build; report: {output / 'report.json'}\n")
         return report["exit_code"]
     except (GateError, OSError, RuntimeError, ValueError, KeyError, ET.ParseError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

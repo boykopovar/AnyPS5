@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -29,6 +30,17 @@ bool Throws(Callable&& callable) {
         callable();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -77,7 +89,11 @@ int main() {
     errno = 71;
     Require(sceVisionManagerGetRegisterUserDataSize(0, &dataSize) == invalidArg && errno == 71);
     errno = 71;
-    Require(sceVisionManagerGetRegisterUserDataSize(version, reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(0x10))) == invalidArg && errno == 71);
+    Require(Faults([&] { sceVisionManagerGetRegisterUserDataSize(version, reinterpret_cast<std::uint64_t*>(static_cast<std::uintptr_t>(0x10))); }, "sceVisionManagerGetRegisterUserDataSize") && errno == 71);
+    errno = 71;
+    Require(Faults([&] { sceVisionManagerGetRegisterUserDataSize(0x1017000014043000ull, nullptr); }, "sceVisionManagerGetRegisterUserDataSize") && errno == 71);
+    errno = 71;
+    Require(sceVisionManagerGetRegisterUserDataSize(0, nullptr) == invalidArg && errno == 71);
     Require(sceVisionManagerGenerateRegisterUserDataInitialize(nullptr, 0x100000) == invalidArg);
     Require(sceVisionManagerGenerateRegisterUserDataInitialize(userDataBlock, 0xfffff) == invalidArg);
     Require(Throws([&] { sceVisionManagerGenerateRegisterUserDataInitialize(userDataBlock, 0x100000); }));
@@ -120,9 +136,10 @@ int main() {
     Require(first == 0 && second == 0x1600000 && third == 0x4200000);
     first = 0x12345678;
     errno = 71;
-    Require(sceVisionManagerGetWorkingMemorySize(&first, &second, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))) == invalidArg);
+    second = 0x12345678;
+    Require(Faults([&] { sceVisionManagerGetWorkingMemorySize(&first, &second, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))); }, "sceVisionManagerGetWorkingMemorySize"));
     Require(errno == 71);
-    Require(first == 0x12345678);
+    Require(first == 0 && second == 0x1600000);
 
     {
 #ifdef _WIN32
@@ -156,16 +173,17 @@ int main() {
         g_outputHits = 0;
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&VisionHostWriteHook);
         errno = 71;
-        Require(sceVisionManagerGetWorkingMemorySize(mappedFirst, mappedSecond, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))) == invalidArg);
+        Require(Faults([&] { sceVisionManagerGetWorkingMemorySize(mappedFirst, mappedSecond, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))); }, "sceVisionManagerGetWorkingMemorySize"));
         Require(errno == 71);
-        Require(g_firstHits == 1 && g_secondHits == 1);
+        Require(g_firstHits == 1 && g_secondHits == 1 && g_thirdHits == 0);
+        Require(*mappedFirst == 0 && *mappedSecond == 0x1600000 && *mappedThird == 0x33333333u);
         g_firstHits = 0;
         g_secondHits = 0;
         g_thirdHits = 0;
         errno = 71;
         Require(sceVisionManagerGetWorkingMemorySize(mappedFirst, mappedSecond, mappedThird) == 0);
         Require(errno == 71);
-        Require(g_firstHits == 2 && g_secondHits == 2 && g_thirdHits == 2);
+        Require(g_firstHits == 1 && g_secondHits == 1 && g_thirdHits == 1);
         Require(*mappedFirst == 0 && *mappedSecond == 0x1600000 && *mappedThird == 0x4200000);
         errno = 71;
         Require(libSceVisionManagerUnknown__minus_R5dI6KjYpY_nid_no_patch(reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(0x10)), mappedOutput) == invalidArg);

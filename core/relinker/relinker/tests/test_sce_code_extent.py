@@ -297,6 +297,20 @@ def red_zone_framed(functions):
             "1 rsp operands moved, 2 in 1 operand stubs; 1 exits)" % functions)
 
 
+def red_zone_record(path):
+    data = path.read_bytes()
+    header = struct.unpack_from("<I", data, 0x3C)[0]
+    sections, optional = struct.unpack_from("<H", data, header + 6)[0], struct.unpack_from("<H", data, header + 20)[0]
+    table = header + 24 + optional
+    for index in range(sections):
+        entry = table + 40 * index
+        if data[entry:entry + 8].rstrip(b"\0") == b".rzframe":
+            size, raw = struct.unpack_from("<I", data, entry + 16)[0], struct.unpack_from("<I", data, entry + 20)[0]
+            assert size >= 12, size
+            return struct.unpack_from("<III", data, raw)
+    return None
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-sce-code-extent-") as directory:
@@ -417,6 +431,9 @@ def main():
         for name, switch, gap_data in (("data-after-plt", False, False), ("gap-data", False, True), ("jump-table", True, False)):
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
+            assert red_zone_record(work / ("sce-red-zone-" + name + ".out")) == (1, 0, 0), name
+        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows"])
+        assert red_zone_record(work / "sce-red-zone-without-framing.out") is None
         run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
             flags=["--windows", "--to-intel", "--frame-red-zone"],
             expected_output=red_zone_framed(2))

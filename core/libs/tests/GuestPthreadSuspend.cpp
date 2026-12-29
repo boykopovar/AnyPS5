@@ -1,8 +1,12 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
+#include <array>
+#include <cstring>
+#include <windows.h>
 #endif
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
@@ -283,6 +287,69 @@ static void CancelReturnsForThreadSuspendedInWait() {
     Require(scePthreadCondDestroy(&waiter.cond) == SCE_OK, "scePthreadCondDestroy failed");
     Require(scePthreadMutexDestroy(&waiter.mutex) == SCE_OK, "scePthreadMutexDestroy failed");
 }
+
+static constexpr std::array<unsigned char, 10> STUB_SPIN{0xf0, 0x48, 0xff, 0x07, 0x80, 0x3e, 0x00, 0x74, 0xf7, 0xc3};
+using StubSpin = void(APS5_VABI*)(std::atomic<std::uint64_t>*, const std::atomic<bool>*);
+
+struct StubWorker {
+    StubSpin stub = nullptr;
+    std::atomic<std::uint64_t> inStub{0};
+    std::atomic<bool> leave{false};
+    Worker worker;
+};
+
+static void* APS5_VABI SpinThroughStub(void* opaque) {
+    auto* stub = static_cast<StubWorker*>(opaque);
+    stub->stub(&stub->inStub, &stub->leave);
+    while (!stub->worker.stop.load()) stub->worker.progress.fetch_add(1);
+    return FINISHED;
+}
+
+static void KeepsThreadRunningInHostCodeOutsideImages() {
+    void* code = VirtualAlloc(nullptr, STUB_SPIN.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    Require(code != nullptr, "VirtualAlloc of the host stub failed");
+    Require(!GuestArena::GuestArenaContains_nid_postfix(code, STUB_SPIN.size()), "the host stub was placed in the guest arena");
+    std::memcpy(code, STUB_SPIN.data(), STUB_SPIN.size());
+    Require(FlushInstructionCache(GetCurrentProcess(), code, STUB_SPIN.size()) != 0, "FlushInstructionCache failed");
+    StubWorker stub;
+    std::memcpy(&stub.stub, &code, sizeof(code));
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, SpinThroughStub, &stub, "host-stub") == SCE_OK, "scePthreadCreate failed");
+    const auto entered = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (stub.inStub.load() == 0) {
+        Require(std::chrono::steady_clock::now() < entered, "the worker never entered the host stub");
+        std::this_thread::yield();
+    }
+    std::atomic<bool> suspended{false};
+    std::thread suspender([&] {
+        Require(pthread_suspend_np_nid_postfix(thread) == 0, "pthread_suspend_np of a thread in a host stub failed");
+        suspended.store(true);
+    });
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    const std::uint64_t before = stub.inStub.load();
+    const auto running = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (stub.inStub.load() == before) {
+        Require(std::chrono::steady_clock::now() < running, "pthread_suspend_np stopped a thread in host code outside any image or the guest arena");
+        std::this_thread::yield();
+    }
+    Require(!suspended.load(), "pthread_suspend_np returned while the thread was still in host code outside any image or the guest arena");
+    stub.leave.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + PROGRESS_LIMIT;
+    while (!suspended.load()) {
+        Require(std::chrono::steady_clock::now() < deadline, "pthread_suspend_np did not stop the thread after it left the host stub");
+        std::this_thread::yield();
+    }
+    suspender.join();
+    const std::uint64_t stopped = stub.worker.progress.load();
+    std::this_thread::sleep_for(STOPPED_WINDOW);
+    Require(stub.worker.progress.load() == stopped, "a thread that left the host stub kept running after pthread_suspend_np");
+    Require(pthread_resume_np_nid_postfix(thread) == 0, "pthread_resume_np failed");
+    WaitForProgress(stub.worker, stopped, "a thread suspended after leaving the host stub did not continue");
+    stub.worker.stop.store(true);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == SCE_OK && result == FINISHED, "joining the host stub worker failed");
+    Require(VirtualFree(code, 0, MEM_RELEASE) != 0, "VirtualFree of the host stub failed");
+}
 #endif
 
 static void SuspendsAdoptedThread() {
@@ -359,6 +426,7 @@ int main() {
     DefersCancelUntilResume();
 #ifdef _WIN32
     CancelReturnsForThreadSuspendedInWait();
+    KeepsThreadRunningInHostCodeOutsideImages();
 #endif
     SuspendsAdoptedThread();
     SuspendsAdoptedThreadThatExits();

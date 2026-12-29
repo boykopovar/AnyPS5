@@ -77,6 +77,8 @@ class ReplayFixture(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         (self.root / "capture").mkdir()
         (self.root / "capture" / "capture.bin").write_bytes(b"captured bytes")
+        (self.root / "capture" / "calls.bin").write_bytes(b"calls stream")
+        (self.root / "capture" / "memory.bin").write_bytes(b"memory stream")
         (self.root / "capture" / "capture.json").write_text(json.dumps({
             "magic": "aps5-frame-capture 1", "frames": 3, "unreadable_bytes": 0,
             "host_only_sample_bytes": 0, "warnings": [],
@@ -209,9 +211,7 @@ class RecipeTests(ReplayFixture):
 class PreflightTests(ReplayFixture):
     def setUp(self):
         super().setUp()
-        capture = self.root / "capture"
-        (capture / "capture.bin").rename(capture / "calls.bin")
-        (capture / "memory.bin").write_bytes(b"memory stream")
+        (self.root / "capture" / "capture.bin").unlink()
         self.recipe_path = self.root / "recipe.json"
         self.recipe_path.write_text(json.dumps(self.recipe), encoding="utf-8")
 
@@ -305,6 +305,7 @@ class RunnerTests(ReplayFixture):
         self.interrupt_trial = False
         self.loader_logs = {}
         self.passes = 1
+        self.warm_frames = {"baseline": 3, "candidate": 3}
         self.warm_s = {"baseline": 0.03, "candidate": 0.024}
 
     def execute(self, command, directory, environment, timeout, log_bytes):
@@ -328,7 +329,10 @@ class RunnerTests(ReplayFixture):
             memo.write_bytes(directory.name.encode())
             native = native_result()
             if self.passes > 1:
-                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm], "frames": 3, "p50": 10.0,
+                native["frames"] *= self.passes - 1
+                native["frame_ms"]["each"] *= self.passes - 1
+                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm],
+                                     "frames": 3 if index == 0 else self.warm_frames[arm], "p50": 10.0,
                                      "pace_timeouts": 0, "synthesized": 0, "draws": 30, "dispatches": 6,
                                      "gpu_busy_ms": 12.0, "timed_batches": 3} for index in range(self.passes)]
             if self.workload_mismatch and arm == "candidate":
@@ -403,6 +407,20 @@ class RunnerTests(ReplayFixture):
         markdown = runner.evidence.replay_comparison_report(report, markdown=True)
         self.assertIn("Warm ms per frame median [min, max]", markdown)
         self.assertIn("| 1 | +0% | +0% | +0% | -20% | +0% |", markdown)
+
+    def test_offline_rejects_inconsistent_warm_frame_counts(self):
+        self.recipe["warmups"] = 0
+        self.recipe["trials"] = 1
+        self.recipe["repeat"] = self.passes = 2
+        self.warm_frames["candidate"] = 300
+        self.warm_s["candidate"] = self.warm_s["baseline"]
+        live = self.run_comparison()
+        for result in (live, runner._offline_report(self.root / "evidence")):
+            self.assertEqual(result["observations"]["baseline"]["healthy_trials"], 1)
+            self.assertEqual(result["observations"]["candidate"]["healthy_trials"], 0)
+            self.assertNotIn("warm_ms_per_frame", result["pairs"][0]["metrics"])
+            self.assertEqual(result["paired_observations"]["warm_ms_per_frame"]["n"], 0)
+            self.assertIsNone(result["paired_observations"]["warm_ms_per_frame"]["median_change_pct"])
 
     def test_warm_trial_with_missing_passes_is_not_healthy(self):
         self.recipe["warmups"] = 0
@@ -514,7 +532,7 @@ class RunnerTests(ReplayFixture):
                 self.assertIsNone(pair["metrics"]["fps"]["change_pct"])
             self.assertEqual(result["paired_observations"]["fps"]["n"], 0)
 
-    def test_incomplete_capture_metadata_and_low_disk_stop_before_native_launch(self):
+    def test_incomplete_capture_metadata_stops_before_native_launch(self):
         path = self.root / "capture" / "capture.json"
         original = json.loads(path.read_text(encoding="utf-8"))
         cases = (("warnings", ["unverified host memory"]), ("unreadable_bytes", 8),
@@ -536,11 +554,51 @@ class RunnerTests(ReplayFixture):
         report = self.run_comparison(self.root / "repeated-warning")
         self.assertEqual(report["issues"].count("capture warning: unverified host memory"), 1)
         self.assertEqual(runner._offline_report(self.root / "repeated-warning")["issues"], report["issues"])
-        path.write_text(json.dumps(original), encoding="utf-8")
-        with mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=1)):
+
+    def test_invalid_inputs_are_refused_before_output_or_staging(self):
+        cases = (("capture/calls.bin", "capture: missing or empty calls.bin"),
+                 ("candidate/inspect.exe", "candidate: missing or empty inspect.exe"))
+        for relative, message in cases:
+            path = self.root / relative
+            contents = path.read_bytes()
+            if relative.endswith(".exe"):
+                path.write_bytes(b"")
+            else:
+                path.unlink()
+            output = self.root / ("refused-" + path.name)
+            with self.subTest(input=relative):
+                with mock.patch.object(runner, "stage_replay_runtime") as stage, \
+                        mock.patch.object(runner.shutil, "copy2") as copy_file:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.run_comparison(output)
+                stage.assert_not_called()
+                copy_file.assert_not_called()
+                self.assertEqual(self.commands, [])
+                self.assertFalse(output.exists())
+            path.write_bytes(contents)
+
+    def test_low_disk_during_copy_retains_incomplete_report(self):
+        space = [mock.Mock(free=1024 ** 3), mock.Mock(free=1)]
+        with mock.patch.object(runner.shutil, "disk_usage", side_effect=space):
             report = self.run_comparison(self.root / "disk")
         self.assertFalse(report["complete"])
         self.assertTrue(any("disk space" in issue for issue in report["issues"]))
+        self.assertEqual(self.commands, [])
+
+    def test_combined_input_budget_is_checked_before_copying_or_creating_output(self):
+        sizes = [sum(path.stat().st_size for path in (self.root / name).iterdir())
+                 for name in ("capture", *runner.ARMS)]
+        reserve = 128 * 1024 * 1024
+        available = max(sizes) + reserve
+        minimum = sum(sizes) + reserve
+        output = self.root / "missing" / "nested" / "results"
+        with (mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=available)) as disk,
+              mock.patch.object(runner.shutil, "copy2") as copy_file):
+            with self.assertRaisesRegex(ValueError, f"need {minimum} bytes, have {available} bytes"):
+                self.run_comparison(output)
+        disk.assert_called_once_with(self.root)
+        copy_file.assert_not_called()
+        self.assertFalse((self.root / "missing").exists())
         self.assertEqual(self.commands, [])
 
     def test_offline_log_tampering_and_output_input_aliases_are_refused(self):
@@ -823,5 +881,51 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(signals, [signal.SIGKILL])
 
 
+FRAME_REPLAY_COMPARE_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def frame_replay_compare_test_shard(shard, shard_count=FRAME_REPLAY_COMPARE_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(FRAME_REPLAY_COMPARE_TEST_SHARDS)
+                   for test in iter_test_cases(frame_replay_compare_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(frame_replay_compare_test_shard(shard)))) > 0
+                            for shard in range(FRAME_REPLAY_COMPARE_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_frame_replay_compare.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = frame_replay_compare_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

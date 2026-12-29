@@ -201,6 +201,38 @@ WaiterBucket& BucketOf(std::uintptr_t address) {
     return g_buckets[hashed >> 58];
 }
 
+struct AddressWaiterExit {
+    WaiterBucket* bucket;
+    std::uintptr_t key;
+    std::list<AddressWaiter*>* queue;
+    std::list<AddressWaiter*>::iterator position;
+    AddressWaiter* waiter;
+    UserCondition* condition;
+};
+
+void RemoveAddressWaiterOnThreadExit(void* raw) {
+    auto* context = static_cast<AddressWaiterExit*>(raw);
+    std::lock_guard<std::mutex> lock(context->bucket->mutex);
+    if (context->waiter->woken) {
+        const auto entry = context->bucket->waiters.find(context->key);
+        if (entry == context->bucket->waiters.end() || entry->second.empty()) return;
+        auto& queue = entry->second;
+        AddressWaiter* next = queue.front();
+        queue.pop_front();
+        next->woken = true;
+        next->condition.NotifyOne();
+        if (queue.empty()) {
+            context->bucket->waiters.erase(entry);
+            if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
+        }
+        return;
+    }
+    context->queue->erase(context->position);
+    if (!context->queue->empty()) return;
+    context->bucket->waiters.erase(context->key);
+    if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
+}
+
 template <class TValue>
 bool IsAlignedAddress(std::uintptr_t address) {
     return address != 0 && address % alignof(TValue) == 0;
@@ -227,6 +259,9 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     AddressWaiter waiter;
     auto& queue = bucket.waiters[key];
     const auto position = queue.insert(queue.end(), &waiter);
+    AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, nullptr};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
     const auto isWoken = [&] { return waiter.woken; };
     const auto waitStart = std::chrono::steady_clock::now();
     if (!deadlineNanos) {
@@ -234,6 +269,7 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     } else {
         waiter.condition.WaitUntil(lock, *deadlineNanos, isWoken);
     }
+    exitCleanup.Unregister();
     const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
 
     woken = waiter.woken;
@@ -246,11 +282,15 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     return waited;
 }
 
-template <class TReady>
-bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+template <class TReady, class TOnWake = void (*)()>
+bool WaitOnKeyUntil(std::uintptr_t key, TReady ready, std::optional<std::uint64_t> deadlineNanos, const void* caller,
+    TOnWake onWake = [] {}) {
     bool woken = false;
     std::optional<std::chrono::nanoseconds> waited;
-    DeferringDelivery([&] { waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken); });
+    DeferringDelivery([&] {
+        waited = WaitOnKeyLocked(key, ready, deadlineNanos, woken);
+        if (waited && woken) onWake();
+    });
     if (waited) {
         KernelTraceWait_nid_postfix("addr", caller, static_cast<std::uint64_t>(waited->count()), !woken);
     }
@@ -844,6 +884,9 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
         auto& queue = bucket.waiters[key];
         const auto position = queue.insert(queue.end(), &waiter);
+        AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, condition};
+        TimedWait::ThreadExitCleanup exitCleanup;
+        exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
         lock.unlock();
         error = MutexUnlock(mutex);
         lock.lock();
@@ -855,6 +898,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
             } else {
                 waiter.condition.WaitUntil(lock, *deadline, isWoken);
             }
+            exitCleanup.Unregister();
             waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
         }
         woken = waiter.woken;
@@ -918,6 +962,48 @@ void ClearRwlockBits(UserRwlock* rwlock, std::uint32_t bits) {
     std::atomic_ref<std::uint32_t>(rwlock->state).fetch_and(~bits);
 }
 
+struct RwlockWait {
+    UserRwlock* rwlock;
+    bool writer;
+    std::atomic_ref<std::uint32_t> blocked;
+    std::uintptr_t key;
+    std::uint32_t waiterBit;
+
+    void WakeEligibleReaders() const {
+        constexpr auto waiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+        if ((std::atomic_ref<std::uint32_t>(rwlock->state).load() & waiterState) == URWLOCK_READ_WAITERS) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
+        }
+    }
+
+    void Finish(bool woken) const {
+        std::atomic_ref<std::uint32_t> state(rwlock->state);
+        std::uint32_t left;
+        {
+            std::lock_guard<std::mutex> lock(BucketOf(key).mutex);
+            left = blocked.fetch_sub(1) - 1;
+            if (left == 0 && (writer || woken)) {
+                ClearRwlockBits(rwlock, waiterBit);
+                if (blocked.load() != 0) {
+                    std::uint32_t current = state.load();
+                    while ((current & waiterBit) == 0 && !state.compare_exchange_weak(current, current | waiterBit)) {
+                    }
+                }
+            }
+        }
+        if (!woken && writer && left == 0) WakeEligibleReaders();
+    }
+};
+
+void RemoveRwlockWaiterOnThreadExit(void* raw) {
+    static_cast<RwlockWait*>(raw)->Finish(false);
+}
+
+void PassRwlockWakeOnThreadExit(void* raw) {
+    const auto& wait = *static_cast<RwlockWait*>(raw);
+    if (WakeAddress(wait.key, 1, false) == 0) wait.WakeEligibleReaders();
+}
+
 int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, const void* sizeArgument, const void* timeArgument, const void* caller) {
     if (const int error = CheckRwlock(rwlock); error != 0) {
         return error;
@@ -931,10 +1017,14 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
     const std::uint32_t waiterBit = writer ? URWLOCK_WRITE_WAITERS : URWLOCK_READ_WAITERS;
     const bool preferReader = ((std::atomic_ref<std::uint32_t>(rwlock->flags).load() | operationFlags) & URWLOCK_PREFER_READER) != 0;
     const auto key = reinterpret_cast<std::uintptr_t>(writer ? &rwlock->blockedWriters : &rwlock->state);
+    RwlockWait wait{rwlock, writer, blocked, key, waiterBit};
+    TimedWait::ThreadExitCleanup retryWake;
     for (;;) {
         int error = 0;
         bool done = false;
+        TimedWait::ThreadExitCleanup exitCleanup;
         const bool woken = WaitOnKeyUntil(key, [&] {
+            retryWake.Unregister();
             std::uint32_t current = state.load();
             for (;;) {
                 const bool free = writer ? (current & (URWLOCK_WRITE_OWNER | URWLOCK_MAX_READERS)) == 0
@@ -956,29 +1046,19 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
                 }
             }
             blocked.fetch_add(1);
+            exitCleanup.Register(RemoveRwlockWaiterOnThreadExit, &wait);
             return false;
-        }, deadline, caller);
+        }, deadline, caller, [&] {
+            if (writer) retryWake.Register(PassRwlockWakeOnThreadExit, &wait);
+        });
         if (done) {
             return error;
         }
-        std::uint32_t left;
-        {
-            std::lock_guard<std::mutex> lock(BucketOf(key).mutex);
-            left = blocked.fetch_sub(1) - 1;
-            if (left == 0 && (writer || woken)) {
-                ClearRwlockBits(rwlock, waiterBit);
-                if (blocked.load() != 0) {
-                    std::uint32_t current = state.load();
-                    while ((current & waiterBit) == 0 && !state.compare_exchange_weak(current, current | waiterBit)) {
-                    }
-                }
-            }
-        }
+        DeferringDelivery([&] {
+            exitCleanup.Unregister();
+            wait.Finish(woken);
+        });
         if (!woken) {
-            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
-            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
-                WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
-            }
             return GUEST_ETIMEDOUT;
         }
     }
@@ -1256,7 +1336,7 @@ void ThreadLifecycle::ReleaseRobustUmutexes() {
 
 extern "C" {
 
-int APS5_VABI sceKernelSyncOnAddressWait(std::uint32_t* address, std::uint32_t expected, KernelUseconds* timeout, const char* name) {
+int APS5_VABI sceKernelSyncOnAddressWait(std::uint64_t* address, std::uint64_t expected, KernelUseconds* timeout, const char* name) {
     (void)name;
     return WaitOnAddress(address, expected, timeout, __builtin_return_address(0));
 }
