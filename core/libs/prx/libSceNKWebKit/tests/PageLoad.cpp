@@ -5234,6 +5234,107 @@ void TestQuestionsBehindAMoveInTheList() {
     }
 }
 
+void APS5_VABI AddSource(const void* source, const void* error, void* context) {
+    *static_cast<std::string*>(context) += Quoted(Owned(WKRetain(source))) + (error ? " error" : "") + "\n";
+}
+
+void HoldCallsOf(const Scene& scene, HeldCall& held) {
+    WKPageStateClientV0 client{};
+    client.base = {0, &held};
+    client.didChangeActiveURL = [](const void* clientInfo) APS5_VABI { const_cast<HeldCall*>(static_cast<const HeldCall*>(clientInfo))->Hold(); };
+    WKPageSetPageStateClient(scene.page, &client.base);
+}
+
+struct MovingScene : ItemScene {
+    explicit MovingScene(const Scene& asking) : ItemScene("a page whose list moves while another page asks", {"https://example.test/x", "https://example.test/y"}, asking.page, false) {
+        WKPageSetPageStateClient(page, nullptr);
+        LoadAlternate(*this, "<p>shown", "https://example.test/", "https://example.test/shown");
+        Turn();
+        TakeEvents();
+        Answer(&Wait);
+    }
+
+    void LoadNext() const { LoadAlternate(*this, "<p>next", "https://example.test/", "https://example.test/next"); }
+
+    void AskThrough(const Scene& asking, std::string& sources) const { WKPageGetSourceForFrame(asking.page, frame.Get(), &sources, &AddSource); }
+
+    const Owned frame{WKRetain(WKPageGetMainFrame(page))};
+};
+
+void TestPageThatClosesDuringAMove() {
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        std::string sources;
+        HeldCall held;
+        const Scene asking("a page that asks for a frame whose page closes");
+        const MovingScene moving(asking), shown(asking);
+        HoldCallsOf(moving, held);
+        WKPageGoBack(moving.page);
+        shown.AskThrough(asking, sources);
+        WKPageClose(shown.page);
+        Require(held.Run([&moving] { moving.LoadNext(); }, [&] {
+            RunUntilIdle();
+            ExpectEvents(sources, "", __LINE__);
+        }));
+        RunUntilIdle();
+        ExpectEvents(sources, "'<p>shown'\n", __LINE__);
+    }
+}
+
+void TestQuestionAfterACloseDuringAMove() {
+    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
+        const ProgramOf program(sdkVersion);
+        for (const bool moves : {false, true}) {
+            std::string contents;
+            HeldCall held;
+            const Scene asking("a page whose process two others use");
+            const MovingScene moving(asking), shown(asking);
+            HoldCallsOf(moving, held);
+            if (moves) WKPageGoBack(moving.page);
+            WKPageClose(shown.page);
+            Require(held.Run([&moving] { moving.LoadNext(); }, [&] {
+                RunUntilIdle();
+                WKPageGetContentsAsString(shown.page, &contents, &TakeContents);
+                RunUntilIdle();
+            }));
+            RunUntilIdle();
+            ExpectEvents(contents, "", __LINE__);
+            WKPageTerminate(moving.page);
+            RunUntilIdle();
+            ExpectEvents(contents, "''", __LINE__);
+        }
+    }
+}
+
+void TestQuestionAndCloseDuringACall() {
+    for (const std::uint32_t sdkVersion : {0x06000000u, 0x09000000u}) {
+        const ProgramOf program(sdkVersion);
+        for (const bool asksFirst : {true, false}) {
+            std::string contents;
+            HeldCall held;
+            const Scene other("a page that closes during a call of another thread");
+            const Scene shown("a page that closes during a call of another thread", false, other.page);
+            LoadBytes(shown, "hello", "text/plain", nullptr);
+            RunUntilIdle();
+            HoldCallsOf(shown, held);
+            const auto ask = [&] { WKPageGetContentsAsString(shown.page, &contents, &TakeContents); };
+            Require(held.Run([&shown] { LoadAlternate(shown, "<p>next", "https://example.test/", "https://example.test/next"); }, [&] {
+                RunUntilIdle();
+                if (asksFirst) ask();
+                WKPageClose(shown.page);
+                RunUntilIdle();
+                if (!asksFirst) ask();
+                RunUntilIdle();
+            }));
+            RunUntilIdle();
+            ExpectEvents(contents, asksFirst ? "'hello'" : "", __LINE__);
+            WKPageTerminate(other.page);
+            RunUntilIdle();
+            ExpectEvents(contents, asksFirst ? "'hello'" : "''", __LINE__);
+        }
+    }
+}
+
 void TestUnreachableAddressOfAnotherThread() {
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
         const ProgramOf program(sdkVersion);
@@ -5834,6 +5935,9 @@ int main() {
     TestPolicyAnswersOfAnotherThread();
     TestBlobsAllowedByAnotherThread();
     TestQuestionsBehindAMoveInTheList();
+    TestPageThatClosesDuringAMove();
+    TestQuestionAfterACloseDuringAMove();
+    TestQuestionAndCloseDuringACall();
     TestUnreachableAddressOfAnotherThread();
     TestPresentationOfAnotherThread();
     TestListClearedByAnotherThread();

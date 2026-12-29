@@ -783,13 +783,15 @@ void PageLoader::Close() {
     process->shutdownPreventingScopes += shutdownPreventingScope;
     DispatchOnMainRunLoop([closing = process, link = link, shutdownPreventingScope] {
         if (link->page) link->page->loader->isWebPageClosed = true;
+        closing->shutdownPreventingScopes -= shutdownPreventingScope;
+        closing->MaybeShutDown();
+    });
+    dispatchToWebPage([link = link] {
         DispatchOnMainRunLoop([link] {
             DispatchOnMainRunLoop([link] {
                 link->ForgetDocuments();
             });
         });
-        closing->shutdownPreventingScopes -= shutdownPreventingScope;
-        closing->MaybeShutDown();
     });
     leaveProcess();
     if (page.configuration) page.configuration->relatedPage = nullptr;
