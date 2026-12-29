@@ -536,6 +536,25 @@ int HmacFinal(HmacContext& context, unsigned char* digest, std::uint32_t* length
 }
 }
 
+template <typename TContext, typename TBody>
+auto WithGuestContext(TContext* context, const char* caller, TBody body) {
+    if (!context) GuestFault_nid_no_patch(caller);
+    TContext local {};
+    CopyGuestInPreservingErrno(context, local, caller);
+    RequireGuestWritablePreservingErrno(context, sizeof(local), caller);
+    const auto writeBack = [&] {
+        CopyGuestOutPreservingErrno(context, local, caller);
+    };
+    try {
+        auto result = body(local);
+        writeBack();
+        return result;
+    } catch (...) {
+        writeBack();
+        throw;
+    }
+}
+
 extern "C" int CopyContext_nid_no_patch(EvpMdContext& to, const EvpMdContext& from, const char* function) {
     return CopyContext(to, from, function);
 }
@@ -569,7 +588,9 @@ int APS5_VABI EVP_MD_size_nid_postfix(const EvpMd* md) {
 }
 
 void APS5_VABI EVP_MD_CTX_init_nid_postfix(EvpMdContext* context) {
-    std::memset(&RequireContext(context, __func__), 0, sizeof(EvpMdContext));
+    if (!context) GuestFault_nid_no_patch(__func__);
+    const EvpMdContext cleared {};
+    CopyGuestOutPreservingErrno(context, cleared, __func__);
 }
 
 EvpMdContext* APS5_VABI EVP_MD_CTX_create_nid_postfix(void) {
@@ -577,7 +598,9 @@ EvpMdContext* APS5_VABI EVP_MD_CTX_create_nid_postfix(void) {
 }
 
 int APS5_VABI EVP_MD_CTX_cleanup_nid_postfix(EvpMdContext* context) {
-    return CleanupContext(RequireContext(context, __func__), __func__);
+    return WithGuestContext(context, __func__, [](EvpMdContext& local) {
+        return CleanupContext(local, __func__);
+    });
 }
 
 void APS5_VABI EVP_MD_CTX_destroy_nid_postfix(EvpMdContext* context) {
@@ -591,15 +614,21 @@ void APS5_VABI EVP_MD_CTX_destroy_nid_postfix(EvpMdContext* context) {
 }
 
 int APS5_VABI EVP_DigestInit_ex_nid_postfix(EvpMdContext* context, const EvpMd* type, void* engine) {
-    return DigestInit(RequireContext(context, __func__), type, engine, __func__);
+    return WithGuestContext(context, __func__, [&](EvpMdContext& local) {
+        return DigestInit(local, type, engine, __func__);
+    });
 }
 
 int APS5_VABI EVP_DigestUpdate_nid_postfix(EvpMdContext* context, const void* data, std::size_t length) {
-    return DigestUpdate(RequireContext(context, __func__), data, length, __func__);
+    return WithGuestContext(context, __func__, [&](EvpMdContext& local) {
+        return DigestUpdate(local, data, length, __func__);
+    });
 }
 
 int APS5_VABI EVP_DigestFinal_ex_nid_postfix(EvpMdContext* context, unsigned char* digest, std::uint32_t* size) {
-    return DigestFinal(RequireContext(context, __func__), digest, size, __func__);
+    return WithGuestContext(context, __func__, [&](EvpMdContext& local) {
+        return DigestFinal(local, digest, size, __func__);
+    });
 }
 
 int APS5_VABI EVP_Digest_nid_postfix(const void* data, std::size_t length, unsigned char* digest, std::uint32_t* size, const EvpMd* type, void* engine) {
