@@ -569,6 +569,49 @@ void HeldFiles(const std::filesystem::path& executable) {
         Require(Run(executable, {"restore", "old", step, "hold"}) == 0);
     }
 }
+
+void HeldPublicationLock() {
+    const auto hold = [] {
+        const HANDLE file = CreateFileW(std::filesystem::path("_sd_transaction/publication.lock").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Require(file != INVALID_HANDLE_VALUE);
+        return file;
+    };
+    Require(sceSaveDataInitialize3(nullptr) == 0);
+    auto name = Name();
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Require(prepare.resource > 0);
+    SaveDataMount3 request{};
+    request.user_id = 7;
+    request.dir_name = &name;
+    request.mount_mode = 2 | 32;
+    request.blocks = 96;
+    request.resource = prepare.resource;
+    SaveDataMountResult mounted{};
+    Require(sceSaveDataMount3(&request, &mounted) == 0);
+    Require(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0);
+    const auto write = [&](const char* text) { Write(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "state", text); };
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    write("first");
+    Require(sceSaveDataCommit(&commit) == 0 && Read("_sd/kept/state") == "first");
+    write("second");
+    {
+        const HANDLE brief = hold();
+        const std::jthread release([brief] {
+            Sleep(30);
+            CloseHandle(brief);
+        });
+        Require(sceSaveDataCommit(&commit) == 0);
+    }
+    Require(Read("_sd/kept/state") == "second");
+    write("third");
+    const HANDLE lasting = hold();
+    Require(sceSaveDataCommit(&commit) == Internal && Read("_sd/kept/state") == "second");
+    CloseHandle(lasting);
+    Require(sceSaveDataCommit(&commit) == 0 && Read("_sd/kept/state") == "third");
+    Require(sceSaveDataUmount2(2, &mounted.mount_point) == 0 && sceSaveDataTerminate() == 0);
+}
 #endif
 
 void Delete(const std::filesystem::path& executable) {
@@ -844,6 +887,7 @@ int main(int argc, char** argv) {
         else if (operation == "looped") Looped(executable);
 #else
         else if (operation == "held_files") HeldFiles(executable);
+        else if (operation == "held_publication_lock") HeldPublicationLock();
 #endif
         else if (operation == "rollback") Rollback(executable);
         else if (operation == "delete_sidecar_failure") DeleteSidecarFailure(executable);
