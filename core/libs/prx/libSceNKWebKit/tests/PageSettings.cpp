@@ -502,6 +502,14 @@ void TestCallsFromAnotherThread() {
     }
 }
 
+void TestBackgroundOfANewPage() {
+    Scene scene;
+    Require(WKPageBackgroundExtendsBeyondPage(scene.page));
+    scene.Load();
+    RunUntilIdle();
+    Require(scene.ShownSettings().values.backgroundShouldExtendBeyondPage);
+}
+
 void TestStartOfAPage(bool backgroundExtendsBeyondPage) {
     Scene scene;
     WKPageSetBackgroundExtendsBeyondPage(scene.page, backgroundExtendsBeyondPage);
@@ -621,7 +629,7 @@ void TestOtherWebKits() {
         scene.Release();
         RunUntilIdle();
     }
-    ProgramSdkVersion::Set(0x06000000u);
+    ProgramSdkVersion::Set(0);
     Require(DocumentsOfProgram().empty());
 }
 
@@ -644,6 +652,7 @@ int main() {
         TestPagesFreeTheirSettings();
         TestTerminatedProcess();
         TestCallsFromAnotherThread();
+        TestBackgroundOfANewPage();
         TestStartOfAPage(false);
         TestStartOfAPage(true);
         TestScrollingAndCompositing();
