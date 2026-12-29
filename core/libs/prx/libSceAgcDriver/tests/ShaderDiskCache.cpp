@@ -443,7 +443,11 @@ CompiledVariant sampleVariant() {
     output.index = 1;
     output.location = 4;
     output.debugName = "mrt1";
-    info.info.outputs = {output};
+    StageOutput stereoX{};
+    stereoX.kind = StageOutputKind::StereoX;
+    stereoX.location = 5;
+    stereoX.debugName = "out_stereo_x";
+    info.info.outputs = {output, stereoX};
     info.info.vertexFetchComponents[3] = 4;
     info.info.vertexOffsetSgpr = 6;
     info.info.hasBitwiseXor = true;
