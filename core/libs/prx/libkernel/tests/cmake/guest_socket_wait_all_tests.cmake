@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_socket_wait_all_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketWaitAll.cpp)
+    target_include_directories(guest_socket_wait_all_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_socket_wait_all_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_socket_wait_all_tests)
+    add_test(NAME guest_socket_wait_all COMMAND guest_socket_wait_all_tests)
+    set_tests_properties(guest_socket_wait_all PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_socket_wait_all PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

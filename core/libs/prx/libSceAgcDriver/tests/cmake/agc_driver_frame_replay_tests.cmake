@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
-    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp Execution/src/FrameCapture.cpp)
+    if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(agc_driver_frame_replay_tests tests/FrameReplay.cpp tools/PassStream.cpp Execution/src/FrameCapture.cpp)
         target_include_directories(agc_driver_frame_replay_tests PRIVATE
                 ${LIBS_INCLUDE_DIR}
                 ${CMAKE_SOURCE_DIR}/core/shader/recompiler
@@ -12,6 +12,9 @@ if(BUILD_TESTING)
         set_target_properties(agc_driver_frame_replay_tests PROPERTIES CXX_EXTENSIONS OFF)
         configure_windows_unwind(agc_driver_frame_replay_tests)
         add_dependencies(agc_driver_frame_replay_tests agc_frame_replay)
+        if(APPLE)
+            target_link_options(agc_driver_frame_replay_tests PRIVATE LINKER:-no_pie LINKER:-image_base,0x500000000000)
+        endif()
         add_test(NAME agc_driver_frame_replay COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay>)
         set_tests_properties(agc_driver_frame_replay PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame replay capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=2;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
@@ -71,6 +74,20 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_frame_replay_single_sample_depth PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-single-sample-depth-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
                 TIMEOUT 30 SKIP_RETURN_CODE 77)
+        foreach(depth IN ITEMS depth depth_unobserved_stencil depth16 depth16_stored depth16_unobserved depth16_rebound depth16_redrawn depth16_late depth16_late_unobserved depth16_cleared depth16_cleared_first depth16_seeded depth16_unwatched depth16_taken depth_slice depth16_slice depth_unswizzled_stencil depth_disk_low)
+            set(free 0)
+            if(depth STREQUAL "depth_disk_low")
+                set(free 1125899906842624000)
+            endif()
+            add_test(NAME agc_driver_frame_replay_${depth}_before_capture COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> ${depth}_before_capture)
+            set_tests_properties(agc_driver_frame_replay_${depth}_before_capture PROPERTIES
+                    ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-${depth}-before-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=${free}"
+                    TIMEOUT 30 SKIP_RETURN_CODE 77)
+            if(WIN32)
+                set_tests_properties(agc_driver_frame_replay_${depth}_before_capture PROPERTIES ENVIRONMENT_MODIFICATION
+                        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            endif()
+        endforeach()
         if(WIN32)
             set_tests_properties(agc_driver_frame_replay_single_sample_depth agc_driver_frame_replay_single_sample_depth_parallel_atlas PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -109,7 +126,7 @@ if(BUILD_TESTING)
                         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
             endif()
         endforeach()
-        foreach(mode IN ITEMS rewind_store rewind_copy rewind_compute rewind_release rewind_fill rewind_split wait_label fence_reuse busy_queue rewind_page allocation_ranges gpu_only)
+        foreach(mode IN ITEMS rewind_store store_idle store_idle_rewind store_idle_unwatched store_second_wait rewind_copy rewind_copy_held rewind_compute rewind_release rewind_fill rewind_split wait_label gpu_store gpu_store_half gpu_fill gpu_fill_half gpu_restore_cached unwatched_start unwatched_late unwatched_shared section_once partly_watched_once gpu_cleared fence_reuse busy_queue held_label_byte held_shared_byte held_unrestored_bytes rewind_page allocation_ranges gpu_only rewind_release_gpu_store passes)
             add_test(NAME agc_driver_frame_replay_${mode} COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> ${mode})
             set_tests_properties(agc_driver_frame_replay_${mode} PROPERTIES
                     ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-${mode}-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=2;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"

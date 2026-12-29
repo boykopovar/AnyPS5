@@ -31,7 +31,7 @@ bool _isStaticInitializer(PthreadMutex mutex) {
 }
 
 PthreadMutexPrivate* _priorityProtected(PthreadMutex* mutex, const char* funcName) {
-    if (!mutex) throw std::runtime_error(std::string(funcName) + ": null mutex");
+    if (!mutex) GuestFault_nid_no_patch(funcName);
     const PthreadMutex current = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
     if (reinterpret_cast<std::uintptr_t>(current) <= POSIX_MUTEX_DESTROYED || current->_protocol != POSIX_PRIO_PROTECT) return nullptr;
     return current;
@@ -41,11 +41,6 @@ int _toSce(int result) {
     return result == 0 ? 0 : SceKernelError(result);
 }
 
-bool _slotUsable(PthreadMutex* mutex) {
-    PthreadMutex current = nullptr;
-    return GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current)) && GuestCopyOut_nid_no_patch(mutex, &current, sizeof(current));
-}
-
 struct ErrnoGuard {
     int saved = errno;
     ErrnoGuard() = default;
@@ -53,6 +48,17 @@ struct ErrnoGuard {
     ErrnoGuard& operator=(const ErrnoGuard&) = delete;
     ~ErrnoGuard() { errno = saved; }
 };
+
+void _readOrFault(void* destination, const void* source, std::size_t size, const char* funcName) {
+    ErrnoGuard errnoGuard;
+    if (!GuestCopyIn_nid_no_patch(destination, source, size)) GuestFault_nid_no_patch(funcName);
+}
+
+bool _slotUsable(PthreadMutex* mutex, const char* funcName) {
+    PthreadMutex current = nullptr;
+    _readOrFault(&current, mutex, sizeof(current), funcName);
+    return GuestCopyOut_nid_no_patch(mutex, &current, sizeof(current));
+}
 
 void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
     if (!mutex) GuestFault_nid_no_patch(funcName);
@@ -72,7 +78,7 @@ extern "C" {
 int APS5_VABI pthread_mutex_destroy_nid_postfix(PthreadMutex* mutex) {
     if (!mutex) GuestFault_nid_no_patch(__func__);
     PthreadMutex current = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&current, mutex, sizeof(current))) return PosixThread::GUEST_EFAULT;
+    _readOrFault(&current, mutex, sizeof(current), __func__);
     if (_isStaticInitializer(current)) {
         if (current && !GuestCopyOut_nid_no_patch(mutex, &(current = nullptr), sizeof(current))) return PosixThread::GUEST_EFAULT;
         return 0;
@@ -83,12 +89,12 @@ int APS5_VABI pthread_mutex_destroy_nid_postfix(PthreadMutex* mutex) {
 int APS5_VABI pthread_mutex_init_nid_postfix(PthreadMutex* mutex, const PthreadMutexattr* attr) {
     PthreadMutexattr handle = nullptr;
     if (attr) {
-        if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return PosixThread::GUEST_EFAULT;
+        _readOrFault(&handle, attr, sizeof(handle), __func__);
         PthreadMutexattrPrivate attributes{};
         if (handle && !GuestCopyIn_nid_no_patch(&attributes, handle, sizeof(attributes))) return PosixThread::GUEST_EFAULT;
         if (handle && (attributes.type < MutexType::ErrorCheck || attributes.type > MutexType::Adaptive)) return POSIX_EINVAL;
     }
-    if (mutex && !_slotUsable(mutex)) return PosixThread::GUEST_EFAULT;
+    if (mutex && !_slotUsable(mutex, __func__)) return PosixThread::GUEST_EFAULT;
     const int result = scePthreadMutexInit(mutex, attr, nullptr);
     if (result == 0 && !handle) {
         PthreadMutex created = nullptr;
@@ -107,9 +113,9 @@ int APS5_VABI pthread_mutex_timedlock_nid_postfix(PthreadMutex* mutex, const Ker
     if (!abstime) return pthread_mutex_lock_nid_postfix(mutex);
     _initializeStatic(mutex, __func__);
     if (scePthreadMutexTrylock(mutex) == 0) return 0;
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return POSIX_EINVAL;
-    return PosixThread::ToErrno(scePthreadMutexTimedlock(mutex, usec));
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return POSIX_EINVAL;
+    return PosixThread::ToErrno(MutexOperations::LockUntil(mutex, deadlineNanos));
 }
 
 int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
@@ -136,7 +142,7 @@ int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, Ker
 int APS5_VABI pthread_mutex_getprioceiling_nid_postfix(const PthreadMutex* mutex, int* prioceiling) {
     auto* current = _priorityProtected(const_cast<PthreadMutex*>(mutex), "pthread_mutex_getprioceiling");
     if (!current) return POSIX_EINVAL;
-    if (!prioceiling) throw std::runtime_error("pthread_mutex_getprioceiling: null prioceiling");
+    if (!prioceiling) GuestFault_nid_no_patch(__func__);
     const int savedErrno = errno;
     const int ceiling = current->_ceiling;
     if (!GuestCopyOut_nid_no_patch(prioceiling, &ceiling, sizeof(ceiling))) {
