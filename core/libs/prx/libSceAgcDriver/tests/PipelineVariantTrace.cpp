@@ -116,7 +116,7 @@ void CheckModeNames() {
     every.byTexelBytes = 2u;
     RequireLine(name(every), "uint 2d_array conversion=43 packed=20 cube depth-bits d16 srgb layer-rows emulated-compare constant-swizzle texel-bytes=2", "a mode with every field set");
     auto compareFlags = plain;
-    compareFlags.emulatedCompare = ShaderRecompiler::EmulatedCompare::NativeOffsetUnsupported | ShaderRecompiler::EmulatedCompare::RequiresSingleLevel;
+    compareFlags.emulatedCompare = ShaderRecompiler::EmulatedCompare::NativeOffsetUnsupported | ShaderRecompiler::EmulatedCompare::ConvertedSampleRequiresSingleLevel;
     RequireLine(name(compareFlags), "float 2d", "a mode whose compare state has flags but not the emulated compare");
     const std::pair<RdnaImageDimension, const char*> dimensions[] = {
         {RdnaImageDimension::Unknown, "unknown"}, {RdnaImageDimension::Dim1D, "1d"}, {RdnaImageDimension::Dim1DArray, "1d_array"}, {RdnaImageDimension::Dim2D, "2d"},
