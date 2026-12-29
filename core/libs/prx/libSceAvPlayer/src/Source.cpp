@@ -948,6 +948,19 @@ private:
         return static_cast<std::uint64_t>(av_rescale(1000, rate.den, rate.num));
     }
 
+    bool videoEndsBeforeTarget(int index, const AVFrame& frame, std::uint64_t timestamp, std::uint64_t target) const {
+        if (target == 0) return false;
+        const auto timeBase = format->streams[index]->time_base;
+        const auto pts = frame.best_effort_timestamp != AV_NOPTS_VALUE ? frame.best_effort_timestamp : frame.pts;
+        if (frame.duration <= 0 || pts == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) {
+            return timestamp + frameDuration(index) <= target;
+        }
+        using Wide = __int128;
+        const Wide end = (static_cast<Wide>(pts) + frame.duration) * timeBase.num * AV_TIME_BASE;
+        const Wide targetMicros = static_cast<Wide>(target) * 1000 + SourceStart(*format);
+        return end <= targetMicros * timeBase.den;
+    }
+
     std::uint64_t frameDuration() const {
         return frameDuration(video.stream.load());
     }
@@ -1276,7 +1289,7 @@ private:
             seamless = decoder.seamless;
             decoder.seamless = false;
         }
-        if (timestamp + frameDuration(index) <= skipBefore) {
+        if (videoEndsBeforeTarget(index, frame, timestamp, skipBefore)) {
             std::lock_guard lock(mutex);
             decoder.seamless = seamless;
             return true;
