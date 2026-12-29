@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -1110,21 +1111,22 @@ void CheckObjectRouting() {
     constexpr std::uint32_t passthroughLeft = 1;
     constexpr std::uint32_t passthroughRight = 2;
     constexpr std::uint32_t ambisonicsNone = 0xFFFFFFFF;
-    constexpr std::uint32_t ambisonicsAcn0 = 64;
+    constexpr std::uint32_t ambisonicsSide = 65;
     struct Case {
         float x;
         std::uint32_t passthrough;
         std::uint32_t ambisonics;
-        bool left;
-        bool right;
+        float left;
+        float right;
         const char* message;
     };
     const Case cases[] = {
-        {1.0f, passthroughNone, ambisonicsNone, false, true, "an object to the right plays on the right only"},
-        {-1.0f, passthroughNone, ambisonicsNone, true, false, "an object to the left plays on the left only"},
-        {1.0f, passthroughLeft, ambisonicsNone, true, false, "left passthrough ignores the position"},
-        {-1.0f, passthroughRight, ambisonicsNone, false, true, "right passthrough ignores the position"},
-        {1.0f, passthroughNone, ambisonicsAcn0, true, true, "an ambisonic channel has no position"},
+        {1.0f, passthroughNone, ambisonicsNone, 0.0f, 0.5f, "an object to the right plays on the right only"},
+        {-1.0f, passthroughNone, ambisonicsNone, 0.5f, 0.0f, "an object to the left plays on the left only"},
+        {1.0f, passthroughLeft, ambisonicsNone, 0.5f, 0.0f, "left passthrough ignores the position"},
+        {-1.0f, passthroughRight, ambisonicsNone, 0.0f, 0.5f, "right passthrough ignores the position"},
+        {0.0f, passthroughNone, ambisonicsNone, 0.35355339f, 0.35355339f, "an object ahead plays with equal power"},
+        {1.0f, passthroughNone, ambisonicsSide, 0.34865269f, -0.34865269f, "the ambisonic side channel is inverted on the right"},
     };
     const std::vector<float> samples(parameters.granularity, 0.5f);
     const Audio3dPcm pcm{1, samples.data(), parameters.granularity};
@@ -1154,9 +1156,10 @@ void CheckObjectRouting() {
         if (frame[0] != 0 || frame[1] != 0) frames.push_back(frame);
     }
     Require(frames.size() == std::size(cases) * parameters.granularity, "the capture contains every routed frame");
+    constexpr float scale = 32767.0f;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const auto& entry = cases[index / parameters.granularity];
-        Require((frames[index][0] != 0) == entry.left && (frames[index][1] != 0) == entry.right, entry.message);
+        Require(std::fabs(frames[index][0] - entry.left * scale) <= 2.0f && std::fabs(frames[index][1] - entry.right * scale) <= 2.0f, entry.message);
     }
 }
 
