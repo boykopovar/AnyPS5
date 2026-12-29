@@ -34,6 +34,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <pthread.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -5676,6 +5677,86 @@ void TestProcessesEndedByAnotherThread() {
     }
 }
 
+#ifdef _WIN32
+
+struct QuestionLocks {
+    enum class State { Asks, Waits, Done };
+
+    static void Change(State next) {
+        state = next;
+        state.notify_all();
+    }
+
+    static int Lock(pthread_mutex_t* mutex) {
+        if (std::this_thread::get_id() == asking.load() && !held++ && ++count == pausedAt) {
+            Change(State::Waits);
+            state.wait(State::Waits);
+        }
+        return lock(mutex);
+    }
+
+    static int Unlock(pthread_mutex_t* mutex) {
+        if (std::this_thread::get_id() == asking.load()) --held;
+        return unlock(mutex);
+    }
+
+    static inline std::atomic<std::thread::id> asking;
+    static inline std::atomic<State> state;
+    static inline int held;
+    static inline int count;
+    static inline int pausedAt;
+    static inline int (*lock)(pthread_mutex_t*);
+    static inline int (*unlock)(pthread_mutex_t*);
+};
+
+#endif
+
+void TestQuestionsWhileTheirPageEnds() {
+#ifdef _WIN32
+    using Locks = QuestionLocks;
+    Require(InspectorTest::ReplaceLibraryImport("pthread_mutex_lock", &Locks::Lock, Locks::lock) && InspectorTest::ReplaceLibraryImport("pthread_mutex_unlock", &Locks::Unlock, Locks::unlock));
+    const std::pair<const char*, Scene::Hook> endings[] = {
+        {"terminate", [](Scene& scene) { WKPageTerminate(scene.page); }},
+        {"terminate and load", [](Scene& scene) { WKPageTerminate(scene.page); WKPageLoadPlainTextString(scene.page, Text("2").Get()); scene.Turn(); }},
+        {"close", [](Scene& scene) { WKPageClose(scene.page); scene.Turn(); }},
+    };
+    constexpr decltype(&WKPageGetContentsAsString) questions[] = {&WKPageGetContentsAsString, &WKPageGetSelectionAsWebArchiveData};
+    static constexpr auto countAnswer = +[](const void*, const void*, void* context) APS5_VABI { ++*static_cast<int*>(context); };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto question : questions) {
+            for (const auto& [name, end] : endings) {
+                Locks::pausedAt = 0;
+                do {
+                    ++Locks::pausedAt;
+                    Locks::count = 0;
+                    Scene scene(name);
+                    WKPageLoadPlainTextString(scene.page, Text("1").Get());
+                    scene.Turn();
+                    int answers = 0;
+                    Locks::state = Locks::State::Asks;
+                    std::thread other([&] {
+                        Locks::asking = std::this_thread::get_id();
+                        question(scene.page, &answers, countAnswer);
+                        Locks::asking = std::thread::id();
+                        Locks::Change(Locks::State::Done);
+                    });
+                    Locks::state.wait(Locks::State::Asks);
+                    if (Locks::state == Locks::State::Waits) {
+                        end(scene);
+                        Locks::Change(Locks::State::Asks);
+                    }
+                    other.join();
+                    scene.Turn();
+                    Require(answers == 1);
+                } while (Locks::count >= Locks::pausedAt);
+                Require(Locks::pausedAt > 1 && !Locks::held);
+            }
+        }
+    }
+#endif
+}
+
 void TestContentsThatStopForAnotherThread() {
     constexpr const char* stop = "WKPageGetContentsAsString not implemented";
     for (const auto sdkVersion : kProgramsOfEachWebKit) {
@@ -5947,6 +6028,7 @@ int main() {
     TestDocumentsLeftByAnotherThread();
     TestStateClientOfAnotherThread();
     TestProcessesEndedByAnotherThread();
+    TestQuestionsWhileTheirPageEnds();
     TestLoadsOfTwoThreads();
     TestManyLoadsOfAnotherThread();
 }
