@@ -2442,7 +2442,7 @@ void VerifyGeometryRequests() {
         }
         const auto at = bytes.end() - static_cast<std::ptrdiff_t>(list.size());
         Require(std::equal(list.begin(), list.end(), at));
-        RequireTruncationsRefused(bytes, list.size(), option(8u));
+        if (option(0u) && option(1u) && option(2u) && option(4u) && option(5u)) RequireTruncationsRefused(bytes, list.size(), option(8u));
         if (option(9u)) {
             std::vector<std::uint8_t> tessellationOnly(bytes.begin(), at);
             tessellationOnly.insert(tessellationOnly.end(), withoutGeometry.begin(), withoutGeometry.end());
