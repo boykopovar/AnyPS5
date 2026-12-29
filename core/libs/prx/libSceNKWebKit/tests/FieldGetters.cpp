@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/FieldGettersExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -299,7 +300,10 @@ int main() {
     Require(_ZNK7WebCore20ISOOriginalFormatBox10dataFormatEv(object) == word103);
     const std::uint32_t word104 = 0x89abcdefu;
     std::memcpy(object + 16, &word104, sizeof(word104));
-    Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(object) == word104);
+    for (const std::uint32_t version : {0x09000000u, 0x05000000u, 0x08000000u}) {
+        ProgramSdkVersion::Set(version);
+        Require(_ZNK7WebCore22DefaultFilterOperation15representedTypeEv(object) == (version == 0x09000000u ? 0xcdu : word104));
+    }
     const std::uint32_t word105 = 0x89abcdefu;
     std::memcpy(object + 24, &word105, sizeof(word105));
     Require(_ZNK7WebCore25DropShadowFilterOperation12stdDeviationEv(object) == word105);

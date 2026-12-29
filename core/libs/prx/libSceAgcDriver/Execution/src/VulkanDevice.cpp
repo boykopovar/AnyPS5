@@ -66,6 +66,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -942,6 +943,9 @@ struct VulkanDevice::State {
     VkExtent2D extent{};
     std::vector<VkImage> images;
     VkFence acquireFence = VK_NULL_HANDLE;
+    VkCommandBuffer hmdCommands = VK_NULL_HANDLE;
+    std::unique_ptr<PresentationScaler> hmdScaler;
+    VkFence hmdFence = VK_NULL_HANDLE;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::uint64_t presentedAddress = 0;
     struct RetiredSwapchain {
@@ -1714,11 +1718,13 @@ struct VulkanDevice::State {
             presentation.reset();
             scaler.reset();
             hdrScaler.reset();
+            hmdScaler.reset();
             pipelineCache.reset();
             context.bufferPool.reset();
             bufferPool.reset();
             const auto destroyFence = reinterpret_cast<PFN_vkDestroyFence>(deviceProc(device, "vkDestroyFence"));
             if (acquireFence) destroyFence(device, acquireFence, nullptr);
+            if (hmdFence) destroyFence(device, hmdFence, nullptr);
             const auto destroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(deviceProc(device, "vkDestroyQueryPool"));
             for (const auto& slot : presentSlots) {
                 if (slot.fence) destroyFence(device, slot.fence, nullptr);
@@ -5500,6 +5506,121 @@ bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const Displ
     return true;
 }
 
+bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents) {
+    require(eyes.size() == 2 && extents.size() == 2, "the headset needs one image per eye");
+    if (buffer.width < 2) return false;
+    VkFilter filter = VK_FILTER_LINEAR;
+    bool pending = false;
+    bool convert = false;
+    std::uint32_t layer = 0;
+    auto resident = PresentableResident(graphicsContext(), buffer, filter, pending, convert, layer);
+    if (resident != nullptr && buffer.dccAddress != 0 && !ResidentServesDisplay(*resident, buffer)) {
+        resident.reset();
+        convert = false;
+    }
+    const bool fromGuest = resident == nullptr;
+    if (!fromGuest) static_cast<void>(RefreshPresented(*resident, buffer, layer));
+    if (fromGuest && (buffer.tilingMode != 0 || DisplayHalfFloat(buffer.pixelFormat) || buffer.dccAddress != 0)) return false;
+    if ((fromGuest || convert) && state->SharedSlotInFlight()) RetirePresents(0);
+    if (fromGuest) {
+        static_cast<void>(DisplayBufferSize(buffer));
+        state->colorTransfer->Upload(buffer.address, buffer.width, buffer.height, Graphics::ColorTileMode::RenderTarget, DisplayTexelBytes(buffer.pixelFormat));
+    }
+    if (fromGuest || convert) {
+        if (!state->hmdScaler) state->hmdScaler = std::make_unique<PresentationScaler>(graphicsContext(), VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
+        state->hmdScaler->EnsureSourceImage(buffer.width, buffer.height);
+    }
+    SubmitRecorded(false);
+    auto device = state->device;
+    if (state->hmdCommands == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = state->pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        check(state->DeviceFunction<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &allocate, &state->hmdCommands), "vkAllocateCommandBuffers headset");
+    }
+    if (state->hmdFence == VK_NULL_HANDLE) {
+        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(state->DeviceFunction<PFN_vkCreateFence>("vkCreateFence")(device, &fence, nullptr, &state->hmdFence), "vkCreateFence headset");
+    }
+    auto commands = state->hmdCommands;
+    check(state->DeviceFunction<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(commands, 0), "vkResetCommandBuffer headset");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(state->DeviceFunction<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer headset");
+    auto pipelineBarrier = state->DeviceFunction<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    const auto imageBarrier = [](VkImage image, VkAccessFlags from, VkAccessFlags to, VkImageLayout oldLayout, VkImageLayout newLayout) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = from;
+        barrier.dstAccessMask = to;
+        barrier.oldLayout = oldLayout;
+        barrier.newLayout = newLayout;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        return barrier;
+    };
+    const VkImage residentImage = resident != nullptr ? resident->Image() : VK_NULL_HANDLE;
+    std::array<VkImageMemoryBarrier, 3> before{
+        imageBarrier(eyes[0], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+        imageBarrier(eyes[1], 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+        resident != nullptr ? imageBarrier(residentImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL) : VkImageMemoryBarrier{}};
+    const std::uint32_t beforeCount = resident != nullptr ? 3u : 2u;
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, beforeCount, before.data());
+    VkImage source = residentImage;
+    VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_GENERAL;
+    std::uint32_t sourceLayer = layer;
+    const bool pq = DisplayPq(buffer.pixelFormat);
+    const auto pqWhiteNits = pq ? std::optional<float>(PqToSdrWhiteNits(AgcDriver::CurrentHostHdr())) : std::nullopt;
+    if (fromGuest) {
+        state->colorTransfer->Detile(commands, DisplayRedLow(buffer.pixelFormat), DisplayTenBit(buffer.pixelFormat) && !pq, false, pqWhiteNits);
+    } else if (convert) {
+        state->colorTransfer->DetileImage(commands, residentImage, VK_IMAGE_LAYOUT_GENERAL, buffer.width, buffer.height, Graphics::ColorTileMode::RenderTarget, DisplayRedLow(buffer.pixelFormat), DisplayTenBit(buffer.pixelFormat) && !pq, DisplayHalfFloat(buffer.pixelFormat), layer, pqWhiteNits);
+    }
+    if (fromGuest || convert) {
+        state->hmdScaler->RecordUpload(commands, state->colorTransfer->LinearBuffer());
+        source = state->hmdScaler->SourceImage();
+        sourceLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        sourceLayer = 0;
+    }
+    auto blit = state->DeviceFunction<PFN_vkCmdBlitImage>("vkCmdBlitImage");
+    const bool monoscopic = Hmd::Monoscopic();
+    if (monoscopic) {
+        const VkClearColorValue black{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        state->DeviceFunction<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, eyes[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        const auto cleared = imageBarrier(eyes[1], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cleared);
+    }
+    for (std::uint32_t eye = 0; eye < 2; ++eye) {
+        const auto area = Hmd::RegionOf(eye, monoscopic, buffer.width, extents[eye].width);
+        VkImageBlit region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sourceLayer, 1};
+        region.srcOffsets[0] = {area.sourceLeft, 0, 0};
+        region.srcOffsets[1] = {area.sourceRight, static_cast<std::int32_t>(buffer.height), 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstOffsets[1] = {area.targetWidth, static_cast<std::int32_t>(extents[eye].height), 1};
+        blit(commands, source, sourceLayout, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+    }
+    std::array<VkImageMemoryBarrier, 3> after{
+        imageBarrier(eyes[0], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        imageBarrier(eyes[1], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        resident != nullptr ? imageBarrier(residentImage, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL) : VkImageMemoryBarrier{}};
+    pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, beforeCount, after.data());
+    check(state->DeviceFunction<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands), "vkEndCommandBuffer headset");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(device, 1, &state->hmdFence), "vkResetFences headset");
+    {
+        const Graphics::QueueAccess access(state->queue);
+        check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, state->hmdFence), "vkQueueSubmit headset");
+    }
+    check(state->DeviceFunction<PFN_vkWaitForFences>("vkWaitForFences")(device, 1, &state->hmdFence, VK_TRUE, std::numeric_limits<std::uint64_t>::max()), "vkWaitForFences headset");
+    return true;
+}
+
 bool VulkanDevice::takeScreenshot(bool dumpFrame) {
     state->nextDumpScreenshot = !dumpFrame && state->dumpWriter.Idle() && Screenshot::Take();
     return state->nextDumpScreenshot;
@@ -6149,6 +6270,9 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.fragmentShaderBarycentricEnabled = state->fragmentShaderBarycentric;
     target.fragmentBarycentricBuiltins = state->fragmentBarycentricBuiltins;
     target.nonConstantImageOffsets = state->maintenance8;
+    const ShaderRecompiler::TexelOffsetLimits guest{};
+    target.texelOffsetLimits = {std::max(limits.minTexelOffset, guest.minSample), std::min(static_cast<std::int32_t>(limits.maxTexelOffset), guest.maxSample), std::max(limits.minTexelGatherOffset, guest.minGather), std::min(static_cast<std::int32_t>(limits.maxTexelGatherOffset), guest.maxGather)};
+    if (target.texelOffsetLimits != guest) target.texelOffsetLimits.maxLodBias = limits.maxSamplerLodBias;
     target.shaderImageMinLod = state->shaderImageMinLod;
     target.narrowSubgroupClock = state->narrowSubgroupClock;
     target.float64DenormPreserve = state->float64DenormPreserve;
