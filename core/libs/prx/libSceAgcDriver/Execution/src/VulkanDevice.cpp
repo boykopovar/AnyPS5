@@ -7878,12 +7878,21 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;
     bool overlapped = false;
-    const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
     if (record.shader->program->bindlessHeap) {
         require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image dispatch needs the device's descriptor heap and texture service");
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
+    }
+    if (overlapCapable && unordered && record.bindings == nullptr && Graphics::Recorder::WritesMayOverlap() && recorder.RunHolds(overlapQueue, runOwners)) {
+        if (auto own = resources.PrepareOwnData(recorder, *record.shader); own != nullptr) {
+            runOwners = {own.get(), own.get()};
+            Graphics::Recorder::CountOwnDispatchData();
+            record.bindings = std::move(own);
+            record.dataRefresh = RecordedDispatch::DataRefresh::None;
+            std::erase_if(runAccesses, [](const auto& access) { return (access[2] & Graphics::Recorder::RunAccessBuffer) != 0; });
+        }
     }
     const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch, &coveredStages) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered, &coveredStages);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
