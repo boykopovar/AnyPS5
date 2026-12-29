@@ -2534,7 +2534,7 @@ static int KernelChmod(const char* path, std::uint16_t mode) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
 
