@@ -122,9 +122,33 @@ void CheckControllerModeFollowsTheController(DisplayWindow& window, int index, S
     Require(User0LoggedIn(), "user 0 stays logged in across a brief removal");
 }
 
+void SetInputConfig(const std::filesystem::path& path) {
+#ifdef _WIN32
+    Require(_wputenv_s(L"ANYPS5_INPUT_CONFIG", path.c_str()) == 0, "set input mapping path");
+#else
+    if (path.empty()) unsetenv("ANYPS5_INPUT_CONFIG");
+    else Require(setenv("ANYPS5_INPUT_CONFIG", path.c_str(), 1) == 0, "set input mapping path");
+#endif
+}
+
 void CheckKeyboardStaysOutOfWithdrawnPort0(DisplayWindow& window, int index, SDL_JoystickID id) {
     SetPort0State("controller");
+    const auto config = std::filesystem::temp_directory_path() /
+        ("anyps5-pad-toggle-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".ini");
+    {
+        std::ofstream file(config);
+        file << "ToggleActions = Circle\n";
+        Require(file.good(), "write temporary toggle mapping");
+    }
+    SetInputConfig(config);
     PadInput pad;
+    SetInputConfig({});
+    std::filesystem::remove(config);
+    const auto tapCircle = [&] {
+        SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_C);
+        SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_C);
+    };
+    const auto circlePressed = [] { return (Pad::ReadState(0).buttons & static_cast<std::uint32_t>(Pad::PadButton::Circle)) != 0; };
     Require(Pad::IsConnected(0), "controller mode starts with the controller present");
     SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_SPACE);
     Require(CrossPressed(), "a bound key reaches port 0 while the controller is present");
@@ -133,12 +157,18 @@ void CheckKeyboardStaysOutOfWithdrawnPort0(DisplayWindow& window, int index, SDL
 
     Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return !Pad::IsConnected(0); });
+    tapCircle();
     Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
     Pump(pad, window, std::chrono::milliseconds{460});
     SendKey(pad, window, SDL_KEYDOWN, SDL_SCANCODE_SPACE);
     SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_SPACE);
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return Pad::IsConnected(0); });
     Require(!CrossPressed(), "a key pressed while port 0 was withdrawn is not given to it when the controller returns");
+    Require(!circlePressed(), "a toggle pressed while port 0 was withdrawn is not latched on reconnect");
+    tapCircle();
+    Require(circlePressed(), "a toggle pressed after reconnect stays latched");
+    tapCircle();
+    Require(!circlePressed(), "a second tap releases the toggle");
 }
 
 void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
@@ -150,11 +180,10 @@ void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
         Require(file.good(), "write temporary input mapping");
     };
     write("ToggleActions = Cross\n");
+    SetInputConfig(config);
 #ifdef _WIN32
-    Require(_wputenv_s(L"ANYPS5_INPUT_CONFIG", config.c_str()) == 0, "set input mapping path");
     Require(_putenv_s("ANYPS5_INPUT_WATCH", "1") == 0, "enable input mapping watch");
 #else
-    Require(setenv("ANYPS5_INPUT_CONFIG", config.c_str(), 1) == 0, "set input mapping path");
     Require(setenv("ANYPS5_INPUT_WATCH", "1", 1) == 0, "enable input mapping watch");
 #endif
     SetPort0State(nullptr);
@@ -174,11 +203,10 @@ void CheckWatchReloadClearsLatchedKeyboard(DisplayWindow& window) {
         SendKey(pad, window, SDL_KEYUP, SDL_SCANCODE_RETURN);
         Require(!CrossPressed(), "the new non-toggle mapping releases Cross");
     }
+    SetInputConfig({});
 #ifdef _WIN32
-    _wputenv_s(L"ANYPS5_INPUT_CONFIG", L"");
     _putenv_s("ANYPS5_INPUT_WATCH", "");
 #else
-    unsetenv("ANYPS5_INPUT_CONFIG");
     unsetenv("ANYPS5_INPUT_WATCH");
 #endif
     std::filesystem::remove(config);

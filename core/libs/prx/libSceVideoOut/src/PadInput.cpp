@@ -761,7 +761,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     int viewportHeight = 0;
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
     keyboardMouse.SetViewport(viewportWidth, viewportHeight);
-    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now());
+    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now(), port0.Connected());
     const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
     applyRequests(requests, targetsWindow, window);
     if (requests.toggleMouse) {
