@@ -1960,6 +1960,15 @@ struct WriteTracker {
         notePages(cpuPages, begin, end, stampGeneration);
     }
 
+    void noteGuestPages(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
+        if (unreachedPages.empty()) return notePages(guestPages, begin, end, stampGeneration);
+        for (auto page = begin / WritePageBytes * WritePageBytes; page < end; page += WritePageBytes) {
+            const auto marks = unreachedPages.find(blockOf(page));
+            if (marks != unreachedPages.end() && marks->second.pages[(page - blockBegin(blockOf(page))) / WritePageBytes].generation == stampGeneration) continue;
+            notePages(guestPages, page, page + WritePageBytes, stampGeneration);
+        }
+    }
+
     void noteUnreached(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
         for (auto block = blockOf(begin); block <= blockOf(end - 1); ++block) {
             const auto blockStart = blockBegin(block);
@@ -2500,7 +2509,7 @@ void noteWrittenRun(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end, s
     else if (changed && runs.kind != StampKind::ImportWindow) {
         runs.tracker.noteCpuStore(begin, end, generation);
 #ifndef _WIN32
-        if (runs.kind == StampKind::Cpu && AliasTracking()) runs.tracker.notePages(runs.tracker.guestPages, begin, end, generation);
+        if (runs.kind == StampKind::Cpu && AliasTracking()) runs.tracker.noteGuestPages(begin, end, generation);
 #endif
     } else runs.tracker.noteCpuTouch(begin, end, generation);
 }

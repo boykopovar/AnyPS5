@@ -9,13 +9,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -88,10 +93,47 @@ bool Filled(const std::byte* at, std::uint32_t word) {
     return std::ranges::all_of(words, [word](std::uint32_t value) { return value == word; });
 }
 
+#ifdef __linux__
+bool LoseWalk(std::byte* view) {
+    std::array<std::byte, 4096> saved{};
+    auto* page = view + ImageBytes - saved.size();
+    std::memcpy(saved.data(), page, saved.size());
+    if (mmap(page, saved.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return false;
+    std::memcpy(page, saved.data(), saved.size());
+    return AgcDriver::GuestMemory::Watched(AddressOf(view), ImageBytes) && AgcDriver::GuestMemory::CollectWritesUncached(AddressOf(view), ImageBytes) == 0;
 }
 
-int main() {
+int CheckFailedWalk(AgcDriver::VulkanDevice& device, std::byte* image, std::byte* other) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Store(device, image, Newer);
+    const auto newer = Save(device, image);
+    Store(device, image, Older);
+    Require(Save(device, image) != newer, "the two stores left the same texels");
+    if (!LoseWalk(image)) {
+        std::puts("skipped, the page walk of the direct memory stays complete");
+        return VulkanTestSkipped;
+    }
+    Store(device, image, Newer);
+    Require(Save(device, image) == newer, "a failed page walk over memory with a second address kept a storage image from being stored");
+    Store(device, image, Older);
+    std::memset(other, 0x55, FillBytes);
+    static_cast<void>(Save(device, image));
+    Require(Filled(image, 0x55555555u), "after a failed page walk, a storage image was stored over memory the CPU wrote since through another address");
+    std::puts("storage image alias tests passed after a failed page walk");
+    return 0;
+}
+#endif
+
+}
+
+int main(int argc, char** argv) {
     try {
+        const bool failedWalk = argc == 2 && std::string_view(argv[1]) == "--failed-walk";
+#ifdef __linux__
+        if (failedWalk) Require(setenv("APS5_NO_HOST_IMPORT", "1", 1) == 0, "cannot keep the direct memory out of host imports");
+#else
+        if (failedWalk) return VulkanTestSkipped;
+#endif
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         std::int64_t physical = 0;
@@ -103,6 +145,9 @@ int main() {
             std::puts("skipped, direct memory is not write watched");
             return VulkanTestSkipped;
         }
+#ifdef __linux__
+        if (failedWalk) return CheckFailedWalk(*device, image, other);
+#endif
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Store(*device, image, Newer);
         const auto newer = Save(*device, image);
