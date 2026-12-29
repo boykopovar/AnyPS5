@@ -106,6 +106,7 @@
 #include <iomanip>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -21014,6 +21015,32 @@ void tiledResolveTests(const Device& device, Recorder& recorder) {
     recorder.Sync();
 }
 
+struct ArrayViewProbe {
+    Context& context;
+    std::map<VkImageView, VkImageViewCreateInfo> views;
+    static inline ArrayViewProbe* active = nullptr;
+    static inline PFN_vkGetDeviceProcAddr resolver = nullptr;
+    explicit ArrayViewProbe(Context& context) : context(context) {
+        Require(active == nullptr, "array view probe is already active");
+        active = this;
+        resolver = context.deviceProc;
+        context.deviceProc = resolve;
+    }
+    ~ArrayViewProbe() {
+        context.deviceProc = resolver;
+        active = nullptr;
+    }
+    static VKAPI_ATTR VkResult VKAPI_CALL createView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* callbacks, VkImageView* created) {
+        const auto result = reinterpret_cast<PFN_vkCreateImageView>(resolver(device, "vkCreateImageView"))(device, info, callbacks, created);
+        if (result == VK_SUCCESS && active != nullptr) active->views[*created] = *info;
+        return result;
+    }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
+        if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(createView);
+        return resolver(device, name);
+    }
+};
+
 void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (!device.NullDescriptors()) {
@@ -21021,7 +21048,8 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
         return;
     }
     constexpr std::uint32_t side = 64;
-    constexpr std::size_t bytes = 65536;
+    constexpr std::size_t planeBytes = 65536;
+    constexpr std::size_t bytes = planeBytes * 4;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
@@ -21062,8 +21090,34 @@ void depthSurfaceProofTests(const Device& device, Recorder& recorder) {
     Require(targetView != VK_NULL_HANDLE, "the depth surface has no view");
     Require(RepeatDepthSurfaceView(context, target, false, false) == targetView, "the proved depth surface did not repeat its view");
     auto differentTarget = target;
-    differentTarget.address += bytes;
+    differentTarget.address += planeBytes;
     Require(RepeatDepthSurfaceView(context, differentTarget, false, false) == VK_NULL_HANDLE, "a different depth identity repeated the old view");
+    auto allLayers = target;
+    allLayers.address += planeBytes;
+    allLayers.lastSlice = 2;
+    allLayers.layers = 3;
+    auto lastLayers = allLayers;
+    lastLayers.address += planeBytes;
+    lastLayers.firstSlice = 1;
+    lastLayers.layers = 2;
+    VkImageView allLayersView = VK_NULL_HANDLE;
+    VkImageView lastLayersView = VK_NULL_HANDLE;
+    std::uint64_t serial = 0;
+    {
+        ArrayViewProbe probe(context);
+        allLayersView = DepthSurfaceView(context, allLayers);
+        serial = DepthSurfacesSerial();
+        lastLayersView = DepthSurfaceView(context, lastLayers);
+        const auto& all = probe.views.at(allLayersView);
+        const auto& last = probe.views.at(lastLayersView);
+        Require(all.image == last.image, "the last two of three depth layers are not in the image of all three");
+        Require(all.subresourceRange.baseArrayLayer == 0u && all.subresourceRange.layerCount == 3u, "the view of three depth layers does not select layers 0 to 2");
+        Require(last.subresourceRange.baseArrayLayer == 1u && last.subresourceRange.layerCount == 2u, "the view of the last two of three depth layers does not select layers 1 and 2");
+    }
+    Require(lastLayersView != allLayersView, "the last two of three depth layers were drawn through the view of all three");
+    Require(DepthSurfaceView(context, allLayers) == allLayersView && DepthSurfaceView(context, lastLayers) == lastLayersView, "layered depth targets over the same slices did not keep their views");
+    Require(DepthSurfacesSerial() == serial, "the last two of three depth layers were not drawn into the image of all three");
+    static_cast<void>(DepthSurfaceView(context, target));
     ShaderRecompiler::RecompileResult program;
     ShaderRecompiler::DescriptorBinding binding;
     binding.kind = ShaderRecompiler::DescriptorKind::SampledImage;
