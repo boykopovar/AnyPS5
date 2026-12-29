@@ -718,6 +718,9 @@ if(BUILD_TESTING)
         add_test(NAME winlibs_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_winlibs_digest.py)
         set_tests_properties(winlibs_digest PROPERTIES TIMEOUT 30)
+        add_test(NAME build_cache_saves COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_build_cache_saves.py)
+        set_tests_properties(build_cache_saves PROPERTIES TIMEOUT 30)
         add_test(NAME progress_comment_concurrency COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_comment_concurrency.py)
         set_tests_properties(progress_comment_concurrency PROPERTIES TIMEOUT 30)
@@ -873,6 +876,9 @@ if(BUILD_TESTING)
         add_test(NAME check_skips_ctest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips_ctest.py)
         set_tests_properties(check_skips_ctest PROPERTIES TIMEOUT 30)
+        add_test(NAME tools_frame_replay_against_cpu COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_replay_against_cpu.py)
+        set_tests_properties(tools_frame_replay_against_cpu PROPERTIES TIMEOUT 60)
         add_test(NAME pr_intake_reopen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_intake_workflow.py)
         set_tests_properties(pr_intake_reopen PROPERTIES TIMEOUT 60)

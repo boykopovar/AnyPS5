@@ -525,6 +525,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                     requirements.ldsLock = true;
                     requirements.subgroupBallot = true;
                 }
+                if ((inst->Opcode() == IrOpcode::DataOrderedCount || inst->Opcode() == IrOpcode::DataOrderedSwap) && kind == ResourceKind::Gds && program.Resources().stage == IrShaderStage::Compute) {
+                    requirements.orderedAppend = true;
+                }
                 if (sharedAccess == SharedAccess::Append || sharedAccess == SharedAccess::Consume) {
                     requirements.subgroupBallot = true;
                     requirements.subgroupShuffle = true;
@@ -577,6 +580,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 break;
             case IrOpcode::ImageQueryLod:
                 requirements.computeDerivatives = true;
+                break;
+            case IrOpcode::ImageSampleRaw:
+                requirements.computeDerivatives |= program.Resources().stage == IrShaderStage::Compute && !SampleExplicitLod(program, program.Resources().memoryInfo.at(inst->Flags<MemoryFlags>().index));
                 break;
             case IrOpcode::ImageGatherRaw:
                 requirements.imageGatherExtended = true;

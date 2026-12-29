@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -122,18 +123,22 @@ bool IsAsciiLetter(char c) {
 }
 
 bool IsOnlineIdText(const char* text) {
-    const std::size_t length = std::strlen(text);
-    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(text[0])) return false;
-    return std::all_of(text + 1, text + length, [](char c) {
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(text, NP_ONLINE_ID_MAX + 1, copied) != 0) return false;
+    const std::size_t length = copied.size();
+    if (length < NP_ONLINE_ID_MIN || length > NP_ONLINE_ID_MAX || !IsAsciiLetter(copied[0])) return false;
+    return std::all_of(copied.begin() + 1, copied.end(), [](char c) {
         return IsAsciiLetter(c) || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
 }
 
 constexpr int NP_ERROR_BUFFER_TOO_SMALL = static_cast<int>(0x80558008);
+constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
 
 int ReadClock(RtcTick* time, int result) {
     if (result >= 0) return 0;
-    time->tick = 0;
+    const RtcTick zero{};
+    GuestCopyOut_nid_no_patch(time, &zero, sizeof(zero));
     return result;
 }
 
@@ -373,14 +378,28 @@ std::uint64_t AlignKernelMemory(std::uint64_t size) {
 }
 
 int MapKernelMemory(NpKernelMemory* memory, std::uint64_t size, const char* name) {
-    memory->reserved = 0;
-    memory->size = size;
-    return sceKernelMapNamedFlexibleMemory(&memory->address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
+    NpKernelMemory local{};
+    if (!GuestCopyIn_nid_no_patch(&local, memory, sizeof(local))) return NP_ERROR_INVALID_ARGUMENT;
+    local.reserved = 0;
+    local.size = size;
+    const int result = sceKernelMapNamedFlexibleMemory(&local.address, size, NP_KERNEL_MEMORY_PROTECTION, 0, name);
+    if (!GuestCopyOut_nid_no_patch(memory, &local, sizeof(local))) {
+        if (result >= 0 && local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), size);
+        return NP_ERROR_INVALID_ARGUMENT;
+    }
+    return result;
 }
 
 void UnmapKernelMemory(NpKernelMemory* memory) {
-    if (memory->address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory->address), memory->size);
-    memory->address = nullptr;
+    NpKernelMemory local{};
+    if (!GuestCopyIn_nid_no_patch(&local, memory, sizeof(local))) return;
+    if (local.address != nullptr) sceKernelMunmap(reinterpret_cast<std::uint64_t>(local.address), local.size);
+    local.address = nullptr;
+    GuestCopyOut_nid_no_patch(memory, &local, sizeof(local));
+}
+
+bool MappedWithRefusedName(int result) {
+    return result == SCE_KERNEL_ERROR_ENAMETOOLONG || result == SCE_KERNEL_ERROR_EFAULT;
 }
 
 int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
@@ -414,6 +433,11 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
     RequireGuestHeapWritable(heap, sizeof(local), __func__);
     int result = MapKernelMemory(&local.memory, AlignKernelMemory(size), name);
+    if (MappedWithRefusedName(result)) {
+        const int savedErrno = errno;
+        UnmapKernelMemory(&local.memory);
+        errno = savedErrno;
+    }
     if (result < 0) return result;
     local.heap.mspace = sceLibcMspaceCreate_nid_postfix(name, local.memory.address, local.memory.size, 0);
     if (local.heap.mspace == nullptr) {
@@ -501,7 +525,7 @@ void* const NpMemoryStreamWriterVtable[] = {
 };
 constexpr int NP_ERROR_STREAM_SHORT = static_cast<int>(0x80559E10);
 constexpr std::size_t NP_STREAM_CHUNK = 0x100;
-constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
+
 
 bool CopyIn(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
@@ -691,8 +715,8 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+void RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    if (self->state == 0) GuestFault_nid_no_patch(function);
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
@@ -1029,6 +1053,7 @@ int APS5_VABI sceNpHeapGetStat(const NpHeap* heap, NpHeapStat* stat) {
     const bool read = GuestCopyIn_nid_no_patch(&local, heap, sizeof(local));
     errno = savedErrno;
     if (!read) return NP_ERROR_INVALID_ARGUMENT;
+    if (local.mspace == nullptr) return EINVAL;
     MallocManagedSize stats {};
     stats.size = sizeof(stats);
     stats.version = 1;
@@ -1384,27 +1409,33 @@ NpTime* APS5_VABI _ZN3sce2np4Time7AddDaysEl(NpTime* self, std::int64_t days) {
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
     const auto limit = static_cast<std::uint64_t>(timeout);
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool timedOut = timeout < 0 || self->tick < since->tick || limit <= elapsed;
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool timedOut = timeout < 0 || selfTick < sinceTick || limit <= elapsed;
     WriteOptionalGuest(remaining, timedOut ? std::int64_t{0} : static_cast<std::int64_t>(limit - elapsed));
     return timedOut;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time27IsTimedoutSinceMicroSecondsERKS1_jPj(const NpTime* self, const NpTime* since, std::uint32_t timeout,
     std::uint32_t* remaining) {
-    const std::uint64_t elapsed = self->tick - since->tick;
-    const bool before = self->tick < since->tick;
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceMicroSeconds");
+    const std::uint64_t elapsed = selfTick - sinceTick;
+    const bool before = selfTick < sinceTick;
     WriteOptionalGuest(remaining, before || elapsed > timeout ? std::uint32_t{0} : timeout - static_cast<std::uint32_t>(elapsed));
     return before || timeout <= elapsed;
 }
 
 bool APS5_VABI _ZNK3sce2np4Time22IsTimedoutSinceSecondsERKS1_lPl(const NpTime* self, const NpTime* since, std::int64_t timeout,
     std::int64_t* remaining) {
+    const std::uint64_t selfTick = LoadTick(self, "sce::np::Time::IsTimedoutSinceSeconds");
+    const std::uint64_t sinceTick = LoadTick(since, "sce::np::Time::IsTimedoutSinceSeconds");
     bool timedOut = true;
     std::uint64_t left = 0;
-    if (timeout >= 0 && self->tick >= since->tick) {
-        const std::uint64_t elapsed = self->tick - since->tick;
+    if (timeout >= 0 && selfTick >= sinceTick) {
+        const std::uint64_t elapsed = selfTick - sinceTick;
         const std::uint64_t limit = static_cast<std::uint64_t>(timeout) * 1000000;
         timedOut = limit <= elapsed;
         left = (elapsed <= limit ? limit - elapsed : 0) / 1000000;
@@ -2189,7 +2220,7 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERK16SceNpTitleSecret(NpTitleSecretObj
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1EPKvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
     const void* const* const vtable = &NpTitleSecretVtable[2];
     StoreObjectBytes(&self->vtable, &vtable, sizeof(vtable), __func__);
-    if (size != NP_TITLE_SECRET_SIZE) throw std::invalid_argument("sce::np::NpTitleSecret: the size is not 128");
+    if (size != NP_TITLE_SECRET_SIZE) GuestFault_nid_no_patch("sce::np::NpTitleSecret::NpTitleSecret");
     const auto secret = LoadSecret(data, __func__);
     StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
 }
@@ -2558,28 +2589,28 @@ void APS5_VABI _ZN3sce2np9EventFlag7DestroyEv(NpEventFlagObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag3SetEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Set: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Set");
     return NpResult(sceKernelSetEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4PollEmjPm(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Poll: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
     return NpResult(sceNpPollEventFlag(self->flag, pattern, mode, result));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4WaitEmjPmj(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result, std::uint32_t usec) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Wait: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
     KernelUseconds timeout = usec;
     return sceNpWaitEventFlag(self->flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag5ClearEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Clear: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
     return NpResult(sceKernelClearEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CancelEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
     int waiting = 0;
     return sceNpCancelEventFlag(self->flag, pattern, &waiting);
 }

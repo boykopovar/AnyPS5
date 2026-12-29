@@ -98,6 +98,12 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(report['stages'][0]['stage'], 'Driver.Draw.total')
         self.assertAlmostEqual(report['stages'][0]['ms_per_frame'], 100.0)
 
+    def test_invalid_completion_time_cannot_shift_the_window(self):
+        for value in ('12ms', '12.0extra', '1..2', ''):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'line 2: invalid flip_complete_at_ms'):
+                frame_timing_report.summarize(['startup\n', f'[FrameTiming] flip_complete_at_ms={value}\n'])
+
+
     def test_empty_window(self):
         self.assertEqual(frame_timing_report.summarize(LOG, 10.0, 20.0), {'frames': 0, 'stages': []})
 
@@ -122,6 +128,15 @@ class FrameTimingReportTest(unittest.TestCase):
         report = frame_timing_report.summarize(LOG, outlier_limit=5)
         self.assertEqual(report['frames'], 3)
         self.assertEqual(report['outliers'], [])
+
+    def test_outlier_cutoff_keeps_decimal_precision(self):
+        lines = [frame(1000, [], number=1, interval='16.0000000000000001'),
+                 frame(1016, [], number=2, interval='16.0000000000000002'),
+                 frame(1032, [], number=3, interval='16.0000000000000002')]
+        outliers = frame_timing_report.summarize(lines, outlier_limit=1)['outliers']
+        self.assertEqual([row['frame'] for row in outliers], [2])
+        self.assertEqual(outliers[0]['interval_ms'], 16.0)
+
 
     def test_outliers_reject_invalid_logged_intervals_with_line_number(self):
         for interval in ('', '1..2', '-1', 'NaN', 'sNaN', 'Infinity', '1e1000'):

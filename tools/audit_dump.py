@@ -185,24 +185,44 @@ def convert(relinker, source, output, extra, windows, flags=()):
     return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
-def comparison_path(path, links=frozenset()):
+def same_reset_directory(path, missing):
+    if missing is None or str(path).casefold() != str(missing).casefold():
+        return False
+    try:
+        return path.parts == missing.parts or path.samefile(missing)
+    except FileNotFoundError:
+        return False
+
+
+def ordinary_path(path):
+    drive = path.drive
+    if drive.casefold().startswith("\\\\?\\unc\\"):
+        return type(path)("\\\\" + str(path)[8:])
+    if len(drive) == 6 and drive.startswith("\\\\?\\") and drive.endswith(":"):
+        return type(path)(str(path)[4:])
+    return path
+
+
+def comparison_path(path, links=frozenset(), missing=None):
     for prefix in (*reversed(path.parents), path):
+        if same_reset_directory(prefix, missing):
+            current = missing
+            remaining = iter(path.relative_to(prefix).parts)
+            for part in remaining:
+                if part == ".." and current == missing:
+                    return comparison_path(missing.parent.joinpath(*remaining), links, missing)
+                current = current.parent if part == ".." else current / part
+            return current
         if not prefix.is_symlink():
             continue
         identity = (prefix.parent.resolve() / prefix.name).parts
         if identity in links:
             raise RuntimeError("symbolic link cycle")
-        target = prefix.readlink()
+        target = ordinary_path(prefix.readlink())
         destination = target if target.is_absolute() else prefix.parent / target
-        resolved_target = comparison_path(destination, links | {identity})
-        return comparison_path(resolved_target / path.relative_to(prefix), links)
-    resolved = path.resolve()
-    drive = resolved.drive
-    if drive.casefold().startswith("\\\\?\\unc\\"):
-        return type(resolved)("\\\\" + str(resolved)[8:])
-    if len(drive) == 6 and drive.startswith("\\\\?\\") and drive.endswith(":"):
-        return type(resolved)(str(resolved)[4:])
-    return resolved
+        resolved_target = comparison_path(destination, links | {identity}, missing)
+        return comparison_path(resolved_target / path.relative_to(prefix), links, missing)
+    return ordinary_path(path.resolve())
 
 
 def report_overlaps_dump(report, dump):

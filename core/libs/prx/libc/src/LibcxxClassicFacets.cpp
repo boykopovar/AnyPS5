@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 namespace LibcException {
 struct TypeInfoVtable;
@@ -20,6 +21,7 @@ extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_ni
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
+LibcxxFacet* LibcxxClassicWideCtype_nid_no_patch();
 }
 
 namespace {
@@ -140,13 +142,14 @@ const ClassicNumpunctVtable<char16_t> ClassicWideNumpunctVtable{
     NumpunctGrouping, WideTruename, WideFalsename,
 };
 
+template<typename TChar>
 class GuestCharacters {
 public:
-    GuestCharacters(const char* first, const char* last) : next(first), last(last) {}
+    GuestCharacters(const TChar* first, const TChar* last) : next(first), last(last) {}
 
     bool Empty() const { return index == size && next == last; }
 
-    char Take() {
+    TChar Take() {
         if (index == size) Refill();
         return buffer[index++];
     }
@@ -154,69 +157,81 @@ public:
 private:
     void Refill() {
         const auto address = reinterpret_cast<std::uintptr_t>(next);
-        const auto count = std::min<std::size_t>(static_cast<std::size_t>(last - next), PageSize - address % PageSize);
-        if (!GuestCopyIn_nid_no_patch(buffer.data(), next, count)) GuestFault_nid_no_patch("libc++ collate<char>: unreadable range");
+        const auto count = std::min(static_cast<std::size_t>(last - next), std::max<std::size_t>((PageSize - address % PageSize) / sizeof(TChar), 1));
+        if (!GuestCopyIn_nid_no_patch(buffer.data(), next, count * sizeof(TChar))) GuestFault_nid_no_patch("libc++ collate: unreadable range");
         next += count;
         size = count;
         index = 0;
     }
 
-    const char* next;
-    const char* last;
-    std::array<char, PageSize> buffer{};
+    const TChar* next;
+    const TChar* last;
+    std::array<TChar, PageSize / sizeof(TChar)> buffer{};
     std::size_t size = 0;
     std::size_t index = 0;
 };
 
-void CopyRange(char* destination, const char* first, const char* last) {
-    std::array<char, PageSize> buffer{};
+template<typename TChar>
+void CopyRange(TChar* destination, const TChar* first, const TChar* last) {
+    std::array<unsigned char, PageSize> buffer{};
     while (first != last) {
         const auto source = reinterpret_cast<std::uintptr_t>(first);
         const auto target = reinterpret_cast<std::uintptr_t>(destination);
-        const auto count = std::min({static_cast<std::size_t>(last - first), PageSize - source % PageSize, PageSize - target % PageSize});
-        if (!GuestCopyIn_nid_no_patch(buffer.data(), first, count)) GuestFault_nid_no_patch("libc++ collate<char>: unreadable range");
-        StoreBytes(destination, buffer.data(), count);
+        const auto room = std::min(PageSize - source % PageSize, PageSize - target % PageSize) / sizeof(TChar);
+        const auto count = std::min(static_cast<std::size_t>(last - first), std::max<std::size_t>(room, 1));
+        if (!GuestCopyIn_nid_no_patch(buffer.data(), first, count * sizeof(TChar))) GuestFault_nid_no_patch("libc++ collate: unreadable range");
+        StoreBytes(destination, buffer.data(), count * sizeof(TChar));
         first += count;
         destination += count;
     }
-    const char terminator = 0;
-    StoreBytes(destination, &terminator, 1);
+    const TChar terminator = 0;
+    StoreBytes(destination, &terminator, sizeof(terminator));
 }
 
-void RequireRange(const char* first, const char* last) {
-    if ((first == nullptr) != (last == nullptr) || last < first) throw std::invalid_argument("libc++ collate<char>: invalid range");
+template<typename TChar>
+void RequireRange(const TChar* first, const TChar* last) {
+    const auto start = reinterpret_cast<std::uintptr_t>(first);
+    const auto end = reinterpret_cast<std::uintptr_t>(last);
+    if ((start == 0) != (end == 0) || end < start || (end - start) % sizeof(TChar) != 0) throw std::invalid_argument("libc++ collate: invalid range");
 }
 
-int APS5_VABI ClassicCollateCompare(const LibcxxFacet*, const char* first1, const char* last1, const char* first2, const char* last2) {
+template<typename TChar>
+using CollateCharacter = std::conditional_t<std::is_same_v<TChar, char>, signed char, TChar>;
+
+template<typename TChar>
+int APS5_VABI ClassicCollateCompare(const LibcxxFacet*, const TChar* first1, const TChar* last1, const TChar* first2, const TChar* last2) {
     RequireRange(first1, last1);
     RequireRange(first2, last2);
-    GuestCharacters left(first1, last1);
-    GuestCharacters right(first2, last2);
+    GuestCharacters<TChar> left(first1, last1);
+    GuestCharacters<TChar> right(first2, last2);
     while (!right.Empty()) {
         if (left.Empty()) return -1;
-        const signed char leftCharacter = static_cast<signed char>(left.Take());
-        const signed char rightCharacter = static_cast<signed char>(right.Take());
+        const auto leftCharacter = static_cast<CollateCharacter<TChar>>(left.Take());
+        const auto rightCharacter = static_cast<CollateCharacter<TChar>>(right.Take());
         if (leftCharacter < rightCharacter) return -1;
         if (rightCharacter < leftCharacter) return 1;
     }
     return left.Empty() ? 0 : 1;
 }
 
-std::size_t LongAllocationSize(std::size_t size) {
-    return (size + 1 + 15) & ~std::size_t{15};
+template<typename TChar>
+std::size_t LongAllocationCount(std::size_t size) {
+    constexpr std::size_t granularity = 16 / sizeof(TChar);
+    return (size + granularity) / granularity * granularity;
 }
 
-void* APS5_VABI ClassicCollateTransform(void* result, const LibcxxFacet*, const char* first, const char* last) {
+template<typename TChar>
+void* APS5_VABI ClassicCollateTransform(void* result, const LibcxxFacet*, const TChar* first, const TChar* last) {
     RequireRange(first, last);
     const auto size = static_cast<std::size_t>(last - first);
-    if (size <= ShortCapacity<char>) {
+    if (size <= ShortCapacity<TChar>) {
         const unsigned char header = static_cast<unsigned char>(size << 1);
         StoreBytes(result, &header, 1);
-        CopyRange(static_cast<char*>(result) + 1, first, last);
+        CopyRange(static_cast<TChar*>(result) + 1, first, last);
         return result;
     }
-    const std::size_t allocation = LongAllocationSize(size);
-    auto* data = static_cast<char*>(_Znwm_nid_postfix(allocation));
+    const std::size_t allocation = LongAllocationCount<TChar>(size);
+    auto* data = static_cast<TChar*>(_Znwm_nid_postfix(allocation * sizeof(TChar)));
     const std::array<std::uint64_t, 3> header{allocation | 1, size, reinterpret_cast<std::uint64_t>(data)};
     try {
         StoreBytes(result, header.data(), sizeof(header));
@@ -228,14 +243,15 @@ void* APS5_VABI ClassicCollateTransform(void* result, const LibcxxFacet*, const 
     return result;
 }
 
-std::int64_t APS5_VABI ClassicCollateHash(const LibcxxFacet*, const char* first, const char* last) {
+template<typename TChar>
+std::int64_t APS5_VABI ClassicCollateHash(const LibcxxFacet*, const TChar* first, const TChar* last) {
     RequireRange(first, last);
     constexpr unsigned shift = 56;
     constexpr std::uint64_t topNibble = std::uint64_t{0xf} << 60;
     std::uint64_t hash = 0;
-    GuestCharacters source(first, last);
+    GuestCharacters<TChar> source(first, last);
     while (!source.Empty()) {
-        const auto extended = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<signed char>(source.Take())));
+        const auto extended = static_cast<std::uint64_t>(static_cast<CollateCharacter<TChar>>(source.Take()));
         hash = (hash << 4) + extended;
         const std::uint64_t carried = hash & topNibble;
         hash ^= carried | (carried >> shift);
@@ -243,24 +259,31 @@ std::int64_t APS5_VABI ClassicCollateHash(const LibcxxFacet*, const char* first,
     return static_cast<std::int64_t>(hash);
 }
 
+template<typename TChar>
 struct CollateVtable {
     std::intptr_t offsetToTop;
     const LibcException::TypeRecord* type;
     LibcxxFacetVtable base;
-    decltype(&ClassicCollateCompare) compare;
-    decltype(&ClassicCollateTransform) transform;
-    decltype(&ClassicCollateHash) hash;
+    int (APS5_VABI *compare)(const LibcxxFacet*, const TChar*, const TChar*, const TChar*, const TChar*);
+    void* (APS5_VABI *transform)(void*, const LibcxxFacet*, const TChar*, const TChar*);
+    std::int64_t (APS5_VABI *hash)(const LibcxxFacet*, const TChar*, const TChar*);
 };
 
-static_assert(offsetof(CollateVtable, compare) - offsetof(CollateVtable, base) == 0x18);
-static_assert(offsetof(CollateVtable, hash) - offsetof(CollateVtable, base) == 0x28);
+static_assert(offsetof(CollateVtable<char>, compare) - offsetof(CollateVtable<char>, base) == 0x18);
+static_assert(offsetof(CollateVtable<char>, hash) - offsetof(CollateVtable<char>, base) == 0x28);
 
-const LibcException::TypeRecord ClassicCollateType{
+const LibcException::TypeRecord ClassicNarrowCollateType{
     SingleBaseTypeVtable(), "NSt3__17collateIcEE", &_ZTINSt3__16locale5facetE_nid_postfix,
 };
 
-const CollateVtable ClassicCollateVtable{
-    0, &ClassicCollateType, ClassicFacetBase, ClassicCollateCompare, ClassicCollateTransform, ClassicCollateHash,
+const LibcException::TypeRecord ClassicWideCollateType{
+    SingleBaseTypeVtable(), "NSt3__17collateIwEE", &_ZTINSt3__16locale5facetE_nid_postfix,
+};
+
+template<typename TChar>
+const CollateVtable<TChar> ClassicCollateVtable{
+    0, std::is_same_v<TChar, char> ? &ClassicNarrowCollateType : &ClassicWideCollateType, ClassicFacetBase,
+    ClassicCollateCompare<TChar>, ClassicCollateTransform<TChar>, ClassicCollateHash<TChar>,
 };
 
 }
@@ -270,10 +293,13 @@ namespace GuestLocale {
 LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id) {
     static ClassicNumpunctFacet<char> narrowNumpunct{{&ClassicNarrowNumpunctVtable.base, 1}, '.', ',', {}};
     static ClassicNumpunctFacet<char16_t> wideNumpunct{{&ClassicWideNumpunctVtable.base, 1}, u'.', u',', {}};
-    static LibcxxFacet narrowCollate{&ClassicCollateVtable.base, 1};
+    static LibcxxFacet narrowCollate{&ClassicCollateVtable<char>.base, 1};
+    static LibcxxFacet wideCollate{&ClassicCollateVtable<char16_t>.base, 1};
     if (id == &_ZNSt3__18numpunctIcE2idE_nid_postfix) return &narrowNumpunct.base;
     if (id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) return &wideNumpunct.base;
     if (id == &_ZNSt3__17collateIcE2idE_nid_postfix) return &narrowCollate;
+    if (id == &_ZNSt3__17collateIwE2idE_nid_postfix) return &wideCollate;
+    if (id == &_ZNSt3__15ctypeIwE2idE_nid_postfix) return LibcxxClassicWideCtype_nid_no_patch();
     return nullptr;
 }
 

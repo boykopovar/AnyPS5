@@ -15,7 +15,6 @@ using GuestLocale::VirtualIosStreamVtable;
 
 constexpr std::ptrdiff_t OstreamOffset = 0x10;
 constexpr std::ptrdiff_t StringbufOffset = 0x18;
-constexpr std::ptrdiff_t IostreamIosOffset = 0x18;
 constexpr std::ptrdiff_t StringstreamIosOffset = 0x80;
 
 struct StringStorage {
@@ -50,20 +49,6 @@ void* FromVirtualIos(void* self) {
     return Adjust(self, Read<std::ptrdiff_t>(reinterpret_cast<const void*>(vtable - 3 * sizeof(void*))));
 }
 
-void APS5_VABI DestroyIostream(void* self) {
-    _ZNSt3__18ios_baseD2Ev_nid_postfix(Adjust(self, IostreamIosOffset));
-}
-
-void APS5_VABI DeleteIostream(void* self) {
-    DestroyIostream(self);
-    _ZdlPv_nid_postfix(self);
-}
-
-void APS5_VABI DestroyIostreamFromOstream(void* self) { DestroyIostream(Adjust(self, -OstreamOffset)); }
-void APS5_VABI DeleteIostreamFromOstream(void* self) { DeleteIostream(Adjust(self, -OstreamOffset)); }
-void APS5_VABI DestroyIostreamFromIos(void* self) { DestroyIostream(FromVirtualIos(self)); }
-void APS5_VABI DeleteIostreamFromIos(void* self) { DeleteIostream(FromVirtualIos(self)); }
-
 void APS5_VABI DestroyStringstream(void* self) {
     const auto& table = _ZTVNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix;
     auto* const ios = Adjust(self, StringstreamIosOffset);
@@ -89,11 +74,18 @@ void APS5_VABI DestroyStringstreamFromIos(void* self) { DestroyStringstream(From
 void APS5_VABI DeleteStringstreamFromIos(void* self) { DeleteStringstream(FromVirtualIos(self)); }
 
 constinit const StringstreamVtable iostreamConstruction {
-    StringstreamIosOffset, {0, &libcxxIostreamType_nid_no_patch, {DestroyIostream, DeleteIostream}},
+    StringstreamIosOffset,
+    {0, &_ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
     StringstreamIosOffset - OstreamOffset,
-    {-OstreamOffset, &libcxxIostreamType_nid_no_patch, {DestroyIostreamFromOstream, DeleteIostreamFromOstream}},
+    {-OstreamOffset, &_ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZThn16_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZThn16_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
     -StringstreamIosOffset,
-    {-StringstreamIosOffset, &libcxxIostreamType_nid_no_patch, {DestroyIostreamFromIos, DeleteIostreamFromIos}},
+    {-StringstreamIosOffset, &_ZTINSt3__114basic_iostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZTv0_n24_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZTv0_n24_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
 };
 
 constinit const VirtualIosStreamVtable istreamConstruction {

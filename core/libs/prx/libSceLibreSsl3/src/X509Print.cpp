@@ -51,11 +51,11 @@ void CopyBytesIn(void* destination, const void* source, std::size_t bytes) {
 
 template <std::size_t Size>
 int WriteLiteral(LibreSsl::Bio* bio, const char (&text)[Size]) {
-    return BIO_write_nid_postfix(bio, text, static_cast<int>(Size - 1));
+    return LibreSslBioWrite_nid_no_patch(bio, text, static_cast<int>(Size - 1));
 }
 
 int WriteText(LibreSsl::Bio* bio, const std::string& text) {
-    return BIO_write_nid_postfix(bio, text.data(), static_cast<int>(text.size()));
+    return LibreSslBioWrite_nid_no_patch(bio, text.data(), static_cast<int>(text.size()));
 }
 
 std::string ByteHexadecimal(unsigned char value) {
@@ -92,9 +92,9 @@ bool PrintFlatName(LibreSsl::Bio* bio, const std::string& text) {
     for (std::size_t position = 1;; ++position) {
         if (IsNameEntryStart(text, position) || text[position] == '\0') {
             const int length = static_cast<int>(position - cursor);
-            if (BIO_write_nid_postfix(bio, text.data() + cursor, length) != length) return false;
+            if (LibreSslBioWrite_nid_no_patch(bio, text.data() + cursor, length) != length) return false;
             cursor = position + 1;
-            if (text[position] != '\0' && BIO_write_nid_postfix(bio, ", ", 2) != 2) return false;
+            if (text[position] != '\0' && LibreSslBioWrite_nid_no_patch(bio, ", ", 2) != 2) return false;
         }
         if (text[position] == '\0') return true;
     }
