@@ -1144,6 +1144,7 @@ public:
         for (IrValue* base : relative) base->ReplaceAllUsesWith(data ? &groupedPatch(*base) : &constant(0u));
         deadCodeEliminator.Eliminate(program);
         if (stage == IrShaderStage::Local && tessellation.drawParameters) writeInstance();
+        if (stage == IrShaderStage::TessellationControl && forwardsInstance()) forwardInstance();
         program.Metadata().tessellationLocalStride = localStride;
         program.Metadata().tessellationControlStride = controlStride;
         program.Metadata().tessellationPatchStride = patchStride;
@@ -1577,8 +1578,7 @@ private:
         if (stage == IrShaderStage::Local) Fail("the relative patch or vertex index is used outside a tessellation ring or LDS address", 0u);
         if (tessellation.primitiveGroupSize == 0u) Fail(stage == IrShaderStage::TessellationControl ? "the hull program uses its relative patch index as data, but GE_CNTL.PRIM_GRP_SIZE is 0 or not programmed" : "the domain program uses its relative patch index as data, but GE_CNTL.PRIM_GRP_SIZE is 0 or not programmed", 0u);
         if (tessellation.instancePatches == 0u || restartsPerInstance()) return;
-        if (stage == IrShaderStage::TessellationEvaluation) Fail("the domain program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups (GE_CNTL.BREAK_WAVE_AT_EOI clear)", 0u);
-        if (!tessellation.drawParameters) Fail("the hull program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, which needs the device's shaderDrawParameters", 0u);
+        if (!tessellation.drawParameters) Fail(stage == IrShaderStage::TessellationEvaluation ? "the domain program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, which needs the device's shaderDrawParameters" : "the hull program uses its relative patch index as data in an instanced draw whose instances share hull threadgroups, which needs the device's shaderDrawParameters", 0u);
     }
 
     IrValue& groupedPatch(IrValue& base) {
@@ -1596,7 +1596,7 @@ private:
         if (tessellation.instancePatches != 0u && !restartsPerInstance()) {
             IrValue& always = program.CreateValue(IrOpcode::Void, IrType::Bool);
             always.SetImmediateBool(true);
-            IrValue& instance = emit(IrOpcode::GetTessellationAttribute, {&constant(static_cast<std::uint32_t>(TessellationAttribute::InstanceInput)), &constant(0u), &always});
+            IrValue& instance = emit(IrOpcode::GetTessellationAttribute, {&constant(static_cast<std::uint32_t>(stage == IrShaderStage::TessellationEvaluation ? TessellationAttribute::PatchInstanceInput : TessellationAttribute::InstanceInput)), &constant(0u), &always});
             primitive = &emit(IrOpcode::IAdd32, {&emit(IrOpcode::IMul32, {&instance, &constant(tessellation.instancePatches)}), primitive});
         }
         return remainder(remainder(*primitive, tessellation.primitiveGroupSize), tessellation.patchesPerGroup);
@@ -1938,6 +1938,28 @@ private:
         const auto patches = tessellation.instancePatches;
         const auto group = tessellation.primitiveGroupSize;
         return group != 0u && (patches % group == 0u || (group % tessellation.patchesPerGroup == 0u && patches % tessellation.patchesPerGroup == 0u));
+    }
+
+    [[nodiscard]] bool forwardsInstance() const {
+        return tessellation.drawParameters && tessellation.instancePatches != 0u && tessellation.primitiveGroupSize != 0u && !restartsPerInstance();
+    }
+
+    void forwardInstance() {
+        const auto vectors = [](std::uint32_t bytes) { return (bytes + 15u) / 16u; };
+        if (vectors(controlStride) + vectors(patchStride) + vectors(sharedStride) > PatchInstanceLocation) Fail("the hull program's outputs leave no location for the instance its domain program numbers patches with", 0u);
+        IrBlock* entry = program.BlockOrder().front();
+        IrValue* first = entry->Instructions().empty() ? nullptr : entry->Instructions().front();
+        const auto place = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments) -> IrValue& {
+            IrValue& value = program.CreateValue(opcode, type);
+            for (IrValue* argument : arguments) value.AddArgument(argument);
+            if (first != nullptr) entry->InsertInstructionBefore(first, &value);
+            else entry->AppendInstruction(&value);
+            return value;
+        };
+        IrValue& truth = program.CreateValue(IrOpcode::Void, IrType::Bool);
+        truth.SetImmediateBool(true);
+        IrValue& instance = place(IrOpcode::GetTessellationAttribute, IrType::U32, {&constant(static_cast<std::uint32_t>(TessellationAttribute::InstanceInput)), &constant(0u), &truth});
+        static_cast<void>(place(IrOpcode::SetTessellationAttribute, IrType::Void, {&constant(static_cast<std::uint32_t>(TessellationAttribute::PatchInstanceOutput)), &constant(0u), &instance, &truth}));
     }
 
     void writeInstance() {

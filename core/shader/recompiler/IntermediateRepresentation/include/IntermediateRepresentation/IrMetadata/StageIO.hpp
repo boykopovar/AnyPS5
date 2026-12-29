@@ -18,8 +18,13 @@ enum class TessellationAttribute {
     InstanceOutput,
     InstanceInput,
     ControlShared,
-    GeometryOutput
+    GeometryOutput,
+    PatchInstanceOutput,
+    PatchInstanceInput,
+    Count
 };
+
+inline constexpr std::uint32_t PatchInstanceLocation = 29u;
 
 enum class TessellationBaseKind {
     OffChip,
