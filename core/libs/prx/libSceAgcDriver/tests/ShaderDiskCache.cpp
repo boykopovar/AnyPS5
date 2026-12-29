@@ -166,7 +166,7 @@ bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) 
     return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.samplerAnisotropyScaled == right.samplerAnisotropyScaled && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
 }
 
-bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
+bool sameBindings(const SharedList<DescriptorBinding>& left, const SharedList<DescriptorBinding>& right) {
     if (left.size() != right.size()) return false;
     for (std::size_t i = 0; i < left.size(); ++i) {
         if (!sameBinding(left[i], right[i])) return false;
@@ -2286,6 +2286,13 @@ void verifyBufferAlignmentSpecialization() {
     request.userData[0] = 0x10000000u;
     const auto restored = Recompile(request.request);
     require(restored.spirv.Words().data() == aligned.spirv.Words().data(), "unaligned buffers replaced the aligned specialization");
+}
+
+void verifySharedResultBindingsKey() {
+    const auto& switches = ShaderDiskCache::Generated::RecompilerSwitches;
+    require(std::ranges::find(switches, std::string_view("APS5_NO_SHARED_RESULT_BINDINGS")) != switches.end(), "APS5_NO_SHARED_RESULT_BINDINGS is not one of the recompiler switches");
+    const auto environment = [](const char* name) -> const char* { return std::string_view(name) == "APS5_NO_SHARED_RESULT_BINDINGS" ? "1" : nullptr; };
+    require(ShaderDiskCache::SwitchKey(environment).empty(), "APS5_NO_SHARED_RESULT_BINDINGS entered the shader cache key");
 }
 
 void verifyRuntimeDescriptorFields() {
@@ -4516,6 +4523,7 @@ int main(int argc, char** argv) {
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
         verifyNanSpeculationKey();
+        verifySharedResultBindingsKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
         verifyElementFlags();
