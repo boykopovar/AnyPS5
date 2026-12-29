@@ -6,7 +6,30 @@ set(sdlPulsePatchedSources src/audio/SDL_audio.c src/audio/pulseaudio/SDL_pulsea
 file(CONFIGURE OUTPUT "${sdlPulsePatch}" CONTENT [=[
 --- a/src/audio/SDL_audio.c
 +++ b/src/audio/SDL_audio.c
-@@ -1532,9 +1532,9 @@
+@@ -1193,6 +1193,10 @@
+     return current_audio.impl.GetDefaultAudioInfo(name, spec, iscapture);
+ }
+
++#ifdef SDL_AUDIO_DRIVER_PULSEAUDIO
++extern void PULSEAUDIO_WakeDeviceThreads(void);
++#endif
++
+ static void close_audio_device(SDL_AudioDevice *device)
+ {
+     if (!device) {
+@@ -1206,6 +1210,11 @@
+     SDL_AtomicSet(&device->shutdown, 1);
+     SDL_AtomicSet(&device->enabled, 0);
+     current_audio.impl.UnlockDevice(device);
++#ifdef SDL_AUDIO_DRIVER_PULSEAUDIO
++    if (current_audio.name && SDL_strcmp(current_audio.name, "pulseaudio") == 0) {
++        PULSEAUDIO_WakeDeviceThreads();
++    }
++#endif
+
+     if (device->thread != NULL) {
+         SDL_WaitThread(device->thread, NULL);
+@@ -1532,9 +1541,9 @@
      }
 
      if (id == SDL_arraysize(open_devices)) {
@@ -35,7 +58,22 @@ file(CONFIGURE OUTPUT "${sdlPulsePatch}" CONTENT [=[
          if (this->hidden->capturebuf) {
              PULSEAUDIO_pa_stream_drop(this->hidden->stream);
          }
-@@ -584,6 +586,12 @@
+@@ -543,5 +545,14 @@
+     SDL_free(this->hidden->device_name);
+     SDL_free(this->hidden);
+ }
+
++void PULSEAUDIO_WakeDeviceThreads(void)
++{
++    if (pulseaudio_threaded_mainloop) {
++        PULSEAUDIO_pa_threaded_mainloop_lock(pulseaudio_threaded_mainloop);
++        PULSEAUDIO_pa_threaded_mainloop_signal(pulseaudio_threaded_mainloop, 0);
++        PULSEAUDIO_pa_threaded_mainloop_unlock(pulseaudio_threaded_mainloop);
++    }
++}
++
+ static void SinkDeviceNameCallback(pa_context *c, const pa_sink_info *i, int is_last, void *data)
+@@ -584,6 +595,12 @@
      PULSEAUDIO_pa_threaded_mainloop_signal(pulseaudio_threaded_mainloop, 0);  /* just signal any waiting code, it can look up the details. */
  }
 
@@ -48,7 +86,7 @@ file(CONFIGURE OUTPUT "${sdlPulsePatch}" CONTENT [=[
  static int PULSEAUDIO_OpenDevice(_THIS, const char *devname)
  {
      struct SDL_PrivateAudioData *h = NULL;
-@@ -709,14 +717,26 @@
+@@ -709,14 +726,26 @@
              if (rc < 0) {
                  retval = SDL_SetError("Could not connect PulseAudio stream");
              } else {

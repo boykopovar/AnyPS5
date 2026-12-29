@@ -19,6 +19,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
     endif()
 
+    add_test_executable(guest_ampr_page_table_threshold_tests ${LIBS_INCLUDE_DIR}/tests/GuestAmprPageTableThreshold.cpp)
+    target_include_directories(guest_ampr_page_table_threshold_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ampr_page_table_threshold_tests PRIVATE libSceAmpr libkernel libc)
+    configure_windows_unwind(guest_ampr_page_table_threshold_tests)
+    add_test(NAME guest_ampr_page_table_threshold COMMAND guest_ampr_page_table_threshold_tests)
+    set_tests_properties(guest_ampr_page_table_threshold PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_ampr_page_table_threshold PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
+    endif()
+
     add_test(NAME guest_ampr_markers COMMAND guest_ampr_tests)
     if(WIN32)
         set_tests_properties(guest_ampr_markers PROPERTIES ENVIRONMENT_MODIFICATION
@@ -30,6 +41,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_amm_placement_tests PRIVATE libSceAmpr libkernel libc)
     configure_windows_unwind(guest_amm_placement_tests)
     add_test(NAME guest_amm_placement COMMAND guest_amm_placement_tests)
+    set_tests_properties(guest_amm_placement PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)
         set_tests_properties(guest_amm_placement PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")

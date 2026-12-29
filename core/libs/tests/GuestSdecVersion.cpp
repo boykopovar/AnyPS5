@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -34,15 +36,28 @@ void CheckVersion(GetVersion getVersion, std::uint32_t expected, const char* nam
     getVersion(nullptr);
 }
 
+bool Faults(GetVersion getVersion, std::uint32_t* version, const char* name) {
+    try {
+        getVersion(version);
+    } catch (const std::runtime_error& error) {
+        const std::string_view message(error.what());
+        return message.starts_with(name) && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 }
 
 int main() {
     CheckVersion(sceSdecGetVersionSw, 0u, "sceSdecGetVersionSw");
-    sceSdecGetVersionSw(reinterpret_cast<std::uint32_t*>(0x10));
+    Require(Faults(sceSdecGetVersionSw, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSw"),
+        "sceSdecGetVersionSw did not fault on an unwritable version pointer");
     CheckVersion(sceSdecGetVersionSw2, 0x13590001u, "sceSdecGetVersionSw2");
-    sceSdecGetVersionSw2(reinterpret_cast<std::uint32_t*>(0x10));
+    Require(Faults(sceSdecGetVersionSw2, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSw2"),
+        "sceSdecGetVersionSw2 did not fault on an unwritable version pointer");
     CheckVersion(sceSdecGetVersionSwHevc, 0x13590001u, "sceSdecGetVersionSwHevc");
-    sceSdecGetVersionSwHevc(reinterpret_cast<std::uint32_t*>(0x10));
+    Require(Faults(sceSdecGetVersionSwHevc, reinterpret_cast<std::uint32_t*>(0x10), "sceSdecGetVersionSwHevc"),
+        "sceSdecGetVersionSwHevc did not fault on an unwritable version pointer");
     std::puts("sdec version tests passed");
     return 0;
 }

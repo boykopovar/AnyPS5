@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "HighPriorityProcess.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -139,6 +140,32 @@ static void SocketClosedDuringAWait() {
     Require(noticed[noticed.size() / 2] < std::chrono::milliseconds(35));
 }
 
+#ifdef _WIN32
+extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
+
+static int closingSelectResult = 0;
+static int closingSelectError = 0;
+
+static void SelectWhileClosing(int descriptor) {
+    GuestDescriptorSet read{};
+    read.Add(descriptor);
+    const GuestTimeval zero{0, 0};
+    *__error_nid_postfix() = 0;
+    closingSelectResult = select_nid_postfix(descriptor + 1, read.words.data(), nullptr, nullptr, &zero);
+    closingSelectError = *__error_nid_postfix();
+}
+
+static void SelectInsideASocketCloseFailsWithEbadf() {
+    const int socket = socket_nid_postfix(2, 2, 0);
+    Require(socket >= 0);
+    GuestSocketClosingForTests_nid_no_patch(SelectWhileClosing);
+    const int closed = close_nid_postfix(socket);
+    GuestSocketClosingForTests_nid_no_patch(nullptr);
+    Require(closed == 0);
+    Require(closingSelectResult == -1 && closingSelectError == GuestEbadf);
+}
+#endif
+
 static void Kqueues() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0 && kq < GuestDescriptorLimit);
@@ -237,7 +264,42 @@ static void ClosesDuringAWait() {
     }
 }
 
+static void StreamsThatNeverConnected() {
+    for (const int family : {2, 28}) {
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0 && stream < GuestDescriptorLimit);
+        GuestDescriptorSet read{}, write{}, except{};
+        Require(SelectAll(stream, read, write, except, {0, 0}) == 0);
+        Require(!read.Has(stream) && !write.Has(stream) && !except.Has(stream));
+        const auto start = std::chrono::steady_clock::now();
+        Require(SelectAll(stream, read, write, except, {0, 50000}) == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(40));
+        write = {};
+        write.Add(stream);
+        const KernelTimespec wait{0, 20000000};
+        Require(pselect_nid_postfix(stream + 1, nullptr, write.words.data(), nullptr, &wait, nullptr) == 0 && !write.Has(stream));
+        Require(close_nid_postfix(stream) == 0);
+    }
+    const int listener = socket_nid_postfix(2, 1, 0);
+    const int client = socket_nid_postfix(2, 1, 0);
+    Require(listener >= 0 && client >= 0 && client < GuestDescriptorLimit);
+    std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 1) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    std::thread connector([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(connect_nid_postfix(client, address.data(), address.size()) == 0);
+    });
+    GuestDescriptorSet read{}, write{}, except{};
+    Require(SelectAll(client, read, write, except, {5, 0}) == 1);
+    Require(!read.Has(client) && write.Has(client) && !except.Has(client));
+    connector.join();
+    Require(close_nid_postfix(client) == 0 && close_nid_postfix(listener) == 0);
+}
+
 int main() {
+    Require(RaiseProcessPriority());
     BadPointersFault();
     for (const int descriptor : {0, 1, 2}) StandardDescriptorFile(descriptor);
     Kqueues();
@@ -318,6 +380,35 @@ int main() {
         GuestDescriptorSet onlyExcept{};
         onlyExcept.Add(file);
         Require(select_nid_postfix(file + 1, nullptr, nullptr, onlyExcept.words.data(), &zero) == 0 && !onlyExcept.Has(file));
+        std::intptr_t semaphore = -1;
+        Require(ksem_init_nid_postfix(&semaphore, 0) == 0 && semaphore >= 0);
+        const int ksem = static_cast<int>(semaphore);
+        GuestDescriptorSet ksemRead{};
+        GuestDescriptorSet ksemWrite{};
+        GuestDescriptorSet ksemExcept{};
+        ksemRead.Add(ksem);
+        ksemWrite.Add(ksem);
+        ksemExcept.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, ksemRead.words.data(), ksemWrite.words.data(), ksemExcept.words.data(), &zero) == 2);
+        Require(ksemRead.Has(ksem) && ksemWrite.Has(ksem) && !ksemExcept.Has(ksem));
+        GuestDescriptorSet ksemOnlyExcept{};
+        ksemOnlyExcept.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, nullptr, nullptr, ksemOnlyExcept.words.data(), &zero) == 0 && !ksemOnlyExcept.Has(ksem));
+        Require(ksem_destroy_nid_postfix(semaphore) == 0);
+        const int null = open_nid_postfix("/dev/null", 2, 0);
+        Require(null >= 0);
+        GuestDescriptorSet nullRead{};
+        GuestDescriptorSet nullWrite{};
+        GuestDescriptorSet nullExcept{};
+        nullRead.Add(null);
+        nullWrite.Add(null);
+        nullExcept.Add(null);
+        Require(select_nid_postfix(null + 1, nullRead.words.data(), nullWrite.words.data(), nullExcept.words.data(), &zero) == 2);
+        Require(nullRead.Has(null) && nullWrite.Has(null) && !nullExcept.Has(null));
+        Require(close_nid_postfix(null) == 0);
+        GuestDescriptorSet destroyed{};
+        destroyed.Add(ksem);
+        Require(select_nid_postfix(ksem + 1, destroyed.words.data(), nullptr, nullptr, &zero) == -1 && *__error_nid_postfix() == 9);
         Require(close_nid_postfix(random) == 0 && close_nid_postfix(file) == 0 && unlink_nid_postfix(path.c_str()) == 0);
     }
 
@@ -493,5 +584,9 @@ int main() {
         Require(*__error_nid_postfix() == GuestEbadf);
     }
     SocketClosedDuringAWait();
+#ifdef _WIN32
+    SelectInsideASocketCloseFailsWithEbadf();
+#endif
     ReusedDescriptorNumberIsSelectedFresh();
+    StreamsThatNeverConnected();
 }

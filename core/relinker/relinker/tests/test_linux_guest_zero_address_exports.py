@@ -10,7 +10,7 @@ import tempfile
 from test_guest_deferred_dependencies import page_aligned
 from test_guest_export_lookup import guest_symbols
 from test_guest_intel_trampolines import main_fixture
-from test_guest_symbol_names import dynamic_tags, file_offset, symbol_name
+from test_guest_symbol_names import DYNAMIC, GOT, RELOCATIONS, STRINGS, SYMBOLS, dynamic_tags, file_offset, string_table, symbol_name
 from test_import_symbol_types import importing_executable
 from test_windows_import_modules import consumer, provider
 
@@ -93,6 +93,21 @@ def unreferenced(image):
     return image
 
 
+def unscoped_executable(name, info, needed, referenced=True):
+    image = main_fixture()
+    struct.pack_into("<I", image, 64 + 4, 7)
+    strings, offsets = string_table([name, needed + ".prx"])
+    image[STRINGS:STRINGS + len(strings)] = strings
+    struct.pack_into("<IBBHQQ", image, SYMBOLS + 24, offsets[0], info, 0, 0, 0, 0)
+    struct.pack_into("<QQq", image, RELOCATIONS, GOT, (1 << 32) | 6, 0)
+    tags = [(1, offsets[1]), (5, STRINGS), (10, len(strings)), (6, SYMBOLS), (11, 24),
+            (7, RELOCATIONS), (8, 24 if referenced else 0), (9, 24), (0, 0)]
+    for index, tag in enumerate(tags):
+        struct.pack_into("<qQ", image, DYNAMIC + index * 16, *tag)
+    struct.pack_into("<QQQQQ", image, 120 + 8, DYNAMIC, DYNAMIC, DYNAMIC, len(tags) * 16, len(tags) * 16)
+    return image
+
+
 def check_unresolvable_imports(relinker, work):
     for kind in (0, 1):
         provider_image = at_address_zero(typed(provider(22), 0x10 | kind))
@@ -109,6 +124,24 @@ def check_unresolvable_imports(relinker, work):
             "provider.prx": provider_image,
             "consumer.prx": page_aligned(unreferenced(typed(consumer("provider.prx"), 0x10 | kind))),
         })
+
+
+def check_shared_zero_address_imports(relinker, work):
+    normal = typed(provider(22), 0x11)
+    zero = at_address_zero(typed(provider(22), 0x11))
+    relink(relinker, work / "shared-needed-visible",
+           {"normal.prx": normal, "zero.prx": zero},
+           unscoped_executable("shared#A#B", 0x11, "normal"))
+    result, output = convert(relinker, work / "shared-needed-zero",
+                             {"normal.prx": normal, "zero.prx": zero},
+                             unscoped_executable("shared#A#B", 0x11, "zero"))
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "Guest import shared in " in result.stderr and "input.elf" in result.stderr, result.stderr
+    assert "an export at address 0 in " in result.stderr and "that the Linux loader skips" in result.stderr and "zero.prx" in result.stderr, result.stderr
+    assert not output.exists(), (result.stdout, result.stderr)
+    relink(relinker, work / "shared-needed-zero-unreferenced",
+           {"normal.prx": normal, "zero.prx": zero},
+           unscoped_executable("shared#A#B", 0x11, "zero", referenced=False))
 
 
 def main():
@@ -139,6 +172,7 @@ def main():
         assert symbols["object#guest"] == (0x11, 0), symbols
 
         check_unresolvable_imports(relinker, work)
+        check_shared_zero_address_imports(relinker, work)
 
         if runnable:
             libraries = work / "function" / "libs"

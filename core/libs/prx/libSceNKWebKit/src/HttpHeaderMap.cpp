@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -81,7 +82,7 @@ bool Equal(const String& a, const String& b) {
     return true;
 }
 
-bool FindName(const String& name, HTTPHeaderName& result) {
+std::optional<ProgramHeaderName> FindName(const String& name) {
     const auto length = Length(name);
     for (unsigned index = 0; index < headerNames.size(); ++index) {
         const std::string_view candidate(headerNames[index]);
@@ -89,12 +90,11 @@ bool FindName(const String& name, HTTPHeaderName& result) {
         unsigned i = 0;
         for (; i < length; ++i)
             if (Fold(Character(name, i)) != Fold(static_cast<unsigned char>(candidate[i]))) break;
-        if (i == length) {
-            result = static_cast<HTTPHeaderName>(index);
-            return true;
-        }
+        if (i != length) continue;
+        const ProgramHeaderName known = static_cast<HTTPHeaderName>(index);
+        return known.Name() ? std::optional(known) : std::nullopt;
     }
-    return false;
+    return std::nullopt;
 }
 
 template<class TEntry>
@@ -169,12 +169,11 @@ String Join(const String& first, const String& second) {
 }
 
 void Update(HTTPHeaderMap& map, const String& name, const String& value, bool add, bool append) {
-    HTTPHeaderName known;
-    if (FindName(name, known)) {
+    if (const auto known = FindName(name)) {
         if (append)
-            Append(map.common, CommonHeader { known, String(value) }, 6);
+            Append(map.common, CommonHeader { *known, String(value) }, 6);
         else
-            UpdateCommonHeader_nid_no_patch(map, known, value, add);
+            UpdateCommonHeader_nid_no_patch(map, *known, value, add);
         return;
     }
     auto& vector = map.uncommon;
@@ -199,8 +198,12 @@ bool Remove(HeaderVector<TEntry>& vector, TMatch match) {
 
 }
 
-void NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, HTTPHeaderName name, const String& value, bool add) {
-    if (static_cast<unsigned>(name) >= headerNames.size()) throw std::out_of_range("invalid HTTPHeaderName");
+std::optional<ProgramHeaderName> NKWebKit::HttpAbi::FindHeaderName_nid_no_patch(const String& name) {
+    return FindName(name);
+}
+
+void NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, ProgramHeaderName name, const String& value, bool add) {
+    if (!name.Name()) throw std::out_of_range("invalid HTTPHeaderName");
     auto& vector = map.common;
     const auto index = Find(vector, [&](const auto& entry) { return entry.key == name; });
     if (index == vector.size) Append(vector, CommonHeader { name, String(value) }, 6);
@@ -252,15 +255,14 @@ void APS5_VABI _ZN7WebCore13HTTPHeaderMap6appendERKN3WTF6StringES4_(NKWebKit::Ht
     Update(Map(self), name, value, false, true);
 }
 
-NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(const NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::HTTPHeaderName name) {
+NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(const NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::ProgramHeaderName name) {
     const auto& vector = Map(self).common;
     const auto index = Find(vector, [&](const auto& entry) { return entry.key == name; });
     return index == vector.size ? String() : String(vector.buffer[index].value);
 }
 
 String APS5_VABI _ZNK7WebCore13HTTPHeaderMap3getERKN3WTF6StringE(const HTTPHeaderMap* self, const String& name) {
-    HTTPHeaderName known;
-    if (FindName(name, known)) return _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(self, known);
+    if (const auto known = FindName(name)) return _ZNK7WebCore13HTTPHeaderMap3getENS_14HTTPHeaderNameE(self, *known);
     return _ZNK7WebCore13HTTPHeaderMap17getUncommonHeaderERKN3WTF6StringE(self, name);
 }
 
@@ -270,34 +272,33 @@ String APS5_VABI _ZNK7WebCore13HTTPHeaderMap17getUncommonHeaderERKN3WTF6StringE(
     return index == vector.size ? String() : String(vector.buffer[index].value);
 }
 
-bool APS5_VABI _ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(const NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::HTTPHeaderName name) {
+bool APS5_VABI _ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(const NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::ProgramHeaderName name) {
     const auto& vector = Map(self).common;
     return Find(vector, [&](const auto& entry) { return entry.key == name; }) != vector.size;
 }
 
 bool APS5_VABI _ZNK7WebCore13HTTPHeaderMap8containsERKN3WTF6StringE(const NKWebKit::HttpAbi::HTTPHeaderMap* self, const NKWebKit::WtfAbi::String& name) {
     const auto& map = Map(self);
-    HTTPHeaderName known;
-    if (FindName(name, known)) return _ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(self, known);
+    if (const auto known = FindName(name)) return _ZNK7WebCore13HTTPHeaderMap8containsENS_14HTTPHeaderNameE(self, *known);
     const auto& vector = map.uncommon;
     return Find(vector, [&](const auto& entry) { return Equal(entry.key, name); }) != vector.size;
 }
 
-bool APS5_VABI _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::HTTPHeaderName name) {
+bool APS5_VABI _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(NKWebKit::HttpAbi::HTTPHeaderMap* self, NKWebKit::HttpAbi::ProgramHeaderName name) {
     return Remove(Map(self).common, [&](const auto& entry) { return entry.key == name; });
 }
 
 bool APS5_VABI _ZN7WebCore13HTTPHeaderMap6removeERKN3WTF6StringE(NKWebKit::HttpAbi::HTTPHeaderMap* self, const NKWebKit::WtfAbi::String& name) {
     auto& map = Map(self);
-    HTTPHeaderName known;
-    if (FindName(name, known)) return _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(self, known);
+    if (const auto known = FindName(name)) return _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(self, *known);
     return Remove(map.uncommon, [&](const auto& entry) { return Equal(entry.key, name); });
 }
 
-NKWebKit::HttpAbi::ASCIILiteral APS5_VABI _ZN7WebCore20httpHeaderNameStringENS_14HTTPHeaderNameE(NKWebKit::HttpAbi::HTTPHeaderName name) {
-    const auto index = static_cast<unsigned>(name);
-    if (index >= headerNames.size()) throw std::out_of_range("invalid HTTPHeaderName");
-    return { headerNames[index] };
+NKWebKit::WtfAbi::StringView APS5_VABI _ZN7WebCore20httpHeaderNameStringENS_14HTTPHeaderNameE(NKWebKit::HttpAbi::ProgramHeaderName name) {
+    const auto known = name.Name();
+    if (!known) throw std::out_of_range("invalid HTTPHeaderName");
+    const std::string_view text(headerNames[static_cast<std::size_t>(*known)]);
+    return { text.data(), static_cast<unsigned>(text.size()), true };
 }
 
 }

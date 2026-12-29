@@ -526,11 +526,19 @@ double RoundHexadecimalSubnormal(const HexadecimalSubject& exact, bool negative)
 }
 
 template<typename TParse>
-auto ParseAsciiPrefix(const char16_t* text, char16_t** end, TParse parse) {
+auto ParseAsciiPrefixHost(const char16_t* text, char16_t** end, TParse parse) {
     const std::string prefix = AsciiPrefix(text);
     char* parsedEnd = nullptr;
     const auto value = parse(prefix.c_str(), &parsedEnd);
-    if (end != nullptr) *end = const_cast<char16_t*>(text) + (parsedEnd - prefix.c_str());
+    SonyStoreHostEnd(end, const_cast<char16_t*>(text) + (parsedEnd - prefix.c_str()));
+    return value;
+}
+
+template<typename TParse>
+auto ParseAsciiPrefix(const char16_t* text, char16_t** end, TParse parse) {
+    char16_t* parsedEnd = nullptr;
+    const auto value = ParseAsciiPrefixHost(text, &parsedEnd, parse);
+    SonyStoreEnd(end, parsedEnd);
     return value;
 }
 
@@ -543,18 +551,18 @@ bool FlushToZeroEnabled() {
 }
 
 template<typename TFloat>
-TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
+TFloat ParseFloatHost(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
     if (const NanSubject subject = FindNanSubject(text); subject.tail != nullptr) {
         const char* stop = subject.tail;
         const TFloat value = NanValue<TFloat>(subject, stop);
-        if (end != nullptr) *end = const_cast<char*>(stop);
+        SonyStoreHostEnd(end, const_cast<char*>(stop));
         return value;
     }
     char* parsedEnd = nullptr;
     const int saved = errno;
     const TFloat value = parse(text, &parsedEnd);
     if (errno == ERANGE && value != 0 && (value < 0 ? -value : value) < std::numeric_limits<TFloat>::min()) errno = saved;
-    if (end != nullptr) *end = parsedEnd;
+    SonyStoreHostEnd(end, parsedEnd);
     const char* subject = text;
     while (std::isspace(static_cast<unsigned char>(*subject))) ++subject;
     if (parsedEnd == text) {
@@ -577,9 +585,12 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
     if (!hexadecimal) {
         if constexpr (std::is_same_v<TFloat, double>) {
             const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
-            if (FlushToZeroEnabled() && (bits & 0x7fffffffffffffffull) != 0 && (bits & 0x7ff0000000000000ull) == 0) {
+            constexpr std::uint64_t signMask = 1ull << 63;
+            constexpr auto minimumNormalBits = std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min());
+            const std::uint64_t magnitude = bits & ~signMask;
+            if (FlushToZeroEnabled() && magnitude - 1 < minimumNormalBits - 1) {
                 errno = ERANGE;
-                return std::signbit(value) ? -TFloat{0} : TFloat{0};
+                return std::bit_cast<double>(bits & signMask);
             }
         }
         return value;
@@ -602,12 +613,44 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
     return value;
 }
 
+template<typename TFloat>
+TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
+    char* parsedEnd = nullptr;
+    const TFloat value = ParseFloatHost<TFloat>(text, &parsedEnd, parse);
+    SonyStoreEnd(end, parsedEnd);
+    return value;
+}
+
 bool HasHexadecimalPrefix(const char* text, const char* parsedEnd) {
     while (std::isspace(static_cast<unsigned char>(*text))) ++text;
     if (*text == '+' || *text == '-') ++text;
     return text[0] == '0' && (text[1] == 'x' || text[1] == 'X') && parsedEnd > text + 2;
 }
 
+}
+
+double SonyStrtodHost_nid_no_patch(const char* str, char** end) {
+    char* parsedEnd = nullptr;
+    const double value = ParseFloatHost<double>(str, &parsedEnd, std::strtod);
+    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && std::fpclassify(value) == FP_SUBNORMAL) errno = ERANGE;
+    SonyStoreHostEnd(end, parsedEnd);
+    return value;
+}
+
+float SonyStrtofHost_nid_no_patch(const char* str, char** end) {
+    return ParseFloatHost<float>(str, end, std::strtof);
+}
+
+long double SonyStrtoldHost_nid_no_patch(const char* str, char** end) {
+    return ParseFloatHost<long double>(str, end, std::strtold);
+}
+
+long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base) {
+    return ParseIntegerHost<long long>(str, end, base, std::strtoll);
+}
+
+unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base) {
+    return ParseIntegerHost<unsigned long long>(str, end, base, std::strtoull);
 }
 
 extern "C" {
@@ -618,9 +661,14 @@ const char* NanSubjectEnd_nid_no_patch(const char* text) {
     return subject.tail == nullptr ? nullptr : NanSequenceEnd(subject.tail);
 }
 
-void* APS5_VABI memset_nid_postfix(void* s, int c, size_t n) {
+void* APS5_VABI memset_nid_no_patch(void* s, int c, size_t n) {
     // APS5_LOG_OUT("s=%p c=%d n=%zu", s, c, n);
     return std::memset(s, c, n);
+}
+
+
+void* APS5_VABI memset_nid_postfix(void* s, int c, size_t n) {
+    return memset_nid_no_patch(s, c, n);
 }
 
 void* APS5_VABI memset_explicit_nid_postfix(void* destination, int value, size_t count) {
@@ -637,20 +685,40 @@ void APS5_VABI bcopy_nid_postfix(const void* source, void* destination, size_t c
     if (count != 0) std::memmove(destination, source, count);
 }
 
-void* APS5_VABI memcpy_nid_postfix(void* dest, const void* src, size_t n) {
+void* APS5_VABI memcpy_nid_no_patch(void* dest, const void* src, size_t n) {
     return std::memcpy(dest, src, n);
 }
 
-void* APS5_VABI memmove_nid_postfix(void* dest, const void* src, size_t n) {
+
+void* APS5_VABI memcpy_nid_postfix(void* dest, const void* src, size_t n) {
+    return memcpy_nid_no_patch(dest, src, n);
+}
+
+void* APS5_VABI memmove_nid_no_patch(void* dest, const void* src, size_t n) {
     return std::memmove(dest, src, n);
 }
 
-int APS5_VABI memcmp_nid_postfix(const void* s1, const void* s2, size_t n) {
+
+void* APS5_VABI memmove_nid_postfix(void* dest, const void* src, size_t n) {
+    return memmove_nid_no_patch(dest, src, n);
+}
+
+int APS5_VABI memcmp_nid_no_patch(const void* s1, const void* s2, size_t n) {
     return std::memcmp(s1, s2, n) == 0 ? 0 : ByteDifference(s1, s2, n, false);
 }
 
-const void* APS5_VABI memchr_nid_postfix(const void* s, int c, size_t n) {
+
+int APS5_VABI memcmp_nid_postfix(const void* s1, const void* s2, size_t n) {
+    return memcmp_nid_no_patch(s1, s2, n);
+}
+
+const void* APS5_VABI memchr_nid_no_patch(const void* s, int c, size_t n) {
     return std::memchr(s, c, n);
+}
+
+
+const void* APS5_VABI memchr_nid_postfix(const void* s, int c, size_t n) {
+    return memchr_nid_no_patch(s, c, n);
 }
 
 void* APS5_VABI memrchr_nid_postfix(const void* s, int c, size_t n) {
@@ -701,40 +769,80 @@ void* APS5_VABI memmem_nid_postfix(const void* haystack, size_t haystacklen, con
     return nullptr;
 }
 
-int APS5_VABI strcmp_nid_postfix(const char* s1, const char* s2) {
+int APS5_VABI strcmp_nid_no_patch(const char* s1, const char* s2) {
     return std::strcmp(s1, s2) == 0 ? 0 : ByteDifference(s1, s2, std::numeric_limits<size_t>::max(), true);
 }
 
-int APS5_VABI strncmp_nid_postfix(const char* s1, const char* s2, size_t n) {
+
+int APS5_VABI strcmp_nid_postfix(const char* s1, const char* s2) {
+    return strcmp_nid_no_patch(s1, s2);
+}
+
+int APS5_VABI strncmp_nid_no_patch(const char* s1, const char* s2, size_t n) {
     return std::strncmp(s1, s2, n) == 0 ? 0 : ByteDifference(s1, s2, n, true);
 }
 
-size_t APS5_VABI strlen_nid_postfix(const char* s) {
+
+int APS5_VABI strncmp_nid_postfix(const char* s1, const char* s2, size_t n) {
+    return strncmp_nid_no_patch(s1, s2, n);
+}
+
+size_t APS5_VABI strlen_nid_no_patch(const char* s) {
     return std::strlen(s);
 }
 
-char* APS5_VABI strcpy_nid_postfix(char* dest, const char* src) {
+
+size_t APS5_VABI strlen_nid_postfix(const char* s) {
+    return strlen_nid_no_patch(s);
+}
+
+char* APS5_VABI strcpy_nid_no_patch(char* dest, const char* src) {
     return std::strcpy(dest, src);
 }
 
-char* APS5_VABI strncpy_nid_postfix(char* dest, const char* src, size_t count) {
+
+char* APS5_VABI strcpy_nid_postfix(char* dest, const char* src) {
+    return strcpy_nid_no_patch(dest, src);
+}
+
+char* APS5_VABI strncpy_nid_no_patch(char* dest, const char* src, size_t count) {
     return std::strncpy(dest, src, count);
 }
 
-char* APS5_VABI strcat_nid_postfix(char* dest, const char* src) {
+
+char* APS5_VABI strncpy_nid_postfix(char* dest, const char* src, size_t count) {
+    return strncpy_nid_no_patch(dest, src, count);
+}
+
+char* APS5_VABI strcat_nid_no_patch(char* dest, const char* src) {
     return std::strcat(dest, src);
 }
 
-const char* APS5_VABI strchr_nid_postfix(const char* s, int c) {
+
+char* APS5_VABI strcat_nid_postfix(char* dest, const char* src) {
+    return strcat_nid_no_patch(dest, src);
+}
+
+const char* APS5_VABI strchr_nid_no_patch(const char* s, int c) {
     return std::strchr(s, c);
+}
+
+
+const char* APS5_VABI strchr_nid_postfix(const char* s, int c) {
+    return strchr_nid_no_patch(s, c);
 }
 
 char* APS5_VABI index_nid_postfix(const char* s, int c) {
     return const_cast<char*>(strchr_nid_postfix(s, c));
 }
 
-char* APS5_VABI strrchr_nid_postfix(const char* s, int c) {
+char* APS5_VABI strrchr_nid_no_patch(const char* s, int c) {
     return std::strrchr(const_cast<char*>(s), static_cast<char>(c));
+}
+
+
+char* APS5_VABI strrchr_nid_postfix(const char* s, int c) {
+    return strrchr_nid_no_patch(s, c);
 }
 
 char* APS5_VABI rindex_nid_postfix(const char* s, int c) {
@@ -765,11 +873,16 @@ int APS5_VABI flsll_nid_postfix(std::int64_t mask) {
     return mask == 0 ? 0 : 64 - std::countl_zero(static_cast<std::uint64_t>(mask));
 }
 
-char* APS5_VABI strstr_nid_postfix(const char* haystack, const char* needle) {
+char* APS5_VABI strstr_nid_no_patch(const char* haystack, const char* needle) {
     return std::strstr(const_cast<char*>(haystack), needle);
 }
 
-size_t APS5_VABI strlcpy_nid_postfix(char* dest, const char* src, size_t size) {
+
+char* APS5_VABI strstr_nid_postfix(const char* haystack, const char* needle) {
+    return strstr_nid_no_patch(haystack, needle);
+}
+
+size_t APS5_VABI strlcpy_nid_no_patch(char* dest, const char* src, size_t size) {
     const size_t srcLen = std::strlen(src);
     if (size != 0u) {
         const size_t copyLen = srcLen < size - 1u ? srcLen : size - 1u;
@@ -777,6 +890,26 @@ size_t APS5_VABI strlcpy_nid_postfix(char* dest, const char* src, size_t size) {
         dest[copyLen] = '\0';
     }
     return srcLen;
+}
+
+
+size_t APS5_VABI strlcpy_nid_postfix(char* dest, const char* src, size_t size) {
+    return strlcpy_nid_no_patch(dest, src, size);
+}
+
+bool StopAtRejectedSign_nid_no_patch(const char* str, char** endptr) {
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    auto cursor = reinterpret_cast<std::uintptr_t>(str);
+    char c;
+    do {
+        if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+        ++cursor;
+    } while (space(c));
+    if (c != '+' && c != '-') return false;
+    if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+    if (c != '+' && c != '-' && !space(c)) return false;
+    SonyStoreEnd(endptr, const_cast<char*>(str));
+    return true;
 }
 
 bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base) {
@@ -790,35 +923,47 @@ bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base) {
     const bool hexDigit = (next >= '0' && next <= '9') || (next >= 'a' && next <= 'f') || (next >= 'A' && next <= 'F');
     const bool bareHex = base != 2 && (str[1] == 'x' || str[1] == 'X') && !hexDigit;
     if (!binary && !bareHex) return false;
-    if (endptr) *endptr = const_cast<char*>(binary ? str + 1 : start);
+    SonyStoreHostEnd(endptr, const_cast<char*>(binary ? str + 1 : start));
     return true;
 }
 
 bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bool setError) {
     if (base == 0 || (base >= 2 && base <= 36)) return false;
-    if (endptr) *endptr = const_cast<char*>(str);
+    SonyStoreHostEnd(endptr, const_cast<char*>(str));
     if (setError) errno = EINVAL;
     return true;
 }
 
-std::int64_t APS5_VABI strtol_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
+std::int64_t APS5_VABI strtol_nid_no_patch(const char* str, char** endptr, int base) {
+    if ((base < 0 || base == 1 || base > 36) && StopAtRejectedSign_nid_no_patch(str, endptr)) return 0;
     return ParseInteger<long long>(str, endptr, base, std::strtoll);
+}
+
+
+std::int64_t APS5_VABI strtol_nid_postfix(const char* str, char** endptr, int base) {
+    return strtol_nid_no_patch(str, endptr, base);
 }
 
 std::uint64_t APS5_VABI strtoul_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
     return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
 }
+
+long long APS5_VABI strtoll_nid_no_patch(const char* str, char** endptr, int base) {
+    return strtol_nid_no_patch(str, endptr, base);
+}
+
 
 long long APS5_VABI strtoll_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<long long>(str, endptr, base, std::strtoll);
+    return strtoll_nid_no_patch(str, endptr, base);
 }
 
-unsigned long long APS5_VABI strtoull_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
+unsigned long long APS5_VABI strtoull_nid_no_patch(const char* str, char** endptr, int base) {
     return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
+}
+
+
+unsigned long long APS5_VABI strtoull_nid_postfix(const char* str, char** endptr, int base) {
+    return strtoull_nid_no_patch(str, endptr, base);
 }
 
 long long APS5_VABI strtoq_nid_postfix(const char* str, char** endptr, int base) {
@@ -829,18 +974,31 @@ unsigned long long APS5_VABI strtouq_nid_postfix(const char* str, char** endptr,
     return strtoull_nid_postfix(str, endptr, base);
 }
 
-double APS5_VABI strtod_nid_postfix(const char* str, char** endptr) {
+double APS5_VABI strtod_nid_no_patch(const char* str, char** endptr) {
     char* parsedEnd = nullptr;
-    const double value = ParseFloat<double>(str, &parsedEnd, std::strtod);
-    const double magnitude = value < 0 ? -value : value;
-    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && value != 0 && magnitude < std::numeric_limits<double>::min()) errno = ERANGE;
-    if (endptr != nullptr) *endptr = parsedEnd;
+    const double value = SonyStrtodHost_nid_no_patch(str, &parsedEnd);
+    SonyStoreEnd(endptr, parsedEnd);
     return value;
 }
 
-double APS5_VABI atof_nid_postfix(const char* str) { return strtod_nid_postfix(str, nullptr); }
-float APS5_VABI strtof_nid_postfix(const char* str, char** endptr) {
+
+double APS5_VABI strtod_nid_postfix(const char* str, char** endptr) {
+    return strtod_nid_no_patch(str, endptr);
+}
+
+double APS5_VABI atof_nid_no_patch(const char* str) { return strtod_nid_postfix(str, nullptr); }
+
+
+double APS5_VABI atof_nid_postfix(const char* str) {
+    return atof_nid_no_patch(str);
+}
+float APS5_VABI strtof_nid_no_patch(const char* str, char** endptr) {
     return ParseFloat<float>(str, endptr, std::strtof);
+}
+
+
+float APS5_VABI strtof_nid_postfix(const char* str, char** endptr) {
+    return strtof_nid_no_patch(str, endptr);
 }
 long double APS5_VABI strtold_nid_postfix(const char* str, char** endptr) {
     static_assert(sizeof(long double) == 16, "Guest long double requires x87 extended precision storage");
@@ -859,12 +1017,20 @@ long long APS5_VABI atoll_nid_postfix(const char* str) {
     return static_cast<long long>(strtoull_nid_postfix(str, nullptr, 10));
 }
 
-std::div_t APS5_VABI div_nid_postfix(int numerator, int denominator) {
-    if (denominator == -1) return {static_cast<int>(0u - static_cast<unsigned int>(numerator)), 0};
+std::div_t APS5_VABI div_nid_no_patch(int numerator, int denominator) {
+    if (denominator == -1) {
+        if (numerator == std::numeric_limits<int>::min()) GuestFault_nid_no_patch("div_nid_postfix");
+        return {static_cast<int>(0u - static_cast<unsigned int>(numerator)), 0};
+    }
     return std::div(numerator, denominator);
 }
 
-const char16_t* APS5_VABI wmemchr_nid_postfix(const char16_t* s, char16_t c, size_t n) {
+
+std::div_t APS5_VABI div_nid_postfix(int numerator, int denominator) {
+    return div_nid_no_patch(numerator, denominator);
+}
+
+const char16_t* APS5_VABI wmemchr_nid_no_patch(const char16_t* s, char16_t c, size_t n) {
 #if defined(__SSE2__)
     if (n != 0 && UnitAligned(s)) return FindUnit(s, c, n);
 #endif
@@ -874,7 +1040,12 @@ const char16_t* APS5_VABI wmemchr_nid_postfix(const char16_t* s, char16_t c, siz
     return nullptr;
 }
 
-int APS5_VABI wmemcmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t n) {
+
+const char16_t* APS5_VABI wmemchr_nid_postfix(const char16_t* s, char16_t c, size_t n) {
+    return wmemchr_nid_no_patch(s, c, n);
+}
+
+int APS5_VABI wmemcmp_nid_no_patch(const char16_t* s1, const char16_t* s2, size_t n) {
 #if defined(__SSE2__)
     const size_t equal = EqualUnits<false>(s1, s2, n);
     s1 += equal;
@@ -887,23 +1058,89 @@ int APS5_VABI wmemcmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t
     return 0;
 }
 
-char16_t* APS5_VABI wmemcpy_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
-    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string(__func__) + ": count overflows the byte size");
+
+int APS5_VABI wmemcmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t n) {
+    return wmemcmp_nid_no_patch(s1, s2, n);
+}
+
+char16_t* APS5_VABI wmemcpy_nid_no_patch(char16_t* dest, const char16_t* src, size_t n) {
+    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string("wmemcpy_nid_postfix") + ": count overflows the byte size");
     if (n != 0) std::memcpy(dest, src, n * sizeof(char16_t));
     return dest;
 }
 
-char16_t* APS5_VABI wmemmove_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
-    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string(__func__) + ": count overflows the byte size");
+
+char16_t* APS5_VABI wmemcpy_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
+    return wmemcpy_nid_no_patch(dest, src, n);
+}
+
+char16_t* APS5_VABI wmemmove_nid_no_patch(char16_t* dest, const char16_t* src, size_t n) {
+    if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string("wmemmove_nid_postfix") + ": count overflows the byte size");
     if (n != 0) std::memmove(dest, src, n * sizeof(char16_t));
     return dest;
+}
+
+
+char16_t* APS5_VABI wmemmove_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
+    return wmemmove_nid_no_patch(dest, src, n);
+}
+
+}
+
+namespace {
+
+unsigned long long WcstoullHost(const char16_t* text, char16_t** end, int base) {
+    return ParseAsciiPrefixHost(text, end, [base](const char* ascii, char** parsedEnd) {
+        return ParseIntegerHost<unsigned long long>(ascii, parsedEnd, base, std::strtoull, false);
+    });
+}
+
+unsigned long long WStoullHost(const char16_t* str, char16_t** endptr, int base) {
+    static constexpr char16_t digits[] = u"0123456789abcdefghijklmnopqrstuvwxyz";
+    static constexpr signed char maxDigits[] = {0, 0, 65, 41, 33, 28, 25, 23, 22, 21, 20, 19, 18, 18, 17, 17, 17, 16, 16,
+        16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13};
+    const char16_t* current = str;
+    while (_Iswctype_nid_postfix(*current, 9)) ++current;
+    const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
+    if (base < 0 || base == 1 || base > 36) {
+        SonyStoreHostEnd(endptr, const_cast<char16_t*>(str));
+        return 0;
+    }
+    const bool hexPrefix = current[0] == u'0' && (current[1] | 0x20) == u'x';
+    if (base == 0) base = current[0] != u'0' ? 10 : hexPrefix ? 16 : 8;
+    if (base == 16 && hexPrefix) current += 2;
+    const char16_t* const start = current;
+    while (*current == u'0') ++current;
+    const char16_t* const significant = current;
+    unsigned long long value = 0;
+    unsigned long long previous = 0;
+    unsigned long long digit = 0;
+    for (const char16_t* found; (found = wmemchr_nid_postfix(digits, static_cast<char16_t>(_Towctrans_nid_postfix(*current, 1)),
+             static_cast<std::size_t>(base))) != nullptr; ++current) {
+        previous = value;
+        digit = static_cast<unsigned long long>(found - digits);
+        value = value * static_cast<unsigned long long>(base) + digit;
+    }
+    if (current == start) {
+        SonyStoreHostEnd(endptr, const_cast<char16_t*>(str));
+        return 0;
+    }
+    const std::ptrdiff_t excess = (current - significant) - maxDigits[base];
+    if (excess > 0 || (excess == 0 && (value < digit || (value - digit) / static_cast<unsigned long long>(base) != previous))) {
+        errno = ERANGE;
+        value = std::numeric_limits<unsigned long long>::max();
+    } else if (sign == u'-') {
+        value = 0 - value;
+    }
+    SonyStoreHostEnd(endptr, const_cast<char16_t*>(current));
+    return value;
 }
 
 }
 
 extern "C" {
 
-int APS5_VABI strcasecmp_nid_postfix(const char* s1, const char* s2) {
+int APS5_VABI strcasecmp_nid_no_patch(const char* s1, const char* s2) {
     for (;; ++s1, ++s2) {
         if (*s1 == *s2) {
             if (*s1 == 0) return 0;
@@ -915,7 +1152,12 @@ int APS5_VABI strcasecmp_nid_postfix(const char* s1, const char* s2) {
     }
 }
 
-int APS5_VABI strncasecmp_nid_postfix(const char* s1, const char* s2, size_t n) {
+
+int APS5_VABI strcasecmp_nid_postfix(const char* s1, const char* s2) {
+    return strcasecmp_nid_no_patch(s1, s2);
+}
+
+int APS5_VABI strncasecmp_nid_no_patch(const char* s1, const char* s2, size_t n) {
     for (; n != 0; ++s1, ++s2, --n) {
         if (*s1 == *s2) {
             if (*s1 == 0) break;
@@ -929,12 +1171,27 @@ int APS5_VABI strncasecmp_nid_postfix(const char* s1, const char* s2, size_t n) 
     return 0;
 }
 
-int APS5_VABI bcmp_nid_postfix(const void* s1, const void* s2, size_t n) {
+
+int APS5_VABI strncasecmp_nid_postfix(const char* s1, const char* s2, size_t n) {
+    return strncasecmp_nid_no_patch(s1, s2, n);
+}
+
+int APS5_VABI bcmp_nid_no_patch(const void* s1, const void* s2, size_t n) {
     return n != 0 && std::memcmp(s1, s2, n) != 0 ? 1 : 0;
 }
 
-size_t APS5_VABI strspn_nid_postfix(const char* s, const char* accept) {
+
+int APS5_VABI bcmp_nid_postfix(const void* s1, const void* s2, size_t n) {
+    return bcmp_nid_no_patch(s1, s2, n);
+}
+
+size_t APS5_VABI strspn_nid_no_patch(const char* s, const char* accept) {
     return std::strspn(s, accept);
+}
+
+
+size_t APS5_VABI strspn_nid_postfix(const char* s, const char* accept) {
+    return strspn_nid_no_patch(s, accept);
 }
 
 int APS5_VABI strcoll_nid_postfix(const char* s1, const char* s2) {
@@ -945,31 +1202,51 @@ int APS5_VABI strcoll_nid_postfix(const char* s1, const char* s2) {
     }
 }
 
-int APS5_VABI strncpy_s_nid_postfix(char* dest, size_t destsz, const char* src, size_t count) {
+int APS5_VABI strncpy_s_nid_no_patch(char* dest, size_t destsz, const char* src, size_t count) {
     return SonyCopyStringS("strncpy_s", dest, destsz, src, count, true);
 }
 
-int APS5_VABI strcpy_s_nid_postfix(char* dest, size_t destsz, const char* src) {
+
+int APS5_VABI strncpy_s_nid_postfix(char* dest, size_t destsz, const char* src, size_t count) {
+    return strncpy_s_nid_no_patch(dest, destsz, src, count);
+}
+
+int APS5_VABI strcpy_s_nid_no_patch(char* dest, size_t destsz, const char* src) {
     return SonyCopyStringS("strcpy_s", dest, destsz, src, SIZE_MAX, false);
 }
 
-int APS5_VABI strncat_s_nid_postfix(char* dest, size_t destsz, const char* src, size_t count) {
+
+int APS5_VABI strcpy_s_nid_postfix(char* dest, size_t destsz, const char* src) {
+    return strcpy_s_nid_no_patch(dest, destsz, src);
+}
+
+int APS5_VABI strncat_s_nid_no_patch(char* dest, size_t destsz, const char* src, size_t count) {
     return SonyAppendStringS("strncat_s", dest, destsz, src, count, true, false);
+}
+
+
+int APS5_VABI strncat_s_nid_postfix(char* dest, size_t destsz, const char* src, size_t count) {
+    return strncat_s_nid_no_patch(dest, destsz, src, count);
 }
 
 int APS5_VABI strcat_s_nid_postfix(char* dest, size_t destsz, const char* src) {
     return SonyAppendStringS("strcat_s", dest, destsz, src, SIZE_MAX, false, true);
 }
 
-int APS5_VABI memcpy_s_nid_postfix(void* dest, size_t destsz, const void* src, size_t count) {
+int APS5_VABI memcpy_s_nid_no_patch(void* dest, size_t destsz, const void* src, size_t count) {
     return SonyCopyMemoryS("memcpy_s", static_cast<unsigned char*>(dest), destsz, static_cast<const unsigned char*>(src), count, false);
+}
+
+
+int APS5_VABI memcpy_s_nid_postfix(void* dest, size_t destsz, const void* src, size_t count) {
+    return memcpy_s_nid_no_patch(dest, destsz, src, count);
 }
 
 int APS5_VABI memmove_s_nid_postfix(void* dest, size_t destsz, const void* src, size_t count) {
     return SonyCopyMemoryS("memmove_s", static_cast<unsigned char*>(dest), destsz, static_cast<const unsigned char*>(src), count, true);
 }
 
-int APS5_VABI memset_s_nid_postfix(void* dest, size_t destsz, int value, size_t count) {
+int APS5_VABI memset_s_nid_no_patch(void* dest, size_t destsz, int value, size_t count) {
     constexpr int GuestErange = 34;
     constexpr size_t RsizeMax = SIZE_MAX >> 3;
     if (!dest || destsz > RsizeMax || count > destsz) {
@@ -979,6 +1256,11 @@ int APS5_VABI memset_s_nid_postfix(void* dest, size_t destsz, int value, size_t 
     auto* bytes = static_cast<volatile unsigned char*>(dest);
     for (size_t index = 0; index < count; ++index) bytes[index] = static_cast<unsigned char>(value);
     return 0;
+}
+
+
+int APS5_VABI memset_s_nid_postfix(void* dest, size_t destsz, int value, size_t count) {
+    return memset_s_nid_no_patch(dest, destsz, value, count);
 }
 
 char* APS5_VABI strnstr_nid_postfix(const char* haystack, const char* needle, size_t length) {
@@ -1009,15 +1291,19 @@ char* APS5_VABI strnstr_nid_postfix(const char* haystack, const char* needle, si
 }
 
 unsigned long long APS5_VABI _Stoull_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, false) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
+    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull, false);
 }
 
-size_t APS5_VABI wcslen_nid_postfix(const char16_t* s) {
+size_t APS5_VABI wcslen_nid_no_patch(const char16_t* s) {
     return Length(s);
 }
 
-size_t APS5_VABI wcsnlen_s_nid_postfix(const char16_t* s, size_t maxlen) {
+
+size_t APS5_VABI wcslen_nid_postfix(const char16_t* s) {
+    return wcslen_nid_no_patch(s);
+}
+
+size_t APS5_VABI wcsnlen_s_nid_no_patch(const char16_t* s, size_t maxlen) {
     if (!s) return 0;
 #if defined(__SSE2__)
     if (maxlen != 0 && UnitAligned(s)) {
@@ -1030,7 +1316,12 @@ size_t APS5_VABI wcsnlen_s_nid_postfix(const char16_t* s, size_t maxlen) {
     return length;
 }
 
-int APS5_VABI wcscmp_nid_postfix(const char16_t* s1, const char16_t* s2) {
+
+size_t APS5_VABI wcsnlen_s_nid_postfix(const char16_t* s, size_t maxlen) {
+    return wcsnlen_s_nid_no_patch(s, maxlen);
+}
+
+int APS5_VABI wcscmp_nid_no_patch(const char16_t* s1, const char16_t* s2) {
 #if defined(__SSE2__)
     const size_t equal = EqualUnits<true>(s1, s2, SIZE_MAX);
     s1 += equal;
@@ -1042,7 +1333,12 @@ int APS5_VABI wcscmp_nid_postfix(const char16_t* s1, const char16_t* s2) {
     return CompareUnits(*s1, *s2);
 }
 
-int APS5_VABI wcsncmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t n) {
+
+int APS5_VABI wcscmp_nid_postfix(const char16_t* s1, const char16_t* s2) {
+    return wcscmp_nid_no_patch(s1, s2);
+}
+
+int APS5_VABI wcsncmp_nid_no_patch(const char16_t* s1, const char16_t* s2, size_t n) {
 #if defined(__SSE2__)
     const size_t equal = EqualUnits<true>(s1, s2, n);
     s1 += equal;
@@ -1056,24 +1352,44 @@ int APS5_VABI wcsncmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t
     return 0;
 }
 
-char16_t* APS5_VABI wcscpy_nid_postfix(char16_t* dest, const char16_t* src) {
+
+int APS5_VABI wcsncmp_nid_postfix(const char16_t* s1, const char16_t* s2, size_t n) {
+    return wcsncmp_nid_no_patch(s1, s2, n);
+}
+
+char16_t* APS5_VABI wcscpy_nid_no_patch(char16_t* dest, const char16_t* src) {
     std::memcpy(dest, src, (Length(src) + 1) * sizeof(char16_t));
     return dest;
 }
 
-char16_t* APS5_VABI wcscat_nid_postfix(char16_t* dest, const char16_t* src) {
+
+char16_t* APS5_VABI wcscpy_nid_postfix(char16_t* dest, const char16_t* src) {
+    return wcscpy_nid_no_patch(dest, src);
+}
+
+char16_t* APS5_VABI wcscat_nid_no_patch(char16_t* dest, const char16_t* src) {
     std::memcpy(dest + Length(dest), src, (Length(src) + 1) * sizeof(char16_t));
     return dest;
 }
 
-char16_t* APS5_VABI wcsncpy_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
+
+char16_t* APS5_VABI wcscat_nid_postfix(char16_t* dest, const char16_t* src) {
+    return wcscat_nid_no_patch(dest, src);
+}
+
+char16_t* APS5_VABI wcsncpy_nid_no_patch(char16_t* dest, const char16_t* src, size_t n) {
     size_t index = 0;
     for (; index < n && src[index] != 0; ++index) dest[index] = src[index];
     for (; index < n; ++index) dest[index] = 0;
     return dest;
 }
 
-const char16_t* APS5_VABI wcschr_nid_postfix(const char16_t* s, char16_t c) {
+
+char16_t* APS5_VABI wcsncpy_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
+    return wcsncpy_nid_no_patch(dest, src, n);
+}
+
+const char16_t* APS5_VABI wcschr_nid_no_patch(const char16_t* s, char16_t c) {
 #if defined(__SSE2__)
     if (UnitAligned(s)) {
         const char16_t* found = FindUnitOrZero(s, c);
@@ -1086,7 +1402,12 @@ const char16_t* APS5_VABI wcschr_nid_postfix(const char16_t* s, char16_t c) {
     }
 }
 
-const char16_t* APS5_VABI wcsrchr_nid_postfix(const char16_t* s, char16_t c) {
+
+const char16_t* APS5_VABI wcschr_nid_postfix(const char16_t* s, char16_t c) {
+    return wcschr_nid_no_patch(s, c);
+}
+
+const char16_t* APS5_VABI wcsrchr_nid_no_patch(const char16_t* s, char16_t c) {
 #if defined(__SSE2__)
     if (UnitAligned(s)) return FindLastUnit(s, c);
 #endif
@@ -1097,7 +1418,12 @@ const char16_t* APS5_VABI wcsrchr_nid_postfix(const char16_t* s, char16_t c) {
     }
 }
 
-const char16_t* APS5_VABI wcsstr_nid_postfix(const char16_t* haystack, const char16_t* needle) {
+
+const char16_t* APS5_VABI wcsrchr_nid_postfix(const char16_t* s, char16_t c) {
+    return wcsrchr_nid_no_patch(s, c);
+}
+
+const char16_t* APS5_VABI wcsstr_nid_no_patch(const char16_t* haystack, const char16_t* needle) {
     const size_t length = Length(needle);
     if (length == 0) return haystack;
     size_t wasted = 0;
@@ -1119,6 +1445,11 @@ const char16_t* APS5_VABI wcsstr_nid_postfix(const char16_t* haystack, const cha
         }
     }
     return nullptr;
+}
+
+
+const char16_t* APS5_VABI wcsstr_nid_postfix(const char16_t* haystack, const char16_t* needle) {
+    return wcsstr_nid_no_patch(haystack, needle);
 }
 
 const char16_t* APS5_VABI wcspbrk_nid_postfix(const char16_t* s, const char16_t* accept) {
@@ -1168,17 +1499,32 @@ char16_t* APS5_VABI wcstok_nid_postfix(char16_t* text, const char16_t* delimiter
     });
 }
 
-char16_t* APS5_VABI wmemset_nid_postfix(char16_t* s, char16_t c, size_t n) {
+char16_t* APS5_VABI wmemset_nid_no_patch(char16_t* s, char16_t c, size_t n) {
     for (size_t index = 0; index < n; ++index) s[index] = c;
     return s;
 }
 
-double APS5_VABI wcstod_nid_postfix(const char16_t* str, char16_t** endptr) {
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return strtod_nid_postfix(text, end); });
+
+char16_t* APS5_VABI wmemset_nid_postfix(char16_t* s, char16_t c, size_t n) {
+    return wmemset_nid_no_patch(s, c, n);
 }
 
+double APS5_VABI wcstod_nid_no_patch(const char16_t* str, char16_t** endptr) {
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtodHost_nid_no_patch(text, end); });
+}
+
+
+double APS5_VABI wcstod_nid_postfix(const char16_t* str, char16_t** endptr) {
+    return wcstod_nid_no_patch(str, endptr);
+}
+
+float APS5_VABI wcstof_nid_no_patch(const char16_t* str, char16_t** endptr) {
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtofHost_nid_no_patch(text, end); });
+}
+
+
 float APS5_VABI wcstof_nid_postfix(const char16_t* str, char16_t** endptr) {
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return ParseFloat<float>(text, end, std::strtof); });
+    return wcstof_nid_no_patch(str, endptr);
 }
 
 long double APS5_VABI wcstold_nid_postfix(const char16_t* str, char16_t** endptr) {
@@ -1186,18 +1532,29 @@ long double APS5_VABI wcstold_nid_postfix(const char16_t* str, char16_t** endptr
     static_assert(sizeof(long double) == 16);
     static_assert(std::numeric_limits<long double>::digits == 64);
 #endif
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return ParseFloat<long double>(text, end, std::strtold); });
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtoldHost_nid_no_patch(text, end); });
 }
 
 unsigned long long APS5_VABI wcstoul_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    return ParseAsciiPrefix(str, endptr, [base](const char* text, char** end) { return RejectIntegerBase_nid_no_patch(text, end, base, false) || StopAtPrefixLetter_nid_no_patch(text, end, base) ? 0ULL : ParseInteger<unsigned long long>(text, end, base, std::strtoull); });
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WcstoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
+    return value;
 }
+
+unsigned long long APS5_VABI wcstoull_nid_no_patch(const char16_t* str, char16_t** endptr, int base) {
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WcstoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
+    return value;
+}
+
 
 unsigned long long APS5_VABI wcstoull_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    return ParseAsciiPrefix(str, endptr, [base](const char* text, char** end) { return RejectIntegerBase_nid_no_patch(text, end, base, false) || StopAtPrefixLetter_nid_no_patch(text, end, base) ? 0ULL : ParseInteger<unsigned long long>(text, end, base, std::strtoull); });
+    return wcstoull_nid_no_patch(str, endptr, base);
 }
 
-long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
+long long APS5_VABI wcstoll_nid_no_patch(const char16_t* str, char16_t** endptr, int base) {
     const char16_t* digits = str;
     while (*digits == u' ' || (*digits >= u'\t' && *digits <= u'\r')) ++digits;
     const bool negative = *digits == u'-';
@@ -1205,14 +1562,14 @@ long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, 
     const int saved = errno;
     errno = 0;
     char16_t* stop = nullptr;
-    const unsigned long long magnitude = wcstoull_nid_postfix(digits, &stop, base);
+    const unsigned long long magnitude = WcstoullHost(digits, &stop, base);
     const bool overflowed = errno == ERANGE;
     errno = saved;
     if (stop == digits) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
+        SonyStoreEnd(endptr, const_cast<char16_t*>(str));
         return 0;
     }
-    if (endptr) *endptr = stop;
+    SonyStoreEnd(endptr, stop);
     const unsigned long long limit = negative ? 0x8000000000000000ULL : 0x7fffffffffffffffULL;
     if (overflowed || magnitude > limit) {
         errno = ERANGE;
@@ -1221,8 +1578,18 @@ long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, 
     return static_cast<long long>(negative ? 0 - magnitude : magnitude);
 }
 
-long long APS5_VABI wcstol_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
+
+long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
+    return wcstoll_nid_no_patch(str, endptr, base);
+}
+
+long long APS5_VABI wcstol_nid_no_patch(const char16_t* str, char16_t** endptr, int base) {
     return wcstoll_nid_postfix(str, endptr, base);
+}
+
+
+long long APS5_VABI wcstol_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
+    return wcstol_nid_no_patch(str, endptr, base);
 }
 
 long long APS5_VABI wcstoimax_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
@@ -1238,43 +1605,9 @@ std::uint64_t APS5_VABI _WStoul_nid_postfix(const char16_t* str, char16_t** endp
 }
 
 unsigned long long APS5_VABI _WStoull_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    static constexpr char16_t digits[] = u"0123456789abcdefghijklmnopqrstuvwxyz";
-    static constexpr signed char maxDigits[] = {0, 0, 65, 41, 33, 28, 25, 23, 22, 21, 20, 19, 18, 18, 17, 17, 17, 16, 16,
-        16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13};
-    const char16_t* current = str;
-    while (_Iswctype_nid_postfix(*current, 9)) ++current;
-    const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
-    if (base < 0 || base == 1 || base > 36) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
-        return 0;
-    }
-    const bool hexPrefix = current[0] == u'0' && (current[1] | 0x20) == u'x';
-    if (base == 0) base = current[0] != u'0' ? 10 : hexPrefix ? 16 : 8;
-    if (base == 16 && hexPrefix) current += 2;
-    const char16_t* const start = current;
-    while (*current == u'0') ++current;
-    const char16_t* const significant = current;
-    unsigned long long value = 0;
-    unsigned long long previous = 0;
-    unsigned long long digit = 0;
-    for (const char16_t* found; (found = wmemchr_nid_postfix(digits, static_cast<char16_t>(_Towctrans_nid_postfix(*current, 1)),
-             static_cast<std::size_t>(base))) != nullptr; ++current) {
-        previous = value;
-        digit = static_cast<unsigned long long>(found - digits);
-        value = value * static_cast<unsigned long long>(base) + digit;
-    }
-    if (current == start) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
-        return 0;
-    }
-    const std::ptrdiff_t excess = (current - significant) - maxDigits[base];
-    if (excess > 0 || (excess == 0 && (value < digit || (value - digit) / static_cast<unsigned long long>(base) != previous))) {
-        errno = ERANGE;
-        value = std::numeric_limits<unsigned long long>::max();
-    } else if (sign == u'-') {
-        value = 0 - value;
-    }
-    if (endptr) *endptr = const_cast<char16_t*>(current);
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WStoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
     return value;
 }
 
@@ -1283,12 +1616,12 @@ long long APS5_VABI _WStoll_nid_postfix(const char16_t* str, char16_t** endptr, 
     while (_Iswctype_nid_postfix(*current, 9)) ++current;
     const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
     char16_t* stop = nullptr;
-    const unsigned long long magnitude = _WStoull_nid_postfix(current, &stop, base);
+    const unsigned long long magnitude = WStoullHost(current, &stop, base);
     if (stop == current) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
+        SonyStoreEnd(endptr, const_cast<char16_t*>(str));
         return 0;
     }
-    if (endptr) *endptr = stop;
+    SonyStoreEnd(endptr, stop);
     constexpr unsigned long long limit = 0x8000000000000000ULL;
     if (sign == u'-' ? magnitude > limit : magnitude >= limit) {
         errno = ERANGE;
@@ -1302,26 +1635,61 @@ double APS5_VABI _WStod_nid_postfix(const char16_t* str, char16_t** endptr, std:
 }
 
 float APS5_VABI _WStof_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {
-    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return _Stofx_nid_postfix(text, end, pten, nullptr); });
+    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return SonyWideStofHost_nid_no_patch(text, end, pten); });
 }
 
 long double APS5_VABI _WStold_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {
     return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return _Stoldx_nid_postfix(text, end, pten, nullptr); });
 }
 
+}
+
+namespace {
+
+template<class Character>
+std::basic_string<Character> ReadGuestText(const Character* text, const char* caller) {
+    constexpr std::size_t PageBytes = 0x1000;
+    std::basic_string<Character> result;
+    Character chunk[PageBytes / sizeof(Character)];
+    const int savedErrno = errno;
+    for (std::size_t index = 0;; ) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text + index);
+        std::size_t elements = (PageBytes - address % PageBytes) / sizeof(Character);
+        if (elements == 0) elements = 1;
+        if (!GuestCopyIn_nid_no_patch(chunk, text + index, elements * sizeof(Character))) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        for (std::size_t i = 0; i < elements; ++i) {
+            if (chunk[i] == Character{}) {
+                errno = savedErrno;
+                return result;
+            }
+            result.push_back(chunk[i]);
+        }
+        index += elements;
+    }
+}
+
+}
+
+extern "C" {
+
 int APS5_VABI wcscoll_nid_postfix(const char16_t* first, const char16_t* second) {
     return wcscmp_nid_postfix(first, second);
 }
 
 size_t APS5_VABI wcsxfrm_nid_postfix(char16_t* destination, const char16_t* source, size_t count) {
-    const size_t length = Length(source);
-    if (count != 0) std::memcpy(destination, source, (length < count ? length + 1 : count) * sizeof(char16_t));
+    const auto text = ReadGuestText(source, __func__);
+    const size_t length = text.size();
+    if (count != 0 && !GuestCopyOut_nid_no_patch(destination, text.c_str(), (length < count ? length + 1 : count) * sizeof(char16_t))) GuestFault_nid_no_patch(__func__);
     return length;
 }
 
 size_t APS5_VABI strxfrm_nid_postfix(char* destination, const char* source, size_t count) {
-    const size_t length = std::strlen(source);
-    if (count != 0) std::memcpy(destination, source, length < count ? length + 1 : count);
+    const auto text = ReadGuestText(source, __func__);
+    const size_t length = text.size();
+    if (count != 0 && !GuestCopyOut_nid_no_patch(destination, text.c_str(), length < count ? length + 1 : count)) GuestFault_nid_no_patch(__func__);
     return length;
 }
 
@@ -1337,8 +1705,13 @@ int APS5_VABI wmemmove_s_nid_postfix(char16_t* dest, size_t destsz, const char16
     return SonyCopyMemoryS("wmemmove_s", dest, destsz, src, count, true);
 }
 
-int APS5_VABI wcsncpy_s_nid_postfix(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
+int APS5_VABI wcsncpy_s_nid_no_patch(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
     return SonyCopyStringS("wcsncpy_s", dest, destsz, src, count, true);
+}
+
+
+int APS5_VABI wcsncpy_s_nid_postfix(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
+    return wcsncpy_s_nid_no_patch(dest, destsz, src, count);
 }
 
 char16_t* APS5_VABI wcsncat_nid_postfix(char16_t* dest, const char16_t* src, size_t n) {
@@ -1349,8 +1722,13 @@ char16_t* APS5_VABI wcsncat_nid_postfix(char16_t* dest, const char16_t* src, siz
     return dest;
 }
 
-int APS5_VABI wcsncat_s_nid_postfix(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
+int APS5_VABI wcsncat_s_nid_no_patch(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
     return SonyAppendStringS("wcsncat_s", dest, destsz, src, count, true, false);
+}
+
+
+int APS5_VABI wcsncat_s_nid_postfix(char16_t* dest, size_t destsz, const char16_t* src, size_t count) {
+    return wcsncat_s_nid_no_patch(dest, destsz, src, count);
 }
 
 int APS5_VABI wcscat_s_nid_postfix(char16_t* dest, size_t destsz, const char16_t* src) {

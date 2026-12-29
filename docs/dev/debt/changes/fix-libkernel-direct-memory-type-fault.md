@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelAvailableDirectMemorySize, sceKernelGetDirectMemoryType, sceKernelDirectMemoryQuery]
+
+- [sceKernelAvailableDirectMemorySize, sceKernelGetDirectMemoryType, sceKernelDirectMemoryQuery](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - `sceKernelAvailableDirectMemorySize` returns `SCE_KERNEL_ERROR_EFAULT` for a bad pointer as a host-safety fallback: it returned `ENOMEM` in all five cases measured in a payload process on a PS5 (firmware 11.60), so its pointer handling there is unknown. In that process `sceKernelGetDirectMemoryType` took `SIGSEGV` for a null or 0x1 pointer, and calls `GuestFault_nid_no_patch` here for an output it cannot write; that an offset outside any block fails with `ENOENT` first, without touching the outputs, is not measured. `sceKernelDirectMemoryQuery` returned `EFAULT` for a null and for a 0x1 `info` and `EACCES` for a negative offset, as here, and 0 for an `info_size` of 8, as here, where this writes the first 8 bytes of the record; what the console wrote then was not read.

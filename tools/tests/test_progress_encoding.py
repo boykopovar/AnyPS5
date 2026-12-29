@@ -9,6 +9,17 @@ from pathlib import Path
 PROGRESS = Path(__file__).resolve().parents[1] / "progress.py"
 
 
+def source_tree(directory, library):
+    root = Path(directory) / "source"
+    module = root / "core" / "libs" / "prx" / library
+    module.mkdir(parents=True)
+    (module / "Export.cpp").write_text("int APS5_VABI Ready() { return 0; }\n", encoding="utf-8")
+    opcodes = root / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / "RdnaDecoder" / "RdnaOpcode.hpp"
+    opcodes.parent.mkdir(parents=True)
+    opcodes.write_text("enum class RdnaOpcode {\n    SEndpgm,\n};\n", encoding="utf-8")
+    return root
+
+
 def snapshot(implemented, library="libSceExample"):
     return {
         "libraries": {
@@ -60,13 +71,7 @@ class ProgressEncodingTests(unittest.TestCase):
     def test_site_generation_preserves_unicode_with_cp1252_stdout(self):
         library = "libSce\u6e2c\u8a66\U0001f3ae"
         with tempfile.TemporaryDirectory(prefix="progress site encoding ") as directory:
-            root = Path(directory) / "source"
-            module = root / "core" / "libs" / "prx" / library
-            module.mkdir(parents=True)
-            (module / "Export.cpp").write_text("int APS5_VABI Ready() { return 0; }\n", encoding="utf-8")
-            opcodes = root / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / "RdnaDecoder" / "RdnaOpcode.hpp"
-            opcodes.parent.mkdir(parents=True)
-            opcodes.write_text("enum class RdnaOpcode {\n    SEndpgm,\n};\n", encoding="utf-8")
+            root = source_tree(directory, library)
             output = Path(directory) / "site"
             env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
             result = subprocess.run(
@@ -81,6 +86,36 @@ class ProgressEncodingTests(unittest.TestCase):
             self.assertEqual(payload["libraries"]["groups"][0]["name"], library)
             for name in ("progress.svg", "progress.html"):
                 self.assertIn(library.removeprefix("libSce"), generated[name])
+
+
+    def test_output_into_a_closed_pipe_exits_cleanly_without_traceback(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        snapshots = [Path(directory.name) / name for name in ("base.json", "head.json")]
+        for path, implemented in zip(snapshots, (False, True)):
+            path.write_text(json.dumps(snapshot(implemented)), encoding="utf-8")
+        source = source_tree(directory.name, "libSceExample")
+        for arguments in (["--root", str(source), "--json"],
+                          ["--root", str(source), "--module", "libSceExample"],
+                          ["--compare", *map(str, snapshots)]):
+            with self.subTest(arguments=arguments):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    process = subprocess.Popen([sys.executable, str(PROGRESS), *arguments],
+                                               stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                try:
+                    _, stderr_bytes = process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    _, stderr_bytes = process.communicate()
+                    raise
+                stderr = stderr_bytes.decode("utf-8", errors="replace")
+                self.assertEqual(process.returncode, 0, stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertNotIn("BrokenPipeError", stderr)
 
 
 if __name__ == "__main__":

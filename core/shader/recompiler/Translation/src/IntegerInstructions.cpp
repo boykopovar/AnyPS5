@@ -235,32 +235,24 @@ bool TranslationContext::packedInteger16MinMax(const RdnaInstruction& inst, IrOp
     return true;
 }
 
-IrU1 TranslationContext::u64MaskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult) {
-    const IrU1 lhs = readMask(sourceAt(inst, 0u));
-    const IrU1 rhsRaw = readMask(sourceAt(inst, 1u));
+IrU1 TranslationContext::maskBinary(const RdnaInstruction& inst, IrOpcode opcode, bool negateRhs, bool negateResult, bool wide) {
+    const IrU1 lhs = readMask(sourceAt(inst, 0u), wide);
+    const IrU1 rhsRaw = readMask(sourceAt(inst, 1u), wide);
     IrValue& rhs = negateRhs ? ir.LogicalNot(rhsRaw.Value()) : rhsRaw.Value();
     const IrU1 result(ir.Emit(opcode, IrType::U1, {&lhs.Value(), &rhs}));
     return negateResult ? IrU1(ir.LogicalNot(result.Value())) : result;
 }
 
 bool TranslationContext::sU64Mask(const RdnaInstruction& inst, IrOpcode logicalOpcode, IrOpcode bitOpcode, bool negateRhs, bool negateResult, bool unary) {
-    const IrU1 invocationResult = unary ? IrU1(ir.LogicalNot(readMask(sourceAt(inst, 0u)).Value())) : u64MaskBinary(inst, logicalOpcode, negateRhs, negateResult);
-    const auto isExecOrVcc = [](const RdnaOperand& operand) {
-        switch (operand.kind) {
-        case RdnaOperandKind::ExecLo:
-        case RdnaOperandKind::ExecHi:
-        case RdnaOperandKind::VccLo:
-        case RdnaOperandKind::VccHi:
-            return true;
-        default:
-            return false;
-        }
-    };
-    if (isExecOrVcc(inst.destination) || isExecOrVcc(sourceAt(inst, 0u)) || (inst.sourceCount > 1u && isExecOrVcc(sourceAt(inst, 1u)))) {
+    const IrU1 invocationResult = unary ? IrU1(ir.LogicalNot(readMask(sourceAt(inst, 0u), true).Value())) : maskBinary(inst, logicalOpcode, negateRhs, negateResult, true);
+    const auto isExec = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::ExecLo || operand.kind == RdnaOperandKind::ExecHi; };
+    const auto isVcc = [](const RdnaOperand& operand) { return operand.kind == RdnaOperandKind::VccLo || operand.kind == RdnaOperandKind::VccHi; };
+    if (isExec(inst.destination)) {
         const std::array<IrU32, 2> mask = writeMask(inst.destination, invocationResult, true);
         ir.SetScc(ir.INotEqual(ir.BitwiseOr(mask[0].Value(), mask[1].Value()), ir.Constant(0u)));
         return true;
     }
+    const auto isExecOrVcc = [&](const RdnaOperand& operand) { return isExec(operand) || isVcc(operand); };
     const std::array<IrU32, 2> lhs = readU32Pair(sourceAt(inst, 0u));
     IrU1 maskValid = readMaskValid(sourceAt(inst, 0u));
     if (inst.sourceCount > 1u) {
@@ -277,11 +269,19 @@ bool TranslationContext::sU64Mask(const RdnaInstruction& inst, IrOpcode logicalO
             result[component] = negateResult ? IrU32(ir.BitwiseNot(value.Value())) : value;
         }
     }
+    if (program.WaveSize() == 64u && (isVcc(inst.destination) || isExecOrVcc(sourceAt(inst, 0u)) || (inst.sourceCount > 1u && isExecOrVcc(sourceAt(inst, 1u))))) {
+        const std::array<IrU32, 2> mask = ballotMask(invocationResult);
+        for (std::uint32_t component = 0u; component < 2u; ++component) {
+            result[component] = IrU32(ir.Select(maskValid.Value(), mask[component].Value(), result[component].Value()));
+        }
+    }
     writeU32Pair(inst.destination, result);
     if (inst.destination.kind == RdnaOperandKind::ScalarRegister) {
         const auto dst = static_cast<ScalarReg>(inst.destination.reg);
         ir.SetThreadBitScalarReg(dst, invocationResult.Value());
         ir.SetScalarMaskTag(dst, maskValid.Value());
+    } else if (isVcc(inst.destination)) {
+        ir.SetVcc(invocationResult.Value());
     }
     ir.SetScc(ir.INotEqual(ir.BitwiseOr(result[0].Value(), result[1].Value()), ir.Constant(0u)));
     return true;
@@ -461,12 +461,12 @@ bool TranslationContext::vMad64x32(const RdnaInstruction& inst, bool sign) {
     writeOperand(inst.destination, &result.Value());
     if (inst.destination2.kind != RdnaOperandKind::Null && inst.destination2.kind != RdnaOperandKind::Unknown) {
         if (!sign) {
-            writeMask(inst.destination2, carry);
+            writeCompareResult(inst.destination2, carry);
             return true;
         }
         const IrU32 signsDiffer(ir.ShiftRightLogical(ir.BitwiseXor(mulHigh.Value(), add[1].Value()), ir.Constant(31u)));
         const IrU32 carryU32(ir.Select(carry.Value(), ir.Constant(1u), ir.Constant(0u)));
-        writeMask(inst.destination2, IrU1(ir.INotEqual(signsDiffer.Value(), carryU32.Value())));
+        writeCompareResult(inst.destination2, IrU1(ir.INotEqual(signsDiffer.Value(), carryU32.Value())));
     }
     return true;
 }
@@ -944,7 +944,10 @@ bool TranslationContext::vCndmaskB32(const RdnaInstruction& inst) {
     RdnaOperand defaultMask{};
     defaultMask.kind = RdnaOperandKind::VccLo;
     const RdnaOperand& maskOperand = inst.sourceCount >= 3u ? sourceAt(inst, 2u) : defaultMask;
-    const IrU1 condition = readMask(maskOperand);
+    IrU1 condition = readMask(maskOperand);
+    if (smallComputeSubgroup && program.WaveSize() == 32u && maskOperand.kind == RdnaOperandKind::VccLo) {
+        condition = IrU1(ir.Emit(IrOpcode::ResolveWave32VccLane, IrType::U1, {&ir.GetVccLo(), &condition.Value()}));
+    }
     const RdnaOperand& falseOperand = sourceAt(inst, 0u);
     const RdnaOperand& trueOperand = sourceAt(inst, 1u);
     const IrU32 falseValue = readU32(falseOperand);

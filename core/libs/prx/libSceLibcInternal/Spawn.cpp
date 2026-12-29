@@ -92,6 +92,11 @@ PosixSpawnAttributes& Attributes(PosixSpawnAttributes* const* attributes, const 
     return *object;
 }
 
+PosixSpawnAttributes& DereferencedAttributes(PosixSpawnAttributes* const* attributes, const char* function) {
+    if (attributes == nullptr) GuestFault_nid_no_patch(function);
+    return Attributes(attributes, function);
+}
+
 PosixSpawnFileActions& FileActions(PosixSpawnFileActions* const* actions, const char* function) {
     if (actions == nullptr) throw std::invalid_argument(std::string(function) + ": uninitialized file actions");
     auto* object = LoadSpawnValue(actions, function, "file actions");
@@ -317,6 +322,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
         command += L" " + HostExecutable::QuotedArgument(HostExecutable::Wide(arguments[index], "posix_spawn"));
     if (command.size() >= 32767) throw std::runtime_error("posix_spawn: command line is too long");
     auto environmentBlock = ChildEnvironment(environment);
+    const auto directory = HostExecutable::LaunchDirectory("posix_spawn");
     PROCESS_INFORMATION process{};
     const BOOL created = [&] {
         if (streams.handles[0] == INVALID_HANDLE_VALUE && streams.handles[1] == INVALID_HANDLE_VALUE && streams.handles[2] == INVALID_HANDLE_VALUE) {
@@ -328,7 +334,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             closed.hStdError = INVALID_HANDLE_VALUE;
             return CreateProcessW(const_cast<wchar_t*>(target.c_str()), command.data(), nullptr, nullptr, FALSE,
                 environmentBlock.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT, environmentBlock.empty() ? nullptr : environmentBlock.data(),
-                nullptr, &closed, &process);
+                directory.c_str(), &closed, &process);
         }
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
@@ -349,7 +355,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
         const std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST, void (*)(_PROC_THREAD_ATTRIBUTE_LIST*)> cleanup(list, DeleteProcThreadAttributeList);
         return CreateProcessW(const_cast<wchar_t*>(target.c_str()), command.data(), nullptr, nullptr, TRUE,
             EXTENDED_STARTUPINFO_PRESENT | (environmentBlock.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT),
-            environmentBlock.empty() ? nullptr : environmentBlock.data(), nullptr, &startup.StartupInfo, &process);
+            environmentBlock.empty() ? nullptr : environmentBlock.data(), directory.c_str(), &startup.StartupInfo, &process);
     }();
     if (!created) {
         const DWORD error = GetLastError();
@@ -540,67 +546,67 @@ int APS5_VABI posix_spawnattr_setsigdefault_nid_postfix(PosixSpawnAttributes** a
 }
 
 int APS5_VABI posix_spawnattr_getflags_nid_postfix(PosixSpawnAttributes* const* attributes, std::int16_t* flags) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getflags");
-    if (flags == nullptr) throw std::invalid_argument("posix_spawnattr_getflags: null flags");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getflags");
+    if (flags == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getflags");
     StoreSpawnValue(flags, source.flags, "posix_spawnattr_getflags", "flags");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_getpgroup_nid_postfix(PosixSpawnAttributes* const* attributes, std::int32_t* processGroup) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getpgroup");
-    if (processGroup == nullptr) throw std::invalid_argument("posix_spawnattr_getpgroup: null process group");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getpgroup");
+    if (processGroup == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getpgroup");
     StoreSpawnValue(processGroup, source.processGroup, "posix_spawnattr_getpgroup", "process group");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_getschedparam_nid_postfix(PosixSpawnAttributes* const* attributes, std::int32_t* schedulingParameter) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getschedparam");
-    if (schedulingParameter == nullptr) throw std::invalid_argument("posix_spawnattr_getschedparam: null scheduling parameter");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getschedparam");
+    if (schedulingParameter == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getschedparam");
     StoreSpawnValue(schedulingParameter, source.schedulingPriority, "posix_spawnattr_getschedparam", "scheduling parameter");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_getschedpolicy_nid_postfix(PosixSpawnAttributes* const* attributes, std::int32_t* schedulingPolicy) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getschedpolicy");
-    if (schedulingPolicy == nullptr) throw std::invalid_argument("posix_spawnattr_getschedpolicy: null scheduling policy");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getschedpolicy");
+    if (schedulingPolicy == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getschedpolicy");
     StoreSpawnValue(schedulingPolicy, source.schedulingPolicy, "posix_spawnattr_getschedpolicy", "scheduling policy");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_getsigdefault_nid_postfix(PosixSpawnAttributes* const* attributes, GuestSignalSet* signalDefault) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getsigdefault");
-    if (signalDefault == nullptr) throw std::invalid_argument("posix_spawnattr_getsigdefault: null signal set");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getsigdefault");
+    if (signalDefault == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getsigdefault");
     StoreSpawnValue(signalDefault, source.signalDefault, "posix_spawnattr_getsigdefault", "signal set");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_getsigmask_nid_postfix(PosixSpawnAttributes* const* attributes, GuestSignalSet* signalMask) {
-    const auto& source = Attributes(attributes, "posix_spawnattr_getsigmask");
-    if (signalMask == nullptr) throw std::invalid_argument("posix_spawnattr_getsigmask: null signal set");
+    const auto& source = DereferencedAttributes(attributes, "posix_spawnattr_getsigmask");
+    if (signalMask == nullptr) GuestFault_nid_no_patch("posix_spawnattr_getsigmask");
     StoreSpawnValue(signalMask, source.signalMask, "posix_spawnattr_getsigmask", "signal set");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_setpgroup_nid_postfix(PosixSpawnAttributes** attributes, std::int32_t processGroup) {
-    Attributes(attributes, "posix_spawnattr_setpgroup").processGroup = processGroup;
+    DereferencedAttributes(attributes, "posix_spawnattr_setpgroup").processGroup = processGroup;
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_setschedparam_nid_postfix(PosixSpawnAttributes** attributes, const std::int32_t* schedulingParameter) {
-    auto& target = Attributes(attributes, "posix_spawnattr_setschedparam");
-    if (schedulingParameter == nullptr) throw std::invalid_argument("posix_spawnattr_setschedparam: null scheduling parameter");
+    auto& target = DereferencedAttributes(attributes, "posix_spawnattr_setschedparam");
+    if (schedulingParameter == nullptr) GuestFault_nid_no_patch("posix_spawnattr_setschedparam");
     target.schedulingPriority = LoadSpawnValue(schedulingParameter, "posix_spawnattr_setschedparam", "scheduling parameter");
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_setschedpolicy_nid_postfix(PosixSpawnAttributes** attributes, std::int32_t schedulingPolicy) {
-    Attributes(attributes, "posix_spawnattr_setschedpolicy").schedulingPolicy = schedulingPolicy;
+    DereferencedAttributes(attributes, "posix_spawnattr_setschedpolicy").schedulingPolicy = schedulingPolicy;
     return 0;
 }
 
 int APS5_VABI posix_spawnattr_setsigmask_nid_postfix(PosixSpawnAttributes** attributes, const GuestSignalSet* signalMask) {
-    auto& target = Attributes(attributes, "posix_spawnattr_setsigmask");
-    if (signalMask == nullptr) throw std::invalid_argument("posix_spawnattr_setsigmask: null signal set");
+    auto& target = DereferencedAttributes(attributes, "posix_spawnattr_setsigmask");
+    if (signalMask == nullptr) GuestFault_nid_no_patch("posix_spawnattr_setsigmask");
     target.signalMask = LoadSpawnValue(signalMask, "posix_spawnattr_setsigmask", "signal set");
     return 0;
 }

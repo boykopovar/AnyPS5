@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_SHADERS_TABLECALLEETARGETS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_SHADERS_TABLECALLEETARGETS_HPP
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -14,7 +15,7 @@ public:
     using Target = std::pair<std::uint64_t, std::uint32_t>;
 
     explicit TableCalleeTargets(std::size_t maxTargets) : maxTargets(maxTargets) {
-        targetOffsets.reserve(maxTargets + 1u);
+        targetOffsets.reserve(std::min<std::size_t>(maxTargets, 256u) + 1u);
     }
 
     void Add(std::uint64_t target, std::uint32_t offset) {

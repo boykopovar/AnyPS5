@@ -3,14 +3,12 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace {
 
 void StoreExponent(const char* function, int* exponent, int value) {
     if (!GuestCopyOut_nid_no_patch(exponent, &value, sizeof(value)))
-        throw std::invalid_argument(std::string(function) + ": unwritable exponent");
+        GuestFault_nid_no_patch(function);
 }
 
 template <typename T, typename THypot>
@@ -33,11 +31,11 @@ T ScaledHypot(const char* function, T x, T y, int* exponent, THypot hypot) {
 extern "C" {
 
 float APS5_VABI _FHypot_nid_postfix(float x, float y, int* exponent) {
-    return ScaledHypot(__func__, x, y, exponent, hypotf_nid_postfix);
+    return ScaledHypot(__func__, x, y, exponent, hypotf_nid_no_patch);
 }
 
 double APS5_VABI _Hypot_nid_postfix(double x, double y, int* exponent) {
-    return ScaledHypot(__func__, x, y, exponent, hypot_nid_postfix);
+    return ScaledHypot(__func__, x, y, exponent, hypot_nid_no_patch);
 }
 
 long double APS5_VABI _LHypot_nid_postfix(long double x, long double y, int* exponent) {

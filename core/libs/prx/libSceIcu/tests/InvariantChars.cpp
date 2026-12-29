@@ -192,6 +192,22 @@ int main() {
     Require(Throws([] { uprv_compareInvEbcdicAsAscii_nid_postfix("", nullptr); }),
         "uprv_compareInvEbcdicAsAscii accepted a null second string");
 
+    Require(uprv_compareASCIIPropertyNames_nid_postfix(" General_\tCategory-\n", "generalcategory") == 0,
+        "uprv_compareASCIIPropertyNames did not ignore ASCII case and separators");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("\t\n\v\f\r _-", "") == 0,
+        "uprv_compareASCIIPropertyNames did not ignore ASCII white space");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("_gc", "g-Cm") == -'m',
+        "uprv_compareASCIIPropertyNames did not order a prefix first");
+    Require(uprv_compareASCIIPropertyNames_nid_postfix("Z", "A") == 'z' - 'a',
+        "uprv_compareASCIIPropertyNames did not return the lowercase difference");
+    const char highByte[] = {Byte(0xff), 0};
+    Require(uprv_compareASCIIPropertyNames_nid_postfix(highByte, "z") == 0xff - 'z',
+        "uprv_compareASCIIPropertyNames did not compare high bytes as unsigned");
+    Require(Throws([] { uprv_compareASCIIPropertyNames_nid_postfix(nullptr, ""); }),
+        "uprv_compareASCIIPropertyNames accepted a null first name");
+    Require(Throws([] { uprv_compareASCIIPropertyNames_nid_postfix("", nullptr); }),
+        "uprv_compareASCIIPropertyNames accepted a null second name");
+
     const char ebcdicLoose[] = {Byte(0xc1), Byte(0x6d), Byte(0x60), Byte(0x40), Byte(0x05), Byte(0x15), Byte(0x25), Byte(0x0b), Byte(0x0c), Byte(0x0d), Byte(0xc2), 0};
     const char ebcdicLowerAB[] = {Byte(0x81), Byte(0x82), 0};
     const char ebcdicLowerB[] = {Byte(0x82), 0};

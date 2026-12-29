@@ -111,7 +111,7 @@ const bool g_sandboxApp0Mounted = [] {
         const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
-        return true;
+        return parsed.titleId.find_first_of("/\\:") == std::string::npos && mountDirectory(run / "mnt" / "sandbox" / (parsed.titleId + "_000"));
     } catch (const std::exception&) {
         return false;
     }
@@ -140,7 +140,8 @@ const bool g_dataMounted = [] {
         if (error) return false;
         const auto metadata = run / "app0" / "sce_sys";
         if (!fileExists(metadata / "param.json") && !fileExists(metadata / "param.sfo")) return false;
-        return mountDirectory(run / "data");
+        mountDirectory(run / "devlog" / "app");
+        return mountDirectory(run / "data" / "homebrew");
     } catch (const std::exception&) {
         return false;
     }

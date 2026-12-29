@@ -35,6 +35,9 @@ void APS5_VABI _ZN7WebCore7JSRange14finishCreationERN3JSC2VME() {
 void APS5_VABI JSRemoteInspectorSetParentProcessInformation() {
 }
 
+void APS5_VABI JSRemoteInspectorStart() {
+}
+
 void APS5_VABI WKAddMockMediaDevice() {
 }
 
@@ -471,9 +474,6 @@ void APS5_VABI _ZN9Inspector40ApplicationCacheBackendDispatcherHandlerD1Ev() {
 }
 
 void APS5_VABI _ZN9Inspector40ApplicationCacheBackendDispatcherHandlerD2Ev() {
-}
-
-void APS5_VABI WKBundleBackForwardListClear() {
 }
 
 void APS5_VABI WKBundlePageCopyRenderLayerTree() {

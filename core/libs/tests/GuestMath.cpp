@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestCpu.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cfenv>
@@ -58,6 +59,19 @@ static void Require(bool value, std::source_location location = std::source_loca
     if (value) return;
     std::fprintf(stderr, "%s:%u: requirement failed\n", location.file_name(), location.line());
     std::abort();
+}
+template <typename TAction>
+static bool GuestFaults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
 }
 constexpr int StandardExceptions = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
 
@@ -170,6 +184,27 @@ static void CheckExactOperations() {
     volatile float tenthFloat = 0.1f;
     Require(fmaf_nid_postfix(tenthFloat, 10.f, -1.f) != 0.f);
     Require(std::isnan(fmaf_nid_postfix(INFINITY, 0.f, 1.f)));
+}
+
+static void CheckRandomStateAndClassificationGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const unsigned int readOnlyState = 1;
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(reinterpret_cast<unsigned int*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(const_cast<unsigned int*>(&readOnlyState)); }));
+    Require(*static_cast<const volatile unsigned int*>(&readOnlyState) == 1u);
+    Require(rejectsKeepingErrno([] { _Dtest_nid_postfix(reinterpret_cast<const double*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { _FDtest_nid_postfix(reinterpret_cast<const float*>(std::uintptr_t{0x10})); }));
+    static const double readOnlyDouble = 1.0;
+    static const float readOnlyFloat = 0.0f;
+    Require(_Dtest_nid_postfix(&readOnlyDouble) == -1 && _FDtest_nid_postfix(&readOnlyFloat) == 0);
+    unsigned int state = 16807u;
+    Require(rand_r_nid_postfix(&state) == 282475249 && state == 282475249u);
 }
 
 static void CheckNearbyint() {
@@ -307,6 +342,71 @@ static void CheckFegetenv() {
     threw = false;
     try { feupdateenv_nid_postfix(unmapped); } catch (const std::invalid_argument&) { threw = true; }
     Require(threw && _mm_getcsr() == csrBefore && X87ControlWord() == controlBefore);
+}
+
+static void CheckRemquoGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const int readOnlyQuotient = 7;
+    auto* const unmappedQuotient = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(7.0, 3.0, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(INFINITY, 3.0, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 3.0f, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 0.0f, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(*static_cast<const volatile int*>(&readOnlyQuotient) == 7);
+}
+
+static void CheckSincosErrno() {
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    errno = 0;
+    sincos_nid_postfix(INFINITY, &sine, &cosine);
+    Require(std::isnan(sine) && std::isnan(cosine) && errno == EDOM);
+    errno = 0;
+    sincosf_nid_postfix(INFINITY, &sineFloat, &cosineFloat);
+    Require(std::isnan(sineFloat) && std::isnan(cosineFloat) && errno == EDOM);
+    errno = 0;
+    sincos_nid_postfix(0.0, &sine, &cosine);
+    Require(sine == 0.0 && cosine == 1.0 && errno == 0);
+    sincosf_nid_postfix(0.0f, &sineFloat, &cosineFloat);
+    Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
+}
+
+static void CheckSincosGuestPointers() {
+    const auto rejectsFaultingInput = [](auto call) {
+        bool caught = false;
+        try { call(); }
+        catch (const std::runtime_error& error) {
+            caught = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return caught;
+    };
+    static const double readOnlySine = 7.0;
+    static const double readOnlyCosine = 9.0;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
+    Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
 }
 
 template<typename Bits>
@@ -717,6 +817,73 @@ static void CheckFloatScalingEnvironment() {
     GuestCpu::SetMxcsr(savedMxcsr);
 }
 
+static void CheckDoubleScalingEnvironment() {
+    constexpr struct {
+        std::uint64_t input;
+        int exponent;
+        std::array<std::uint64_t, 4> bits;
+        std::array<unsigned, 4> flags;
+    } cases[] = {
+        {0x0000000000000000ull, INT_MIN, {0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x8000000000000000ull, INT_MAX, {0x8000000000000000ull, 0x8000000000000000ull, 0x8000000000000000ull, 0x8000000000000000ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x0000000000000001ull, 0, {0x0000000000000001ull, 0x0000000000000001ull, 0x0000000000000001ull, 0x0000000000000001ull}, {0x02u, 0x02u, 0x02u, 0x02u}},
+        {0x0000000000000001ull, 1024, {0x3cd0000000000000ull, 0x3cd0000000000000ull, 0x3cd0000000000000ull, 0x3cd0000000000000ull}, {0x02u, 0x02u, 0x02u, 0x02u}},
+        {0x0000000000000001ull, INT_MIN, {0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000000ull}, {0x32u, 0x32u, 0x32u, 0x32u}},
+        {0x8000000000000001ull, INT_MAX, {0xfff0000000000000ull, 0xfff0000000000000ull, 0xffefffffffffffffull, 0xffefffffffffffffull}, {0x2au, 0x2au, 0x2au, 0x2au}},
+        {0x000fffffffffffffull, -1, {0x0008000000000000ull, 0x0007ffffffffffffull, 0x0008000000000000ull, 0x0007ffffffffffffull}, {0x32u, 0x32u, 0x32u, 0x32u}},
+        {0x0010000000000000ull, -1, {0x0008000000000000ull, 0x0008000000000000ull, 0x0008000000000000ull, 0x0008000000000000ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x0010000000000000ull, -1075, {0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000000ull}, {0x30u, 0x30u, 0x30u, 0x30u}},
+        {0x3ff0000000000000ull, -1074, {0x0000000000000001ull, 0x0000000000000001ull, 0x0000000000000001ull, 0x0000000000000001ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x3ff0000000000000ull, -1075, {0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000001ull, 0x0000000000000000ull}, {0x30u, 0x30u, 0x30u, 0x30u}},
+        {0x3ff0000000000000ull, 1024, {0x7ff0000000000000ull, 0x7fefffffffffffffull, 0x7ff0000000000000ull, 0x7fefffffffffffffull}, {0x28u, 0x28u, 0x28u, 0x28u}},
+        {0x3ff0000000000000ull, INT_MAX, {0x7ff0000000000000ull, 0x7fefffffffffffffull, 0x7ff0000000000000ull, 0x7fefffffffffffffull}, {0x28u, 0x28u, 0x28u, 0x28u}},
+        {0xbff8000000000000ull, -1074, {0x8000000000000002ull, 0x8000000000000002ull, 0x8000000000000001ull, 0x8000000000000001ull}, {0x30u, 0x30u, 0x30u, 0x30u}},
+        {0xbff8000000000000ull, -1075, {0x8000000000000001ull, 0x8000000000000001ull, 0x8000000000000000ull, 0x8000000000000000ull}, {0x30u, 0x30u, 0x30u, 0x30u}},
+        {0xbff8000000000000ull, 1024, {0xfff0000000000000ull, 0xfff0000000000000ull, 0xffefffffffffffffull, 0xffefffffffffffffull}, {0x28u, 0x28u, 0x28u, 0x28u}},
+        {0x3ff0000000000001ull, -1022, {0x0010000000000001ull, 0x0010000000000001ull, 0x0010000000000001ull, 0x0010000000000001ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x7fefffffffffffffull, 1, {0x7ff0000000000000ull, 0x7fefffffffffffffull, 0x7ff0000000000000ull, 0x7fefffffffffffffull}, {0x28u, 0x28u, 0x28u, 0x28u}},
+        {0xffefffffffffffffull, 1, {0xfff0000000000000ull, 0xfff0000000000000ull, 0xffefffffffffffffull, 0xffefffffffffffffull}, {0x28u, 0x28u, 0x28u, 0x28u}},
+        {0x7ff0000000000000ull, INT_MIN, {0x7ff0000000000000ull, 0x7ff0000000000000ull, 0x7ff0000000000000ull, 0x7ff0000000000000ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0xfff0000000000000ull, INT_MAX, {0xfff0000000000000ull, 0xfff0000000000000ull, 0xfff0000000000000ull, 0xfff0000000000000ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x7ff8000000000123ull, 1024, {0x7ff8000000000123ull, 0x7ff8000000000123ull, 0x7ff8000000000123ull, 0x7ff8000000000123ull}, {0x00u, 0x00u, 0x00u, 0x00u}},
+        {0x7ff0000000000123ull, 0, {0x7ff8000000000123ull, 0x7ff8000000000123ull, 0x7ff8000000000123ull, 0x7ff8000000000123ull}, {0x01u, 0x01u, 0x01u, 0x01u}},
+        {0xfff0000000000456ull, INT_MAX, {0xfff8000000000456ull, 0xfff8000000000456ull, 0xfff8000000000456ull, 0xfff8000000000456ull}, {0x01u, 0x01u, 0x01u, 0x01u}},
+    };
+    const auto saved = GuestCpu::X87Environment();
+    const auto savedMxcsr = GuestCpu::Mxcsr();
+    for (auto scale : {scalbn_nid_postfix}) {
+        for (unsigned precision : {0u, 0x200u, 0x300u}) {
+            for (unsigned rounding = 0; rounding != 4; ++rounding) {
+                for (unsigned sseRounding = 0; sseRounding != 4; ++sseRounding) {
+                    for (unsigned denorm = 0; denorm != 4; ++denorm) {
+                        for (unsigned sticky : {0u, 0x25u}) {
+                            for (const auto& item : cases) {
+                                const auto control = static_cast<std::uint16_t>(0x7fu | precision | (rounding << 10));
+                                GuestCpu::X87ClearExceptions();
+                                GuestCpu::SetX87Control(control);
+                                GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | sticky));
+                                const unsigned mxcsr = 0x1f80u | (sseRounding << 13) | ((denorm & 1u) ? 0x40u : 0u)
+                                    | ((denorm & 2u) ? 0x8000u : 0u) | (sticky ? 0x12u : 0u);
+                                GuestCpu::SetMxcsr(mxcsr);
+                                errno = 97;
+                                const auto bits = std::bit_cast<std::uint64_t>(scale(std::bit_cast<double>(item.input), item.exponent));
+                                const auto status = GuestCpu::X87Status();
+                                Require(bits == item.bits[rounding]);
+                                Require((status & 0x3fu) == (item.flags[rounding] | sticky));
+                                Require(GuestCpu::X87Control() == control);
+                                Require(GuestCpu::Mxcsr() == mxcsr);
+                                Require(errno == 97);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    GuestCpu::SetX87Environment(saved);
+    GuestCpu::SetMxcsr(savedMxcsr);
+}
+
 static void CheckAtanfConsoleBits() {
     constexpr std::uint32_t cases[][2] = {
         {0x3e80000bu, 0x3e7adbc5u}, {0x3e0007c9u, 0x3dfebd2au}, {0xbdccce4cu, 0xbdcc2090u},
@@ -900,6 +1067,59 @@ static void CheckExp2OverflowRounding() {
     }
 }
 
+static void CheckExpCoshOverflowRounding() {
+    const RestoreFloatingPointState saved;
+    constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    constexpr double arguments[] = {709.9, 711.0, -711.0};
+    for (const int mode : modes) {
+        Require(std::fesetround(mode) == 0);
+        for (std::size_t index = 0; index < std::size(arguments); ++index) {
+            errno = 0;
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            const double result = index == 0 ? exp_nid_postfix(arguments[index]) : cosh_nid_postfix(arguments[index]);
+            Require(errno == ERANGE);
+            Require(std::isinf(result) && result > 0);
+            Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
+        }
+        errno = 0;
+        const double underflow = exp_nid_postfix(-745.2);
+        Require(errno == ERANGE);
+        Require(std::bit_cast<std::uint64_t>(underflow) == (mode == FE_UPWARD ? 1u : 0u));
+        errno = 0;
+        const double finite = cosh_nid_postfix(710.4);
+        Require(errno == 0 && std::isfinite(finite) && finite > 0x1p1023);
+    }
+}
+
+static void CheckNearbyintSubnormals() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto round, auto tiny, auto one) {
+        using Bits = decltype(tiny);
+        using Value = decltype(one);
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        for (const auto direction : {0u, 0x2000u, 0x4000u, 0x6000u}) {
+            for (const auto control : {0x1f84u, 0x1fc4u, 0x9f84u, 0x9fc4u}) {
+                const bool daz = (control & 0x40) != 0;
+                for (const Bits s : {Bits{0}, sign}) {
+                    asm volatile("fnclex");
+                    _mm_setcsr(control | direction);
+                    errno = 37;
+                    const Value result = round(std::bit_cast<Value>(s | tiny));
+                    Bits expected = s;
+                    if (!daz && s && direction == 0x2000) expected = std::bit_cast<Bits>(-one);
+                    if (!daz && !s && direction == 0x4000) expected = std::bit_cast<Bits>(one);
+                    Require(std::bit_cast<Bits>(result) == expected);
+                    Require(errno == 37);
+                    Require(_mm_getcsr() == (control | direction | (daz ? 0u : 0x20u)));
+                    Require((X87StatusWord() & 0x3f) == 0);
+                }
+            }
+        }
+    };
+    for (const auto bits : {1u, 0x007fffffu}) check(nearbyintf_nid_postfix, bits, 1.0f);
+    for (const auto bits : {1ull, 0x000fffffffffffffull}) check(nearbyint_nid_postfix, bits, 1.0);
+}
+
 static void CheckNearbyintEnvironment() {
     const RestoreFloatingPointState saved;
     const struct {
@@ -983,6 +1203,11 @@ static void CheckFmodfErrno() {
         {0x00000003u, 0x00000002u, 0x00000001u, false, false},
         {0x00800001u, 0x00800000u, 0x00000001u, false, false},
         {0x80000001u, 0x3f800000u, 0x80000001u, false, false},
+        {0x40000000u, 0xc0000000u, 0x00000000u, false, false},
+        {0xc0000000u, 0x40000000u, 0x80000000u, false, false},
+        {0x7f7fffffu, 0x00000001u, 0x00000000u, false, false},
+        {0xff7ffffeu, 0x00000003u, 0x80000001u, false, false},
+        {0x00800000u, 0x00400000u, 0x00000000u, false, false},
     };
     for (const auto& test : cases) {
         std::feclearexcept(FE_ALL_EXCEPT);
@@ -1098,6 +1323,39 @@ static void CheckNearbyintl() {
     Require(std::fetestexcept(FE_INEXACT) == 0);
 }
 
+static void CheckFmodFinite() {
+    const RestoreFloatingPointState saved;
+    constexpr std::uint64_t cases[][3] = {
+        {1, 2, 1},
+        {0x8000000000000003ull, 2, 0x8000000000000001ull},
+        {0x8000000000000004ull, 0x8000000000000002ull, 0x8000000000000000ull},
+        {0x0010000000000001ull, 0x0010000000000000ull, 1},
+        {0x001fffffffffffffull, 0x0010000000000000ull, 0x000fffffffffffffull},
+        {0x0020000000000001ull, 0x000fffffffffffffull, 4},
+        {0x3ff0000000000000ull, 3, 1},
+        {0x7fefffffffffffffull, 5, 2},
+        {0xc00c000000000000ull, 0xbff4000000000000ull, 0xbff0000000000000ull},
+    };
+    for (const auto& [x, y, expected] : cases) {
+        for (const auto mode : {0x1f84u, 0x3fc4u, 0xdf84u, 0xffc4u}) {
+            for (const unsigned sticky : {0u, 5u, 0x3fu}) {
+                std::uint32_t environment[7];
+                asm volatile("fnstenv %0" : "=m"(environment));
+                environment[1] = (environment[1] & ~0x3fu) | sticky;
+                asm volatile("fldenv %0" : : "m"(environment));
+                Require((X87StatusWord() & 0x3f) == sticky);
+                _mm_setcsr(mode);
+                errno = 37;
+                const auto result = fmod_nid_postfix(std::bit_cast<double>(x), std::bit_cast<double>(y));
+                Require(std::bit_cast<std::uint64_t>(result) == expected);
+                Require(errno == 37);
+                Require(_mm_getcsr() == mode);
+                Require((X87StatusWord() & 0x3f) == sticky);
+            }
+        }
+    }
+}
+
 static void CheckFmodErrno() {
     errno = 0;
     (void)fmod_nid_postfix(1.0, 0.0);
@@ -1144,6 +1402,21 @@ static void CheckExp2ConsoleBits() {
     }
 }
 
+static void CheckLogfNegativeFlags() {
+    for (const std::uint32_t bits : {0xbf800000u, 0x80000001u, 0xff7fffffu, 0xff800000u, 0xff812345u, 0xffc00000u, 0xffc12345u}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        *__error_nid_postfix() = 0;
+        const float result = logf_nid_postfix(std::bit_cast<float>(bits));
+        Require(std::isnan(result) && ((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x01 && *__error_nid_postfix() == 33);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    *__error_nid_postfix() = 0;
+    Require(std::isnan(logf_nid_postfix(std::bit_cast<float>(0x7fc12345u))));
+    Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0 && *__error_nid_postfix() == 0);
+}
+
 static void CheckLogEdgeFlags() {
     for (const double input : {-1.0, -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::quiet_NaN()}) {
         errno = 0;
@@ -1177,6 +1450,44 @@ static void CheckLogConsoleBits() {
         Require(std::bit_cast<std::uint64_t>(log_nid_postfix(std::bit_cast<double>(item.input))) == item.expected);
         Require(errno == (item.error != 0 ? item.error : 1234));
     }
+}
+
+static void CheckPowGuestStatus() {
+    const RestoreFloatingPointState saved;
+    constexpr struct {
+        double base;
+        double exponent;
+        std::uint64_t bits;
+        int error;
+        unsigned mxcsr;
+        unsigned x87;
+    } cases[] = {
+        {-1.0, 0.5, 0xfff8000000000000ull, EDOM, 1, 1},
+        {-2.0, 3.5, 0xfff8000000000000ull, EDOM, 1, 1},
+        {2.0, 1024.0, 0x7ff0000000000000ull, ERANGE, 0x28, 0x28},
+        {-2.0, -1075.0, 0x8000000000000000ull, ERANGE, 0x30, 0x30},
+        {1.1, 1e10, 0x7ff0000000000000ull, 37, 0x28, 0},
+        {0.0, -1.0, 0x7ff0000000000000ull, 37, 4, 0},
+        {2.0, -1074.0, 1, 37, 2, 0},
+        {0x1p-1074, 0x1.0000000000001p0, 1, 37, 0x22, 0x30},
+    };
+    Require(std::fesetround(FE_TONEAREST) == 0);
+    for (const auto& test : cases) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const double result = pow_nid_postfix(test.base, test.exponent);
+        Require(std::bit_cast<std::uint64_t>(result) == test.bits && errno == test.error);
+        Require(_mm_getcsr() == (0x1f84u | test.mxcsr));
+        Require((X87StatusWord() & 0x3fu) == test.x87);
+    }
+    Require(std::fesetround(FE_DOWNWARD) == 0);
+    asm volatile("fnclex");
+    _mm_setcsr(0x3f80);
+    errno = 37;
+    const double result = pow_nid_postfix(0x1p-1074, 0x1.0000000000001p0);
+    Require(std::bit_cast<std::uint64_t>(result) == 0 && errno == 37);
+    Require(_mm_getcsr() == 0x3fa2 && (X87StatusWord() & 0x3fu) == 0x30);
 }
 
 static void CheckPowRangeFlags() {
@@ -2276,6 +2587,50 @@ static void CheckHypotfConsoleBits() {
         Require(std::bit_cast<std::uint32_t>(hypotf_nid_postfix(std::bit_cast<float>(item.y), std::bit_cast<float>(item.x))) == item.expected || std::isnan(std::bit_cast<float>(item.expected)));
     }
 }
+static void CheckTrigDomainFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto input, auto expected, bool domain, unsigned invalid) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(input);
+        const auto mxcsr = _mm_getcsr() & 0x3f;
+        const auto status = X87StatusWord() & 0x3f;
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == (domain ? EDOM : 37));
+        Require(mxcsr == (4u | invalid));
+        Require(status == (domain ? 1 : 0));
+    };
+    const auto checkPair = [](auto function, auto input, auto expected) {
+        decltype(input) sine, cosine;
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        function(input, &sine, &cosine);
+        Require(std::bit_cast<decltype(expected)>(sine) == expected);
+        Require(std::bit_cast<decltype(expected)>(cosine) == expected);
+        Require(errno == EDOM);
+        Require((_mm_getcsr() & 0x3f) == 5);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    checkPair(sincos_nid_postfix, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull);
+    checkPair(sincos_nid_postfix, std::bit_cast<double>(0x7ff0000000000042ull), 0x7ff8000000000042ull);
+    checkPair(sincosf_nid_postfix, -std::numeric_limits<float>::infinity(), 0xffc00000u);
+    for (auto function : {sin_nid_postfix, cos_nid_postfix, tan_nid_postfix}) {
+        check(function, std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, -std::numeric_limits<double>::infinity(), 0xfff8000000000000ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000000000001ull), 0x7ff8000000000001ull, true, 1);
+        check(function, std::bit_cast<double>(0x7ff0000100000000ull), 0x7ff8000100000000ull, false, 1);
+        check(function, std::bit_cast<double>(0x7ff8000000000001ull), 0x7ff8000000000001ull, false, 0);
+    }
+    for (auto function : {sinf_nid_postfix, cosf_nid_postfix, tanf_nid_postfix}) {
+        check(function, std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, -std::numeric_limits<float>::infinity(), 0xffc00000u, true, 1);
+        check(function, std::bit_cast<float>(0x7f800001u), 0x7fc00001u, false, 1);
+        check(function, std::bit_cast<float>(0x7fc00001u), 0x7fc00001u, false, 0);
+    }
+}
+
 static void CheckTrigConsoleBits() {
     constexpr struct {
         std::uint64_t input;
@@ -2731,6 +3086,9 @@ static void CheckIntegerConversions() {
     }
     const auto extreme = ldiv_nid_postfix(INT64_MIN, 2);
     Require(extreme.quot == INT64_MIN / 2 && extreme.rem == 0);
+    Require(GuestFaults("lldiv_nid_postfix", [] { static_cast<void>(lldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("ldiv_nid_postfix", [] { static_cast<void>(ldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("imaxdiv_nid_postfix", [] { static_cast<void>(imaxdiv_nid_postfix(INT64_MIN, -1)); }));
     struct SignedCase {
         const char* text;
         int base;
@@ -2886,6 +3244,38 @@ static void CheckIntegerConversions() {
     *__error_nid_postfix() = 0;
 }
 
+static void CheckConversionEndPointers() {
+    const auto rejects = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto** const unmapped = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    static char* const readOnly = nullptr;
+    auto** const readOnlyEnd = const_cast<char**>(&readOnly);
+    *__error_nid_postfix() = 71;
+    Require(rejects([&] { strtod_nid_postfix("1.5", unmapped); }) && *__error_nid_postfix() == 71);
+    Require(rejects([&] { strtof_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtold_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtof_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("1.5", readOnlyEnd); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoll_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoimax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoumax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 1); }));
+    Require(rejects([&] { strtol_nid_postfix("0b1", unmapped, 0); }));
+    Require(rejects([&] { strtol_nid_postfix("12", readOnlyEnd, 10); }));
+}
+
 static bool Near(double value, double expected, double tolerance) { return std::abs(value - expected) <= tolerance * std::abs(expected); }
 
 static void CheckAsin() {
@@ -2958,6 +3348,40 @@ static void CheckTrigfConsoleBits() {
     }
 }
 
+static void CheckRemainderFlags() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto one, auto infinity, auto quiet, auto signaling) {
+        using Value = decltype(one);
+        using Bits = decltype(infinity);
+        const auto run = [function](Value x, Value y, bool daz, Bits bits, int error, unsigned mx, unsigned x87) {
+            asm volatile("fnclex");
+            const auto control = daz ? 0x9fc4u : 0x1f84u;
+            _mm_setcsr(control);
+            errno = 37;
+            const auto result = function(x, y);
+            Require(std::bit_cast<Bits>(result) == bits);
+            Require(errno == error);
+            Require(_mm_getcsr() == (control | mx));
+            Require((X87StatusWord() & 0x3f) == x87);
+        };
+        constexpr Bits sign = Bits{1} << (sizeof(Bits) * 8 - 1);
+        const Value tiny = std::bit_cast<Value>(Bits{1});
+        run(one, 0, false, sign | quiet, EDOM, 1, 1);
+        run(std::bit_cast<Value>(infinity), one, false, sign | quiet, EDOM, 1, 1);
+        run(one, std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), 0, false, quiet, 37, 0, 0);
+        run(std::bit_cast<Value>(quiet), std::bit_cast<Value>(signaling), false, quiet | 1, 37, 1, 1);
+        run(std::bit_cast<Value>(quiet), tiny, false, quiet, 37, 2, 2);
+        run(std::bit_cast<Value>(quiet), tiny, true, quiet, 37, 0, 2);
+        run(one, tiny, false, 0, 37, 2, 2);
+        run(one, tiny, true, 0, EDOM, 1, 3);
+        run(-tiny, tiny, true, sign, EDOM, 1, 3);
+        run(tiny, one, true, 1, 37, 0, 2);
+    };
+    check(remainder_nid_postfix, 1.0, 0x7ff0000000000000ull, 0x7ff8000000000000ull, 0x7ff0000000000001ull);
+    check(remainderf_nid_postfix, 1.0f, 0x7f800000u, 0x7fc00000u, 0x7f800001u);
+}
+
 static void CheckRemainderf() {
     Require(remainderf_nid_postfix(5.0f, 2.0f) == 1.0f && remainderf_nid_postfix(7.0f, 2.0f) == -1.0f);
     Require(remainderf_nid_postfix(-5.0f, 2.0f) == -1.0f && remainderf_nid_postfix(5.5f, 2.0f) == -0.5f);
@@ -2966,6 +3390,24 @@ static void CheckRemainderf() {
     Require(remainderf_nid_postfix(3.0f, INFINITY) == 3.0f);
     Require(std::isnan(remainderf_nid_postfix(1.0f, 0.0f)) && std::isnan(remainderf_nid_postfix(INFINITY, 2.0f)));
     Require(std::isnan(remainderf_nid_postfix(NAN, 2.0f)) && std::isnan(remainderf_nid_postfix(2.0f, NAN)));
+}
+
+static void CheckExtendedLogStatus() {
+    const RestoreFloatingPointState saved;
+    for (auto logarithm : {logl_nid_postfix, log2l_nid_postfix, log10l_nid_postfix}) {
+        for (long double x : {0.0L, -0.0L, -1.0L, -std::numeric_limits<long double>::infinity(), 1.0L}) {
+            const unsigned flags = x == 0 ? 4u : x < 0 ? 1u : 0u;
+            asm volatile("fnclex");
+            _mm_setcsr(0x1fa0);
+            errno = 37;
+            const auto result = logarithm(x);
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(_mm_getcsr() == (0x1fa0u | flags));
+            if (x == 0) Require(errno == ERANGE && result == -INFINITY);
+            else if (x < 0) Require(errno == EDOM && std::isnan(result));
+            else Require(errno == 37 && result == 0);
+        }
+    }
 }
 
 static void CheckExtendedMath() {
@@ -3274,6 +3716,27 @@ static void CheckAcoshfMsunBoundaries() {
 
 }
 
+static void CheckCoshfTinyFlags() {
+    for (const std::uint32_t magnitude : {0x00000001u, 0x007fffffu, 0x00800000u, 0x0f000000u, 0x32ffffffu, 0x33000000u, 0x34000000u, 0x35400000u, 0x39000000u, 0x397fffffu}) {
+        for (const std::uint32_t sign : {0u, 0x80000000u}) {
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(magnitude | sign))) == 0x3f800000u);
+            Require(((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x20);
+            Require(*__error_nid_postfix() == 0);
+        }
+    }
+    for (const float zero : {0.0f, -0.0f}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        Require(coshf_nid_postfix(zero) == 1.0f);
+        Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
 static void CheckCoshfMsunBoundaries() {
     static constexpr struct {
         std::uint32_t input;
@@ -3303,6 +3766,24 @@ static void CheckCoshfMsunBoundaries() {
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(INFINITY)) == 0x7f800000u);
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(-INFINITY)) == 0x7f800000u);
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(0x7fc12345u))) == 0x7fc12345u);
+    const auto clearFlags = [] {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    };
+    for (const std::uint32_t bits : {0x42b2d4fdu, 0x42b30000u, 0xc2b30000u, 0x42b40000u, 0x7f7fffffu}) {
+        clearFlags();
+        *__error_nid_postfix() = 0;
+        Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(bits))) == 0x7f800000u);
+        Require(*__error_nid_postfix() == 34);
+        Require((X87StatusWord() & 0x3f) == 0x28 && (_mm_getcsr() & 0x3f) == 0x28);
+    }
+    for (const std::uint32_t bits : {0x42b2d4fcu, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+        clearFlags();
+        *__error_nid_postfix() = 0;
+        static_cast<void>(coshf_nid_postfix(std::bit_cast<float>(bits)));
+        Require(*__error_nid_postfix() == 0 && (X87StatusWord() & 0x08) == 0 && (_mm_getcsr() & 0x08) == 0);
+    }
+    clearFlags();
 }
 
 struct MeasuredScaledSine {
@@ -3424,6 +3905,88 @@ static void CheckLog10fLog2fConsoleBits() {
         Require(std::bit_cast<std::uint32_t>(log2f_nid_postfix(x)) == item.log2 && errno == expected);
         Require((std::fetestexcept(FE_INVALID) != 0) == invalid && std::fetestexcept(FE_DIVBYZERO) == 0);
     }
+}
+
+static void CheckBinaryExpScaling() {
+    const RestoreFloatingPointState saved;
+    auto check = []<typename T>(auto exponential, auto versionedScale, T one) {
+        using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+        constexpr auto minimum = std::numeric_limits<T>::min_exponent - std::numeric_limits<T>::digits;
+        constexpr auto maximum = std::numeric_limits<T>::max_exponent;
+        constexpr auto infinity = std::numeric_limits<T>::infinity();
+        auto run = [&](T x, T multiplier, std::int64_t offset, short kind, T expected, unsigned flags) {
+            asm volatile("fnclex");
+            const auto initial = (_mm_getcsr() & ~0x3fu) | 4u;
+            _mm_setcsr(initial);
+            errno = 37;
+            const auto result = exponential(&x, multiplier, offset);
+            Require(result == kind && std::bit_cast<Bits>(x) == std::bit_cast<Bits>(expected));
+            Require(_mm_getcsr() == (initial | flags));
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(errno == (flags ? ERANGE : 37));
+        };
+        Require(std::fesetround(FE_TONEAREST) == 0);
+        const auto boundary = std::bit_cast<Bits>(std::numeric_limits<T>::epsilon() / 4);
+        for (Bits input : {static_cast<Bits>(boundary - 1), boundary, static_cast<Bits>(boundary + 1)}) {
+            for (auto initial : {0x1f84u, 0x9fc4u}) {
+                auto value = std::bit_cast<T>(input);
+                asm volatile("fnclex");
+                _mm_setcsr(initial);
+                errno = 37;
+                const auto kind = exponential(&value, std::numeric_limits<T>::denorm_min(), 0);
+                const bool multiply = input >= boundary;
+                const bool flushed = multiply && initial == 0x9fc4u;
+                const unsigned expected = flushed ? 0x30u : multiply ? 0x22u : 0x20u;
+                Require(_mm_getcsr() == (initial | expected));
+                Require((X87StatusWord() & 0x3fu) == (flushed ? 0x30u : 0u));
+                Require(errno == (flushed ? ERANGE : 37) && kind == (flushed ? 0 : -1));
+                Require(std::bit_cast<Bits>(value) == (flushed ? 0u : 1u));
+            }
+        }
+        for (auto mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+            Require(std::fesetround(mode) == 0);
+            for (auto flush : {0u, 0x8040u}) {
+                _mm_setcsr((_mm_getcsr() & ~0x8040u) | flush);
+                for (auto y : {one, -one}) {
+                    const T zero = std::copysign(T(0), y);
+                    const T tiny = std::copysign(std::numeric_limits<T>::denorm_min(), y);
+                    const bool away = y > 0 ? mode == FE_UPWARD : mode == FE_DOWNWARD;
+                    run(0, y, maximum, 1, std::copysign(infinity, y), 0x28);
+                    run(0, y, minimum - 2, 0, zero, 0x30);
+                    run(0, y, minimum - 1, away ? -1 : 0, away ? tiny : zero, away ? 0u : 0x30u);
+                    run(0, y, minimum, -1, tiny, 0);
+                    run(0, tiny, -minimum, -1, y, 0);
+                    T scaled = y;
+                    Require(versionedScale(&scaled, minimum - 1) == 0);
+                    Require(std::bit_cast<Bits>(scaled) == std::bit_cast<Bits>(zero));
+                }
+                if (!flush) {
+                    const auto tiny = std::numeric_limits<T>::denorm_min();
+                    for (auto x : {T(-30000), -infinity, infinity, T(30000)}) {
+                        const unsigned flags = x == T(30000) ? 0x28u : 0u;
+                        asm volatile("fnclex");
+                        const auto initial = (_mm_getcsr() & ~0x3fu) | 4u;
+                        _mm_setcsr(initial);
+                        errno = 37;
+                        auto value = x;
+                        const auto kind = exponential(&value, tiny, 0);
+                        Require(kind == (x > 0) && value == (x > 0 ? infinity : T(0)));
+                        Require(_mm_getcsr() == (initial | flags | 2u));
+                        Require((X87StatusWord() & 0x3fu) == flags && errno == (flags ? ERANGE : 37));
+                    }
+                }
+                for (int step = 0; step <= 3; ++step) {
+                    const bool wraps = step < 3;
+                    run(2, one, std::numeric_limits<std::int64_t>::max() - step, wraps ? 0 : 1,
+                        wraps ? T(0) : infinity, wraps ? 0x30u : 0x28u);
+                    run(-2, one, std::numeric_limits<std::int64_t>::min() + step, wraps ? 1 : 0,
+                        wraps ? infinity : T(0), wraps ? 0x28u : 0x30u);
+                }
+            }
+        }
+    };
+    check(_Exp_nid_postfix, _ZNSt8__sce_v27_DscaleEPdl_nid_postfix, 1.0);
+    check(_FExp_nid_postfix, _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix, 1.0f);
 }
 
 static void CheckScaledHyperbolic() {
@@ -3598,6 +4161,71 @@ static void CheckAtanhf() {
     Require(std::bit_cast<std::uint32_t>(atanhf_nid_postfix(std::bit_cast<float>(0x7fc00001u))) == 0x7fc00001u && *__error_nid_postfix() == EDOM);
     Require(std::fetestexcept(FE_INVALID) != 0);
     *__error_nid_postfix() = 0;
+}
+
+static void CheckLog1pf() {
+    const struct { std::uint32_t input; double expected; } cases[] = {
+        {0x00000000u, 0.0}, {0x80000000u, -0.0}, {0x00000001u, 0x1p-149},
+        {0x33800000u, 0x1p-24}, {0xb3800000u, -0x1p-24},
+        {0x3e4ccccdu, 0.1823215567939546}, {0x3f000000u, 0.4054651081081644},
+        {0x3f800000u, 0.6931471805599453}, {0x41200000u, 2.3978952727983707},
+        {0xbf7fffffu, -16.63553227383404},
+    };
+    for (const auto& test : cases) {
+        const float input = std::bit_cast<float>(test.input);
+        const float result = log1pf_nid_postfix(input);
+        Require(std::abs(static_cast<double>(result) - test.expected) <= std::max(1e-45, std::abs(test.expected) * 2e-7));
+        if (input == 0.0f) Require(std::signbit(result) == std::signbit(input));
+    }
+    Require(std::isinf(log1pf_nid_postfix(-1.0f)) && log1pf_nid_postfix(-1.0f) < 0.0f);
+    Require(std::isnan(log1pf_nid_postfix(-2.0f)));
+    Require(log1pf_nid_postfix(std::numeric_limits<float>::infinity()) == std::numeric_limits<float>::infinity());
+    Require(std::isnan(log1pf_nid_postfix(std::numeric_limits<float>::quiet_NaN())));
+}
+
+static void CheckLog1pfBitExact() {
+    const struct { std::uint32_t input; std::uint32_t expected; } cases[] = {
+        {0x00000000u, 0x00000000u},
+        {0x80000000u, 0x80000000u},
+        {0x00000001u, 0x00000001u},
+        {0x80000001u, 0x80000001u},
+        {0x337fffffu, 0x337fffffu},
+        {0x33800000u, 0x33800000u},
+        {0x33800001u, 0x33800001u},
+        {0xb37fffffu, 0xb37fffffu},
+        {0xb3800000u, 0xb3800000u},
+        {0xb3800001u, 0xb3800001u},
+        {0xb3000001u, 0xb3000001u},
+        {0xb7904001u, 0xb7904052u},
+        {0xb7ffffffu, 0xb800007fu},
+        {0xb8000000u, 0xb8000080u},
+        {0xb8000001u, 0xb8000081u},
+        {0x37ffffffu, 0x37fffeffu},
+        {0x38000000u, 0x37ffff00u},
+        {0x38000001u, 0x37ffff02u},
+        {0xbe95f618u, 0xbeb17216u},
+        {0xbe95f619u, 0xbeb17217u},
+        {0xbe95f61au, 0xbeb17218u},
+        {0xbea00000u, 0xbebfd7d2u},
+        {0xbf000000u, 0xbf317218u},
+        {0xbf400000u, 0xbfb17218u},
+        {0xbf7ffffeu, 0xc17f1402u},
+        {0xbf7fffffu, 0xc1851592u},
+        {0x3ed413cfu, 0x3eb1721au},
+        {0x3ed413d0u, 0x3eb1721au},
+        {0x3ed413d1u, 0x3eb1721bu},
+        {0x3f800000u, 0x3f317218u},
+        {0x40000000u, 0x3f8c9f54u},
+        {0x40400000u, 0x3fb17218u},
+        {0x59ffffffu, 0x4212f27cu},
+        {0x5a000000u, 0x4212f27cu},
+        {0x5a000001u, 0x4212f27cu},
+        {0x7f7fffffu, 0x42b17218u},
+    };
+    for (const auto& test : cases) {
+        const std::uint32_t result = std::bit_cast<std::uint32_t>(log1pf_nid_postfix(std::bit_cast<float>(test.input)));
+        Require(result == test.expected);
+    }
 }
 
 static void CheckFloatClassification() {
@@ -3858,6 +4486,24 @@ static bool Near(long double actual, long double expected) {
     return std::fabs(actual - expected) <= std::fabs(expected) * 1e-17L;
 }
 
+static void CheckAcosfSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    for (unsigned mode : {0x1f84u, 0x1fc4u, 0x9f84u, 0x9fc4u}) {
+        for (unsigned rounding : {0u, 0x2000u, 0x4000u, 0x6000u}) {
+            const auto expected = (rounding & 0x2000u) ? 0x3fc90fdau : 0x3fc90fdbu;
+            for (std::uint32_t bits : {1u, 0x807fffffu, 0x00800000u}) {
+                asm volatile("fnclex");
+                _mm_setcsr(mode | rounding);
+                errno = 37;
+                const float result = acosf_nid_postfix(std::bit_cast<float>(bits));
+                Require(std::bit_cast<std::uint32_t>(result) == expected && errno == 37);
+                Require(_mm_getcsr() == (mode | rounding | 0x20u));
+                Require((X87StatusWord() & 0x3fu) == 0);
+            }
+        }
+    }
+}
+
 static void CheckAcosfMsun() {
     Require(std::bit_cast<std::uint32_t>(acosf_nid_postfix(std::bit_cast<float>(0x3d58d031u))) == 0x3fc2488au);
     Require(std::bit_cast<std::uint32_t>(acosf_nid_postfix(std::bit_cast<float>(0x3f00b99au))) == 0x3f859f4fu);
@@ -3894,12 +4540,15 @@ static bool RaisesOnly(long double (APS5_VABI* function)(long double), long doub
 
 static void CheckTinySinhl() {
     const RestoreFloatingPointState saved;
-    constexpr std::uint64_t one = 0x8000000000000000ull;
-    for (const std::uint16_t exponent : {0x3fb0, 0xbfb0, 0x3fde, 0xbfde}) {
-        Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
-        Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
-        Require(ExtendedBits(sinhl_nid_postfix(MakeExtended(one, exponent)), one, exponent));
-        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
+    constexpr long double cutoff = 0x1p-33L;
+    for (const long double magnitude : {0x1p-79L, MakeExtended(0xffffffffffffffffull, 0x3fdd), cutoff, 0x1.8p-33L}) {
+        const int flags = FE_DIVBYZERO | (magnitude < cutoff ? 0 : FE_INEXACT);
+        for (const long double input : {magnitude, -magnitude}) {
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
+            Require(sinhl_nid_postfix(input) == input);
+            Require(std::fetestexcept(FE_ALL_EXCEPT) == flags);
+        }
     }
 }
 
@@ -3920,16 +4569,26 @@ static void CheckLongDoubleExponentialHyperbolic() {
     Require(RaisesOnly(expl_nid_postfix, 20000.0L, FE_OVERFLOW, one, 0x7fff, ERANGE));
     Require(RaisesOnly(expl_nid_postfix, -20000.0L, FE_UNDERFLOW, 0, 0, ERANGE));
     Require(ExtendedBits(sinhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(sinhl_nid_postfix(-0.0L), 0, 0x8000));
-    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
     Require(std::isnan(sinhl_nid_postfix(nan)));
     CheckTinySinhl();
-    Require(RaisesOnly(sinhl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(sinhl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0xffff));
-    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
     Require(std::isnan(coshl_nid_postfix(nan)));
     Require(ExtendedBits(coshl_nid_postfix(0.0L), one, 0x3fff) && ExtendedBits(coshl_nid_postfix(-0.0L), one, 0x3fff));
-    Require(RaisesOnly(coshl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(coshl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0x7fff));
+    *__error_nid_postfix() = 12345;
+    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
+    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
+    Require(*__error_nid_postfix() == 12345);
+    const long double lastFinite = MakeExtended(0xb174ddc031aec0e9ull, 0x400c);
+    for (const long double input : {lastFinite, -lastFinite}) {
+        Require(std::isfinite(sinhl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+        Require(std::isfinite(coshl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+    }
+    const long double firstOverflow = MakeExtended(0xb174ddc031aec0eaull, 0x400c);
+    for (const long double input : {firstOverflow, 12000.0L}) {
+        Require(RaisesOnly(sinhl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(sinhl_nid_postfix, -input, FE_OVERFLOW, one, 0xffff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, -input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+    }
     Require(ExtendedBits(tanhl_nid_postfix(infinity), one, 0x3fff) && ExtendedBits(tanhl_nid_postfix(-infinity), one, 0xbfff));
     Require(std::isnan(tanhl_nid_postfix(nan)));
     Require(ExtendedBits(tanhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(tanhl_nid_postfix(-0.0L), 0, 0x8000));
@@ -3995,6 +4654,91 @@ static void CheckLongDoubleExponentialHyperbolic() {
     Require(ExtendedBitsAt53Bits(sinhl_nid_postfix, 0xa000000000000000ull, 0x4000, 0xbed27f7337a23800ull, 0x4001));
     Require(ExtendedBitsAt53Bits(coshl_nid_postfix, 0x8000000000000000ull, 0x3ffc, 0x81005560b6db7800ull, 0x3fff));
     Require(ExtendedBitsAt53Bits(tanhl_nid_postfix, 0xbd70a3d70a3d70a4ull, 0x3ffd, 0xb53dad0a7672c000ull, 0x3ffd));
+}
+
+static void CheckExtendedExpStatus() {
+    const RestoreFloatingPointState saved;
+    Require(std::fesetround(FE_TONEAREST) == 0);
+    for (const auto multiplier : {MakeExtended(0x8000000000000237ull, 0x7fff), MakeExtended(1, 0)}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = 0.0L;
+        const auto kind = _LExp_nid_postfix(&value, multiplier, 0);
+        Require((X87StatusWord() & 0x3fu) == 0 && _mm_getcsr() == 0x1f84 && errno == 37);
+        if (ExtendedBits(multiplier, 1, 0)) Require(kind == -1 && ExtendedBits(value, 1, 0));
+        else Require(kind == 2 && ExtendedBits(value, 0x8000000000000237ull, 0x7fff));
+    }
+    const auto tiny = MakeExtended(1, 0);
+    const auto infinity = std::numeric_limits<long double>::infinity();
+    for (auto multiplier : {0.0L, infinity}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = tiny;
+        const auto kind = _LExp_nid_postfix(&value, multiplier, 0);
+        Require((X87StatusWord() & 0x3fu) == 2 && _mm_getcsr() == 0x1f84 && errno == 37);
+        Require(kind == (multiplier == 0.0L ? 0 : 1) && value == multiplier);
+    }
+    for (auto x : {infinity, -infinity, 1.0L}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = x;
+        const auto kind = _LExp_nid_postfix(&value, tiny, 0);
+        Require((X87StatusWord() & 0x3fu) == (x == 1.0L ? 0x32u : 2u));
+        Require(_mm_getcsr() == 0x1f84 && errno == 37);
+        if (x == 1.0L) Require(kind == -1 && ExtendedBits(value, 2, 0));
+        else if (x > 0) Require(kind == 1 && value == infinity);
+        else Require(kind == 0 && value == 0.0L);
+    }
+    for (auto x : {30000.0L, -30000.0L, std::numeric_limits<long double>::min()}) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        long double value = x;
+        const auto kind = _LExp_nid_postfix(&value, tiny, 0);
+        const auto flags = X87StatusWord() & 0x3fu;
+        if (x == 30000.0L) {
+            Require(flags == 0x2a && _mm_getcsr() == 0x1fac && errno == ERANGE);
+            Require(kind == 1 && value == infinity);
+        } else if (x < 0) {
+            Require(flags == 2 && _mm_getcsr() == 0x1f84 && errno == 37);
+            Require(kind == 0 && value == 0.0L);
+        } else {
+            Require(flags == 0x20 && _mm_getcsr() == 0x1f84 && errno == 37);
+            Require(kind == -1 && ExtendedBits(value, 1, 0));
+        }
+    }
+    for (int step = 0; step <= 3; ++step) {
+        for (auto x : {2.0L, -2.0L}) {
+            const auto offset = x > 0 ? std::numeric_limits<std::int64_t>::max() - step
+                                      : std::numeric_limits<std::int64_t>::min() + step;
+            const bool overflow = (x > 0) == (step == 3);
+            asm volatile("fnclex");
+            _mm_setcsr(0x1f84);
+            errno = 37;
+            long double value = x;
+            const auto kind = _LExp_nid_postfix(&value, 1.0L, offset);
+            Require(kind == (overflow ? 1 : 0) && value == (overflow ? infinity : 0.0L));
+            Require((X87StatusWord() & 0x3fu) == (overflow ? 0x28u : 0x30u));
+            Require(_mm_getcsr() == (overflow ? 0x1facu : 0x1fb4u) && errno == ERANGE);
+        }
+    }
+    for (auto exponential : {expl_nid_postfix, expm1l_nid_postfix}) {
+        for (long double x : {20000.0L, -20000.0L, 0.0L}) {
+            const unsigned flags = x > 0 ? 0x28u : x < 0 ? 0x30u : 0u;
+            asm volatile("fnclex");
+            _mm_setcsr(0x1f84);
+            errno = 37;
+            const auto result = exponential(x);
+            Require(_mm_getcsr() == (0x1f84u | flags));
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(errno == (x == 0 ? 37 : ERANGE));
+            const long double offset = exponential == expm1l_nid_postfix ? 1.0L : 0.0L;
+            Require(result == (x > 0 ? INFINITY : x < 0 ? -offset : 1.0L - offset));
+        }
+    }
 }
 
 static void CheckLongDoubleExpm1() {
@@ -4170,6 +4914,25 @@ static void CheckLongDoubleHyperbolic() {
     Require(std::isinf(_LSinh_nid_postfix(-11360.0L, 1.0L)) && std::signbit(_LSinh_nid_postfix(-11360.0L, 1.0L)));
 }
 
+static void CheckExtendedSquareRootStatus() {
+    const RestoreFloatingPointState saved;
+    for (long double x : {-1.0L, -std::numeric_limits<long double>::infinity(), MakeExtended(1, 0x8000)}) {
+        const unsigned expected = ExtendedBits(x, 1, 0x8000) ? 3u : 1u;
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = sqrtl_nid_postfix(x);
+        Require((X87StatusWord() & 0x3fu) == expected);
+        Require(_mm_getcsr() == 0x1f85 && errno == EDOM);
+        Require(ExtendedBits(result, 0xc000000000000000ull, 0xffff));
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(0x1f80);
+    errno = 37;
+    Require(ExtendedBits(sqrtl_nid_postfix(-0.0L), 0, 0x8000));
+    Require((X87StatusWord() & 0x3fu) == 0 && _mm_getcsr() == 0x1f80 && errno == 37);
+}
+
 static void CheckLongDoubleFunctions() {
     const long double infinity = std::numeric_limits<long double>::infinity();
     const long double nan = std::numeric_limits<long double>::quiet_NaN();
@@ -4312,6 +5075,76 @@ static void CheckLongDoubleFunctions() {
     Require(std::isnan(y0f_nid_postfix(-1.0f)));
 }
 
+static void CheckLgammaLargeFractions() {
+    const RestoreFloatingPointState saved;
+    constexpr struct {
+        std::uint64_t bits;
+        int sign;
+    } cases[] = {
+        {0xc310000000000001ull, -1}, {0xc310000000000003ull, -1},
+        {0xc310000000000005ull, 1}, {0xc310000000000007ull, 1},
+        {0xc31fffffffffffffull, 1}, {0xc320000000000001ull, -1},
+        {0xc32fffffffffffffull, 1},
+    };
+    for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        for (const auto& test : cases) {
+            for (const auto call : {lgamma_r_nid_postfix, gamma_r_nid_postfix}) {
+                int sign = 0;
+                asm volatile("fnclex");
+                _mm_setcsr(_mm_getcsr() & ~0x3fu);
+                errno = 37;
+                const double result = call(std::bit_cast<double>(test.bits), &sign);
+                Require(std::isfinite(result) && result < 0);
+                Require(sign == test.sign && errno == 37);
+                Require(((_mm_getcsr() | X87StatusWord()) & 0x05u) == 0);
+            }
+        }
+    }
+}
+
+static void CheckLgammaNanFlags() {
+    static constexpr std::uint64_t Quiet = 0x0008000000000000ull;
+    for (const std::uint64_t bits : {0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0xfff8000000000123ull, 0x7ff0000000000123ull, 0xfff0000000000123ull}) {
+        const volatile double input = std::bit_cast<double>(bits);
+        for (int entry = 0; entry < 3; ++entry) {
+            int sign = 7;
+            signgam_nid_postfix = 7;
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            const double result = entry == 0 ? lgamma_nid_postfix(input) : entry == 1 ? gamma_nid_postfix(input) : lgamma_r_nid_postfix(input, &sign);
+            const unsigned flags = (_mm_getcsr() | X87StatusWord()) & 0x3f;
+            Require(std::bit_cast<std::uint64_t>(result) == (bits | Quiet));
+            Require(flags == ((bits & Quiet) != 0 ? 0u : 0x01u));
+            Require(*__error_nid_postfix() == 0);
+            Require((entry == 2 ? sign : signgam_nid_postfix) == 1);
+        }
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
+static void CheckTrueGammaPoles() {
+    const RestoreFloatingPointState saved;
+    const auto check = [](auto function, auto value, auto expected) {
+        asm volatile("fnclex");
+        _mm_setcsr(0x1f84);
+        errno = 37;
+        const auto result = function(value);
+        Require(std::bit_cast<decltype(expected)>(result) == expected);
+        Require(errno == EDOM);
+        Require(_mm_getcsr() == 0x1f85);
+        Require((X87StatusWord() & 0x3f) == 1);
+    };
+    for (const double value : {-1.0, -2.0, -171.0, -0x1p53, -0x1p1023}) {
+        check(tgamma_nid_postfix, value, 0xfff8000000000000ull);
+    }
+    for (const float value : {-1.0f, -2.0f, -171.0f, -0x1p24f, -0x1p127f}) {
+        check(tgammaf_nid_postfix, value, 0xffc00000u);
+    }
+}
+
 static void CheckTrueGammaRounding() {
     struct Case {
         std::uint64_t argument;
@@ -4344,6 +5177,33 @@ static void CheckTrueGammaRounding() {
             _mm_setcsr(saved);
             Require(std::bit_cast<std::uint64_t>(result) == sample.results[mode]);
             Require((status & 0x3fu) == sample.flags[mode]);
+            Require(errno == 37);
+        }
+    }
+    constexpr struct {
+        float argument;
+        std::uint32_t results[4];
+        unsigned flags;
+    } floatCases[] = {
+        {3.0f, {0x40000000u, 0x40000000u, 0x40000001u, 0x40000000u}, 0x20},
+        {6.0f, {0x42f00000u, 0x42efffffu, 0x42f00001u, 0x42f00000u}, 0x20},
+        {85.0f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.625f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.62999f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.63f, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}, 0x04},
+        {-170.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-188.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-189.5f, {0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u}, 0x30},
+    };
+    for (const auto& sample : floatCases) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            errno = 37;
+            _mm_setcsr(0x1f80u | (mode << 13));
+            const float result = tgammaf_nid_postfix(sample.argument);
+            const unsigned status = _mm_getcsr();
+            _mm_setcsr(saved);
+            Require(std::bit_cast<std::uint32_t>(result) == sample.results[mode]);
+            Require((status & 0x3fu) == sample.flags);
             Require(errno == 37);
         }
     }
@@ -4748,6 +5608,27 @@ static void CheckLogbConsoleBits() {
         Require(std::bit_cast<std::uint32_t>(logbf_nid_postfix(std::bit_cast<float>(item.input))) == item.expected && errno == 1234);
     }
 }
+static void CheckExpfConsoleBits() {
+    constexpr struct {
+        std::uint32_t input;
+        std::uint32_t expected;
+        int error;
+    } cases[] = {
+        {0x3c0001e7u, 0x3f810104u, 0}, {0x3f000306u, 0x3fd30bcau, 0}, {0x4020050du, 0x4142fae2u, 0}, {0x42a00707u, 0x792d17d8u, 0},
+        {0xbf40091eu, 0x3ef1d16au, 0}, {0xc2a00b0bu, 0x05bbd45eu, 0}, {0x00000000u, 0x3f800000u, 0}, {0x80000000u, 0x3f800000u, 0},
+        {0x00000001u, 0x3f800000u, 0}, {0x38800000u, 0x3f800200u, 0}, {0x3f800000u, 0x402df854u, 0}, {0x42b17217u, 0x7f7fff84u, 0},
+        {0x42b17218u, 0x7f800000u, ERANGE}, {0x7f7fffffu, 0x7f800000u, ERANGE}, {0x7f800000u, 0x7f800000u, 0}, {0xff800000u, 0x00000000u, 0},
+        {0xc2aeac50u, 0x007fffe6u, 0}, {0xc2b00000u, 0x0041edc4u, 0}, {0xc2cff1b5u, 0x00000000u, 0}, {0xc2cff1b6u, 0x00000000u, ERANGE},
+        {0xff7fffffu, 0x00000000u, ERANGE}, {0x7fc00001u, 0x7fc00001u, 0}, {0xffc00002u, 0xffc00002u, 0},
+    };
+    for (const auto& item : cases) {
+        errno = 1234;
+        Require(std::bit_cast<std::uint32_t>(expf_nid_postfix(std::bit_cast<float>(item.input))) == item.expected);
+        Require(errno == (item.error != 0 ? item.error : 1234));
+    }
+}
+
+
 static void CheckTanhfConsoleBits() {
     constexpr std::uint32_t cases[][2] = {
         {0x3c00012cu, 0x3c000082u}, {0x3e000327u, 0x3dfeb2ffu}, {0x3f000555u, 0x3eeca303u}, {0x3fc007c2u, 0x3f67ba9au},
@@ -4859,6 +5740,8 @@ static void CheckExpm1fConsoleBits() {
         Require(errno == (item.error != 0 ? item.error : 1234));
     }
 }
+
+
 
 static void CheckRemainderConsoleBits() {
     constexpr struct {
@@ -4986,7 +5869,7 @@ static void CheckTinyInverseTrigFlags() {
             errno = 1234;
             std::feclearexcept(FE_ALL_EXCEPT);
             const auto result = std::bit_cast<std::uint64_t>(function(input));
-            Require(result == bits && errno == 1234 && std::fetestexcept(FE_ALL_EXCEPT) == expected);
+            Require(result == bits && errno == 1234 && std::fetestexcept(StandardExceptions) == expected);
         }
     }
 }
@@ -5179,19 +6062,67 @@ static void CheckLog1pDomainEnvironment() {
     _mm_setcsr(savedCsr);
 }
 
+template<typename Call>
+static bool RejectsKeepingErrno(Call call) {
+    errno = 71;
+    bool caught = false;
+    try { call(); }
+    catch (const std::invalid_argument&) { caught = true; }
+    return caught && errno == 71;
+}
+
+static void CheckFrexpModfGuestPointers() {
+    static const int readOnlyExponent = 7;
+    static const double readOnlyDouble = 7.0;
+    static const float readOnlyFloat = 7.0f;
+    auto* const unmappedExponent = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    auto* const lockedExponent = const_cast<int*>(&readOnlyExponent);
+    Require(RejectsKeepingErrno([&] { frexp_nid_postfix(12.0, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(12.0L, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(0.375L, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
+    Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(0x1p30f, const_cast<float*>(&readOnlyFloat)); }));
+    const unsigned savedCsr = _mm_getcsr();
+    _mm_setcsr(savedCsr & ~63u);
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(std::bit_cast<float>(0x7fa00000u), reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
+    const unsigned rejectedCsr = _mm_getcsr();
+    _mm_setcsr(savedCsr);
+    Require((rejectedCsr & 63u) == 0);
+    Require(*static_cast<const volatile int*>(&readOnlyExponent) == 7);
+    Require(*static_cast<const volatile double*>(&readOnlyDouble) == 7.0);
+    Require(*static_cast<const volatile float*>(&readOnlyFloat) == 7.0f);
+    int exponent = 0;
+    Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
+    Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    Require(frexpl_nid_postfix(12.0L, &exponent) == 0.75L && exponent == 4);
+    double whole = 0.0;
+    Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
+    float wholeFloat = 0.0f;
+    Require(modff_nid_postfix(-2.5f, &wholeFloat) == -0.5f && wholeFloat == -2.0f);
+}
+
 int main() {
+    CheckExpfConsoleBits();
     CheckFdimFlags();
     CheckRoundFlagsAndSignalingNans();
     CheckRemainderConsoleBits();
+    CheckRandomStateAndClassificationGuestPointers();
     CheckFloatClassification();
     CheckDinkumwareConstants();
     CheckNoConversionZero();
     CheckMissingClassificationExports();
     CheckFloatMathExports();
     CheckIntegerConversions();
+    CheckConversionEndPointers();
     CheckCbrtfConsoleBits();
     CheckCbrtlConsoleBits();
     CheckHypotlConsoleBits();
+    CheckExtendedLogStatus();
     CheckExtendedMath();
     CheckAcosl();
     CheckAtanl();
@@ -5312,6 +6243,9 @@ int main() {
     Require(lgamma_nid_postfix(1.) == 0. && lgamma_nid_postfix(2.) == 0. && std::isinf(lgamma_nid_postfix(0.)));
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
+    CheckLgammaLargeFractions();
+    CheckLgammaNanFlags();
+    CheckTrueGammaPoles();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
     Require(std::abs(tgamma_nid_postfix(0.5) - 1.7724538509055160) < 1e-15);
@@ -5524,12 +6458,17 @@ int main() {
     CheckSquareRoot();
     CheckExp2Errno();
     CheckExp2OverflowRounding();
+    CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
     CheckExactOperations();
     CheckIlogbReadsTheBits();
     CheckNearbyint();
+    CheckNearbyintSubnormals();
     CheckNearbyintEnvironment();
     CheckFegetenv();
+    CheckRemquoGuestPointers();
+    CheckSincosErrno();
+    CheckSincosGuestPointers();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
@@ -5540,8 +6479,10 @@ int main() {
     CheckAsinEdgeFlags();
     CheckTinyInverseTrigFlags();
     CheckPowConsoleBits();
+    CheckPowGuestStatus();
     CheckPowRangeFlags();
     CheckLogConsoleBits();
+    CheckLogfNegativeFlags();
     CheckLogEdgeFlags();
     CheckLog10ConsoleBits();
     CheckLog10EdgeFlags();
@@ -5551,6 +6492,7 @@ int main() {
     CheckLog1pConsoleBits();
     CheckNextafterConsoleBits();
     CheckNexttowardAndNextafterlBits();
+    CheckRemainderFlags();
     CheckRemainderf();
     CheckLroundRoundingModes();
     CheckTanhConsoleBits();
@@ -5568,6 +6510,7 @@ int main() {
     CheckFmodConsoleBits();
     CheckFmodEdgeFlags();
     CheckHypotfConsoleBits();
+    CheckTrigDomainFlags();
     CheckTrigConsoleBits();
     CheckAtanhConsoleBits();
     CheckAtanhDomainEnvironment();
@@ -5805,10 +6748,12 @@ int main() {
     Require(negativeDenominator.quot == -3 && negativeDenominator.rem == 1);
     const auto minimum = div_nid_postfix(std::numeric_limits<int>::min(), 10);
     Require(minimum.quot == -214748364 && minimum.rem == -8);
+    Require(GuestFaults("div_nid_postfix", [] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
     CheckPowfSpecialValue();
     CheckPowfUnderflowFlag();
     Require(abs_nid_postfix(0) == 0);
     CheckAcosfErrno();
+    CheckAcosfSubnormalFlags();
     CheckAcosfMsun();
     Require(abs_nid_postfix(42) == 42);
     Require(abs_nid_postfix(-42) == 42);
@@ -5849,33 +6794,42 @@ int main() {
     CheckAcoshfDomainEnvironment();
     CheckAcoshfMsunBoundaries();
     CheckCoshfMsunBoundaries();
+    CheckCoshfTinyFlags();
     CheckExp2fConsoleBits();
     CheckAsinhfMsunBoundaries();
     CheckScaledCosineBits();
+    CheckBinaryExpScaling();
     CheckScaledHyperbolic();
     CheckScaledSineBits();
     CheckLog10fLog2fConsoleBits();
     CheckSinhf();
     CheckAtanhf();
     CheckLogfConsoleBits();
+    CheckLog1pf();
+    CheckLog1pfBitExact();
     CheckHypotSpecialValue();
     CheckAtanfConsoleBits();
     CheckAtan2fConsoleBits();
     CheckFloatUnderflowErrno();
     CheckLdexpfErrno();
     CheckFloatScalingEnvironment();
+    CheckDoubleScalingEnvironment();
+    CheckFmodFinite();
     CheckFmodErrno();
     CheckFmodfErrno();
     CheckDoubleClassification();
     CheckIntegerAbsAndDivision();
     CheckFrexpEnvironment();
     CheckScaling();
+    CheckExtendedSquareRootStatus();
     CheckLongDoubleFunctions();
     CheckLongDoubleHyperbolic();
     CheckLongDoubleTrigonometry();
     CheckLongDoubleExponentialHyperbolic();
+    CheckExtendedExpStatus();
     CheckLongDoubleExpm1();
     CheckLongDoubleErf();
     CheckDinkumwareFloatCharacteristics();
     CheckFrexpfEnvironment();
+    CheckFrexpModfGuestPointers();
 }

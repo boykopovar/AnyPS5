@@ -17,12 +17,15 @@
 #include <filesystem>
 #include <limits>
 #include <source_location>
+#include <span>
 #include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
 #endif
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -78,6 +81,92 @@ static void APS5_VABI Destroy(void* opaque) {
     }
 }
 
+template <typename TCall>
+static std::string Rejection(TCall&& call) {
+    try { call(); }
+    catch (const std::runtime_error& error) { return error.what(); }
+    return {};
+}
+
+static bool NotImplemented(const std::string& message) {
+    return message.ends_with(" not implemented");
+}
+
+static bool Faults(const std::string& message) {
+    return message.find(" called with an input the console module faults on") != std::string::npos;
+}
+
+struct ReadOnlyFace {
+    static constexpr std::size_t size = 65536;
+    FreeType::GuestFaceRec* face = nullptr;
+
+    explicit ReadOnlyFace(const FreeType::GuestFaceRec& source) {
+        static_assert(sizeof(FreeType::GuestFaceRec) <= size);
+#ifdef _WIN32
+        void* memory = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(memory != nullptr);
+#else
+        void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(memory != MAP_FAILED);
+#endif
+        std::memcpy(memory, &source, sizeof(source));
+        face = static_cast<FreeType::GuestFaceRec*>(memory);
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(memory, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(memory, size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyFace() {
+#ifdef _WIN32
+        Require(VirtualFree(face, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(face, size) == 0);
+#endif
+    }
+
+    ReadOnlyFace(const ReadOnlyFace&) = delete;
+    ReadOnlyFace& operator=(const ReadOnlyFace&) = delete;
+};
+
+struct GuardedBytes {
+    static constexpr std::size_t size = 65536;
+    std::uint8_t* memory = nullptr;
+
+    GuardedBytes() {
+#ifdef _WIN32
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr);
+        DWORD previous;
+        Require(VirtualProtect(memory + size, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        void* mapping = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        memory = static_cast<std::uint8_t*>(mapping);
+        Require(mprotect(memory + size, size, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedBytes() {
+#ifdef _WIN32
+        Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(memory, 2 * size) == 0);
+#endif
+    }
+
+    std::uint8_t* Before(std::span<const std::uint8_t> bytes) const {
+        auto* start = memory + size - bytes.size();
+        std::memcpy(start, bytes.data(), bytes.size());
+        return start;
+    }
+
+    GuardedBytes(const GuardedBytes&) = delete;
+    GuardedBytes& operator=(const GuardedBytes&) = delete;
+};
+
 static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLength) {
     unsigned length = 99;
     const auto* data = hb_blob_get_data(blob, &length);
@@ -85,8 +174,10 @@ static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLe
     Require(!length || std::memcmp(data, expected, length) == 0);
 }
 
+static constexpr std::array<std::uint32_t, 6> BlobModes{0, 1, 2, 3, 4, std::numeric_limits<std::uint32_t>::max()};
+
 static void CheckBlobModes(const Api& api) {
-    for (std::uint32_t mode = 0; mode != 4; ++mode) {
+    for (const auto mode : BlobModes) {
         std::array<char, 5> data{'a', '\0', 'c', '\xff', 'e'};
         const auto original = data;
         Owner owner{0, &api, true};
@@ -110,7 +201,7 @@ static void CheckBlobModes(const Api& api) {
         auto changed = original;
         changed[2] = 'z';
         CheckData(retained, changed.data(), changed.size());
-        if (mode == HB_MEMORY_MODE_DUPLICATE || mode == HB_MEMORY_MODE_READONLY) Require(data == original);
+        if (mode != HB_MEMORY_MODE_WRITABLE && mode != HB_MEMORY_MODE_READONLY_MAY_MAKE_WRITABLE) Require(data == original);
         if (mode == HB_MEMORY_MODE_WRITABLE) Require(data[2] == 'z');
         hb_blob_make_immutable(retained);
         Require(hb_blob_get_data_writable(retained, &length) == nullptr && length == 0);
@@ -122,7 +213,7 @@ static void CheckBlobModes(const Api& api) {
 static void CheckBlobBoundaries(const Api& api) {
     char byte = 'x';
     for (const auto length : {0u, 1u << 31, std::numeric_limits<unsigned>::max()}) {
-        for (std::uint32_t mode = 0; mode != 4; ++mode) {
+        for (const auto mode : BlobModes) {
             for (const auto* data : std::array<const char*, 2>{&byte, nullptr}) {
                 Owner owner;
                 auto* blob = api.blob(data, length, mode, &owner, Destroy);
@@ -132,22 +223,23 @@ static void CheckBlobBoundaries(const Api& api) {
             }
         }
     }
-    for (std::uint32_t mode = 0; mode != 4; ++mode) {
+    for (const auto mode : BlobModes) {
         auto* blob = api.blob(&byte, 1, mode, nullptr, nullptr);
         CheckData(blob, &byte, 1);
         hb_blob_destroy(blob);
     }
     Owner owner;
-    for (const auto mode : {4u, std::numeric_limits<std::uint32_t>::max()}) {
-        bool threw = false;
-        try { api.blob(&byte, 1, mode, &owner, Destroy); }
-        catch (const std::exception&) { threw = true; }
-        Require(threw && owner.destroyed == 0);
+    Require(Faults(Rejection([&] { api.blob(nullptr, 1, HB_MEMORY_MODE_DUPLICATE, &owner, Destroy); })) && owner.destroyed == 0);
+    for (const auto mode : BlobModes) {
+        if (mode == HB_MEMORY_MODE_DUPLICATE) continue;
+        Owner stored;
+        auto* blob = api.blob(nullptr, 4, mode, &stored, Destroy);
+        unsigned length = 0;
+        Require(blob != hb_blob_get_empty() && hb_blob_get_data(blob, &length) == nullptr && length == 4);
+        Require(hb_blob_get_length(blob) == 4 && stored.destroyed == 0);
+        hb_blob_destroy(blob);
+        Require(stored.destroyed == 1);
     }
-    bool threw = false;
-    try { api.blob(nullptr, 1, HB_MEMORY_MODE_DUPLICATE, &owner, Destroy); }
-    catch (const std::exception&) { threw = true; }
-    Require(threw && owner.destroyed == 0);
 }
 
 static void CheckSubBlobLifetime(const Api& api) {
@@ -341,6 +433,10 @@ static void APS5_VABI FinalizeGuestGeneric(void* object) {
     Require(face == state.face && state.calls++ == 0);
 }
 
+static std::uint64_t APS5_VABI ReadNothing(FreeType::GuestStreamRec*, std::uint64_t, std::uint8_t*, std::uint64_t) {
+    return 0;
+}
+
 static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     constexpr auto tag = HB_TAG('T', 'E', 'S', 'T');
     const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
@@ -361,6 +457,49 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(ft.setPixelSizes(first, 0, 16) == 0 && first->size->metrics.y_ppem == 16);
     auto* other = api.cachedFace(second);
     Require(other && other != cached && second->generic.data == other);
+    auto copy = *first;
+    copy.stream = nullptr;
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&copy); })) && copy.generic.data == cached);
+    const ReadOnlyFace readOnlyCopy(copy);
+    Require(NotImplemented(Rejection([&] { api.cachedFace(readOnlyCopy.face); })));
+    FreeType::GuestStreamRec stream{};
+    FreeType::GuestFaceRec foreign{};
+    foreign.stream = &stream;
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
+    const ReadOnlyFace readOnlyForeign(foreign);
+    Require(Faults(Rejection([&] { api.cachedFace(readOnlyForeign.face); })));
+    auto* const unreadable = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
+    foreign.stream = unreadable;
+    Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+    foreign.stream = &stream;
+    stream.base = unreadable;
+    for (const std::uint64_t size : {std::uint64_t{3}, std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
+        stream.size = size;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    }
+    stream.size = 4;
+    Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+    std::array<std::uint8_t, 4> data{};
+    stream.base = data.data();
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    const GuardedBytes guarded;
+    constexpr std::array<std::array<std::uint8_t, 4>, 4> singleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
+    for (const auto& sfnt : singleFontTags) {
+        stream.base = guarded.Before(sfnt);
+        stream.size = 12;
+        Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+        stream.size = 11;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+        const std::array<std::uint8_t, 6> counted{sfnt[0], sfnt[1], sfnt[2], sfnt[3], 0, 0};
+        stream.base = guarded.Before(counted);
+        stream.size = 12;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    }
+    stream.base = guarded.Before(std::array<std::uint8_t, 4>{'T', 'E', 'S', 'T'});
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    stream.base = unreadable;
+    stream.read = ReadNothing;
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
 
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;
@@ -398,24 +537,19 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(ft.doneLibrary(library) == 0 && secondOwner.destroyed == 1);
 
     FreeType::GuestFaceRec empty{};
-    for (auto* invalid : std::array<FreeType::GuestFaceRec*, 2>{nullptr, &empty}) {
-        bool threw = false;
-        try { api.cachedFace(invalid); }
-        catch (const std::exception&) { threw = true; }
-        Require(threw);
-    }
+    Require(Faults(Rejection([&] { api.cachedFace(nullptr); })));
+    Require(Faults(Rejection([&] { api.cachedFace(&empty); })));
 
-    auto rejectsRuntime = [](auto&& call) {
+    auto keepsErrno = [](auto&& call) {
         errno = 71;
-        bool threw = false;
-        try { call(); }
-        catch (const std::runtime_error&) { threw = true; }
-        Require(threw && errno == 71);
+        auto message = Rejection(call);
+        Require(errno == 71);
+        return message;
     };
-    rejectsRuntime([&] { api.cachedFace(reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10})); });
+    Require(Faults(keepsErrno([&] { api.cachedFace(reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10})); })));
     FreeType::GuestFaceRec badOwner{};
     badOwner.internal = reinterpret_cast<void*>(std::uintptr_t{0x10});
-    rejectsRuntime([&] { api.cachedFace(&badOwner); });
+    Require(Faults(keepsErrno([&] { api.cachedFace(&badOwner); })));
 }
 
 static auto OpenModule(const std::filesystem::path& path) {

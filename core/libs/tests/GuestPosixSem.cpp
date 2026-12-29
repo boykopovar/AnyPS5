@@ -19,6 +19,15 @@ static void Require(bool condition, const char* message) {
     }
 }
 
+template<typename TAction>
+static bool Faults(const char* name, TAction action) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void CheckRetire() {
     constexpr int rounds = 20000;
     std::atomic<std::uintptr_t*> published{nullptr};
@@ -194,10 +203,7 @@ int main(int argc, char** argv) {
     *__error_nid_postfix() = 0;
     Require(sem_setname_nid_postfix(&sem, "") == -1 && *__error_nid_postfix() == 35, "second setname with an empty name must report EAGAIN");
     Require(sem_getvalue_nid_postfix(&sem, &value) == 0 && value == 1, "setname must preserve the count");
-    bool rejected = false;
-    try { sem_setname_nid_postfix(nullptr, "semaphore"); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    Require(rejected, "null semaphore must throw");
+    Require(Faults("sem_setname_nid_postfix", [] { sem_setname_nid_postfix(nullptr, "semaphore"); }), "null semaphore must fault");
     Require(sem_trywait_nid_postfix(&sem) == 0, "renamed semaphore must stay usable");
     Require(sem_destroy_nid_postfix(&sem) == 0, "renamed semaphore destroy must succeed");
     *__error_nid_postfix() = 0;

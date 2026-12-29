@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdlib>
@@ -51,6 +52,8 @@ static bool TerminateSeesType(void (*call)(), const char* name) {
 #endif
 
 int main() {
+    void* const heap[10]{};
+    ApplicationHeapRegister_nid_no_patch(heap);
     const auto& type = _ZTISt14overflow_error_nid_postfix;
     const auto& runtimeType = _ZTISt13runtime_error_nid_postfix;
     Require(std::strcmp(type.name, "St14overflow_error") == 0);
@@ -61,7 +64,8 @@ int main() {
     Require(table.destroy == runtimeTable.destroy && table.deleteObject == runtimeTable.deleteObject && table.what == runtimeTable.what);
 
     LibcException::ExceptionObject object{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&object, "value too large");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&object, "value too large");
+    Require(object.vtable == &table.destroy);
     Require(object.message != nullptr && std::strcmp(object.message, "value too large") == 0);
     Require(std::strcmp(table.what(&object), "value too large") == 0);
     Require(std::strcmp(_ZNKSt13runtime_error4whatEv_nid_postfix(&object), "value too large") == 0);
@@ -72,21 +76,24 @@ int main() {
     Require(object.message == nullptr);
 
     LibcException::ExceptionObject emptyMessage{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&emptyMessage, "");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&emptyMessage, "");
+    Require(emptyMessage.vtable == &table.destroy);
     Require(emptyMessage.message != nullptr && std::strcmp(table.what(&emptyMessage), "") == 0);
     _ZNSt14overflow_errorD1Ev_nid_postfix(&emptyMessage);
     Require(emptyMessage.message == nullptr);
 
     LibcException::ExceptionObject nullMessage{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&nullMessage, nullptr);
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&nullMessage, nullptr);
+    Require(nullMessage.vtable == &table.destroy);
     Require(nullMessage.message != nullptr && std::strcmp(table.what(&nullMessage), "") == 0);
     table.destroy(&nullMessage);
     Require(nullMessage.message == nullptr);
 
-    auto* allocated = static_cast<LibcException::ExceptionObject*>(std::malloc(sizeof(LibcException::ExceptionObject)));
+    auto* allocated = static_cast<LibcException::ExceptionObject*>(_Znwm_nid_postfix(sizeof(LibcException::ExceptionObject)));
     Require(allocated != nullptr);
     *allocated = {};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(allocated, "heap overflow");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(allocated, "heap overflow");
+    Require(allocated->vtable == &table.destroy);
     Require(std::strcmp(table.what(allocated), "heap overflow") == 0);
     table.deleteObject(allocated);
 

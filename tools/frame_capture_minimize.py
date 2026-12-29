@@ -1,5 +1,8 @@
 import argparse
+import errno
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -143,16 +146,17 @@ def drain_replay_group(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        except BaseException:
+        except BaseException as error:
             try:
                 process.kill()
             except OSError:
                 pass
-            try:
-                process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except BaseException:
-                pass
-            raise
+            if sys.platform != "darwin" or not isinstance(error, PermissionError):
+                try:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except BaseException:
+                    pass
+                raise
         process.wait(timeout=max(0.0, deadline - time.monotonic()))
         while True:
             try:
@@ -227,7 +231,7 @@ class Minimizer:
         self.replay = Path(args.replay).resolve()
         self.capture = Path(args.capture).resolve()
         self.output = Path(os.path.abspath(args.output))
-        self.output_created = False
+        self.remove_output_on_error = False
         self.cleanup_failed = False
 
     def cleanup(self, path, ignore_errors=False):
@@ -424,13 +428,13 @@ class Minimizer:
             if candidate.is_symlink() or not candidate.is_dir():
                 raise RuntimeError("final capture filter did not create a capture directory")
             output.mkdir()
-            self.output_created = True
+            self.remove_output_on_error = True
             try:
                 for entry in candidate.iterdir():
                     entry.replace(output / entry.name)
             except BaseException:
                 shutil.rmtree(output)
-                self.output_created = False
+                self.remove_output_on_error = False
                 raise
 
 
@@ -452,11 +456,37 @@ def parse_args(argv=None):
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
         parser.error("--max-trials must be positive")
-    if args.replay_timeout <= 0:
-        parser.error("--replay-timeout must be positive")
+    if not math.isfinite(args.replay_timeout) or args.replay_timeout <= 0:
+        parser.error("--replay-timeout must be a positive, finite number of seconds")
     if args.temp_dir is not None and not args.temp_dir.is_dir():
         parser.error("--temp-dir must name an existing directory")
     return args
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -469,7 +499,7 @@ def main(argv=None):
         return 2
     try:
         pattern = re.compile(args.match_regex)
-    except re.error as error:
+    except (re.error, RecursionError, OverflowError) as error:
         print(f"invalid --match-regex: {error}", file=sys.stderr)
         return 2
     minimizer = Minimizer(args, pattern)
@@ -503,19 +533,20 @@ def main(argv=None):
             if not matched:
                 print(f"final capture failed confirmation ({detail}): {minimizer.output}", file=sys.stderr)
                 shutil.rmtree(minimizer.output, ignore_errors=True)
-                minimizer.output_created = False
+                minimizer.remove_output_on_error = False
                 return 1
+        minimizer.remove_output_on_error = False
         completeness = "minimality search completed" if calls_complete and chunks_complete else "trial limit reached; result is reduced but may not be minimal"
-        print(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}")
+        write_stdout(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
         return 0
     except KeyboardInterrupt:
         print("frame capture minimization interrupted", file=sys.stderr)
-        if minimizer.output_created:
+        if minimizer.remove_output_on_error:
             minimizer.cleanup(minimizer.output, ignore_errors=True)
         return 130
     except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(str(error), file=sys.stderr)
-        if "minimizer" in locals() and minimizer.output_created:
+        if "minimizer" in locals() and minimizer.remove_output_on_error:
             minimizer.cleanup(minimizer.output, ignore_errors=True)
         return 2
 

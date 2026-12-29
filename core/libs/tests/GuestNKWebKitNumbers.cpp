@@ -1,11 +1,13 @@
 #include "prx/libSceNKWebKit/include/FloatSizeExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include <cmath>
@@ -216,7 +218,18 @@ static void RequireInvalidArgument(TCall call, int line) {
 
 static void FloatSizeFromIntSize() {
     WebCore::IntSize source{3, 4};
-    WebCore::FloatSize out;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* outPtr = static_cast<WebCore::FloatSize*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(outPtr != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* outPtr = static_cast<WebCore::FloatSize*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+    Require(outPtr != MAP_FAILED);
+#endif
+    WebCore::FloatSize& out = *outPtr;
     unsigned char sentinel[sizeof(WebCore::FloatSize)];
     std::memset(sentinel, 0x5A, sizeof(sentinel));
     std::memset(&out, 0x5A, sizeof(out));
@@ -252,6 +265,11 @@ static void FloatSizeFromIntSize() {
     _ZN7WebCore9FloatSizeC2ERKNS_7IntSizeE(&out, negative);
     Require(Same(out.m_width, -2.0f));
     Require(Same(out.m_height, -5.0f));
+#ifdef _WIN32
+    Require(VirtualFree(outPtr, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(outPtr, page) == 0);
+#endif
 }
 
 static void NullPointers() {
@@ -288,6 +306,7 @@ static void NullPointers() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     FloatSizeFromIntSize();
     NullPointers();
     Grammar();

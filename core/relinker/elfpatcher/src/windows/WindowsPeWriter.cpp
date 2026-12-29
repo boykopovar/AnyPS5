@@ -2,6 +2,7 @@
 #include <domain/Types.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
+#include <limits>
 
 namespace Elfpatcher::Windows {
 
@@ -11,15 +12,31 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
     constexpr std::size_t sectionTable = optionalOffset + 240;
     if (sections.empty() || sections.size() > 96 || sectionTable + sections.size() * 40 > LoadRva)
         throw Domain::RelinkerException("Invalid PE section count");
-    std::vector<std::uint8_t> result(LoadRva);
+    if (imageBase < 0x10000 || (imageBase & 0xffff) != 0 || (fixedBase && directories[5].Size != 0))
+        throw Domain::RelinkerException("Invalid Windows image base or base relocations");
+    std::array<std::size_t, 96> initializedSizes{};
+    constexpr auto maxRawEnd = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    std::uint64_t totalRawEnd = LoadRva;
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto& data = sections[index].Data;
+        const auto end = std::find_if(data.rbegin(), data.rend(), [](const std::uint8_t value) { return value != 0; }).base();
+        const auto initialized = static_cast<std::size_t>(end - data.begin());
+        initializedSizes[index] = initialized;
+        if (totalRawEnd > maxRawEnd || initialized > maxRawEnd) {
+            totalRawEnd = maxRawEnd + 1;
+            continue;
+        }
+        totalRawEnd += Io::AlignUp(static_cast<std::uint64_t>(initialized), static_cast<std::uint64_t>(FileAlignment));
+    }
+    std::vector<std::uint8_t> result;
+    if (totalRawEnd <= maxRawEnd) result.reserve(static_cast<std::size_t>(totalRawEnd));
+    result.resize(LoadRva);
     Io::WriteU16(result, 0, 0x5a4d);
     Io::WriteU32(result, 0x3c, peOffset);
     Io::WriteU32(result, peOffset, 0x4550);
     Io::WriteU16(result, peOffset + 4, 0x8664);
     Io::WriteU16(result, peOffset + 6, static_cast<std::uint16_t>(sections.size()));
     Io::WriteU16(result, peOffset + 20, 240);
-    if (imageBase < 0x10000 || (imageBase & 0xffff) != 0 || (fixedBase && directories[5].Size != 0))
-        throw Domain::RelinkerException("Invalid Windows image base or base relocations");
     Io::WriteU16(result, peOffset + 22, fixedBase ? 0x23 : 0x22);
     Io::WriteU16(result, optionalOffset, 0x20b);
     Io::WriteU32(result, optionalOffset + 16, entryRva);
@@ -46,7 +63,7 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
         const auto& section = sections[index];
         if (section.Name.empty() || section.Name.size() > 8 || section.MemorySize() == 0 || section.Rva != endRva)
             throw Domain::RelinkerException("Invalid PE section layout: " + section.Name, section.Rva);
-        const auto initialized = static_cast<std::size_t>(std::find_if(section.Data.rbegin(), section.Data.rend(), [](const std::uint8_t value) { return value != 0; }).base() - section.Data.begin());
+        const auto initialized = initializedSizes[index];
         const auto rawSize = Io::AlignUp(CheckedRva(initialized), FileAlignment);
         const auto rawOffset = rawSize == 0 ? 0u : CheckedRva(result.size());
         const auto header = sectionTable + index * 40;

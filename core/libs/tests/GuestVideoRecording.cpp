@@ -1,6 +1,7 @@
 #include "prx/libSceVideoRecordingP/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "ProcessParametersFixture.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <array>
 #include <cerrno>
@@ -206,14 +207,13 @@ void WriteTitle(const std::filesystem::path& directory, std::int32_t attribute) 
     Require(static_cast<bool>(file), "cannot write the param.sfo fixture");
 }
 
-int RunSelf(const char* program, std::string_view mode, const std::filesystem::path& directory) {
-    const std::string arguments = "\"" + std::string(program) + "\" " + std::string(mode) + " \"" + directory.string() + "\"";
+int RunSelf(const std::filesystem::path& program, std::string_view mode, const std::filesystem::path& directory) {
 #ifdef _WIN32
-    const std::string command = "\"" + arguments + "\"";
+    const std::wstring arguments = L"\"" + program.native() + L"\" " + std::filesystem::path(std::string(mode)).native() + L" \"" + directory.native() + L"\"";
+    return _wsystem((L"\"" + arguments + L"\"").c_str());
 #else
-    const std::string command = arguments;
+    return std::system(("\"" + program.string() + "\" " + std::string(mode) + " \"" + directory.string() + "\"").c_str());
 #endif
-    return std::system(command.c_str());
 }
 
 }
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     static std::array<std::byte, 64> process{};
     Require(ProcessParametersFixture::Install(process.data(), process.size()), "cannot install the process parameters");
     if (argc == 3) {
-        std::filesystem::current_path(argv[2]);
+        std::filesystem::current_path(ArgumentPath(argv, 2));
         const std::string_view mode = argv[1];
         if (mode != "--neo" && mode != "--base") return 1;
         CheckSize2(process, mode == "--neo");
@@ -317,12 +317,13 @@ int main(int argc, char** argv) {
     Require(sceVideoRecordingClose(1) == NotOpen, "a failed open left a recorder to close");
 
     CheckSize2Arguments();
-    const auto titles = std::filesystem::temp_directory_path() / "guest_video_recording_size2";
+    auto titles = std::filesystem::temp_directory_path() / "guest_video_recording_size2";
+    titles += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(titles);
     WriteTitle(titles / "base", 0);
     WriteTitle(titles / "neo", SupportNeoMode);
-    Require(RunSelf(argv[0], "--base", titles / "base") == 0, "the size queries failed for a title without Neo mode");
-    Require(RunSelf(argv[0], "--neo", titles / "neo") == 0, "the size queries failed for a Neo-mode title");
+    Require(RunSelf(ArgumentPath(argv, 0), "--base", titles / "base") == 0, "the size queries failed for a title without Neo mode");
+    Require(RunSelf(ArgumentPath(argv, 0), "--neo", titles / "neo") == 0, "the size queries failed for a Neo-mode title");
     std::filesystem::remove_all(titles);
 
     Require(sceVideoRecordingGetInfo(0xa001, nullptr, 0) == NotOpen, "info 0xa001 validation");
@@ -368,6 +369,47 @@ int main(int argc, char** argv) {
     Require(std::abs(static_cast<int>(nv12[2]) - 32) <= 1 && std::abs(static_cast<int>(nv12[3]) - 63) <= 1, "checkerboard second row luma");
     Require(std::abs(static_cast<int>(nv12[4]) - 171) <= 1 && std::abs(static_cast<int>(nv12[5]) - 179) <= 1, "checkerboard averaged chroma");
 
+    constexpr std::size_t blockWidth = 6;
+    constexpr std::size_t blockHeight = 4;
+    std::array<std::uint8_t, blockWidth * blockHeight * 4> blockBgra{};
+    const auto Paint = [&](std::size_t left, std::size_t top, std::uint8_t blue, std::uint8_t green, std::uint8_t red) {
+        for (std::size_t y = top; y < top + 2; ++y) {
+            for (std::size_t x = left; x < left + 2; ++x) {
+                const std::size_t offset = (y * blockWidth + x) * 4;
+                blockBgra[offset] = blue;
+                blockBgra[offset + 1] = green;
+                blockBgra[offset + 2] = red;
+                blockBgra[offset + 3] = 0xff;
+            }
+        }
+    };
+    Paint(0, 0, 0x00, 0x00, 0xff);
+    Paint(2, 0, 0xff, 0x00, 0x00);
+    Paint(4, 0, 0x00, 0x00, 0x00);
+    Paint(0, 2, 0x00, 0xff, 0x00);
+    Paint(2, 2, 0xff, 0xff, 0xff);
+    Paint(4, 2, 0x00, 0x00, 0xff);
+    std::array<std::uint8_t, blockWidth * blockHeight * 3 / 2 + 8> blockNv12{};
+    blockNv12.fill(Sentinel);
+    Require(sceVideoRecordingCopyBGRAtoNV12(blockNv12.data(), blockBgra.data(), blockWidth, blockHeight) == 0, "conversion refused a 6x4 image");
+    const std::array<int, blockWidth * blockHeight * 3 / 2> expected{
+        63, 63, 32, 32, 16, 16,
+        63, 63, 32, 32, 16, 16,
+        173, 173, 235, 235, 63, 63,
+        173, 173, 235, 235, 63, 63,
+        102, 240, 240, 118, 128, 128,
+        42, 26, 128, 128, 102, 240,
+    };
+    for (std::size_t index = 0; index < expected.size(); ++index) Require(std::abs(static_cast<int>(blockNv12[index]) - expected[index]) <= 1, "6x4 plane byte");
+    for (std::size_t index = expected.size(); index < blockNv12.size(); ++index) Require(blockNv12[index] == Sentinel, "conversion wrote past the NV12 image");
+
+    std::vector<std::uint8_t> wideBgra(16384 * 2 * 4, 0);
+    std::vector<std::uint8_t> wideNv12(16384 * 3 + 8, Sentinel);
+    Require(sceVideoRecordingCopyBGRAtoNV12(wideNv12.data(), wideBgra.data(), 16384, 2) == 0, "conversion refused the widest width");
+    for (std::size_t index = 0; index < 16384 * 2; ++index) Require(wideNv12[index] == 16, "widest width luma");
+    for (std::size_t index = 16384 * 2; index < 16384 * 3; ++index) Require(wideNv12[index] == 128, "widest width chroma");
+    for (std::size_t index = 16384 * 3; index < wideNv12.size(); ++index) Require(wideNv12[index] == Sentinel, "widest width wrote past the image");
+
     Require(sceVideoRecordingGetCopyrightImageMemory(nullptr, nullptr) == InvalidArgument, "null pointers to copyright image memory");
     void* copyrightAddr = reinterpret_cast<void*>(0x12345);
     std::size_t copyrightSize = 0x9999;
@@ -381,6 +423,19 @@ int main(int argc, char** argv) {
     Require(sceVideoRecordingGetCopyrightImageMemory(&copyrightAddr, &copyrightSize) == NotPresent, "copyright image memory query when none set");
     Require(copyrightAddr == nullptr, "output address when none set");
     Require(copyrightSize == 0, "output size when none set");
+
+    std::array<std::uint8_t, 16> commandParam{};
+    commandParam.fill(Sentinel);
+    errno = 71;
+    Require(sceVideoRecordingSendCommand(0, nullptr) == StatusNone, "SendCommand with zero command and null param");
+    Require(sceVideoRecordingSendCommand(0, commandParam.data()) == StatusNone, "SendCommand with zero command and valid param");
+    for (const std::uint8_t byte : commandParam) Require(byte == Sentinel, "SendCommand modified const param buffer");
+    for (const int cmd : {-1, 0, 1, 0x7fffffff, static_cast<int>(0x80000000u)}) {
+        Require(sceVideoRecordingSendCommand(cmd, nullptr) == StatusNone, "SendCommand with boundary command and null param");
+        Require(sceVideoRecordingSendCommand(cmd, commandParam.data()) == StatusNone, "SendCommand with boundary command and valid param");
+    }
+    Require(sceVideoRecordingSendCommand(1, reinterpret_cast<const void*>(0x10)) == StatusNone, "SendCommand with unmapped param");
+    Require(errno == 71, "errno preserved across SendCommand");
 
     std::puts("VideoRecording tests passed");
     return 0;

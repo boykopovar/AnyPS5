@@ -4,7 +4,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -14,6 +16,17 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libc internal mtx: %s\n", message);
     std::abort();
+}
+
+template<typename TCall>
+bool Faults(const char* name, TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 template<typename TCall>
@@ -50,6 +63,10 @@ bool OverrideThrows(const char* name) {
 
 int main() {
     PthreadMutex mutex = nullptr;
+    Require(Faults("scePthreadMutexInit", [] { _Mtxinit_nid_postfix(nullptr, nullptr); }), "a null handle pointer faults in _Mtxinit");
+    Require(Faults("pthread_mutex_lock_nid_postfix", [] { _Mtxlock_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxlock");
+    Require(Faults("pthread_mutex_unlock_nid_postfix", [] { _Mtxunlock_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxunlock");
+    Require(Faults("pthread_mutex_destroy_nid_postfix", [] { _Mtxdst_nid_postfix(nullptr); }), "a null handle pointer faults in _Mtxdst");
     Require(_Mtxinit_nid_postfix(&mutex, "File") == 0, "init with a name succeeds");
     Require(mutex != nullptr, "init stores a mutex");
     Require(_Mtxlock_nid_postfix(&mutex) == 0, "first lock succeeds");

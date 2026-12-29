@@ -1,5 +1,7 @@
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <stdexcept>
 
@@ -32,11 +34,37 @@ void SyncCharmapPointers(FreeType::GuestFace& face) {
 namespace FreeType {
 
 GuestFace* FaceOf(const GuestFaceRec* face) {
-    return face ? static_cast<GuestFace*>(face->internal) : nullptr;
+    if (!face) return nullptr;
+    const int savedErrno = errno;
+    void* internal = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal));
+    errno = savedErrno;
+    return ok ? static_cast<GuestFace*>(internal) : nullptr;
 }
 
 GuestFace* FaceOf(const GuestGlyphSlotRec* slot) {
-    return slot ? static_cast<GuestFace*>(slot->internal) : nullptr;
+    if (!slot) return nullptr;
+    const int savedErrno = errno;
+    void* internal = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&internal, &slot->internal, sizeof(internal));
+    errno = savedErrno;
+    return ok ? static_cast<GuestFace*>(internal) : nullptr;
+}
+
+void SyncFaceMetrics(GuestFace& face) {
+    const FT_Face host = face.host;
+    auto& rec = face.rec;
+    rec.face_flags = host->face_flags;
+    rec.style_flags = host->style_flags;
+    rec.bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
+    rec.units_per_EM = host->units_per_EM;
+    rec.ascender = host->ascender;
+    rec.descender = host->descender;
+    rec.height = host->height;
+    rec.max_advance_width = host->max_advance_width;
+    rec.max_advance_height = host->max_advance_height;
+    rec.underline_position = host->underline_position;
+    rec.underline_thickness = host->underline_thickness;
 }
 
 void SyncFace(GuestFace& face) {
@@ -45,8 +73,6 @@ void SyncFace(GuestFace& face) {
     auto& rec = face.rec;
     rec.num_faces = host->num_faces;
     rec.face_index = host->face_index;
-    rec.face_flags = host->face_flags;
-    rec.style_flags = host->style_flags;
     rec.num_glyphs = host->num_glyphs;
     rec.family_name = host->family_name;
     rec.style_name = host->style_name;
@@ -60,15 +86,7 @@ void SyncFace(GuestFace& face) {
     SyncCharmapPointers(face);
     rec.num_charmaps = host->num_charmaps;
     rec.charmaps = face.charmapPointers.empty() ? nullptr : face.charmapPointers.data();
-    rec.bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
-    rec.units_per_EM = host->units_per_EM;
-    rec.ascender = host->ascender;
-    rec.descender = host->descender;
-    rec.height = host->height;
-    rec.max_advance_width = host->max_advance_width;
-    rec.max_advance_height = host->max_advance_height;
-    rec.underline_position = host->underline_position;
-    rec.underline_thickness = host->underline_thickness;
+    SyncFaceMetrics(face);
     rec.glyph = host->glyph ? &face.slot : nullptr;
     rec.internal = &face;
     SyncSize(face);
@@ -158,4 +176,8 @@ extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face) {
 
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face) {
     if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncFace(*owner);
+}
+
+extern "C" void FreeTypeSyncSize_nid_no_patch(FreeType::GuestFaceRec* face) {
+    if (auto* owner = FreeType::FaceOf(face)) FreeType::SyncSize(*owner);
 }

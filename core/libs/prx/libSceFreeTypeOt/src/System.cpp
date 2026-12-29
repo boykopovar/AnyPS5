@@ -8,6 +8,7 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,12 +80,10 @@ void APS5_VABI StreamClose(GuestStreamRec* stream) {
 std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, std::uint8_t* buffer, std::uint64_t count) {
     const GuestStreamRec record = ReadStream(stream, __func__);
     if (!count && offset > record.size) return 1;
+    if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) return !count && record.pos != offset;
     auto& file = *static_cast<std::ifstream*>(record.descriptor);
     file.clear();
-    if (record.pos != offset) {
-        if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) NotImplemented_nid_no_patch("FT_Stream_Open");
-        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    }
+    if (record.pos != offset) file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!count || !file) return 0;
     const std::uint64_t request = std::min<std::uint64_t>(count, std::numeric_limits<std::streamsize>::max());
     std::array<char, Chunk> chunk;
@@ -100,6 +99,10 @@ std::uint64_t APS5_VABI StreamIo(GuestStreamRec* stream, std::uint64_t offset, s
     return total;
 }
 
+}
+
+bool FreeType::OtIsFileStream(const GuestStreamRec& stream) {
+    return stream.read == StreamIo;
 }
 
 extern "C" {
@@ -119,10 +122,12 @@ int APS5_VABI FT_Stream_Open_nid_postfix(GuestStreamRec* stream, const char* fil
     std::filesystem::path hostPath;
     if (ResolvePathError_nid_no_patch(path.c_str(), hostPath) != 0) return CannotOpenResource;
     std::error_code error;
-    const auto status = std::filesystem::status(hostPath, error);
+    const auto nativePath = NativeVerbatimPath_nid_no_patch(hostPath, error);
+    if (error) return CannotOpenResource;
+    const auto status = std::filesystem::status(nativePath, error);
     if (error || !std::filesystem::exists(status)) return CannotOpenResource;
     if (!std::filesystem::is_regular_file(status)) NotImplemented_nid_no_patch(__func__);
-    auto file = std::make_unique<std::ifstream>(hostPath, std::ios::binary);
+    auto file = std::make_unique<std::ifstream>(nativePath, std::ios::binary);
     if (!*file) return CannotOpenResource;
     file->seekg(0, std::ios::end);
     const std::streamoff size = file->tellg();

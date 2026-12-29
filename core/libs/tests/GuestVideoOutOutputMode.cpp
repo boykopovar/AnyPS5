@@ -22,6 +22,17 @@ static constexpr int UNKNOWN_OUTPUT_MODE = static_cast<int>(0x8029001E);
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template <typename TAction>
+static bool Faults(TAction&& action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 int main() {
     VideoOutTestEnvironment environment;
     std::array<std::uint8_t, sizeof(VideoOutOutputOptions)> raw{};
@@ -33,7 +44,7 @@ int main() {
     for (std::size_t index = 0; index < raw.size(); ++index) Require(raw[index] == (index == 2 ? 0xFF : 0));
     Require(sceVideoOutInitializeOutputOptions(nullptr) == INVALID_ADDRESS);
     errno = 71;
-    Require(sceVideoOutInitializeOutputOptions(reinterpret_cast<VideoOutOutputOptions*>(0x10)) == INVALID_ADDRESS);
+    Require(Faults([&] { sceVideoOutInitializeOutputOptions(reinterpret_cast<VideoOutOutputOptions*>(0x10)); }, "sceVideoOutInitializeOutputOptions"));
     Require(errno == 71);
 
     std::array<std::uint8_t, 64> zeroedOpenParam{};
@@ -106,8 +117,10 @@ int main() {
     Require(sceVideoOutGetResolutionStatus(handle, &modeResolution) == 0);
     Require(modeStatus.refreshRate == 3);
     Require(modeResolution.refreshRate == 3);
-    Require(modeResolution.fullWidth == 1920 && modeResolution.fullHeight == 1080);
     Require(modeStatus.resolution == 1 || modeStatus.resolution == 2);
+    const std::uint32_t modeExpectedWidth = modeStatus.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t modeExpectedHeight = modeStatus.resolution == 2 ? 2160 : 1080;
+    Require(modeResolution.fullWidth == modeExpectedWidth && modeResolution.fullHeight == modeExpectedHeight);
     Require(sceVideoOutConfigureOutput(handle, 1, nullptr, nullptr, 0) == 0);
 
     Require(sceVideoOutClose(handle) == 0);

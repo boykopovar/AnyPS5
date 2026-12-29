@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## add Functional
+
+- [SSL_CTX_set_alpn_protos, SSL_CTX_set1_groups_list](../../../core/libs/prx/libSceLibreSsl/src/SslCtxSettings.cpp) (libSceLibreSsl) - Console behavior is unverified. They follow LibreSSL 2.5.4 [ssl_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/ssl_lib.c#L1652-L1663) and [t1_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl/t1_lib.c#L410-L456) ([version](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214)). A name resolves through `OBJ_sn2nid`, the long names of registered objects, then the 15 NIST aliases; NIDs outside the 29 supported curves, as every registered one is, return 0. Static long names are skipped, which changes no result: none is a NIST alias and each curve's equals its short name. A null context, internal state or group list, and a null protocol list with a nonzero length, which LibreSSL dereferences, fault.

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace ShaderRecompiler {
 
@@ -38,7 +39,9 @@ struct TranslateOptions {
     std::uint64_t shaderHash = 0;
     std::span<const std::uint32_t> tableLiterals;
     bool fragmentShaderBarycentricEnabled = false;
+    std::uint32_t hostInterpolatedInputs = 0;
     bool interpolationFunctions = false;
+    bool hostInterpolationOffsets = false;
     bool nativeFloat16 = false;
     bool float32FlushToZero = false;
     bool float32FlushDeclared = false;
@@ -52,6 +55,7 @@ struct TranslateOptions {
     ShaderStageInputInfo inputInfo;
     const EmbeddedFetchPlan* embeddedFetch = nullptr;
     const SplitStateAbi::Plan* splitState = nullptr;
+    std::span<const std::uint32_t> liftedOffsets;
 };
 
 [[nodiscard]] bool NanSpeculationRestorable(const IrBlock& block, std::size_t firstInstruction);
