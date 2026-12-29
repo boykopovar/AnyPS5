@@ -1,4 +1,5 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -32,6 +33,9 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format16_16_16_16UInt:
         case IrBufferFormat::Format32_32_32UInt:
         case IrBufferFormat::Format32_32_32_32UInt:
+        case IrBufferFormat::Format8_24UInt:
+        case IrBufferFormat::Format24_8UInt:
+        case IrBufferFormat::FormatX24_8_32UInt:
             return SpirvFormatComponentType::Uint;
         case IrBufferFormat::Format8SInt:
         case IrBufferFormat::Format16SInt:
@@ -62,6 +66,7 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format5_5_5_1UNorm:
         case IrBufferFormat::Format4_4_4_4UNorm:
         case IrBufferFormat::Format8_24UNorm:
+        case IrBufferFormat::Format24_8UNorm:
         case IrBufferFormat::Format4_4UNorm:
             return SpirvFormatComponentType::Unorm;
         case IrBufferFormat::Format8SNorm:
@@ -128,6 +133,13 @@ SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format) {
             return {format, type, 4u, 2u, {4u, 4u, 4u, 4u}, {0u, 4u, 8u, 12u}, true};
         case IrBufferFormat::Format8_24UNorm:
             return {format, type, 1u, 4u, {24u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, true};
+        case IrBufferFormat::Format8_24UInt:
+            return {format, type, 2u, 4u, {24u, 8u, 0u, 0u}, {0u, 24u, 0u, 0u}, true};
+        case IrBufferFormat::Format24_8UNorm:
+        case IrBufferFormat::Format24_8UInt:
+            return {format, type, 2u, 4u, {8u, 24u, 0u, 0u}, {0u, 8u, 0u, 0u}, true};
+        case IrBufferFormat::FormatX24_8_32UInt:
+            return {format, type, 1u, 8u, {8u, 0u, 0u, 0u}, {32u, 0u, 0u, 0u}, true};
         case IrBufferFormat::Format4_4UNorm:
             return {format, type, 2u, 1u, {4u, 4u, 0u, 0u}, {0u, 4u, 0u, 0u}, true};
         case IrBufferFormat::FormatX24_8_32Float:
@@ -246,6 +258,11 @@ std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuant
     auto reciprocal = 1.0f / scale;
     while (static_cast<double>(reciprocal) * static_cast<double>(scale) < 1.0) reciprocal = std::nextafter(reciprocal, 2.0f);
     return {quantized ? 1u : 0u, std::bit_cast<std::uint32_t>(scale), std::bit_cast<std::uint32_t>(reciprocal), quantized && snorm ? 1u : 0u};
+}
+
+std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector) {
+    const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= IrBufferFormat::Format32_32_32_32Float && output < GetFormatInfo(format).componentCount;
+    return ownChannel ? 4u + output : selector;
 }
 
 SpirvFormattedSource ResolveFormattedSource(const SpirvBufferFormatInfo& info, std::uint32_t selector) {

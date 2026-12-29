@@ -8,6 +8,7 @@ add_library(libSceAudioOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2PadMix.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Port.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2SpeakerArray.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Spatial.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2User.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Mastering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2System.cpp
@@ -90,7 +91,7 @@ if(BUILD_TESTING)
     target_include_directories(audio_out_vibration_device_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(audio_out_vibration_device_tests PRIVATE libc libkernel libScePad)
     configure_windows_unwind(audio_out_vibration_device_tests)
-    foreach(vibrationDeviceMode IN ITEMS quad pulse open_failure timing cadence discovery_failure disconnect hotplug reconnect)
+    foreach(vibrationDeviceMode IN ITEMS quad pulse open_failure timing cadence discovery_failure disconnect hotplug reconnect controller_fallback)
         set(vibrationDeviceTest "audio_out_vibration_device_${vibrationDeviceMode}")
         add_test(NAME ${vibrationDeviceTest} COMMAND audio_out_vibration_device_tests ${vibrationDeviceMode})
         set_tests_properties(${vibrationDeviceTest} PROPERTIES TIMEOUT 5)
@@ -171,7 +172,8 @@ if(BUILD_TESTING)
         add_test(NAME audio_out_independent_output COMMAND audio_out_port_locks_tests output)
         add_test(NAME audio_out_independent_close COMMAND audio_out_port_locks_tests close)
         add_test(NAME audio_out_same_port_close COMMAND audio_out_port_locks_tests same-close)
-        set_tests_properties(audio_out_independent_output audio_out_independent_close audio_out_same_port_close PROPERTIES TIMEOUT 10)
+        add_test(NAME audio_out_drain COMMAND audio_out_port_locks_tests drain)
+        set_tests_properties(audio_out_drain audio_out_independent_output audio_out_independent_close audio_out_same_port_close PROPERTIES TIMEOUT 10)
 
         add_test_executable(audio_out_resampling_tests tests/AudioOutResampling.cpp)
         target_include_directories(audio_out_resampling_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
@@ -307,6 +309,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
+    add_test_executable(audio_out2_object_ports_tests tests/AudioOut2ObjectPorts.cpp)
+    target_include_directories(audio_out2_object_ports_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(audio_out2_object_ports_tests PRIVATE libSceAudioOut libc)
+    configure_windows_unwind(audio_out2_object_ports_tests)
+    add_test(NAME audio_out2_object_ports COMMAND audio_out2_object_ports_tests)
+    set_tests_properties(audio_out2_object_ports PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(audio_out2_object_ports PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+
     add_test_executable(audio_out2_ambisonics_encode_tests tests/AudioOut2AmbisonicsEncode.cpp)
     target_include_directories(audio_out2_ambisonics_encode_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(audio_out2_ambisonics_encode_tests PRIVATE libSceAudioOut libc)
@@ -356,7 +369,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
-    add_test_executable(audio_out2_default_output_tests tests/AudioOut2DefaultOutput.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
+    add_test_executable(audio_out2_default_output_tests tests/AudioOut2DefaultOutput.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2Spatial.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
     target_compile_definitions(audio_out2_default_output_tests PRIVATE SDL_MAIN_HANDLED)
     target_include_directories(audio_out2_default_output_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(audio_out2_default_output_tests PRIVATE libc libkernel libScePad)
@@ -385,6 +398,17 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(audio_out2_port_state PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+    add_test_executable(audio_out2_queue_limits_tests tests/AudioOut2QueueLimits.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2Spatial.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
+    target_compile_definitions(audio_out2_queue_limits_tests PRIVATE SDL_MAIN_HANDLED)
+    target_include_directories(audio_out2_queue_limits_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    target_link_libraries(audio_out2_queue_limits_tests PRIVATE libc libkernel libScePad)
+    configure_windows_unwind(audio_out2_queue_limits_tests)
+    add_test(NAME audio_out2_queue_limits COMMAND audio_out2_queue_limits_tests)
+    set_tests_properties(audio_out2_queue_limits PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(audio_out2_queue_limits PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(audio_out2_timing_tests tests/AudioOut2Timing.cpp)
     target_include_directories(audio_out2_timing_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})

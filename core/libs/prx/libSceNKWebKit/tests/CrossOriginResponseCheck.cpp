@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -454,6 +455,7 @@ static void TestInvalidArguments() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestWildcard();
     TestWildcardSkipsTheOrigin();
     TestDisabler();

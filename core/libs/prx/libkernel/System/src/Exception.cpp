@@ -401,6 +401,14 @@ enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 
 struct ImageKinds {
     static constexpr std::size_t Capacity = 256;
+    static constexpr DWORD64 Reserved = ~DWORD64{0};
+    struct Entry {
+        DWORD64 base = 0;
+        DWORD64 size = 0;
+        CodeKind kind = CodeKind::Unknown;
+    };
+    std::atomic<std::uint64_t> moduleChanges{0};
+    std::array<std::atomic<std::uint32_t>, Capacity> versions{};
     std::array<std::atomic<DWORD64>, Capacity> bases{};
     std::array<std::atomic<DWORD64>, Capacity> sizes{};
     std::array<std::atomic<std::uint8_t>, Capacity> kinds{};
@@ -418,12 +426,29 @@ DWORD64 ImageBase(DWORD64 rip) {
     return reinterpret_cast<DWORD64>(info.AllocationBase);
 }
 
+ImageKinds::Entry ReadImageSlot(std::size_t slot) {
+    const auto& images = Images();
+    const auto version = images.versions[slot].load(std::memory_order_acquire);
+    const ImageKinds::Entry entry{images.bases[slot].load(std::memory_order_acquire), images.sizes[slot].load(std::memory_order_acquire),
+        static_cast<CodeKind>(images.kinds[slot].load(std::memory_order_acquire))};
+    if (entry.base == ImageKinds::Reserved || images.versions[slot].load(std::memory_order_acquire) != version) return {};
+    return entry;
+}
+
+void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
+    auto& images = Images();
+    images.versions[slot].fetch_add(1, std::memory_order_acq_rel);
+    images.kinds[slot].store(static_cast<std::uint8_t>(entry.kind), std::memory_order_release);
+    images.sizes[slot].store(entry.size, std::memory_order_release);
+    images.bases[slot].store(entry.base);
+}
+
 CodeKind CachedKind(DWORD64 base) {
     if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        if (images.bases[index].load(std::memory_order_acquire) == base) return static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire));
+        if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
 }
@@ -438,33 +463,52 @@ DWORD64 ExecutableBase() {
     return executable;
 }
 
-CodeKind ClassifyImage(DWORD64 base) {
-    if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
-    auto kind = CodeKind::Host;
-    if (base == ExecutableBase()) {
-        kind = CodeKind::Guest;
-    } else {
-        wchar_t path[MAX_PATH]{};
-        const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
-        const std::wstring_view name(path, length);
-        constexpr std::wstring_view guestSuffix = L".guest.prx";
-        if (name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix) kind = CodeKind::Guest;
-    }
+bool ImageKindsFull() {
+    const auto& images = Images();
+    return images.count.load(std::memory_order_acquire) >= ImageKinds::Capacity &&
+        std::none_of(images.bases.begin(), images.bases.end(), [](const auto& base) { return base.load(std::memory_order_acquire) == 0; });
+}
+
+CodeKind LoadedImageKind(DWORD64 base) {
+    if (base == ExecutableBase()) return CodeKind::Guest;
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    const std::wstring_view name(path, length);
+    constexpr std::wstring_view guestSuffix = L".guest.prx";
+    return name.size() >= guestSuffix.size() && name.substr(name.size() - guestSuffix.size()) == guestSuffix ? CodeKind::Guest : CodeKind::Host;
+}
+
+DWORD64 LoadedImageSize(DWORD64 base) {
     MODULEINFO module{};
-    if (!K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module))) module.SizeOfImage = 0;
+    return K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &module, sizeof(module)) ? module.SizeOfImage : 0;
+}
+
+CodeKind ClassifyImage(DWORD64 base) {
     auto& images = Images();
-    if (const auto slot = images.count.fetch_add(1, std::memory_order_acq_rel); slot < ImageKinds::Capacity) {
-        images.kinds[slot].store(static_cast<std::uint8_t>(kind), std::memory_order_release);
-        images.sizes[slot].store(module.SizeOfImage, std::memory_order_release);
-        images.bases[slot].store(base, std::memory_order_release);
+    for (;;) {
+        if (const auto known = CachedKind(base); known != CodeKind::Unknown) return known;
+        const auto changes = images.moduleChanges.load();
+        const auto kind = LoadedImageKind(base);
+        const auto size = LoadedImageSize(base);
+        std::size_t slot = 0;
+        for (; slot < ImageKinds::Capacity; ++slot) {
+            DWORD64 expected = 0;
+            if (images.bases[slot].compare_exchange_strong(expected, ImageKinds::Reserved)) break;
+        }
+        if (slot == ImageKinds::Capacity) return kind;
+        PublishImageSlot(slot, {base, size, kind});
+        auto count = images.count.load();
+        while (count <= slot && !images.count.compare_exchange_weak(count, slot + 1)) {}
+        if (images.moduleChanges.load() == changes) return kind;
+        DWORD64 published = base;
+        if (images.bases[slot].compare_exchange_strong(published, ImageKinds::Reserved)) PublishImageSlot(slot, {});
     }
-    return kind;
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
     base = ImageBase(rip);
     auto kind = CachedKind(base);
-    if (kind == CodeKind::Unknown && Images().count.load(std::memory_order_acquire) >= ImageKinds::Capacity) kind = CodeKind::Host;
+    if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
 
@@ -556,9 +600,9 @@ bool InGuestImage(DWORD64 address) {
     const auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
-        const auto base = images.bases[index].load(std::memory_order_acquire);
-        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
-        if (address - base < images.sizes[index].load(std::memory_order_acquire)) return true;
+        const auto entry = ReadImageSlot(index);
+        if (entry.base == 0 || address < entry.base || entry.kind != CodeKind::Guest) continue;
+        if (address - entry.base < entry.size) return true;
     }
     return false;
 }
@@ -851,11 +895,15 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         const bool replaced = KernelReplacesContext(delivery.context);
         delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        if (thread->_finished.load(std::memory_order_acquire)) {
+            ResumeThread(native);
+            return Attempt::Host;
+        }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
-            return Attempt::Delivered;
+            return Attempt::Host;
         }
         const bool restoring = RestoringContext(delivery.context.Rip);
         DWORD64 image = 0;
@@ -1477,7 +1525,7 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
-    if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address)) return;
+    if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address, hostSignal == SIGSEGV && (fault.trap.error & 2) != 0)) return;
     const bool pastObject = deliverable && hostSignal == SIGBUS && info->si_code == BUS_ADRERR && fault.trap.number == TrapPage;
     if (pastObject) fault.signum = SignalSegmentation;
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
@@ -1981,3 +2029,44 @@ int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
 }
 
 }
+
+#ifdef _WIN32
+static void RefreshImageSlots() {
+    auto& images = Images();
+    for (std::size_t slot = 0; slot < ImageKinds::Capacity;) {
+        const auto version = images.versions[slot].load(std::memory_order_acquire);
+        const auto known = ReadImageSlot(slot);
+        DWORD64 base = known.base;
+        if (base == 0 || base == ExecutableBase()) {
+            ++slot;
+            continue;
+        }
+        HMODULE module = nullptr;
+        const bool loaded = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(base), &module) != 0 &&
+            reinterpret_cast<DWORD64>(module) == base;
+        const auto kind = loaded ? LoadedImageKind(base) : CodeKind::Unknown;
+        const auto size = loaded ? LoadedImageSize(base) : 0;
+        if (loaded && known.kind == kind && known.size == size) {
+            ++slot;
+            continue;
+        }
+        if (!images.bases[slot].compare_exchange_strong(base, ImageKinds::Reserved, std::memory_order_acq_rel)) continue;
+        if (images.versions[slot].load(std::memory_order_acquire) != version) {
+            images.bases[slot].store(base, std::memory_order_release);
+            continue;
+        }
+        PublishImageSlot(slot, loaded ? ImageKinds::Entry{base, size, kind} : ImageKinds::Entry{});
+        ++slot;
+    }
+}
+
+extern "C" void RefreshRaiseImages_nid_no_patch() {
+    auto& changes = Images().moduleChanges;
+    for (auto seen = changes.fetch_add(1) + 1;;) {
+        RefreshImageSlots();
+        const auto latest = changes.load();
+        if (latest == seen) return;
+        seen = latest;
+    }
+}
+#endif

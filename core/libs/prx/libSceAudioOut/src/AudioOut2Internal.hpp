@@ -20,6 +20,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "AudioOut2PadMix.hpp"
+#include "AudioOut2Spatial.hpp"
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 
 // Shared by the AudioOut2 context and port files.
@@ -62,6 +63,7 @@ struct AudioOut2CapturedPort {
     const void* data = nullptr;
     std::vector<std::byte> pcm;
     std::array<float, AUDIO_OUT2_PORT_CHANNELS_MAX> volume{};
+    AudioOut2StereoGain objectGain;
 };
 
 using AudioOut2Grain = std::vector<AudioOut2CapturedPort>;
@@ -90,6 +92,8 @@ struct AudioOut2Port {
     std::vector<std::byte> repeatedPcm;
     bool repeatedReused = false;
     float volume[AUDIO_OUT2_PORT_CHANNELS_MAX] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    AudioOut2ObjectPlacement placement;
+    AudioOut2StereoGain objectGain;
     std::uint64_t dataSets = 0;
     std::uint64_t attributeTraces = 0;
 };
@@ -97,7 +101,7 @@ struct AudioOut2Port {
 struct AudioOut2Context {
     std::mutex lock;
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
-    std::uint32_t queueDepth = 1;
+    std::uint32_t queueCapacity = 2;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
     // finished playing, and the time the last of them finishes; playback is real time, so the queue
     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.
@@ -106,6 +110,7 @@ struct AudioOut2Context {
     SDL_AudioDeviceID device = 0;
     std::mutex deviceLock;
     std::string defaultOutput;
+    bool followsDefaultOutput = false;
     std::chrono::steady_clock::time_point nextDefaultOutputCheck;
     std::chrono::steady_clock::time_point nextDeviceRetry;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};

@@ -27,14 +27,18 @@ PadOutputState Fetch() {
     return out;
 }
 
-void Set(std::uint8_t mask, int trigger, std::uint32_t mode, std::initializer_list<std::uint8_t> values) {
+int TrySet(std::uint8_t mask, int trigger, std::uint32_t mode, std::initializer_list<std::uint8_t> values) {
     std::array<std::uint8_t, 120> parameter{};
     parameter[0] = mask;
     std::memcpy(parameter.data() + 8 + 56 * trigger, &mode, 4);
     std::uint8_t* data = parameter.data() + 16 + 56 * trigger;
     std::size_t index = 0;
     for (std::uint8_t value : values) data[index++] = value;
-    Require(scePadSetTriggerEffect(handle, parameter.data()) == 0, "scePadSetTriggerEffect succeeded");
+    return scePadSetTriggerEffect(handle, parameter.data());
+}
+
+void Set(std::uint8_t mask, int trigger, std::uint32_t mode, std::initializer_list<std::uint8_t> values) {
+    Require(TrySet(mask, trigger, mode, values) == 0, "scePadSetTriggerEffect succeeded");
 }
 
 void Reset() {
@@ -119,11 +123,52 @@ void MultiplePositionFeedback() {
 void SlopeFeedback() {
     Reset();
     Set(0x01, 0, 5, {2, 7, 2, 8});
-    const auto out = Fetch();
-    Require(out.trigger[0].effect[0] == 0x21, "slope feedback uses the rigid effect");
-    Require(Strength(out, 0, 2) == 2, "slope feedback starts at the start strength");
-    Require(Strength(out, 0, 3) == 3, "slope feedback rises between its endpoints");
-    Require(Strength(out, 0, 7) == 8 && Strength(out, 0, 8) == 8, "slope feedback ends at the end strength");
+    auto out = Fetch();
+    Require(out.trigger[0].effect[0] == 0x22, "slope feedback uses the slope effect");
+    Require(Zones(out, 0) == ((1u << 2) | (1u << 7)), "slope feedback selects its start and end zones");
+    Require(out.trigger[0].effect[3] == (1 | (7 << 3)), "slope feedback packs its start and end strengths");
+    Require(PadTriggerEffect::Build(out)[21] == 0x22, "the L2 slope block is placed at its report offset");
+    Set(0x02, 1, 5, {0, 9, 8, 1});
+    out = Fetch();
+    Require(Zones(out, 1) == 0x0201 && out.trigger[1].effect[3] == 7, "a falling slope reaches the last zone");
+}
+
+void OutOfRange() {
+    Reset();
+    constexpr int invalid = static_cast<int>(0x80920001u);
+    struct Case {
+        std::uint32_t mode;
+        std::initializer_list<std::uint8_t> values;
+        bool accepted;
+    };
+    const Case cases[] = {
+        {1, {9, 8}, true}, {1, {9, 0}, true}, {1, {10, 1}, false}, {1, {0, 9}, false},
+        {2, {2, 8, 8}, true}, {2, {7, 8, 0}, true}, {2, {1, 8, 8}, false}, {2, {8, 9, 8}, false},
+        {2, {5, 5, 8}, false}, {2, {6, 5, 8}, false}, {2, {2, 8, 9}, false},
+        {3, {9, 8, 255}, true}, {3, {9, 0, 0}, true}, {3, {10, 1, 40}, false}, {3, {0, 9, 40}, false},
+        {4, {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9}, true}, {4, {9}, false}, {4, {0, 0, 0, 0, 0, 0, 0, 0, 0, 9}, false},
+        {5, {0, 9, 1, 8}, true}, {5, {8, 9, 8, 1}, true}, {5, {0, 10, 1, 1}, false}, {5, {7, 7, 2, 8}, false},
+        {5, {9, 8, 2, 8}, false}, {5, {0, 9, 0, 1}, false}, {5, {0, 9, 1, 0}, false}, {5, {0, 9, 9, 1}, false}, {5, {0, 9, 1, 9}, false},
+        {6, {255, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9}, true}, {6, {10, 9}, false}, {6, {10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9}, false},
+        {7, {}, false},
+    };
+    for (int trigger = 0; trigger < 2; ++trigger) {
+        const auto mask = static_cast<std::uint8_t>(1u << trigger);
+        for (const Case& test : cases) {
+            Set(mask, trigger, 1, {3, 5});
+            const auto before = Fetch();
+            Require(TrySet(mask, trigger, test.mode, test.values) == (test.accepted ? 0 : invalid), "a command is accepted only in its range");
+            if (test.accepted) continue;
+            PadOutputState after{};
+            Require(!PadFetchOutput_nid_postfix(&seen, &after), "a rejected command changes no output");
+            Require(TrySet(0x03, trigger, test.mode, test.values) == invalid, "a rejected command rejects both triggers");
+            Require(!PadFetchOutput_nid_postfix(&seen, &after), "a rejected pair changes neither trigger");
+            Require(before.trigger[trigger].effect[0] == 0x21, "the previous effect is still set");
+            Require(TrySet(static_cast<std::uint8_t>(0x03 ^ mask), trigger, test.mode, test.values) == 0, "an unselected command is not checked");
+            static_cast<void>(Fetch());
+        }
+    }
+    Require(TrySet(0x00, 0, 0, {}) == invalid, "a command for no trigger is rejected");
 }
 
 void MultiplePositionVibration() {
@@ -179,6 +224,9 @@ void State() {
     PadPublishTriggerStatus_nid_postfix(0, 3, 0, 3, 1);
     Require(scePadGetTriggerEffectState(handle, &state) == 0, "vibration state is read");
     Require(state.state[0] == 6 && state.state[1] == 7, "vibration statuses are mapped");
+    PadPublishTriggerStatus_nid_postfix(0, 4, 0, 4, 1);
+    Require(scePadGetTriggerEffectState(handle, &state) == 0, "slope feedback state is read");
+    Require(state.state[0] == 1 && state.state[1] == 2, "slope feedback statuses are mapped like feedback");
     PadPublishTriggerStatus_nid_postfix(0, 0, 0, 0, 0);
     Require(scePadGetTriggerEffectState(handle, &state) == 0, "the off state is read");
     Require(state.state[0] == 0 && state.state[1] == 0, "an inactive effect has no state");
@@ -212,6 +260,7 @@ int main() {
     Vibration();
     MultiplePositionFeedback();
     SlopeFeedback();
+    OutOfRange();
     MultiplePositionVibration();
     Off();
     Disable();

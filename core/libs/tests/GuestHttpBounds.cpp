@@ -235,6 +235,11 @@ void CheckUriBounds(GuardedPage& guard) {
     Require(sceHttpUriUnescape(buf, guard.FirstPagePtr<std::size_t>(), 4, "a%20b") == InvalidValue, "UriUnescape ro req");
     guard.SetReadOnly(false);
     Require(sceHttpUriUnescape(buf, &req, 4, "a%20b") == 0 && req == 4 && std::strcmp(buf, "a b") == 0, "UriUnescape exact");
+
+    char shared[] = "prefix%00%25%2f0123456789abcdef%FF";
+    constexpr char expected[] = "prefix\0%/0123456789abcdef\xff";
+    Require(sceHttpUriUnescape(shared + 2, &req, sizeof(expected), shared) == 0 && req == sizeof(expected), "UriUnescape overlapping buffers");
+    Require(std::memcmp(shared + 2, expected, sizeof(expected)) == 0, "UriUnescape preserves bytes after an embedded null");
 }
 
 }

@@ -463,7 +463,7 @@ void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
     const auto module = [&](const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) { return MainModule(device, MainUserData(binding, viewBytes, storedBytes)); };
     const auto base = module({});
     if (readOnly) RequireModule(module({}, ViewBytes - 2u), base, true, "a view two bytes shorter");
-    RequireModule(module({0u, 0u, 0x8010u}), base, stride, "a view with the swizzle flag and a stride of 16");
+    RequireStrideModule(module({0u, 0u, 0x8010u}), base, stride, !ExactRobustLoads(device) && !readOnly, "a view with the swizzle flag and a stride of 16");
     RequireModule(module({0u, 2u}, ViewBytes, StoredBytes - 3u), base, written, "a stored-to buffer at +2 and three bytes shorter");
     if (written) RequireModule(module({}, ViewBytes, StoredBytes - 2u), base, true, "a stored-to buffer two bytes shorter");
     const auto atomic = AtomicModule(device, 0u, (Lanes + 2u) * 4u);

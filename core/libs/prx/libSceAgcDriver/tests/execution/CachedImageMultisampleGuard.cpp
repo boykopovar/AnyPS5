@@ -276,6 +276,125 @@ void CheckStoredImage(AgcDriver::VulkanDevice& device, bool draw, ShaderRecompil
     requireGuarded("a 4x target drawn again after a fresh store is not guarded");
 }
 
+void CheckStoredVolume(AgcDriver::VulkanDevice& device, bool draw, std::uint32_t swizzle, const std::vector<std::uint32_t>& guardedBlocks, bool stores, bool claimed) {
+    std::printf("checking a %s volume %s in swizzle mode %u over a 4x target in each of the blocks", draw ? "draw" : "compute", stores ? "store" : "read", swizzle);
+    for (const auto guardedBlock : guardedBlocks) std::printf(" %u", guardedBlock);
+    std::puts("");
+    constexpr std::uint32_t height = 48u;
+    constexpr std::uint32_t depth = 40u;
+    constexpr std::uint32_t blocks = 12u;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestBlock block(blocks * BlockBytes);
+    struct Cleanup {
+        VkDevice device;
+        ~Cleanup() {
+            ClearMultisampleTargets(device);
+            ClearCachedTextures(device);
+        }
+    } cleanup{context.device};
+    const auto address = block.Address();
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageImage;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
+    binding.binding = ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + PlaceholderDimensionsPerClass + 2u;
+    binding.count = 1;
+    binding.imageShape = ShaderRecompiler::DescriptorImageShape::Image3D;
+    binding.imageWritten = {stores};
+    binding.imageSamplers = {0u};
+    binding.guestDescriptor = {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((Side - 1u) & 3u) << 30u), ((Side - 1u) >> 2u) | ((height - 1u) << 14u), 0xfacu | (swizzle << 20u) | (10u << 28u), depth - 1u, 0u, 0u, 0u};
+    const auto geometry = DescribeSurface(DecodeTextureResource(binding.guestDescriptor));
+    Require(geometry.thick && geometry.blockDepth == 16u && geometry.mips[0].blocksPerRow == 2u && geometry.guestBytes == blocks * BlockBytes, "the volume does not span three slabs of 2x2 thick 64 KiB blocks");
+    ShaderRecompiler::RecompileResult vertex;
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(binding);
+    const CompiledShader shader{draw ? ShaderRecompiler::ShaderStage::Fragment : ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, shader}};
+    const auto build = [&] {
+        if (draw) return std::make_unique<ShaderResources>(context, stages, ColorTarget{}, 0, 0, 0);
+        return std::make_unique<ShaderResources>(context, shader);
+    };
+    auto resources = build();
+    Require(resources->Reusable(), "the volume resources are not reusable");
+    const auto revalidate = [&] { return draw ? resources->Revalidate(stages) : resources->Revalidate(shader); };
+    Require(revalidate(), "the unchanged volume resources failed their initial proof");
+    std::vector<ColorTarget> targets;
+    for (const auto guardedBlock : guardedBlocks) targets.push_back(MultisampleTargetAt(address + guardedBlock * BlockBytes));
+    const auto drawTargets = [&] {
+        for (const auto& target : targets) {
+            Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisample target over the volume has no view");
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            Require(HostOnly(target.address), "the 4x target drawn over the volume does not report host-only samples");
+        }
+    };
+    const auto requireGuarded = [&](const char* failure) {
+        for (const auto& target : targets) RequireColorGuard([&] { RequireNoMultisampleColorTarget(target.address, BlockBytes, "a CPU read"); }, failure);
+    };
+    const auto requireRetired = [&](const char* failure) {
+        for (const auto& target : targets) Require(!HostOnly(target.address), failure);
+    };
+    drawTargets();
+    if (!claimed) {
+        RequireColorGuard([&] { revalidate(); }, "a cached volume that writes no whole block of a 4x target's memory was accepted");
+        requireGuarded("a refused cached volume access left a 4x target claimed or retired");
+        RequireColorGuard([&] { build(); }, "a fresh volume that writes no whole block of a 4x target's memory was accepted");
+        requireGuarded("a refused fresh volume access left a 4x target claimed or retired");
+        return;
+    }
+    Require(revalidate(), "a cached volume store over a 4x target's memory was refused");
+    requireRetired("a 4x target that a cached volume store claimed is still guarded");
+    drawTargets();
+    static_cast<void>(build());
+    requireRetired("a 4x target that a fresh volume store claimed is still guarded");
+}
+
+void CheckRefusedVolumeStore(AgcDriver::VulkanDevice& device, bool draw) {
+    std::printf("checking a refused %s store to a block-compressed volume over a 4x target\n", draw ? "draw" : "compute");
+    constexpr std::uint32_t side = 128u;
+    constexpr std::uint32_t depth = 16u;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestBlock block(2 * BlockBytes);
+    struct Cleanup {
+        VkDevice device;
+        ~Cleanup() {
+            ClearMultisampleTargets(device);
+            ClearCachedTextures(device);
+        }
+    } cleanup{context.device};
+    const auto address = block.Address();
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageImage;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
+    binding.binding = ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + PlaceholderDimensionsPerClass + 2u;
+    binding.count = 1;
+    binding.imageShape = ShaderRecompiler::DescriptorImageShape::Image3D;
+    binding.imageWritten = {true};
+    binding.imageSamplers = {0u};
+    binding.guestDescriptor = {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (169u << 20u) | (((side - 1u) & 3u) << 30u), ((side - 1u) >> 2u) | ((side - 1u) << 14u), 0xfacu | (9u << 20u) | (10u << 28u), depth - 1u, 0u, 0u, 0u};
+    const auto resource = DecodeTextureResource(binding.guestDescriptor);
+    const auto geometry = DescribeSurface(resource);
+    Require(IsBlockCompressed(resource.format) && geometry.thick && geometry.guestBytes == 2u * BlockBytes, "the block-compressed volume does not span two thick 64 KiB blocks");
+    ShaderRecompiler::RecompileResult vertex;
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(binding);
+    const CompiledShader shader{draw ? ShaderRecompiler::ShaderStage::Fragment : ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, shader}};
+    const auto target = MultisampleTargetAt(address);
+    Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisample target over the block-compressed volume has no view");
+    device.SubmitRecorded(true);
+    device.WaitIdle();
+    bool refused = false;
+    try {
+        if (draw) static_cast<void>(std::make_unique<ShaderResources>(context, stages, ColorTarget{}, 0, 0, 0));
+        else static_cast<void>(std::make_unique<ShaderResources>(context, shader));
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("storage image") != std::string_view::npos;
+        if (!refused) throw;
+    }
+    Require(refused, "a store to a block-compressed volume was accepted");
+    RequireColorGuard([&] { RequireNoMultisampleColorTarget(target.address, BlockBytes, "a CPU read"); }, "a refused store to a block-compressed volume left the 4x target under it claimed or retired");
+}
+
 void CheckMultisampleTable(AgcDriver::VulkanDevice& device) {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -356,7 +475,17 @@ int main() {
             CheckStoredImage(*device, draw, {false}, false);
             CheckStoredImage(*device, draw, {}, false);
             CheckStoredImage(*device, draw, {true}, true);
+            for (const auto swizzle : {9u, 25u}) {
+                CheckStoredVolume(*device, draw, swizzle, {0u}, true, true);
+                CheckStoredVolume(*device, draw, swizzle, {5u}, true, true);
+                CheckStoredVolume(*device, draw, swizzle, {2u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {8u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {5u, 2u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {8u, 0u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {5u}, false, false);
+            }
         }
+        for (const bool draw : {false, true}) CheckRefusedVolumeStore(*device, draw);
         CheckMultisampleTable(*device);
         std::puts("cached image multisample guard tests passed");
         return 0;
