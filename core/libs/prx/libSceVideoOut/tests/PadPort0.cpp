@@ -150,10 +150,26 @@ void CheckControllerModeFollowsTheController(DisplayWindow& window, int index, S
     const PadData gone = Pad::ReadState(0);
     Require(!gone.connected && gone.buttons == 0 && gone.left_stick_x == 0 && gone.left_stick_y == 0, "a withdrawn port 0 reads zeroed");
 
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(request), "the dialog opens while player one is logged out");
+    pad.Update(window);
+    ModalDialogReset_nid_postfix();
+    pad.Update(window);
+    ModalDialogSetPresenter_nid_postfix(false);
+
     Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
     Require(pad.SlotOccupied(0), "the controller is bound to slot 0 again");
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return Pad::IsConnected(0); });
     Require(User0LoggedIn(), "user 0 logs in with its controller");
+    PadData samples[16]{};
+    const int count = Pad::Read(samples, 16, 0);
+    Require(count > 0 && count <= 16, "the returning controller supplies input");
+    for (int i = 0; i < count; ++i) {
+        Require(samples[i].connected && (samples[i].buttons & 0x80000000u) == 0, "player one never receives input intercepted during logout");
+    }
 
     Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
     Pump(pad, window, std::chrono::milliseconds{100});

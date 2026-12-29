@@ -55,8 +55,8 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
-        bool touchFromButton = false;
         bool intercepted = false;
+        bool touchFromButton = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
         AgcDriver::PadKind kind = AgcDriver::PadKind::Unknown;

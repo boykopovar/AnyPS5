@@ -860,15 +860,12 @@ void Pad::SetConnected(int port, bool connected) {
     std::lock_guard lock(stateMutex);
     auto& slot = slots[port];
     if (slot.connected == connected) return;
-    slot.connected = connected;
-    if (connected) {
-        if (port != 0) slot.queue.clear();
-        return;
-    }
     const bool intercepted = port != 0 && slot.state.intercepted;
+    slot.queue.clear();
+    slot.connected = connected;
+    if (connected) return;
     slot.state = PadInputState{};
     slot.state.intercepted = intercepted;
-    slot.queue.clear();
     slot.timestamp = sceKernelGetProcessTime();
     slot.pressedSinceRead = 0;
     slot.pressedAnalogL2 = 0;
