@@ -910,7 +910,7 @@ uint32_t APS5_VABI sceAmprMeasureCommandSizeReadFile(std::uint32_t fileId, const
 }
 
 std::uint64_t APS5_VABI sceAmprMeasureCommandSizeReadFileGather(std::uint64_t size, std::uint64_t offset) {
-    if (!ValidReadLength(size) || !ValidReadOffset(offset)) return MeasureInvalid;
+    if (size == 0u || size > 0xFFFFFFFFull || !ValidReadOffset(offset)) return MeasureInvalid;
     return Apr::ReadFileGatherBytes(offset);
 }
 
