@@ -456,7 +456,8 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 
     error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
 #ifdef _WIN32
-    if (error == std::error_code(ERROR_ACCESS_DENIED, std::system_category()) && !sameFile && sourceIsDirectory && destinationIsDirectory)
+    const bool refused = error.category() == std::system_category() && (error.value() == ERROR_ACCESS_DENIED || error.value() == ERROR_ALREADY_EXISTS);
+    if (refused && !sameFile && sourceIsDirectory && destinationIsDirectory)
         error = ReplaceEmptyDirectory(source, destination, error);
 #endif
     return error ? FilesystemError(error) : 0;
