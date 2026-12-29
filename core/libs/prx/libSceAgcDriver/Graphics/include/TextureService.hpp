@@ -176,6 +176,7 @@ public:
         std::uint64_t entries = 0;
         std::uint64_t imageSlots = 0;
         std::uint64_t samplerSlots = 0;
+        std::uint64_t idleSamplerScans = 0;
         std::uint64_t pinnedBytes = 0;
         std::uint64_t budgetBytes = 0;
         std::uint64_t tables = 0;
@@ -227,6 +228,11 @@ public:
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
+    enum class InstallPhase { Tables, Misses, Samplers };
+    struct SamplerVariants {
+        std::set<std::pair<std::uint64_t, std::uint32_t>> values;
+        bool imagesResident = true;
+    };
     struct Tracked {
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
@@ -251,6 +257,10 @@ private:
         bool onDemand = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
+        std::vector<BindlessUse> keyUses;
+        std::uint64_t samplerEpoch = ~std::uint64_t{0};
+        SamplerVariants variants;
+        std::uint64_t variantEpoch = ~std::uint64_t{0};
     };
     struct TableReadJob {
         std::uint64_t id;
@@ -298,7 +308,7 @@ private:
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);
-    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
+    void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false, bool retrySampler = true);
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
     bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
@@ -306,21 +316,32 @@ private:
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
     void reclaimSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
+    bool evictSlots(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
     std::uint64_t idleSerial(const Recorder& recorder) const;
+    std::array<std::uint64_t, 3> idleStamp(std::uint64_t idleBefore) const { return {idleEpoch, evictionEpoch, idleBefore}; }
     bool freshImageSlot(VkImageView view) const;
     bool freshSamplerSlot(VkSampler sampler) const;
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, std::uint64_t floorBytes = 0);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> slots = std::nullopt, bool plainlyIdle = false, std::uint64_t floorBytes = 0);
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
+    bool evictSamplers(Recorder& recorder, std::size_t wanted);
+    std::size_t keysToInstall() const;
+    void enterPhase(InstallPhase next);
     void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
+    void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
+    bool addVariant(SamplerVariants& variants, const DeviceImageKeys::Key& key) const;
+    SamplerVariants scanVariants(const Tracked& table) const;
+    static std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table, const SamplerVariants& variants);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
+    std::vector<DeviceImageKeys::Key> unresolved(std::span<const DeviceImageMiss> misses);
+    bool stageMissedSamplers(Lock& lock);
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
@@ -345,6 +366,7 @@ private:
     std::deque<std::uint64_t> queue;
     std::vector<DeviceImageMiss> unpreparedMisses;
     std::list<std::vector<BindlessPrepared>> missBatches;
+    std::set<std::pair<DeviceImageKeys::Key, std::array<std::uint32_t, ShaderRecompiler::DeviceImageTableAbi::SamplerWords>>> missedSamplers;
     std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
@@ -353,8 +375,9 @@ private:
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
+    InstallPhase phase = InstallPhase::Tables;
+    std::span<const BindlessPrepared> installing;
     std::set<DeviceImageKeys::Key> perUseKeys;
-    std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::map<DeviceImageKeys::Key, HeldRefusal> heldRefusals;
     std::set<std::string> reportedReasons;
@@ -364,8 +387,13 @@ private:
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;
+    std::uint64_t idleEpoch = 0;
+    std::array<std::optional<std::array<std::uint64_t, 3>>, 2> noIdleSampler;
+    std::optional<std::array<std::uint64_t, 3>> samplersBlocked;
+    bool backgroundMisses = false;
     std::optional<std::array<std::uint64_t, 4>> noVictim;
     std::uint64_t perUseEpoch = 0;
+    std::uint64_t samplerEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t retrySerial = 0;
     std::uint64_t refusalMappingSerial = 0;

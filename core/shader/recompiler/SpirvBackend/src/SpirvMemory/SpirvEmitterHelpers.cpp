@@ -10,6 +10,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <tuple>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -56,11 +57,10 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& st
     }
 }
 
-std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
-    const std::uint32_t derivativeDefault = computeDerivatives ? 2u : 1u;
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
     std::array<std::uint32_t, 3> size {
-        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : derivativeDefault,
-        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : derivativeDefault,
+        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : 1u,
+        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : 1u,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
         size = splitWaves > 1u ? std::array<std::uint32_t, 3>{64u, 1u, 1u} : std::array<std::uint32_t, 3>{size[0] * size[1] * size[2], 1u, 1u};
@@ -264,6 +264,9 @@ void DefineInputs(SpirvEmitterState& state) {
             addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
         }
     }
+    if (state.laneFromInvocationIndex) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+    }
     if (state.splitState) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
@@ -281,6 +284,17 @@ void DefineInputs(SpirvEmitterState& state) {
         }
         state.numWorkgroupsVariable = DefineInterfaceVariable(state, TypeU32Vector(state, 3u), spv::StorageClassInput, "gl_NumWorkGroups");
         state.module.AddAnnotation(spv::OpDecorate, state.numWorkgroupsVariable, spv::DecorationBuiltIn, spv::BuiltInNumWorkgroups);
+    }
+    if (state.requirements.orderedAppend) {
+        for (const auto& [kind, components, name] : {std::tuple{StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID"}, std::tuple{StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex"}}) {
+            if (std::none_of(state.inputs.begin(), state.inputs.end(), [kind](const SpirvInputBinding& input) { return input.kind == kind; })) {
+                state.inputs.push_back(SpirvInputBinding {{kind, 0u, components, name, false}});
+            }
+        }
+        if (state.numWorkgroupsVariable == 0u) {
+            state.numWorkgroupsVariable = DefineInterfaceVariable(state, TypeU32Vector(state, 3u), spv::StorageClassInput, "gl_NumWorkGroups");
+            state.module.AddAnnotation(spv::OpDecorate, state.numWorkgroupsVariable, spv::DecorationBuiltIn, spv::BuiltInNumWorkgroups);
+        }
     }
     const bool pixelStage = state.program.Resources().stage == IrShaderStage::Pixel;
     const bool emulated = pixelStage && state.program.Metadata().barycentricEmulation;
@@ -524,6 +538,10 @@ void DefineOutputs(SpirvEmitterState& state) {
         case StageOutputKind::ViewportIndex:
             binding.variableId = BuiltIn(state.viewportIndexVariable, TypeU32(state), "gl_ViewportIndex", spv::BuiltInViewportIndex);
             break;
+        case StageOutputKind::StereoX:
+            binding.variableId = DefineInterfaceVariable(state, TypeF32(state), spv::StorageClassOutput, binding.debugName.c_str());
+            state.module.AddAnnotation(spv::OpDecorate, binding.variableId, spv::DecorationLocation, binding.location);
+            break;
         case StageOutputKind::Depth:
             binding.variableId = BuiltIn(state.depthVariable, TypeF32(state), "gl_FragDepth", spv::BuiltInFragDepth);
             break;
@@ -552,6 +570,7 @@ void DefineOutputs(SpirvEmitterState& state) {
             if (pixelMrt) {
                 const auto& merges = PixelInfo(state).merges;
                 if (std::ranges::find(merges, binding.index, &TargetMerge::target) != merges.end()) break;
+                if (binding.index != 0u && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 0u) break;
             }
             const bool uintOutput = pixelMrt && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 7u;
             const auto type = uintOutput ? TypeU32Vector(state, 4u) : TypeF32Vector(state, 4u);

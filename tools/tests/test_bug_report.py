@@ -14,6 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bug_report
+import run_report_summary
 
 
 class RedactTests(unittest.TestCase):
@@ -161,6 +162,29 @@ class BundleTests(unittest.TestCase):
         names = bug_report.make_bundle(self.report, out, log=kwargs.pop("log", self.log), input_config=kwargs.pop("input_config", self.ini), **self.identity)
         return out, names
 
+    def test_settings_file_is_included_and_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        settings.write_text("# /home/ana/games\nANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        out = self.root / "bundle.zip"
+        names = bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+        self.assertIn("anyps5-settings.ini", names)
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games\nANYPS5_FULLSCREEN=1\n")
+
+    def test_utf16_settings_file_is_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                settings.write_bytes(bom + "# /home/ana/games on serverfestivo\r\nANYPS5_FULLSCREEN=1\r\n".encode(encoding))
+                out = self.root / f"{encoding}.zip"
+                bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+                with zipfile.ZipFile(out) as bundle:
+                    self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games on <host>\nANYPS5_FULLSCREEN=1\n")
+
+    def test_missing_settings_file_is_left_out(self):
+        names = bug_report.make_bundle(self.report, self.root / "bundle.zip", settings_file=self.root / "absent.ini", **self.identity)
+        self.assertNotIn("anyps5-settings.ini", names)
+
     def test_ambiguous_or_nonfinite_report_does_not_create_bundle(self):
         cases = (
             ('{"run":{},"run":{"frames":5}}', "duplicate JSON"),
@@ -224,6 +248,29 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"run": {"note": "opened by <user>"}})
             self.assertEqual(bundle.read("anyps5.log").decode("utf-8"), "account <user>; sibling EXAMPLE-backup\n")
+
+    def test_bundle_preserves_report_keys_matching_hostname(self):
+        fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
+        report = json.loads(fixture.read_text(encoding="utf-8"))
+        expected = run_report_summary.triage_record(report)
+        for host in ("game.local", "run", "system", "recovered", "count"):
+            with self.subTest(host=host), patch.object(bug_report, "host_text", return_value="synthetic"):
+                report["stop"]["message"] = f"Stopped on {host}"
+                self.report.write_text(json.dumps(report), encoding="utf-8")
+                out = self.root / f"{host}.zip"
+                bug_report.make_bundle(self.report, out, home="/home/player", user="player", host=host)
+                with zipfile.ZipFile(out) as bundle:
+                    redacted = json.loads(bundle.read("anyps5-report.json"))
+                self.assertEqual(run_report_summary.triage_record(redacted), expected)
+                self.assertEqual(redacted["stop"]["message"], "Stopped on <host>")
+                self.assertEqual(redacted["shaders"], report["shaders"])
+
+        identity = dict(self.identity, host="game.local")
+        report["extra"] = [{"game": "game.local"}]
+        self.assertEqual(bug_report.redact_report(report, identity)["extra"], [{"<host>": "<host>"}])
+        report["extra"][0]["game.local"] = "duplicate"
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys after redaction"):
+            bug_report.redact_report(report, identity)
 
     def test_json_object_keys_are_redacted(self):
         report = {
@@ -354,8 +401,16 @@ class MainTests(unittest.TestCase):
     def run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bug_report.main(argv)
+            code = bug_report.main(["--settings-file", "", *argv])
         return code, out.getvalue(), err.getvalue()
+
+    def test_preview_lists_the_settings_file(self):
+        settings = self.root / "display.ini"
+        settings.write_text("ANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                        "--settings-file", str(settings), "--preview"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("anyps5-settings.ini (20 bytes)", out.splitlines())
 
     def test_preview_matches_archive_members_and_uncompressed_sizes(self):
         self.report.write_text(json.dumps({"game": {"titleId": "PPSA00001", "name": "Mon titre"},

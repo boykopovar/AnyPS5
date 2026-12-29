@@ -2914,7 +2914,40 @@ static void CheckScanPushbackAcrossRefills() {
     }
 }
 
+void CheckReadsAfterEndOfFile(const char* path) {
+    const auto readers = std::to_array<std::pair<const char*, bool (*)(FileStream*)>>({
+        {"fgetc", [](FileStream* stream) { return fgetc_nid_postfix(stream) != EOF; }},
+        {"getc_unlocked", [](FileStream* stream) { return getc_unlocked_nid_postfix(stream) != EOF; }},
+        {"fgets", [](FileStream* stream) { char line[8]{}; return fgets_nid_postfix(line, sizeof(line), stream) != nullptr; }},
+        {"fread", [](FileStream* stream) { char block[8]{}; return fread_nid_postfix(block, 1, sizeof(block), stream) != 0; }},
+        {"fread of more than a buffer", [](FileStream* stream) { std::vector<char> block(1 << 17); return fread_nid_postfix(block.data(), 1, block.size(), stream) != 0; }},
+    });
+    for (const auto& [name, read] : readers) {
+        FileStream* const writer = fopen_nid_postfix(path, "wb");
+        Require(writer && fputs_nid_postfix("one", writer) >= 0 && fflush_nid_postfix(writer) == 0, name);
+        FileStream* const reader = fopen_nid_postfix(path, "rb");
+        std::array<char, 16> buffer{};
+        Require(reader && fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 3 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("two", writer) >= 0 && fflush_nid_postfix(writer) == 0, name);
+        *__error_nid_postfix() = 71;
+        Require(!read(reader) && feof_nid_postfix(reader) != 0 && ferror_nid_postfix(reader) == 0 && *__error_nid_postfix() == 71, name);
+        Require(ungetc_nid_postfix('x', reader) == 'x' && feof_nid_postfix(reader) == 0 && fgetc_nid_postfix(reader) == 'x', name);
+        Require(fgetc_nid_postfix(reader) == 't', name);
+        Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 2 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("three", writer) >= 0 && fflush_nid_postfix(writer) == 0 && !read(reader), name);
+        clearerr_nid_postfix(reader);
+        Require(fgetc_nid_postfix(reader) == 't' && fread_nid_postfix(buffer.data(), 1, buffer.size(), reader) == 4 && feof_nid_postfix(reader) != 0, name);
+        Require(fputs_nid_postfix("four", writer) >= 0 && fflush_nid_postfix(writer) == 0 && !read(reader), name);
+        Require(fseek_nid_postfix(reader, 0, SEEK_CUR) == 0 && fgetc_nid_postfix(reader) == 'f', name);
+        Require(fclose_nid_postfix(reader) == 0 && fclose_nid_postfix(writer) == 0, name);
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[2], "--end-of-file") == 0) {
+        CheckReadsAfterEndOfFile(argv[1]);
+        return 0;
+    }
     if (argc == 3 && std::strcmp(argv[2], "--freopen-standard-owner-child") == 0) return FreopenStandardOwnerChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-aliases-child") == 0) return FreopenAliasesChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-child") == 0) return FcloseallChild(argv[1]);
@@ -2981,7 +3014,18 @@ int main(int argc, char** argv) {
     Require(std::strcmp(buffer.data(), payload) == 0);
     Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0);
     ExpectFault([&] { fputs_nid_postfix(nullptr, stream); }, "fputs_nid_postfix");
-    ExpectException([&] { fwrite_nid_postfix(nullptr, 1, sizeof(payload), stream); });
+    for (const std::size_t bytes : {std::size_t{4}, std::size_t{0x20000}}) {
+        Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectFault([&] { fread_nid_postfix(nullptr, 1, bytes, stream); }, "fread_nid_postfix");
+        Require(fseek_nid_postfix(stream, 0, SEEK_END) == 0);
+        ExpectFault([&] { fwrite_nid_postfix(nullptr, 1, bytes, stream); }, "fwrite_nid_postfix");
+    }
+    errno = 777;
+    Require(fread_nid_postfix(nullptr, 0, 4, stream) == 0 && fread_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
+    Require(fwrite_nid_postfix(nullptr, 0, 4, stream) == 0 && fwrite_nid_postfix(nullptr, 4, 0, nullptr) == 0 && errno == 777);
+    Require(ftell_nid_postfix(stream) == static_cast<long>(expectedSize) && ferror_nid_postfix(stream) == 0);
+    ExpectFault([&] { fread_nid_postfix(buffer.data(), 1, 4, nullptr); }, "fread_nid_postfix");
+    ExpectFault([&] { fwrite_nid_postfix(buffer.data(), 1, 4, nullptr); }, "fwrite_nid_postfix");
     errno = 0;
     Require(fread_nid_postfix(buffer.data(), 2, SIZE_MAX / 2 + 1, stream) == 0 && errno == EINVAL && ferror_nid_postfix(stream) == 0);
     errno = 0;
@@ -2994,7 +3038,9 @@ int main(int argc, char** argv) {
     ExpectException([] { fputs_nid_postfix("invalid stream", nullptr); });
     errno = 777;
     Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
-    ExpectException([] { fopen_nid_postfix("file", nullptr); });
+    ExpectFault([] { fopen_nid_postfix("file", nullptr); }, "fopen_nid_postfix");
+    ExpectFault([] { fopen_nid_postfix(nullptr, nullptr); }, "fopen_nid_postfix");
+    ExpectFault([] { fopen_nid_postfix("file", reinterpret_cast<const char*>(std::uintptr_t{0x10})); }, "fopen_nid_postfix");
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);

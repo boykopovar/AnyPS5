@@ -453,8 +453,17 @@ std::int32_t SyncStatus(SceFiosOp op) {
 std::int64_t SyncCount(SceFiosOp op) {
     if (op < 0) return op;
     Completion completion;
-    if (!SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
+    return SyncWait(op, completion) ? TransferCount(completion) : SCE_FIOS_ERROR_BAD_OP;
+}
+
+std::int64_t TransferCount(const Completion& completion) {
+    return completion.error == SCE_FIOS_OK || completion.error == SCE_FIOS_ERROR_EOF ? completion.result : completion.error;
+}
+
+void CompleteRead(Completion& completion, std::int64_t count, std::uint64_t length) {
+    if (count < 0) completion.error = static_cast<std::int32_t>(count);
+    else if (count == 0 && length != 0) completion.error = SCE_FIOS_ERROR_EOF;
+    else completion.result = count;
 }
 
 bool SyncWait(SceFiosOp op, Completion& completion) {
@@ -531,8 +540,7 @@ bool OpDoneLocked(const std::shared_ptr<Op>& found, SceFiosOp op) {
 bool OpDone(SceFiosOp op) {
     const std::lock_guard lock(Global().mutex);
     const auto found = FindOp(Global(), op);
-    if (!found) return false;
-    return OpDoneLocked(found, op);
+    return !found || OpDoneLocked(found, op);
 }
 
 bool DeleteOp(SceFiosOp op) {
@@ -639,6 +647,15 @@ bool OpError(SceFiosOp op, std::int32_t& error) {
     const auto found = FindOp(Global(), op);
     if (!found) return false;
     error = (found->done || found->ioDone) ? found->error : 1;
+    return true;
+}
+
+bool OpErrorAndPath(SceFiosOp op, std::int32_t& error, std::string& path) {
+    const std::lock_guard lock(Global().mutex);
+    const auto found = FindOp(Global(), op);
+    if (!found) return false;
+    error = (found->done || found->ioDone) ? found->error : 1;
+    path = found->path;
     return true;
 }
 

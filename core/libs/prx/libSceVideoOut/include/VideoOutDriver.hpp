@@ -78,11 +78,13 @@ static_assert(offsetof(VideoOutOpenParam, affinity) == 16);
 
 static constexpr int VIDEO_OUT_BUFFER_NUM_MAX = 16;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX = 4;
-static constexpr int VIDEO_OUT_NUM_MAX = 4;
+static constexpr int VIDEO_OUT_NUM_MAX = 5;
+static constexpr int VIDEO_OUT_HMD_HANDLE = 4;
 static constexpr std::size_t VIDEO_OUT_FLIP_QUEUE_CAPACITY = 16;
 
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED = 0;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED = 1;
+static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2 = 16;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE = 0;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY = 8;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR = 7;
@@ -142,6 +144,7 @@ struct BufferAttributeGroup {
     int category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
     bool occupied = false;
     bool ps4 = false;
+    bool hmd2 = false;
     uint32_t ps4Pitch = 0;
 };
 
@@ -292,6 +295,7 @@ public:
     int Open(int busType);
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
+    std::shared_ptr<VideoOutConfig> FindConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);

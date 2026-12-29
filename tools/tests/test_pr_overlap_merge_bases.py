@@ -14,7 +14,7 @@ MAIN_FILES = [f"main{index}.txt" for index in range(5)]
 
 def run(*args, date="2026-01-01T00:00:00"):
     env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", *args],
                           capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
@@ -171,6 +171,63 @@ class PrerequisiteHistoryTests(HistoryTests):
         self.assertIsNotNone(pr["tree"])
         self.assertEqual(pr["files"], set())
         self.assertEqual(pr["added_exports"], {})
+
+
+class BatchDiffTests(HistoryTests):
+    EXPORT = "core/libs/prx/libSceFoo/Export.cpp"
+
+    @classmethod
+    def create_history(cls):
+        run("init", "-q")
+        write("shared.txt", "one\n")
+        write(cls.EXPORT, "int sceFooA() { return 0; }\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "root")
+        root = run("rev-parse", "HEAD")
+        run("branch", "base", root)
+        commit(root, "edit", {"shared.txt": "two\f\n" + "0" * 40 + "\n", "0" * 40: "hex name\n",
+                              cls.EXPORT: "int sceFooA() { return 0; }\nint sceFooB() { return 1; }\n"})
+        run("branch", "edit")
+        run("checkout", "-q", "--detach", root)
+        Path(cls.EXPORT).unlink()
+        write("core/libs/prx/libSceBar/Export.cpp", "int sceFooA() { return 0; }\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "move")
+        run("branch", "move")
+        run("branch", "same", root)
+        old = ["return 0;", "int sceFooA();", "return 0;", "}", "return 0;", "x++;", "}", "{", "int sceFooB();", "{"]
+        new = old[:5] + ["int sceFooB();", "x++;", "x++;", "{", "}", "{", "int sceFooB();", "{"]
+        run("branch", "lines-old", commit(root, "lines old", {cls.EXPORT: "\n".join(old) + "\n"}))
+        run("branch", "lines-new", commit("lines-old", "lines new", {cls.EXPORT: "\n".join(new) + "\n"}))
+
+    def test_one_batched_call_returns_each_pair_diff(self):
+        pairs = [("base", "edit"), ("base", "same"), ("base", "move"), (run("rev-parse", "edit"), "base")]
+        cases = [(("--name-status", "--no-renames", "-z"), ("--name-status", "--no-renames", "-z")),
+                 (("-p", "--find-renames", "-l1000", "-U0", "--no-color", "--", *pr_overlap.EXPORT_PATHS),
+                  ("--find-renames", "-l1000", "-U0", "--no-color"))]
+        for batch, single in cases:
+            with self.subTest(batch=batch[0]):
+                separate = [pr_overlap.git("diff", *single, old, new, *batch[batch.index("--"):] if "--" in batch else ())
+                            for old, new in pairs]
+                self.assertEqual(pr_overlap.diff_many(pairs, *batch), separate)
+                self.assertTrue(all(separate[index] for index in (0, 2, 3)))
+                self.assertEqual(separate[1], "")
+
+    def test_batched_patches_follow_the_configured_algorithm_and_textconv(self):
+        pairs = [("lines-old", "lines-new")]
+        patch = ("--find-renames", "-l1000", "-U0", "--no-color")
+        plain = pr_overlap.diff_many(pairs, "-p", *patch, "--", *pr_overlap.EXPORT_PATHS)
+        for config, attributes in ((("diff.algorithm", "patience"), ""),
+                                   (("diff.upper.textconv", "sed s/int/INT/g"), "*.cpp diff=upper\n")):
+            with self.subTest(config=config[0]):
+                run("config", *config)
+                write(".git/info/attributes", attributes)
+                separate = pr_overlap.git("diff", *patch, *pairs[0], "--", *pr_overlap.EXPORT_PATHS)
+                self.assertNotEqual(separate, plain[0])
+                self.assertEqual(pr_overlap.diff_many(pairs, "-p", *pr_overlap.patch_options(), *patch, "--",
+                                                      *pr_overlap.EXPORT_PATHS), [separate])
+                run("config", "--unset", config[0])
+                write(".git/info/attributes", "")
 
 
 if __name__ == "__main__":

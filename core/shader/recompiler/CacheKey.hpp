@@ -63,6 +63,7 @@ public:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         std::uint64_t hash = 0xcbf29ce484222325ull;
         for (const auto value : key) {
             hash ^= value;
@@ -110,6 +111,7 @@ private:
         appendFallbacks(key, request);
         appendMesh(key, request);
         appendTessellation(key, request);
+        appendImageSelectors(key, request);
         append(key, request.target);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
@@ -153,6 +155,10 @@ private:
             append(key, parameter.sourceLocation);
             append(key, parameter.perVertex);
         }
+    }
+
+    static void appendImageSelectors(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+        if (request.graphics && request.graphics->specializedImageSelectors) append(key, 0x73656c6563746f72ull);
     }
 
     static void appendTessellation(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
@@ -382,6 +388,10 @@ private:
         append(key, value.mesh);
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
+        if (value.texelOffsetLimits != TexelOffsetLimits{}) {
+            for (const auto limit : {value.texelOffsetLimits.minSample, value.texelOffsetLimits.maxSample, value.texelOffsetLimits.minGather, value.texelOffsetLimits.maxGather}) append(key, static_cast<std::uint32_t>(limit));
+            append(key, std::bit_cast<std::uint32_t>(value.texelOffsetLimits.maxLodBias));
+        }
         append(key, value.srgbDecodeFormats);
         append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
@@ -419,6 +429,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
@@ -427,6 +438,7 @@ private:
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
         if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
         append(key, value.inlineNanRepairs);

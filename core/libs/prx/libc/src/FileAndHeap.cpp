@@ -27,6 +27,7 @@
 #include <io.h>
 #include <windows.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <fcntl.h>
@@ -112,8 +113,10 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     const auto filename = HostOpenName(path);
     if (!filename) return -1;
-    const auto handle = CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
-        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto handle = File::RetryWhileHeld([&] {
+        return CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
+            disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }, [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
@@ -772,8 +775,12 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 }
 
 FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string("fopen_nid_postfix") + ": " + FOPEN_MSG_NULL_ARG);
+    if (!mode) GuestFault_nid_no_patch("fopen_nid_postfix");
     [[maybe_unused]] const int callerErrno = errno;
+    char first = 0;
+    const bool readable = GuestCopyIn_nid_no_patch(&first, mode, sizeof(first));
+    errno = callerErrno;
+    if (!readable) GuestFault_nid_no_patch("fopen_nid_postfix");
     std::string modeText;
     if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
     const auto parsed = ParseFileMode(modeText);
@@ -982,6 +989,11 @@ void UnpinFileStream_nid_no_patch(FileStream* stream) {
             && !stream->_registered_nid_no_patch && stream->IsDynamic()) destroy = true;
     }
     if (destroy) delete stream;
+}
+
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream) {
+    const FileStreamOperation_nid_no_patch operation(stream);
+    return operation.Valid() && !operation.Open();
 }
 
 void RetireFileStream_nid_no_patch(FileStream* stream) {
@@ -1369,15 +1381,16 @@ static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t larg
 size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
+    if (!stream) GuestFault_nid_no_patch("fread_nid_postfix");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fread: null buffer");
+    if (!buffer) GuestFault_nid_no_patch("fread_nid_postfix");
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
     const GuestArena::HostWrite destination(buffer, bytes);
-    if (!destination.Open()) throw std::runtime_error("fread: buffer is not writable");
+    if (!destination.Open()) GuestFault_nid_no_patch("fread_nid_postfix");
     if (stream->IsRandomDevice()) {
         HostEntropy_nid_no_patch(buffer, bytes);
         stream->SyncStatus();
@@ -1385,7 +1398,7 @@ size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, Fil
     }
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
 #ifdef _WIN32
     const auto largest = stream->LargestRead(bytes);
     const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
@@ -1409,11 +1422,12 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
 
 size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size * count == 0) return 0;
+    if (!stream) GuestFault_nid_no_patch("fwrite_nid_postfix");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fwrite: null buffer");
+    if (!buffer) GuestFault_nid_no_patch("fwrite_nid_postfix");
     if (count > std::numeric_limits<std::size_t>::max() / size) return 0;
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
