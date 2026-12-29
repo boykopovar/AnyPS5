@@ -2330,11 +2330,11 @@ static std::vector<std::pair<std::uint64_t, std::uint64_t>> WrittenVolumeBytes(c
     return written;
 }
 
-static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip) {
+static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip, MultisampleStoreClaims& claims) {
     if (!MultisampleColorTargetOverlaps(resource.baseAddress, guestBytes)) return;
     const auto viewed = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
-    for (const auto& [begin, end] : WrittenStorageBytes(viewed, mip).bytes) ClaimMultisampleTargetStore(begin, end - begin);
-    for (const auto& [begin, end] : WrittenVolumeBytes(viewed, mip)) ClaimMultisampleTargetStore(begin, end - begin);
+    for (const auto& [begin, end] : WrittenStorageBytes(viewed, mip).bytes) claims.Claim(begin, end - begin);
+    for (const auto& [begin, end] : WrittenVolumeBytes(viewed, mip)) claims.Claim(begin, end - begin);
 }
 
 static GuestTextureResource storageViewWindow(const Context& context, const GuestTextureResource& requested) {
@@ -6465,9 +6465,11 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     }
     for (const auto& range : describedRanges) {
         if (!range.imageTable) {
-            if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip);
+            MultisampleStoreClaims claims;
+            if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip, claims);
             PublishMultisampleColorUnderGpuRead_nid_no_patch(range.address, static_cast<std::size_t>(range.bytes));
             RequireNoMultisampleColorTarget(range.address, static_cast<std::size_t>(range.bytes), "a cached image access");
+            claims.Commit();
         }
         if (!cpuWriters) continue;
         CompletePendingCpuWrites(context, range.address, static_cast<std::size_t>(range.bytes));
@@ -8431,7 +8433,8 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         // Images the shader only reads have nothing to store back.
         const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
         const bool stored = written;
-        if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip);
+        MultisampleStoreClaims storeClaims;
+        if (stored) claimStoredMultisampleMemory(context, resource, guestBytes, mip, storeClaims);
         // The same surface as the previous element: its image was just looked up and refreshed.
         if (sameAsPrevious && StorageDedupeEnabled()) {
             storageTextures.push_back(storageTextures.back());
@@ -8441,6 +8444,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             const StorageTexture::OverwriteScope overwrite(claim ? &*claim : nullptr);
             storageTextures.push_back(cachedStorageTexture(context, words, resource, mip, guestBytes, written));
         }
+        storeClaims.Commit();
         storageMips.push_back(mip);
         storageKeys.push_back({resource.dccAddress, resource.dccAlphaOnMsb});
         storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);

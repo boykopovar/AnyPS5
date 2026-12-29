@@ -276,8 +276,10 @@ void CheckStoredImage(AgcDriver::VulkanDevice& device, bool draw, ShaderRecompil
     requireGuarded("a 4x target drawn again after a fresh store is not guarded");
 }
 
-void CheckStoredVolume(AgcDriver::VulkanDevice& device, bool draw, std::uint32_t swizzle, std::uint32_t guardedBlock, bool stores, bool claimed) {
-    std::printf("checking a %s volume %s in swizzle mode %u over a 4x target in block %u\n", draw ? "draw" : "compute", stores ? "store" : "read", swizzle, guardedBlock);
+void CheckStoredVolume(AgcDriver::VulkanDevice& device, bool draw, std::uint32_t swizzle, const std::vector<std::uint32_t>& guardedBlocks, bool stores, bool claimed) {
+    std::printf("checking a %s volume %s in swizzle mode %u over a 4x target in each of the blocks", draw ? "draw" : "compute", stores ? "store" : "read", swizzle);
+    for (const auto guardedBlock : guardedBlocks) std::printf(" %u", guardedBlock);
+    std::puts("");
     constexpr std::uint32_t height = 48u;
     constexpr std::uint32_t depth = 40u;
     constexpr std::uint32_t blocks = 12u;
@@ -315,25 +317,35 @@ void CheckStoredVolume(AgcDriver::VulkanDevice& device, bool draw, std::uint32_t
     Require(resources->Reusable(), "the volume resources are not reusable");
     const auto revalidate = [&] { return draw ? resources->Revalidate(stages) : resources->Revalidate(shader); };
     Require(revalidate(), "the unchanged volume resources failed their initial proof");
-    const auto target = MultisampleTargetAt(address + guardedBlock * BlockBytes);
-    const auto drawTarget = [&] {
-        Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisample target over the volume has no view");
-        device.SubmitRecorded(true);
-        device.WaitIdle();
-        Require(HostOnly(target.address), "the 4x target drawn over the volume does not report host-only samples");
+    std::vector<ColorTarget> targets;
+    for (const auto guardedBlock : guardedBlocks) targets.push_back(MultisampleTargetAt(address + guardedBlock * BlockBytes));
+    const auto drawTargets = [&] {
+        for (const auto& target : targets) {
+            Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisample target over the volume has no view");
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            Require(HostOnly(target.address), "the 4x target drawn over the volume does not report host-only samples");
+        }
     };
-    drawTarget();
+    const auto requireGuarded = [&](const char* failure) {
+        for (const auto& target : targets) RequireColorGuard([&] { RequireNoMultisampleColorTarget(target.address, BlockBytes, "a CPU read"); }, failure);
+    };
+    const auto requireRetired = [&](const char* failure) {
+        for (const auto& target : targets) Require(!HostOnly(target.address), failure);
+    };
+    drawTargets();
     if (!claimed) {
         RequireColorGuard([&] { revalidate(); }, "a cached volume that writes no whole block of a 4x target's memory was accepted");
+        requireGuarded("a refused cached volume access left a 4x target claimed or retired");
         RequireColorGuard([&] { build(); }, "a fresh volume that writes no whole block of a 4x target's memory was accepted");
-        Require(HostOnly(target.address), "a refused volume access retired the 4x target");
+        requireGuarded("a refused fresh volume access left a 4x target claimed or retired");
         return;
     }
     Require(revalidate(), "a cached volume store over a 4x target's memory was refused");
-    Require(!HostOnly(target.address), "a 4x target that a cached volume store claimed is still guarded");
-    drawTarget();
+    requireRetired("a 4x target that a cached volume store claimed is still guarded");
+    drawTargets();
     static_cast<void>(build());
-    Require(!HostOnly(target.address), "a 4x target that a fresh volume store claimed is still guarded");
+    requireRetired("a 4x target that a fresh volume store claimed is still guarded");
 }
 
 void CheckMultisampleTable(AgcDriver::VulkanDevice& device) {
@@ -417,11 +429,13 @@ int main() {
             CheckStoredImage(*device, draw, {}, false);
             CheckStoredImage(*device, draw, {true}, true);
             for (const auto swizzle : {9u, 25u}) {
-                CheckStoredVolume(*device, draw, swizzle, 0u, true, true);
-                CheckStoredVolume(*device, draw, swizzle, 5u, true, true);
-                CheckStoredVolume(*device, draw, swizzle, 2u, true, false);
-                CheckStoredVolume(*device, draw, swizzle, 8u, true, false);
-                CheckStoredVolume(*device, draw, swizzle, 5u, false, false);
+                CheckStoredVolume(*device, draw, swizzle, {0u}, true, true);
+                CheckStoredVolume(*device, draw, swizzle, {5u}, true, true);
+                CheckStoredVolume(*device, draw, swizzle, {2u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {8u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {5u, 2u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {8u, 0u}, true, false);
+                CheckStoredVolume(*device, draw, swizzle, {5u}, false, false);
             }
         }
         CheckMultisampleTable(*device);
