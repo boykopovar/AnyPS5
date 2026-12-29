@@ -2383,6 +2383,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         unwatchHash.assign(trackedLayers, {});
         pendingMiss.assign(trackedLayers, BaselineMiss::None);
         layerRecorded.assign(trackedLayers, 0);
+        layerWritePosition.assign(trackedLayers, 0);
         layerPending.assign(trackedLayers, false);
         layerStored.assign(trackedLayers, false);
         if (trackedLayers == 1 && !blockUnits && descriptor.dccAddress == 0 && guestBytes != 0) blocksResolved.assign(static_cast<std::size_t>((descriptor.baseAddress + guestBytes - 1) / 65536 - descriptor.baseAddress / 65536 + 1), false);
@@ -5929,7 +5930,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendin
             }
         }
         if (const auto area = other->drawnArea(); area.rect) ranges = other->drawnSpans(area, ranges);
-        std::erase_if(ranges, [&](const auto& range) { return AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), other->writePosition, writePosition); });
+        std::erase_if(ranges, [&](const auto& range) {
+            const auto layer = std::min<std::uint64_t>(trackedLayers - 1, (range.first - descriptor.baseAddress) / trackedLayerBytes);
+            return AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), other->writePosition, layerWritePosition[layer]);
+        });
         newer.insert(newer.end(), ranges.begin(), ranges.end());
     }
     return newer;
@@ -6135,6 +6139,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     writePosition = position;
+    for (auto layer = first; layer < std::min(first + count, trackedLayers); ++layer) layerWritePosition[layer] = position;
     if (!drawingTarget) {
         pendingFromOthers = true;
         if (drawnListed) drawnWhole = true;

@@ -1114,6 +1114,7 @@ private:
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
     std::uint64_t writePosition = 0;
+    std::vector<std::uint64_t> layerWritePosition;
     std::uint64_t zeroForgetMarks = 0;
     std::uint64_t zeroForgetBegin = 0;
     std::uint64_t zeroForgetEnd = 0;
