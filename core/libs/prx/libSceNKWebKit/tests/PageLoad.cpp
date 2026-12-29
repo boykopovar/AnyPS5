@@ -703,6 +703,12 @@ void TestDocumentsThatStop() {
         {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
         {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
+        {"<p><meta http-equiv=refresh content='0;url=x'><frameset></frameset>", "the http-equiv refresh"},
+        {"<div><style>@import 'x';</style></div><frameset></frameset>", "the style text @import"},
+        {"<p><link rel=stylesheet href=x><frameset></frameset>", "the element link"},
+        {"<b><p><audio src=x></audio></b> <frameset></frameset>", "the element audio"},
+        {"<p><svg><image href=x /></svg><frameset></frameset>", "the element image"},
+        {"<p><title>a</title></p> <frameset></frameset>", "a title that a frameset removes"},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
@@ -710,6 +716,10 @@ void TestDocumentsThatStop() {
         scene.Turn();
         RequireEvents(scene, "");
     }
+    Scene scene("a frameset that replaces a body");
+    scene.Load("<title>x</title><div><p><b> </b><title>y</title><meta name=a content=b><link rel=icon href=x><style>p { color: red }</style><video></video></div><frameset></frameset>");
+    scene.Turn();
+    Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
 }
 
 void TestDocumentsThatNeedNothing() {
@@ -1371,7 +1381,13 @@ void TestRelatedPages() {
     second.Load("<title>x</title>");
     second.Turn();
     RequireEvents(second, std::string(kNextLoadCall) + kLoad);
+    const Owned frame(WKRetain(WKPageGetMainFrame(second.page)));
     WKPageClose(second.page);
+    std::string answers;
+    WKFrameGetMainResourceData(frame.Get(), &TakeAnswer, &answers);
+    WKFrameGetResourceData(frame.Get(), Address("https://example.test/other").Get(), &TakeAnswer, &answers);
+    WKFrameGetWebArchive(frame.Get(), &TakeAnswer, &answers);
+    Require(answers == " null null null");
     Require(!relatedPage());
     const Owned remaining(WKPageCopyRelatedPages(first.page));
     Require(WKArrayGetSize(remaining.Get()) == 0 && WKPageGetProcessIdentifier(first.page) != 0);
@@ -3547,11 +3563,76 @@ void TestCallsFromAnotherThread() {
     }
 }
 
+void APS5_VABI AddContents(const void* contents, const void* error, void* context) {
+    static_cast<Scene*>(context)->Add("contents " + Quoted(Owned(WKRetain(contents))) + (error ? " with an error" : ""));
+}
+
+void RunNested() {
+    struct Step {
+        static void APS5_VABI Run(void* context) {
+            if (--*static_cast<int*>(context)) WKRunLoopCallOnMainThread(&Run, context);
+            else WKRunLoopStopMain();
+        }
+    };
+    int turns = 20;
+    WKRunLoopCallOnMainThread(&Step::Run, &turns);
+    WKRunLoopRunMain();
+}
+
+void TestOrderOfMessagesFromAnotherThread() {
+    const auto load = [](const Scene& scene, const char* text) { WKPageLoadPlainTextString(scene.page, Text(text).Get()); };
+    const std::pair<const char*, Scene::Hook> calls[] = {
+        {"load", [&](Scene& scene) { load(scene, "1"); }},
+        {"two loads", [&](Scene& scene) { load(scene, "1"); load(scene, "2"); }},
+        {"load and question", [&](Scene& scene) { load(scene, "1"); WKPageGetContentsAsString(scene.page, &scene, &AddContents); }},
+        {"two loads and two questions", [&](Scene& scene) {
+            for (const char* text : {"1", "2"}) {
+                load(scene, text);
+                WKPageGetContentsAsString(scene.page, &scene, &AddContents);
+            }
+        }},
+        {"load and stop", [&](Scene& scene) { load(scene, "1"); WKPageStopLoading(scene.page); }},
+    };
+    const std::pair<const char*, Scene::Hook> callbacks[] = {
+        {"nested loop", [](Scene&) { RunNested(); }},
+        {"stop and nested loop", [](Scene& scene) { WKPageStopLoading(scene.page); RunNested(); }},
+        {"question and nested loop", [](Scene& scene) { WKPageGetContentsAsString(scene.page, &scene, &AddContents); RunNested(); }},
+        {"load and nested loop", [&](Scene& scene) { load(scene, "3"); RunNested(); }},
+        {"loads of another thread and nested loop", [&](Scene& scene) { OnAnotherThread([&] { load(scene, "3"); load(scene, "4"); }); RunNested(); }},
+        {"close and nested loop", [](Scene& scene) { WKPageClose(scene.page); RunNested(); }},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto event : {Start, Commit, Parsed}) {
+            for (const auto& [callName, call] : calls) {
+                for (const auto& [callbackName, callback] : callbacks) {
+                    const auto name = std::string(callName) + ", " + callbackName;
+                    Scene expected(name.c_str()), scene(name.c_str());
+                    for (auto* each : {&expected, &scene}) {
+                        each->hooks[event] = [&callback](Scene& at) {
+                            at.Add("nested");
+                            callback(at);
+                            at.Add("returned");
+                        };
+                    }
+                    call(expected);
+                    expected.Turn();
+                    OnAnotherThread([&] { call(scene); });
+                    scene.Turn();
+                    RequireEvents(scene, expected.TakeEvents());
+                    Require(PageText(scene.page) == PageText(expected.page));
+                }
+            }
+        }
+    }
+}
+
 void TestPolicyAnswersOfAnotherThread() {
     const std::pair<const char*, Scene::Hook> calls[] = {
         {"use", [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); }},
         {"ignore", [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); }},
         {"use and stop", [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); WKPageStopLoading(scene.page); }},
+        {"use and question", [](Scene& scene) { WKFramePolicyListenerUse(scene.listener); WKPageGetContentsAsString(scene.page, &scene, &AddContents); }},
         {"load inside the state client", [](Scene& scene) {
             scene.stateHooks[LoadingChanged] = [](Scene& at) { at.Load("<title>2</title>", "https://example.test/2"); };
             WKFramePolicyListenerIgnore(scene.listener);
@@ -3563,7 +3644,7 @@ void TestPolicyAnswersOfAnotherThread() {
             Scene expected(name), scene(name);
             for (auto* each : {&expected, &scene}) {
                 each->ListenToNavigation(true);
-                each->Load("<title>x</title>");
+                WKPageLoadPlainTextString(each->page, Text("x").Get());
                 each->Turn();
                 each->TakeEvents();
             }
@@ -3573,6 +3654,47 @@ void TestPolicyAnswersOfAnotherThread() {
             scene.Turn();
             RequireEvents(scene, expected.TakeEvents());
             Require(PageText(scene.page) == PageText(expected.page));
+        }
+    }
+}
+
+struct KeptListener {
+    explicit KeptListener(const void* page) {
+        WKPageNavigationClientV3 client{};
+        client.base = {3, this};
+        client.decidePolicyForNavigationAction = &Keep;
+        WKPageSetPageNavigationClient(page, &client.base);
+    }
+
+    static void APS5_VABI Keep(const void*, const void*, const void* listener, const void*, const void* clientInfo) {
+        const_cast<KeptListener*>(static_cast<const KeptListener*>(clientInfo))->listener = WKRetain(listener);
+    }
+
+    void Use() { WKFramePolicyListenerUse(Owned(std::exchange(listener, nullptr)).Get()); }
+
+    const void* listener = nullptr;
+};
+
+void TestBlobsAllowedByAnotherThread() {
+    currentScene = "blob allowed by another thread";
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& [address, expected] : {std::pair{"blob:https://a.test/2", "no error"}, std::pair{"blob:https://b.test/2", kSwapStop}}) {
+            const SwappingContext context;
+            const auto view = context.Open();
+            const auto* page = WKViewGetPage(view.Get());
+            KeptListener kept(page);
+            WKPageLoadHTMLString(page, Text("<title>1</title>").Get(), Address("https://a.test/1").Get());
+            RunUntilIdle();
+            kept.Use();
+            RunUntilIdle();
+            WKPageLoadHTMLString(page, Text("<title>2</title>").Get(), Address(address).Get());
+            RunUntilIdle();
+            std::string stop;
+            OnAnotherThread([&] { stop = Stopped([&] { kept.Use(); }); });
+            Require(stop == expected);
+            RunUntilIdle();
+            Require(Quoted(Owned(WKPageCopyTitle(page))) == (stop == kSwapStop ? "'1'" : "'2'"));
         }
     }
 }
@@ -3736,6 +3858,88 @@ void TestStateClientOfAnotherThread() {
     }
 }
 
+void TestContentsThatStopForAnotherThread() {
+    constexpr const char* stop = "WKPageGetContentsAsString not implemented";
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const bool isMarkup : {true, false}) {
+            Scene scene("contents that stop for another thread");
+            const auto* group = WKPageGetPageGroup(scene.page);
+            const auto addStyle = [&] { WKPageGroupAddUserStyleSheet(group, Text("p { color: red }").Get(), nullptr, nullptr, nullptr, 0); };
+            const auto ask = [&] { WKPageGetContentsAsString(scene.page, &scene, &AddContents); };
+            if (isMarkup) scene.Load("<p>x");
+            else WKPageLoadPlainTextString(scene.page, Text("x").Get());
+            if (!isMarkup) addStyle();
+            scene.Turn();
+            scene.TakeEvents();
+            Require(Stopped(ask) == stop);
+            OnAnotherThread(ask);
+            Require(Stopped([&] { scene.Turn(); }) == stop);
+            scene.Turn();
+            RequireEvents(scene, "");
+            if (isMarkup) continue;
+
+            OnAnotherThread(ask);
+            WKPageGroupRemoveAllUserStyleSheets(group);
+            scene.Turn();
+            RequireEvents(scene, "\ncontents 'x'");
+            ask();
+            addStyle();
+            Require(Stopped([&] { scene.Turn(); }) == stop);
+            WKPageGroupRemoveAllUserStyleSheets(group);
+            scene.Turn();
+            RequireEvents(scene, "");
+        }
+    }
+}
+
+struct ContentsCounter {
+    static void APS5_VABI Take(const void* contents, const void* error, void* context) {
+        Require(_ZN3WTF13isMainRunLoopEv() && contents);
+        auto& counter = *static_cast<ContentsCounter*>(context);
+        const auto text = Utf8(contents);
+        Require(text.empty() || (!error && text.size() == 4000 && text.find_first_not_of(text[0]) == std::string::npos));
+        if (!text.empty()) ++counter.answers;
+        --counter.open;
+    }
+
+    std::atomic<int> open{0};
+    int answers = 0;
+};
+
+void TestContentsDuringLoads() {
+    const Owned texts[] = {Text(std::string(4000, 'a').c_str()), Text(std::string(4000, 'b').c_str())};
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        Scene scene("contents during loads");
+        WKPageSetPageStateClient(scene.page, nullptr);
+        WKPageSetPageNavigationClient(scene.page, nullptr);
+        WKPageLoadPlainTextString(scene.page, texts[0].Get());
+        RunUntilIdle();
+        ContentsCounter counter;
+        std::atomic<bool> isDone{false};
+        std::thread other([&] {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+            while (std::chrono::steady_clock::now() < end) {
+                if (counter.open > 50) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                ++counter.open;
+                WKPageGetContentsAsString(scene.page, &counter, &ContentsCounter::Take);
+            }
+            isDone = true;
+        });
+        for (int load = 1; !isDone; ++load) {
+            WKPageLoadPlainTextString(scene.page, texts[load % 2].Get());
+            RunUntilIdle();
+        }
+        other.join();
+        RunUntilIdle();
+        Require(!counter.open && counter.answers > 0);
+    }
+}
+
 struct QuietScene : Scene {
     QuietScene() : Scene("loads of two threads") {
         WKPageSetPageStateClient(page, nullptr);
@@ -3856,8 +4060,12 @@ int main() {
     TestAnswersAtAProcessStart();
     TestCallsThatStop();
     TestCallsFromAnotherThread();
+    TestOrderOfMessagesFromAnotherThread();
     TestPolicyAnswersOfAnotherThread();
+    TestBlobsAllowedByAnotherThread();
     TestStopsOfAnotherThread();
+    TestContentsThatStopForAnotherThread();
+    TestContentsDuringLoads();
     TestDocumentsLeftByAnotherThread();
     TestStateClientOfAnotherThread();
     TestLoadsOfTwoThreads();
