@@ -386,6 +386,22 @@ bool IsDotOrDotDot(std::string_view path) {
     return component == "." || component == "..";
 }
 
+#ifdef _WIN32
+std::error_code ReplaceEmptyDirectory(const std::filesystem::path& source, const std::filesystem::path& destination, const std::error_code& refused) {
+    static std::atomic<std::uint64_t> next{0};
+    auto aside = destination;
+    aside += ".renameat-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(next.fetch_add(1));
+    if (RenameNative_nid_no_patch(destination, aside, false)) return refused;
+    if (RenameNative_nid_no_patch(source, destination, false)) {
+        const auto restored = RenameNative_nid_no_patch(aside, destination, false);
+        return restored ? restored : refused;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(aside, ignored);
+    return {};
+}
+#endif
+
 int RenamePath(const std::filesystem::path& source, const std::filesystem::path& destination) {
     namespace fs = std::filesystem;
     std::error_code error;
@@ -434,13 +450,13 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
             return error ? FilesystemError(error) : GuestEnotempty;
         }
     }
-    if (!sameFile && sourceIsDirectory && destinationIsDirectory) {
-        error.clear();
-        if (!fs::remove(destination, error)) return error ? FilesystemError(error) : GuestEio;
-    }
 #endif
 
     error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
+#ifdef _WIN32
+    if (error == std::error_code(ERROR_ACCESS_DENIED, std::system_category()) && !sameFile && sourceIsDirectory && destinationIsDirectory)
+        error = ReplaceEmptyDirectory(source, destination, error);
+#endif
     return error ? FilesystemError(error) : 0;
 }
 }
