@@ -1973,6 +1973,27 @@ void VerifyBindlessGcnGuestShaders() {
     }
 }
 
+void VerifyWideBufferStoresField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool wide : {false, true}) {
+        for (const bool gcn : {false, true}) {
+            for (const bool heap : {false, true}) {
+                RecompileRequest request{};
+                request.target.wideBufferStores = wide;
+                request.target.bindlessImages = heap;
+                if (gcn) request.gcnGuestShaders = true;
+                const auto encoded = serializer.Serialize(request);
+                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == wide);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.target.wideBufferStores == wide && replay.request.target.bindlessImages == heap);
+                Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 void VerifyDescriptorLimits() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2263,32 +2284,10 @@ void VerifyTargetOptionsField() {
     }
 }
 
-void VerifyWideBufferStoresField() {
-    using namespace ShaderRecompiler;
-    const RequestSerializer serializer;
-    for (const bool wide : {false, true}) {
-        for (const bool gcn : {false, true}) {
-            for (const bool heap : {false, true}) {
-                RecompileRequest request{};
-                request.target.wideBufferStores = wide;
-                request.target.bindlessImages = heap;
-                if (gcn) request.gcnGuestShaders = true;
-                const auto encoded = serializer.Serialize(request);
-                Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == wide);
-                const auto replay = serializer.Deserialize(encoded);
-                Require(replay.request.target.wideBufferStores == wide && replay.request.target.bindlessImages == heap);
-                Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
-                Require(serializer.Serialize(replay.request) == encoded);
-            }
-        }
-    }
-}
-
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyTargetOptionsField();
-    VerifyWideBufferStoresField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();
@@ -2305,5 +2304,6 @@ int main(int argc, char** argv) {
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     VerifySharedInt64AtomicsOption();
+    VerifyWideBufferStoresField();
     return VerifyVersion56Compatibility();
 }
