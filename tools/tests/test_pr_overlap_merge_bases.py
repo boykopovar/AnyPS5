@@ -14,7 +14,7 @@ MAIN_FILES = [f"main{index}.txt" for index in range(5)]
 
 def run(*args, date="2026-01-01T00:00:00"):
     env = {**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", *args],
                           capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 

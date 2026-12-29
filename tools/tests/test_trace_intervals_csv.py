@@ -134,6 +134,25 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertEqual(empty.returncode, 0, empty.stderr)
             self.assertEqual(len(list(csv.reader(io.StringIO(empty.stdout.decode())))), 1)
 
+    def test_present_ranges_are_opt_in_and_blank_without_window_metadata(self):
+        first = interval_line(0, 30, 20, 5)
+        second = interval_line(30, 60, 20, 5)
+        second["window"]["first_present"] = first["presents"]
+        without_window = interval_line(60, 90, 20, 5)
+        del without_window["window"]
+        records = [first, second, without_window]
+        result = trace_digest.digest_intervals(records)
+        default = trace_intervals_csv.render(result)
+        self.assertEqual(csv.DictReader(io.StringIO(default)).fieldnames, list(trace_intervals_csv.COLUMNS))
+        rows = list(csv.DictReader(io.StringIO(trace_intervals_csv.render(result, present_ranges=True, records=records))))
+        self.assertEqual(list(rows[0])[-2:], ["first_present", "end_present_exclusive"])
+        self.assertEqual([(row["first_present"], row["end_present_exclusive"]) for row in rows],
+                         [("0", str(first["presents"])),
+                          (str(first["presents"]), str(first["presents"] + second["presents"])),
+                          ("", "")])
+        self.assertEqual({key: value for key, value in rows[0].items() if key not in trace_intervals_csv.PRESENT_RANGE_COLUMNS},
+                         {key: value for key, value in next(csv.DictReader(io.StringIO(default))).items()})
+
     def test_require_complete_needs_a_recorded_drop_status_for_every_interval(self):
         first = interval_line(0, 30, 20, 5)
         second = interval_line(30, 60, 20, 5)

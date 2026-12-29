@@ -427,6 +427,31 @@ void TestFloats() {
         Require(s.stream.ios.state == (FailBit | EofBit));
     }
     {
+        TestStream s("1.0000000000000000001 -0x1p-3q");
+        long double a = 0.0L;
+        long double b = 0.0L;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(&s.stream, &a);
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(&s.stream, &b);
+        Require(a == 1.0000000000000000001L && b == -0.125L);
+        Require(static_cast<double>(a) == 1.0 && a != 1.0L);
+        Require(s.stream.ios.state == 0);
+        Require(s.NextChar() == 'q');
+    }
+    {
+        TestStream s("1e5000");
+        long double value = 1.0L;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(&s.stream, &value);
+        Require(std::isinf(value) && value > 0.0L);
+        Require(s.stream.ios.state == (FailBit | EofBit));
+    }
+    {
+        TestStream s("q");
+        long double value = 9.0L;
+        _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(&s.stream, &value);
+        Require(value == 0.0L);
+        Require(s.stream.ios.state == FailBit);
+    }
+    {
         TestStream s("-1e50");
         float f = 1.0f;
         _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix(&s.stream, &f);

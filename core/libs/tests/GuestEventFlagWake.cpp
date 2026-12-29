@@ -269,7 +269,38 @@ static void RequireGuestErrno() {
     *__error_nid_postfix() = saved;
 }
 
+static void RequireRetiredFlagsStayInvalid(bool shared) {
+    KernelEventFlag owner{};
+    if (shared) Require(sceKernelCreateEventFlag(&owner, "reopen", 0x100, 1, nullptr) == SCE_OK);
+    auto create = [&](KernelEventFlag& flag) {
+        if (shared) Require(sceKernelOpenEventFlag(&flag, "reopen") == SCE_OK);
+        else Require(sceKernelCreateEventFlag(&flag, "replace", 0, 1, nullptr) == SCE_OK);
+    };
+    auto retire = [&](KernelEventFlag flag) {
+        Require((shared ? sceKernelCloseEventFlag(flag) : sceKernelDeleteEventFlag(flag)) == SCE_OK);
+    };
+    std::array<KernelEventFlag, 64> retired{}, live{};
+    for (auto& flag : retired) create(flag);
+    for (int i = 0; i < 8; ++i) {
+        for (auto flag : retired) retire(flag);
+        for (auto& flag : live) create(flag);
+        std::uint64_t result{};
+        for (auto flag : retired) {
+            Require(sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND | EVF_WAITMODE_CLEAR_ALL, &result) == SCE_KERNEL_ERROR_ESRCH);
+        }
+        for (auto flag : live) {
+            Require(sceKernelPollEventFlag(flag, 1, EVF_WAITMODE_AND, &result) == SCE_OK);
+            Require(result == 1);
+        }
+        retired.swap(live);
+    }
+    for (auto flag : retired) retire(flag);
+    if (shared) Require(sceKernelDeleteEventFlag(owner) == SCE_OK);
+}
+
 int main() {
+    RequireRetiredFlagsStayInvalid(false);
+    RequireRetiredFlagsStayInvalid(true);
     for (int round = 0; round < 20; ++round) {
         RequireEachSetReleasesOnlyItsWaiter();
         RequireAndWaiterWaitsForEveryBit();
