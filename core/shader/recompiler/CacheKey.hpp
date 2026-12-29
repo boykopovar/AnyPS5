@@ -388,6 +388,10 @@ private:
         append(key, value.mesh);
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
+        if (value.texelOffsetLimits != TexelOffsetLimits{}) {
+            for (const auto limit : {value.texelOffsetLimits.minSample, value.texelOffsetLimits.maxSample, value.texelOffsetLimits.minGather, value.texelOffsetLimits.maxGather}) append(key, static_cast<std::uint32_t>(limit));
+            append(key, std::bit_cast<std::uint32_t>(value.texelOffsetLimits.maxLodBias));
+        }
         append(key, value.srgbDecodeFormats);
         append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
@@ -425,6 +429,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
@@ -433,6 +438,7 @@ private:
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
         if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
         append(key, value.inlineNanRepairs);

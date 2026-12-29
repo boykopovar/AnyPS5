@@ -60,10 +60,10 @@ enum class ObjectType : std::uint32_t {
     ContentWorld,
     ContextMenuListener,
     CustomHeaderFields,
-    DataTask,
+    InternalDebugFeature,
     DebuggableInfo,
     Download,
-    Feature,
+    ExperimentalFeature,
     FormSubmissionListener,
     Frame,
     FrameInfo,
@@ -123,7 +123,6 @@ enum class ObjectType : std::uint32_t {
     WebsitePolicies,
     WindowFeatures,
     MediaKeySystemPermissionCallback,
-    QueryPermissionResultCallback,
     Bundle,
     BundleBackForwardList,
     BundleBackForwardListItem,
@@ -132,6 +131,7 @@ enum class ObjectType : std::uint32_t {
     BundleFrame,
     BundleHitTestResult,
     BundleInspector,
+    BundleNavigationAction,
     BundleNodeHandle,
     BundlePage,
     BundlePageBanner,
@@ -156,7 +156,9 @@ public:
     virtual ObjectType Type() const = 0;
     void Ref() const { references.fetch_add(1, std::memory_order_relaxed); }
     void Deref() const {
-        if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+        if (references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        references.store(1, std::memory_order_relaxed);
+        delete this;
     }
 
 private:
@@ -229,9 +231,7 @@ T* CastOrNull(const void* ref, const char* function) {
     return ref ? Cast<T>(ref, function) : nullptr;
 }
 
-inline std::uint32_t TypeID(ObjectType type) {
-    return static_cast<std::uint32_t>(type);
-}
+std::uint32_t TypeID(ObjectType type);
 
 template<typename T>
 const void* ToRef(Retained<T> object) {
