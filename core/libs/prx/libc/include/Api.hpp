@@ -886,6 +886,8 @@ std::int64_t APS5_VABI __absvdi2_nid_postfix(std::int64_t value);
 Int128 APS5_VABI __absvti2_nid_postfix(Int128 value);
 int APS5_VABI getifaddrs_nid_postfix(GuestInterfaceAddress** list);
 void APS5_VABI freeifaddrs_nid_postfix(GuestInterfaceAddress* list);
+std::uint32_t APS5_VABI if_nametoindex_nid_postfix(const char* name);
+char* APS5_VABI if_indextoname_nid_postfix(std::uint32_t index, char* name);
 int APS5_VABI isupper_nid_postfix(int c);
 int APS5_VABI islower_nid_postfix(int c);
 int APS5_VABI isalpha_nid_postfix(int c);
