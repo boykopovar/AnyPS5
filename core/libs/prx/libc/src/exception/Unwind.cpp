@@ -110,7 +110,7 @@ Word ResolveStub(Word personality) {
 static _Unwind_Reason_Code CallHostCxxPersonality(_Unwind_Action actions, _Unwind_Exception* exception, _Unwind_Context* context) {
     const auto result = __gxx_personality_v0_nid_postfix(1, actions, exception->exception_class, exception, context);
     if (result == _URC_INSTALL_CONTEXT && (actions & _UA_HANDLER_FRAME) && LibcException::Native(exception->exception_class))
-        LibcException::RecordHostCatch(LibcException::FromUnwind(exception));
+        context->registers[0] = reinterpret_cast<Word>(LibcException::RecordHostCatch(LibcException::FromUnwind(exception)));
     return result;
 }
 #endif

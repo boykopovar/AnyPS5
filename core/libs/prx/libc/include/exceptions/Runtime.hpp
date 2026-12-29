@@ -72,7 +72,9 @@ bool APS5_VABI DynamicCastTypeInfo(const __cxxabiv1::__class_type_info* self, st
                                    const __cxxabiv1::__class_type_info* source, const void* sourceObject,
                                    __cxxabiv1::__class_type_info::__dyncast_result& result);
 #ifdef __APPLE__
-void RecordHostCatch(Header* header);
+_Unwind_Exception* RecordHostCatch(Header* header);
+bool HostHoldsGuestException();
+[[noreturn]] void RethrowHostCatch();
 #endif
 void Release(void*);
 [[noreturn]] void Terminate();
