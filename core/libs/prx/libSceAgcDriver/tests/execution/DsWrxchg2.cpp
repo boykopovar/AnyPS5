@@ -154,7 +154,7 @@ void CheckRejections(AgcDriver::VulkanDevice& device) {
     Reject(device, DestinationOverflow, "DS write exchange destination register range overflow");
 }
 
-void RunOverlap(AgcDriver::VulkanDevice& device, std::uint32_t threads, std::uint32_t waveSize, bool memoryBarriers, const char* label) {
+void RunOverlap(AgcDriver::VulkanDevice& device, std::uint32_t threads, std::uint32_t waveSize, bool memoryBarriers, bool spannedWaves, const char* label, bool wideSubgroups = false) {
     OverlapOutput.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size()));
@@ -164,8 +164,9 @@ void RunOverlap(AgcDriver::VulkanDevice& device, std::uint32_t threads, std::uin
     const std::span<const std::uint32_t> code(OverlapRun);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, OverlapLdsDwords, {false, false, false}, false, 1};
-    auto target = device.Target();
+    auto target = wideSubgroups ? device.Target() : device.ComputeTarget(waveSize);
     target.waveLdsMemoryBarriers = memoryBarriers;
+    target.spannedWaves = target.spannedWaves && spannedWaves;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -251,11 +252,16 @@ int main() {
         Check();
         RunCoinciding(*device);
         CheckCoinciding();
-        RunOverlap(*device, 32u, 32u, false, "wave32-1w");
-        RunOverlap(*device, 64u, 32u, false, "wave32-2w");
-        RunOverlap(*device, 64u, 32u, true, "wave32-2w-membar");
-        RunOverlap(*device, 64u, 64u, false, "wave64-1w");
-        RunOverlap(*device, 128u, 64u, true, "wave64-2w-membar");
+        RunOverlap(*device, 32u, 32u, false, true, "wave32-1w");
+        RunOverlap(*device, 64u, 32u, false, true, "wave32-2w");
+        RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-membar");
+        if (device->Target().subgroupSize > 32u && !device->Target().waveLdsMemoryBarriers) {
+            RunOverlap(*device, 64u, 32u, false, true, "wave32-2w-wide", true);
+            RunOverlap(*device, 64u, 32u, true, true, "wave32-2w-wide-membar", true);
+        }
+        RunOverlap(*device, 64u, 64u, false, true, "wave64-1w");
+        RunOverlap(*device, 128u, 64u, true, true, "wave64-2w-membar");
+        RunOverlap(*device, 128u, 64u, true, false, "wave64-2w-membar-unspanned");
         CheckRejections(*device);
         std::puts("ds wrxchg2 tests passed");
         return 0;

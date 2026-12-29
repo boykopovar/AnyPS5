@@ -2577,7 +2577,7 @@ void EmitOrderedWriteExchangePair(SpirvValueEmitContext& ctx, const IrValue& fir
     state.module.EmitCapability(spv::CapabilityGroupNonUniform);
     state.module.EmitCapability(spv::CapabilityGroupNonUniformBallot);
     state.module.EmitCapability(spv::CapabilityGroupNonUniformShuffle);
-    const auto subgroupId = EmitSubgroupLocalInvocationId(state);
+    const auto subgroupId = EmitHostSubgroupLane(state, EmitSubgroupLocalInvocationId(state));
     const auto ballot = [&](std::uint32_t predicate) {
         const auto id = state.module.AllocateId();
         state.module.AddSubgroupBallot(TypeU32Vector(state, 4u), id, ConstantU32(state, spv::ScopeSubgroup), predicate);

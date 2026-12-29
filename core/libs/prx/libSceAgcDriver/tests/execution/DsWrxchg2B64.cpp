@@ -141,7 +141,7 @@ void CheckCoinciding() {
     }
 }
 
-void RunCoincidingTwoWave(AgcDriver::VulkanDevice& device, bool memoryBarriers) {
+void RunCoincidingTwoWave(AgcDriver::VulkanDevice& device, bool memoryBarriers, bool wideSubgroups = false) {
     constexpr std::uint32_t TwoWaveThreads = 64u;
     alignas(256) static std::array<std::uint32_t, TwoWaveThreads * Inputs> input64{};
     alignas(256) static std::array<std::uint32_t, TwoWaveThreads * Results> output64{};
@@ -157,7 +157,7 @@ void RunCoincidingTwoWave(AgcDriver::VulkanDevice& device, bool memoryBarriers) 
     const std::span<const std::uint32_t> code(code64);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{TwoWaveThreads, 1, 1}, LdsDwords, {false, false, false}, false, 1};
-    auto target = device.Target();
+    auto target = wideSubgroups ? device.Target() : device.ComputeTarget(32u);
     target.waveLdsMemoryBarriers = memoryBarriers;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
@@ -195,6 +195,10 @@ int main() {
         CheckCoinciding();
         RunCoincidingTwoWave(*device, false);
         RunCoincidingTwoWave(*device, true);
+        if (device->Target().subgroupSize > 32u && !device->Target().waveLdsMemoryBarriers) {
+            RunCoincidingTwoWave(*device, false, true);
+            RunCoincidingTwoWave(*device, true, true);
+        }
         CheckRejections(*device);
         std::puts("ds wrxchg2 b64 tests passed");
         return 0;
