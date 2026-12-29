@@ -45,7 +45,7 @@ std::string Text(const std::array<std::uint32_t, 3>& groups) {
     return std::to_string(groups[0]) + "x" + std::to_string(groups[1]) + "x" + std::to_string(groups[2]);
 }
 
-int Run(AgcDriver::VulkanDevice& device, std::uint32_t* block, std::array<std::uint32_t, 3> groups, bool wait = true, std::size_t slot = 0) {
+int Run(AgcDriver::VulkanDevice& device, std::uint32_t* block, std::array<std::uint32_t, 3> groups, bool wait = true, std::size_t slot = 0, std::array<std::uint32_t, 3> threadGroup = {}) {
     if (slot == 0) std::fill_n(Output, Threads, 0xdeadbeefu);
     std::memcpy(block + slot * 64, groups.data(), sizeof(groups));
     std::vector<std::uint32_t> userData(8, 0u);
@@ -62,7 +62,7 @@ int Run(AgcDriver::VulkanDevice& device, std::uint32_t* block, std::array<std::u
     };
     request.useCache = false;
     static const auto result = ShaderRecompiler::Recompile(request);
-    const auto outcome = device.DispatchIndirect(result,reinterpret_cast<std::uintptr_t>(block + slot * 64), {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    const auto outcome = device.DispatchIndirect(result, reinterpret_cast<std::uintptr_t>(block + slot * 64), {}, reinterpret_cast<std::uintptr_t>(code.data()), nullptr, nullptr, threadGroup);
     if (wait) device.WaitIdle();
     return outcome.cpuReason;
 }
@@ -154,8 +154,16 @@ int main(int argc, char** argv) {
             } else {
                 RequireOutput(0xdeadbeefu, "with " + Text(*over) + " groups");
                 Require(Recorder::TakeIndirectFault().empty(), "indirect dispatch limit: " + Text(*over) + " groups were reported without APS5_CHECK_GPU_INDIRECT");
+                const auto beforeSlice = Recorder::DispatchArgumentCounts();
                 Require(Run(*device, block, {1u, 1u, 1u}) == 0, "indirect dispatch limit: valid counts left the GPU path");
+                const auto afterSlice = Recorder::DispatchArgumentCounts();
+                Require(afterSlice.chunks - beforeSlice.chunks == 1 && afterSlice.slices - beforeSlice.slices == 1, "indirect dispatch limit: a GPU indirect dispatch did not take one slice of one dispatch argument ring chunk");
                 RequireOutput(7u, "with one group");
+                const auto beforeThreadSlice = Recorder::DispatchArgumentCounts();
+                Require(Run(*device, block, {1u, 1u, 1u}, true, 0, {1u, 1u, 1u}) == 0, "indirect dispatch limit: valid thread-dimension counts left the GPU path");
+                const auto afterThreadSlice = Recorder::DispatchArgumentCounts();
+                Require(afterThreadSlice.chunks - beforeThreadSlice.chunks == 1 && afterThreadSlice.slices - beforeThreadSlice.slices == 1, "indirect dispatch limit: a GPU thread-dimension indirect dispatch did not take one slice of one dispatch argument ring chunk");
+                RequireOutput(7u, "with one group and thread dimensions");
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

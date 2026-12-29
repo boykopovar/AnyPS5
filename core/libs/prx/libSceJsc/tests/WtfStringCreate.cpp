@@ -7,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using Jsc::WtfAbi::ASCIILiteral;
 using Jsc::WtfAbi::String;
@@ -302,6 +303,47 @@ void TestAppend() {
     atom.impl->hashAndFlags &= ~Jsc::WtfAbi::StringImplFlagAtom;
 }
 
+struct DestroyCall {
+    int calls;
+    const StringImpl* impl;
+    const StringImpl* replacedBy;
+};
+
+DestroyCall destroyCall;
+const String* destroyTarget;
+
+void RecordDestroy(StringImpl* impl) {
+    ++destroyCall.calls;
+    destroyCall.impl = impl;
+    destroyCall.replacedBy = destroyTarget->impl;
+}
+
+void TestRegisteredDestroy() {
+    for (const unsigned flags : {Jsc::WtfAbi::StringImplFlagSymbol, Jsc::WtfAbi::StringImplMaskBufferOwnership}) {
+        String text = Make8("text");
+        StringImpl* const impl = text.impl;
+        const unsigned plainFlags = impl->hashAndFlags;
+        impl->hashAndFlags |= flags;
+        Check(Throws<std::logic_error>([&] { _ZN3WTF6String6appendEh(&text, 's'); }), __LINE__);
+        Check(text.impl == impl && impl->refCount == 2, __LINE__);
+
+        destroyCall = {};
+        destroyTarget = &text;
+        RegisterStringDestroy_nid_no_patch(&RecordDestroy);
+        impl->refCount += 2;
+        _ZN3WTF6String6appendEh(&text, 's');
+        Check(!destroyCall.calls && impl->refCount == 2 && Equals8(text, "texts"), __LINE__);
+        String last(std::exchange(text.impl, impl));
+        _ZN3WTF6String6appendEh(&text, '!');
+        Check(destroyCall.calls == 1 && destroyCall.impl == impl && destroyCall.replacedBy == text.impl, __LINE__);
+        Check(Equals8(text, "text!") && Equals8(last, "texts"), __LINE__);
+        RegisterStringDestroy_nid_no_patch(nullptr);
+
+        impl->hashAndFlags = plainFlags;
+        const String restored(impl);
+    }
+}
+
 void TestInsertRemoveTruncate() {
     String text = Make8("ace");
     String b = Make8("b");
@@ -493,6 +535,7 @@ int main() {
     TestSimplifyWhiteSpace();
     TestConstructors();
     TestAppend();
+    TestRegisteredDestroy();
     TestInsertRemoveTruncate();
     TestSubstringAndStrip();
     TestSplit();

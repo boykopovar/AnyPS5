@@ -67,8 +67,10 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
 };
 
@@ -80,6 +82,7 @@ struct SpirvEmitInfo {
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool orderedAppend = false;
     bool anySubgroupSize = false;
     std::string keptPastUnreachable;
 };

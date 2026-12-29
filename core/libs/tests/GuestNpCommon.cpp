@@ -48,6 +48,17 @@ static bool expectRuntimeError(F operation, const char* message) {
     return expect(false, message);
 }
 
+template <typename F>
+static bool Faults(F operation, const char* function) {
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        const char* text = error.what();
+        return std::strstr(text, function) != nullptr && std::strstr(text, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static NpOnlineId onlineId(const char* text) {
     NpOnlineId id{};
     std::strncpy(id.data, text, sizeof(id.data));
@@ -402,8 +413,10 @@ static int testClock() {
     sceNpGetSdkVersionUInt(&sdkVersion);
     ok &= expect((sdkVersion >> 16) == 0x0100, "the numeric SDK version is not 1.00");
     errno = 71;
-    sceNpGetSdkVersion(reinterpret_cast<char*>(0x10));
-    sceNpGetNavSdkVersion(reinterpret_cast<char*>(0x10));
+    ok &= expect(Faults([] { sceNpGetSdkVersion(reinterpret_cast<char*>(0x10)); }, "sceNpGetSdkVersion"), "an unwritable SDK version output did not fault");
+    ok &= expect(Faults([] { sceNpGetSdkVersion(nullptr); }, "sceNpGetSdkVersion"), "a null SDK version output did not fault");
+    ok &= expect(Faults([] { sceNpGetNavSdkVersion(reinterpret_cast<char*>(0x10)); }, "sceNpGetNavSdkVersion"), "an unwritable nav SDK version output did not fault");
+    ok &= expect(Faults([] { sceNpGetNavSdkVersion(nullptr); }, "sceNpGetNavSdkVersion"), "a null nav SDK version output did not fault");
     sceNpGetSdkVersionUInt(reinterpret_cast<std::uint32_t*>(0x10));
     ok &= expect(errno == 71, "an unwritable version output changed errno");
     return ok ? 0 : 1;

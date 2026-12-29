@@ -56,9 +56,11 @@ struct DeviceQueuePlan {
     std::uint32_t sparseIndex = 0;
     bool present = false;
     std::uint32_t presentIndex = 0;
+    bool headset = false;
+    std::uint32_t headsetIndex = 0;
 };
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents);
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool headset = false);
 
 enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 
@@ -118,8 +120,10 @@ public:
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool background = true);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
-    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    enum class AheadDemand { Dispatch, Speculative };
+    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand = AheadDemand::Dispatch);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    void ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
@@ -165,7 +169,9 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    void EndHeadsetSession();
     void PrepareForReplacement();
+    void CloseHandoverRequests();
     void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
@@ -205,10 +211,11 @@ public:
     // Pending-label table lookup and open-batch overlap test for WAIT_REG_MEM (see Recorder).
     std::optional<Graphics::Recorder::LabelHit> PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, Graphics::Recorder::LabelRefusal* refusal = nullptr) const;
     bool OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
+    bool PendingLabelIn(std::uint64_t address, std::size_t bytes) const;
+    bool OpenCompletionPending() const;
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
-    void SyncRecordedWrites(std::uint64_t address, std::size_t bytes);
     bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
@@ -307,7 +314,7 @@ public:
     };
     static ColdIndirectCheck ColdIndirectCounts();
     struct DispatchMoveCount {
-        std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
+        std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace, recipeMoved;
     };
     static DispatchMoveCount DispatchMoveCounts();
     void ResolveMemory(std::uint64_t address, std::size_t bytes, bool writable);
@@ -451,6 +458,8 @@ public:
     Graphics::PreparedDrawPtr PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const;
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after
@@ -475,6 +484,7 @@ public:
         std::uint64_t queued, builtAhead, takenOver;
     };
     static GraphicsLibraryVisits GraphicsLibraryVisitCounts();
+    bool RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
     std::shared_ptr<Graphics::Pipeline> PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
 
 public:
@@ -517,6 +527,7 @@ private:
     Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
+    void setWorkGroupCountLimitY(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;

@@ -182,6 +182,7 @@ int APS5_VABI sceContentSearchSearchContent(const ContentSearchContentColumnSet*
     if (limit > MaxSearchLimit) return ErrorLimitTooBig;
     if (numOfContent == nullptr || lastUpdateId == nullptr || infos == nullptr) return ErrorInvalidArgument;
     if (!ValidateColumnSets(__func__, columnSet, columnSetLength) || !ValidateOrderBy(__func__, orderByConditions, orderByConditionsLength)) return ErrorInvalidArgument;
+    if (!GuestWritable_nid_no_patch(numOfContent, sizeof(*numOfContent)) || !GuestWritable_nid_no_patch(lastUpdateId, sizeof(*lastUpdateId))) return ErrorInvalidArgument;
     const std::int64_t zero = 0;
     const std::int64_t updateId = LibraryUpdateId;
     if (!GuestCopyOut_nid_no_patch(numOfContent, &zero, sizeof(zero))) return ErrorInvalidArgument;
@@ -276,6 +277,7 @@ int APS5_VABI sceContentSearchGetNumOfApplication(const ContentSearchContentColu
     if (!g_initialized.load()) return ErrorNotInitialized;
     if ((columnSet == nullptr) != (columnSetLength == 0) || (orderByConditions == nullptr) != (orderByConditionsLength == 0) || numOfApplication == nullptr || lastUpdateId == nullptr) return ErrorInvalidArgument;
     if (!ValidateColumnSets(__func__, columnSet, columnSetLength) || !ValidateOrderBy(__func__, orderByConditions, orderByConditionsLength)) return ErrorInvalidArgument;
+    if (!GuestWritable_nid_no_patch(numOfApplication, sizeof(*numOfApplication)) || !GuestWritable_nid_no_patch(lastUpdateId, sizeof(*lastUpdateId))) return ErrorInvalidArgument;
     const std::int64_t zero = 0;
     const std::int64_t updateId = LibraryUpdateId;
     if (!GuestCopyOut_nid_no_patch(numOfApplication, &zero, sizeof(zero))) return ErrorInvalidArgument;

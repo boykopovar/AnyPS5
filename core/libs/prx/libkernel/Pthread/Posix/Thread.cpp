@@ -6,6 +6,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -259,7 +260,10 @@ int APS5_VABI pthread_create_nid_postfix(Pthread* thread, const PthreadAttr* att
 }
 
 int APS5_VABI pthread_create_name_np_nid_postfix(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
-    return PosixThread::ToErrno(scePthreadCreate(thread, attr, entry, arg, name));
+    const int savedErrno = *__error_nid_postfix();
+    const int result = PosixThread::ToErrno(scePthreadCreate(thread, attr, entry, arg, name));
+    *__error_nid_postfix() = savedErrno;
+    return result;
 }
 
 int APS5_VABI pthread_detach_nid_postfix(Pthread thread) {
@@ -493,7 +497,10 @@ int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {
     if (!thread) return PosixThread::GUEST_ESRCH;
-    if (!name) return PosixThread::GUEST_EFAULT;
+    if (!name) {
+        *__error_nid_postfix() = PosixThread::GUEST_EFAULT;
+        return PosixThread::GUEST_EFAULT;
+    }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return PosixThread::GUEST_ESRCH;
     // A joined thread answers ESRCH on the console (PS5 firmware 13.60); the object is retained
@@ -521,13 +528,17 @@ int APS5_VABI pthread_equal_nid_postfix(Pthread first, Pthread second) {
 }
 
 int APS5_VABI pthread_getcpuclockid_nid_postfix(Pthread thread, int* clockId) {
-    constexpr int guestFault = 14;
     if (!thread) return PosixThread::GUEST_EINVAL;
-    if (!clockId) return guestFault;
-    const auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return PosixThread::GUEST_ESRCH;
-    const int id = GuestThreadCpuClockId(thread);
-    if (!GuestCopyOut_nid_no_patch(clockId, &id, sizeof(id))) return guestFault;
+    int id = 0;
+    {
+        const auto registered = LockRegisteredGuestThread(thread);
+        if (!registered) return PosixThread::GUEST_ESRCH;
+        id = GuestThreadCpuClockId(thread);
+    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(clockId, &id, sizeof(id));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
