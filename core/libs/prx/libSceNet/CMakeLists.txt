@@ -439,7 +439,7 @@ if(BUILD_TESTING)
     if(WIN32)
         target_link_libraries(net_epoll_lifetime_tests PRIVATE ws2_32 iphlpapi)
     endif()
-    foreach(operation IN ITEMS reuse control fairness short-timeout lookups lookup-and-socket lookups-and-sockets lookup-during-poll
+    foreach(operation IN ITEMS reuse control fairness short-timeout lookups lookup-and-socket lookups-and-sockets unreported-lookup lookup-during-poll
             removed-during-poll close delete modify replace abort destroy)
         add_test(NAME net_epoll_lifetime_${operation} COMMAND net_epoll_lifetime_tests ${operation})
         set_tests_properties(net_epoll_lifetime_${operation} PROPERTIES TIMEOUT 20)

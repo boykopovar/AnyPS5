@@ -337,6 +337,24 @@ static void CheckLookupRotation(int resolverCount, int socketCount) {
     for (const int receiver : receivers) Require(sceNetSocketClose(receiver) == 0);
 }
 
+static void CheckUnreportedLookupStays() {
+    const std::array resolvers{sceNetResolverCreate("kept lookup", 0, 0), sceNetResolverCreate("kept lookup", 0, 0)};
+    const int epoll = sceNetEpollCreate("kept lookup", 0);
+    Require(epoll >= 0);
+    for (const int resolver : resolvers) {
+        Register(epoll, resolver, 1, NewData);
+        CompleteLookup(resolver);
+    }
+    NetEpollEvent first{};
+    NetEpollEvent second{};
+    NetEpollEvent none{};
+    Require(sceNetEpollWait(epoll, &first, 1, 0) == 1 && sceNetEpollWait(epoll, &second, 1, 0) == 1);
+    Require(std::minmax(first.ident, second.ident) == std::minmax<std::uint64_t>(resolvers[0], resolvers[1]) && first.ident != second.ident);
+    Require(sceNetEpollWait(epoll, &none, 1, 0) == 0);
+    Require(sceNetEpollDestroy(epoll) == 0);
+    for (const int resolver : resolvers) Require(sceNetResolverDestroy(resolver) == 0);
+}
+
 static void CheckLookupDuringPoll(bool remove) {
     const int idle = Socket();
     const int resolver = sceNetResolverCreate("lookup during poll", 0, 0);
@@ -377,6 +395,7 @@ int main(int argc, char** argv) {
         else if (std::string(argv[1]) == "lookups") CheckLookupRotation(2, 0);
         else if (std::string(argv[1]) == "lookup-and-socket") CheckLookupRotation(1, 1);
         else if (std::string(argv[1]) == "lookups-and-sockets") CheckLookupRotation(3, 2);
+        else if (std::string(argv[1]) == "unreported-lookup") CheckUnreportedLookupStays();
         else if (std::string(argv[1]) == "lookup-during-poll") CheckLookupDuringPoll(false);
         else if (std::string(argv[1]) == "removed-during-poll") CheckLookupDuringPoll(true);
         else CheckWait(argv[1]);
