@@ -287,7 +287,7 @@ def load_frame_intervals(path):
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
     parsed_whole_json = False
-    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -321,14 +321,6 @@ def load_frame_intervals(path):
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
-            if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
-                continue
             if item.startswith("{"):
                 try:
                     record = json.loads(item, object_pairs_hook=unique_json_object)
@@ -342,6 +334,15 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
@@ -399,6 +400,7 @@ def summarize_frame_intervals(intervals_ms):
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
         "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
         "hitches_50ms_per_min": hitches_50ms / minutes,
@@ -454,6 +456,8 @@ def _load_bmp_rgb(data, path):
     dib_size = struct.unpack_from("<I", data, 14)[0]
     if dib_size < 40 or 14 + dib_size > len(data):
         raise ValueError(f"{path}: unsupported BMP DIB header size {dib_size}")
+    if pixel_offset < 14 + dib_size:
+        raise ValueError(f"{path}: BMP pixel data at offset {pixel_offset} starts inside the {14 + dib_size}-byte header")
     width, raw_height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
     if width <= 0 or raw_height == 0 or planes != 1:
         raise ValueError(f"{path}: invalid BMP dimensions ({width}x{raw_height}, planes={planes})")
