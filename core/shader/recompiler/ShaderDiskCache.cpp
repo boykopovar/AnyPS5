@@ -99,10 +99,10 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 344, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 360, "CompiledShaderArtifact changed: update the artifact encoder");
 static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 680, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 696, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -155,7 +155,7 @@ constexpr std::size_t fieldCount() {
     }
 }
 
-static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
+static_assert(fieldCount<ShaderInfo>() == 25, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 17, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
@@ -550,7 +550,7 @@ constexpr auto lastEnum(IrTextureNumericClass) { return IrTextureNumericClass::S
 constexpr auto lastEnum(RdnaImageDimension) { return RdnaImageDimension::Dim2DMsaaArray; }
 constexpr auto lastEnum(ImageMipMode) { return ImageMipMode::DynamicStorage; }
 constexpr auto lastEnum(TableOperation) { return TableOperation::Unsupported; }
-constexpr auto lastEnum(StageInputKind) { return StageInputKind::SampleMask; }
+constexpr auto lastEnum(StageInputKind) { return StageInputKind::DispatchGroupCount; }
 constexpr auto lastEnum(StageOutputKind) { return StageOutputKind::StereoX; }
 constexpr auto lastEnum(RasterPrimitive) { return RasterPrimitive::Rectangle; }
 constexpr auto lastEnum(IrShaderStage) { return IrShaderStage::TessellationEvaluation; }
@@ -877,6 +877,9 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.functionLdsBuffer);
     writer.Value(result.meshWindowBuffer);
     writer.Value(result.dispatchThreadLimit);
+    writer.Value(result.groupFoldThreads);
+    writer.Value(result.dispatchGroupCount);
+    writer.Value(result.dispatchGroupCountDword);
     writer.Value(result.splitStateLanes);
     writer.Value(result.scratchPoolSlotDwords);
     writer.Value(result.orderedAppend);
@@ -954,6 +957,9 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.functionLdsBuffer);
     reader.Value(result.meshWindowBuffer);
     reader.Value(result.dispatchThreadLimit);
+    reader.Value(result.groupFoldThreads);
+    reader.Value(result.dispatchGroupCount);
+    reader.Value(result.dispatchGroupCountDword);
     reader.Value(result.splitStateLanes);
     reader.Value(result.scratchPoolSlotDwords);
     reader.Value(result.orderedAppend);
@@ -1119,6 +1125,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.memoryOffsetDword);
     writer.Value(layout.memoryOffsetCount);
     writer.Value(layout.dispatchThreadLimit);
+    writer.Value(layout.dispatchGroupCount);
     writer.Value(layout.runtimeImageCount);
     writer.Value(layout.runtimeStateDwords);
     writer.Value(layout.sampledImageStateCount);
@@ -1136,6 +1143,7 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.memoryOffsetDword);
     reader.Value(layout.memoryOffsetCount);
     reader.Value(layout.dispatchThreadLimit);
+    reader.Value(layout.dispatchGroupCount);
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
     reader.Value(layout.sampledImageStateCount);
@@ -1279,6 +1287,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
     writer.Value(info.bdaWrites);
     writer.Value(info.usesFaultBuffer);
     writer.Value(info.dispatchThreadLimit);
+    writer.Value(info.dispatchGroupCount);
     writer.Value(info.rasterPrimitive);
     writer.Value(info.layerExported);
     writer.Value(info.smoothOffsetBarycentrics);
@@ -1414,6 +1423,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.bdaWrites);
     reader.Value(info.usesFaultBuffer);
     reader.Value(info.dispatchThreadLimit);
+    reader.Value(info.dispatchGroupCount);
     reader.Value(info.rasterPrimitive);
     reader.Value(info.layerExported);
     reader.Value(info.smoothOffsetBarycentrics);

@@ -18,7 +18,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 131;
+inline constexpr std::uint32_t FormatVersion = 134;
 inline constexpr std::size_t MaxCachedSpirvWords = 16u * 1024u * 1024u;
 
 enum class LoadStatus {

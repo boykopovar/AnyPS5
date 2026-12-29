@@ -471,7 +471,7 @@ public:
     static std::string IndirectFault();
     static std::string TakeIndirectFault();
     bool DispatchArgumentsReady();
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr);
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr, std::uint32_t foldThreads = 0);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;

@@ -7862,7 +7862,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
-    const bool overlapCapable = !split && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
+    const bool overlapCapable = !split && !record.shader->program->dispatchGroupCount && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     struct RunAccessesStorage {};
     struct RunAccessesLoan {
         std::vector<Graphics::Recorder::RunAccess>& kept;
@@ -7919,28 +7919,46 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recordStep(PhaseRecordDataRefresh);
     }
     const Graphics::Recorder::IndirectSite indirectSite{record.programAddress, record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0, arguments, GuestMemory::GpuLockThreadTag()};
-    std::shared_ptr<Graphics::Buffer> threadArguments;
-    VkDeviceSize threadArgumentsOffset = 0;
-    if (record.threadGroup != std::array<std::uint32_t, 3>{}) {
-        const bool readsLimit = record.shader->program->dispatchThreadLimit;
-        const auto bound = readsLimit ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
+    std::shared_ptr<Graphics::Buffer> copiedArguments;
+    VkDeviceSize copiedArgumentsOffset = 0;
+    const std::uint32_t foldThreads = split ? 0u : record.shader->program->groupFoldThreads;
+    const bool threadDimensions = record.threadGroup != std::array<std::uint32_t, 3>{};
+    const std::size_t argumentBytes = foldThreads != 0 ? 32 : threadDimensions ? 24 : 12;
+    const bool readsCounts = record.shader->program->dispatchGroupCount;
+    if (threadDimensions || readsCounts) {
+        const bool readsLimit = threadDimensions && record.shader->program->dispatchThreadLimit;
+        const auto bound = readsLimit || readsCounts ? resources.boundShaderData(*record.shader, record.bindings.get()) : std::nullopt;
         const auto data = bound.has_value() ? bound->buffer : VK_NULL_HANDLE;
         const auto limitDword = record.shader->program->imageMetadataDword;
         Graphics::Require(!readsLimit || (data != VK_NULL_HANDLE && limitDword >= 3), "Vulkan dispatch: a thread-dimension dispatch has no ShaderData thread limit");
+        Graphics::Require(!readsCounts || data != VK_NULL_HANDLE, "Vulkan dispatch: an indirect dispatch has no ShaderData group counts");
+        const VkDeviceSize countsByte = readsCounts ? bound->offset + static_cast<VkDeviceSize>(record.shader->program->dispatchGroupCountDword) * sizeof(std::uint32_t) : 0;
         const VkDeviceSize limitByte = readsLimit ? bound->offset + static_cast<VkDeviceSize>(limitDword - 3) * sizeof(std::uint32_t) : 0;
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        if (argumentImport != nullptr) {
-            const auto slice = recorder.DispatchArguments(24);
-            threadArguments = slice.buffer;
-            threadArgumentsOffset = slice.offset;
-            Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, &record.threadGroup, &indirectSite), "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
-            const VkBufferCopy limit{threadArgumentsOffset + 12, limitByte, 12};
-            if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, threadArguments->Handle(), data, 1, &limit);
-            threadArgsComputed = true;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | (readsCounts ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        bool countsCopied = false;
+        if (argumentImport != nullptr && argumentImport->address != 0) {
+            const bool ready = recorder.DispatchArgumentsReady();
+            Graphics::Require(ready || !threadDimensions, "Vulkan dispatch: thread-dimension indirect arguments need the argument kernel");
+            if (ready) {
+                const auto slice = recorder.DispatchArguments(argumentBytes);
+                copiedArguments = slice.buffer;
+                copiedArgumentsOffset = slice.offset;
+                Graphics::Require(recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, threadDimensions ? &record.threadGroup : nullptr, &indirectSite, foldThreads), "Vulkan dispatch: the argument kernel was not recorded");
+                const VkBufferCopy limit{copiedArgumentsOffset + 12, limitByte, 12};
+                if (readsLimit) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, copiedArguments->Handle(), data, 1, &limit);
+                const VkBufferCopy counts{copiedArgumentsOffset + 24, countsByte, 8};
+                countsCopied = readsCounts && foldThreads != 0;
+                if (countsCopied) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, copiedArguments->Handle(), data, 1, &counts);
+                threadArgsComputed = true;
+            }
         } else if (readsLimit) {
             context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, data, limitByte, sizeof(record.threadLimit), record.threadLimit.data());
         }
-        if (readsLimit && bound->snapshot == nullptr) resources.forgetShaderDataWords(*record.shader);
+        if (readsCounts && !countsCopied) {
+            constexpr std::array<std::uint32_t, 2> unfolded{};
+            context.Resolved(&Graphics::DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, data, countsByte, sizeof(unfolded), unfolded.data());
+        }
+        if (bound.has_value() && bound->snapshot == nullptr) resources.forgetShaderDataWords(*record.shader);
         covered = 0;
         refreshedOnly = priorCovered;
     }
@@ -7996,14 +8014,14 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
     std::weak_ptr<Graphics::Buffer> checkedArguments;
     VkDeviceSize checkedArgumentsOffset = 0;
-    if (threadArguments != nullptr) {
-        indirectBuffer = threadArguments->Handle();
-        indirectOffset = threadArgumentsOffset;
-        checkedArguments = threadArguments;
-        checkedArgumentsOffset = threadArgumentsOffset;
+    if (copiedArguments != nullptr) {
+        indirectBuffer = copiedArguments->Handle();
+        indirectOffset = copiedArgumentsOffset;
+        checkedArguments = copiedArguments;
+        checkedArgumentsOffset = copiedArgumentsOffset;
     } else if (argumentImport != nullptr && argumentImport->address != 0 && recorder.DispatchArgumentsReady()) {
-        const auto slice = recorder.DispatchArguments(12);
-        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, nullptr, &indirectSite)) {
+        const auto slice = recorder.DispatchArguments(argumentBytes);
+        if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), slice.address, nullptr, &indirectSite, foldThreads)) {
             indirectBuffer = slice.buffer->Handle();
             indirectOffset = slice.offset;
             checkedArguments = slice.buffer;

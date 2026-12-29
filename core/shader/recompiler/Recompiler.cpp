@@ -1310,6 +1310,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
+    if (request.context.compute.has_value() && (request.context.compute->groupFold || (!request.context.compute->PartialGroups() && std::ranges::none_of(request.context.compute->groupIdEnable, [](bool enabled) { return enabled; })))) {
+        const auto& threads = request.context.compute->numThreads;
+        result.groupFoldThreads = std::max(threads[0], 1u) * std::max(threads[1], 1u) * std::max(threads[2], 1u);
+    }
+    result.dispatchGroupCount = bindings.layout.dispatchGroupCount;
+    result.dispatchGroupCountDword = bindings.layout.DispatchGroupCountDword();
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
     result.meshLayerLocation = emitted.meshLayerLocation;
@@ -2162,7 +2168,7 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
     if (patch.pushData || plan.storageData) {
         for (const auto reg : layout.userDataRegisters) patch.userWords.push_back(reg - variant.info.userDataBase);
     }
-    patch.valid = layout.userDataRegisters.size() <= layout.DispatchThreadLimitDword() && (patch.userWords.empty() || patch.pushData || patch.shaderData != MemoPatch::NoBinding);
+    patch.valid = layout.userDataRegisters.size() <= layout.DispatchGroupCountDword() && (patch.userWords.empty() || patch.pushData || patch.shaderData != MemoPatch::NoBinding);
 }
 
 void dumpFinalSpirv(const RecompileRequest& request, const RecompileResult& result) {
@@ -2217,6 +2223,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .meshWindowBuffer = artifact.meshWindowBuffer,
         .orderedAppend = artifact.orderedAppend,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
+        .groupFoldThreads = artifact.groupFoldThreads,
+        .dispatchGroupCount = artifact.dispatchGroupCount,
+        .dispatchGroupCountDword = artifact.dispatchGroupCountDword,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
         .geometryItemDwords = artifact.geometryItemDwords,
@@ -3679,7 +3688,7 @@ bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& 
     const auto words = prepared.ShaderDataDwords();
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const auto dataSize = !handle.artifact->artifact.stencilReferences.empty() && pushSize != 0u ? pushSize - 1u : pushSize;
-    const bool usesPush = words != 0u && words <= dataSize;
+    const bool usesPush = !prepared.dispatchGroupCount && words != 0u && words <= dataSize;
     if (prepared.UsesPushData() != usesPush) return false;
     if (!handle.artifact->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u))) return false;
     if (!std::ranges::equal(key, handle.staticKey) || handle.source->code.size() != request.shader.code.size()) return false;

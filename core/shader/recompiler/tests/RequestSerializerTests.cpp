@@ -1,3 +1,4 @@
+#include "ControlFlow/RequestFields.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "PipelineSpecialization.hpp"
 
@@ -2346,6 +2347,45 @@ void VerifyTargetOptionsField() {
     }
 }
 
+void VerifyComputeGroupFold() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool sharedAtomics : {false, true}) {
+        RecompileRequest request{};
+        request.shader.stage = ShaderStage::Compute;
+        request.target.sharedInt64Atomics = sharedAtomics;
+        request.context.compute = ShaderComputeStageInfo{};
+        request.context.compute->granulatedVgprCount = 13u;
+        const auto plain = serializer.Serialize(request);
+        Require(RequestSerializer::Version(plain) != FieldListRequestVersion);
+        Require(!serializer.Deserialize(plain).request.context.compute->groupFold);
+        request.context.compute->groupFold = true;
+        const auto folded = serializer.Serialize(request);
+        Require(RequestSerializer::Version(folded) == FieldListRequestVersion);
+        const std::vector<std::uint8_t> list{1u, 0u, 0u, 0u, 0xb2u, 0x61u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        const auto bytes = DecodeBase64(folded);
+        Require(bytes.size() > list.size() && std::equal(list.rbegin(), list.rend(), bytes.rbegin()));
+        const auto replay = serializer.Deserialize(folded).request;
+        Require(replay.context.compute.has_value() && replay.context.compute->groupFold && replay.context.compute->granulatedVgprCount == 13u && replay.target.sharedInt64Atomics == sharedAtomics);
+        Require(serializer.Serialize(replay) == folded);
+        request.context.compute->groupFold = false;
+        Require(serializer.Serialize(request) == plain);
+    }
+    const auto fields = RequestFields();
+    const auto entry = std::ranges::find(fields, 25010u, &RequestFieldEntry::id);
+    Require(entry != fields.end());
+    Require(!entry->field->present(RecompileRequest{}));
+    bool rejected = false;
+    try {
+        DeserializedRequest noCompute{};
+        RequestReader reader({});
+        entry->field->read(reader, noCompute);
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "RequestSerializer: a group fold without a compute stage";
+    }
+    Require(rejected);
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
@@ -2356,6 +2396,7 @@ int main(int argc, char** argv) {
     VerifyLiftedOffsetsWithSplitState();
     VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
+    VerifyComputeGroupFold();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
     VerifyBindlessTargetFlags();
