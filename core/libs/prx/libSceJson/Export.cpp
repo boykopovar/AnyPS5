@@ -1776,6 +1776,16 @@ void APS5_VABI _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch(Value* self, cons
     if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
     SetParent(local, parent);
     if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    if (parent == nullptr && local.root != nullptr) {
+        RootParam root{};
+        if (GuestCopyIn_nid_no_patch(&root, local.root, sizeof(root)) && root.nullValue != nullptr) {
+            Value nullValue{};
+            if (GuestCopyIn_nid_no_patch(&nullValue, root.nullValue, sizeof(nullValue)) && nullValue.parent == &local) {
+                nullValue.parent = self;
+                if (!GuestCopyOut_nid_no_patch(root.nullValue, &nullValue, sizeof(nullValue))) GuestFault_nid_no_patch(__func__);
+            }
+        }
+    }
 }
 APS5_EXPORT("M-tWavI4cgg", _ZN3sce4Json5Value9setParentEPKS1__nid_no_patch);
 
