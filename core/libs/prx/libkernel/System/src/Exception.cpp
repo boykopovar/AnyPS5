@@ -859,7 +859,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
-            return Attempt::Delivered;
+            return Attempt::Host;
         }
         const bool restoring = RestoringContext(delivery.context.Rip);
         DWORD64 image = 0;

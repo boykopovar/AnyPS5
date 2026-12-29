@@ -372,18 +372,16 @@ static void SetCustomUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ng
     fx.flags |= 2;
 }
 
-int Ngs2ApplyCustomGainParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& header) {
-    auto index = header.id & 0xff;
+std::uint32_t Ngs2CustomGainIndex(const Ngs2Voice& voice, std::uint32_t id) {
+    auto index = id & 0xffu;
     if (PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
-        if (index == 0) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
+        if (index == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
         index--;
     }
-    if (index >= voice.rack->customModuleIds.size()) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
-    if (voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_GAIN) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
-    const auto& param = ParamAs<Ngs2CustomVoiceGainParam>(header);
-    std::copy(std::begin(param.gain), std::end(param.gain), voice.customGain[index].target.begin());
-    voice.customGain[index].configured = true;
-    return SCE_NGS2_OK;
+    if (index >= voice.rack->customModuleIds.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_GAIN) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    return index;
 }
 
 static void RefreshHasSamples(Ngs2Voice& voice) {
@@ -777,6 +775,13 @@ const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, c
 
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     const auto rackId = voice.rack->rackId;
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN) {
+        const auto index = Ngs2CustomGainIndex(voice, param.id);
+        const auto& gain = ParamAs<Ngs2CustomVoiceGainParam>(param);
+        std::copy(std::begin(gain.gain), std::end(gain.gain), voice.customGain[index].target.begin());
+        voice.customGain[index].configured = true;
+        return;
+    }
     if (Ngs2IsMasteringModuleParam(voice, param.id)) {
         ApplyMasteringModuleParam(voice, param);
         return;

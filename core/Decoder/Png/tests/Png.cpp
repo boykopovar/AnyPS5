@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <ranges>
 #include <source_location>
 #include <stdexcept>
 #include <utility>
@@ -451,7 +452,7 @@ static void RequireAllChunkCrcsValid(const std::vector<std::uint8_t>& png) {
         const std::uint32_t expectedCrc = static_cast<std::uint32_t>(png[offset + 8 + length]) << 24
             | static_cast<std::uint32_t>(png[offset + 9 + length]) << 16
             | static_cast<std::uint32_t>(png[offset + 10 + length]) << 8 | png[offset + 11 + length];
-        Require(Decoder::Png::CheckChunkCrc(std::span<const std::uint8_t>(png.data() + offset + 4, 4 + length), expectedCrc));
+        Require(Crc32(std::span(png).subspan(offset + 4, 4 + length)) == expectedCrc);
         offset += 12 + length;
     }
     Require(offset == png.size());
@@ -511,22 +512,11 @@ static void RequireRgba16MatchesSource(const std::vector<std::uint8_t>& pixels, 
 }
 
 static void RequireFilterParity() {
-    const std::uint8_t filterMasks[] = {
-        Decoder::Png::FILTER_NONE,
-        Decoder::Png::FILTER_SUB,
-        Decoder::Png::FILTER_UP,
-        Decoder::Png::FILTER_AVERAGE,
-        Decoder::Png::FILTER_PAETH,
-        static_cast<std::uint8_t>(Decoder::Png::FILTER_NONE | Decoder::Png::FILTER_UP),
-        static_cast<std::uint8_t>(Decoder::Png::FILTER_SUB | Decoder::Png::FILTER_PAETH),
-        static_cast<std::uint8_t>(Decoder::Png::FILTER_UP | Decoder::Png::FILTER_AVERAGE),
-        static_cast<std::uint8_t>(Decoder::Png::FILTER_AVERAGE | Decoder::Png::FILTER_PAETH),
-        Decoder::Png::FILTER_ALL,
-    };
+    constexpr auto filterMasks = std::views::iota(1, Decoder::Png::FILTER_ALL + 1);
     const struct {
         std::uint32_t width;
         std::uint32_t height;
-    } shapes[] = {{1, 1}, {1, 3}, {2, 1}, {2, 3}, {193, 1}, {193, 5}};
+    } shapes[] = {{1, 1}, {1, 3}, {1, 5}, {2, 1}, {2, 3}, {128, 5}, {193, 1}, {193, 5}};
 
     for (const std::uint8_t bitDepth : {std::uint8_t{8}, std::uint8_t{16}}) {
         for (const std::uint32_t channels : {1u, 2u, 3u, 4u}) {
@@ -543,6 +533,11 @@ static void RequireFilterParity() {
                     const bool whiteBg = (mask == Decoder::Png::FILTER_ALL && shape.height == 5);
                     const auto png = Decoder::Png::Encode(pixels, shape.width, shape.height, channels, {0, mask, bitDepth, whiteBg});
                     RequireAllChunkCrcsValid(png);
+                    if (whiteBg) {
+                        const auto high = static_cast<std::uint8_t>(bitDepth == 16 ? 255 : 0);
+                        const std::uint8_t white[] = {high, 255, high, 255, high, 255};
+                        RequireBackgroundChunk(png, std::span(white).first(channels < 3 ? 2 : 6));
+                    }
                     const auto actualRows = StoredRows(ImageData(png));
                     const auto expectedRows = ReferenceFilterRows(pixels, shape.width, shape.height, channels, bitDepth, mask);
                     Require(actualRows == expectedRows);

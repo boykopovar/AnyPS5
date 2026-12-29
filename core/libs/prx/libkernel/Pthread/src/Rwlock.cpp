@@ -24,6 +24,7 @@ static constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
 static constexpr int SCE_KERNEL_ERROR_EAGAIN = 0x80020023;
 static constexpr int FIRST_STORED_RWLOCK_TYPE = 1;
 static constexpr int LAST_STORED_RWLOCK_TYPE = 2;
+static constexpr int DEFAULT_RWLOCK_TYPE = 1;
 static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
 static constexpr int POSIX_EAGAIN = 35;
@@ -387,7 +388,7 @@ int APS5_VABI scePthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
 
 int APS5_VABI scePthreadRwlockattrInit(PthreadRwlockattr* attr) {
     if (!attr) throw std::runtime_error("scePthreadRwlockattrInit: null attr");
-    auto* p = new (std::nothrow) PthreadRwlockattrPrivate{0};
+    auto* p = new (std::nothrow) PthreadRwlockattrPrivate{DEFAULT_RWLOCK_TYPE};
     if (!p) return SCE_KERNEL_ERROR_ENOMEM;
     if (!GuestCopyOut_nid_no_patch(attr, &p, sizeof(p))) {
         delete p;

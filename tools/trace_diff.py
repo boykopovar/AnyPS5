@@ -48,7 +48,7 @@ def digest_capture(path, window):
     return trace_digest.digest(trace, None, None, 0, None), selected
 
 
-def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
+def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None, direction="both"):
     a, a_window = digest_capture(a_path, a_frames)
     b, b_window = digest_capture(b_path, b_frames)
     windowed = a_window is not None or b_window is not None
@@ -78,6 +78,10 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
         slice_a = a_slices.get(name, 0.0)
         slice_b = b_slices.get(name, 0.0)
         slices.append({"name": name, "a_ms_per_frame": slice_a, "b_ms_per_frame": slice_b, "delta_ms_per_frame": slice_b - slice_a})
+    if direction == "increase":
+        slices = [row for row in slices if row["delta_ms_per_frame"] > 0]
+    elif direction == "decrease":
+        slices = [row for row in slices if row["delta_ms_per_frame"] < 0]
     slices.sort(key=lambda row: (-abs(row["delta_ms_per_frame"]), row["name"]))
 
     result = {"a": str(a_path), "b": str(b_path), "frames": {"a": a["frames"], "b": b["frames"]},
@@ -163,12 +167,18 @@ def main(arguments=None):
     parser.add_argument("--b-frames", type=frame_window, metavar="START:COUNT",
                         help="candidate scene window, starting at a zero-based complete frame (default: whole capture)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="slices to list (default 10)")
+    parser.add_argument("--direction", choices=("both", "increase", "decrease"), default="both",
+                        help="rank slices that grew, shrank or both (zero changes are left out unless both; "
+                             "the thread table is always complete)")
     parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
     options = parser.parse_args(arguments)
     try:
-        result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames)
+        result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames,
+                         direction=options.direction)
     except FrameWindowError as error:
         parser.error(str(error))
+    if sys.stdout is None:
+        return 0
     output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
     try:
         sys.stdout.write(output)

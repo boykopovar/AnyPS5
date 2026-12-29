@@ -149,6 +149,26 @@ bool Case(AgcDriver::VulkanDevice& device, bool whole) {
     return true;
 }
 
+void RewriteUnwatched(AgcDriver::VulkanDevice& device) {
+    const auto bytes = SurfaceBytes();
+    std::vector<std::uint8_t> memory(bytes + UnitBytes, Sentinel);
+    const auto address = (AddressOf(memory.data()) + UnitBytes - 1) & ~(static_cast<std::uint64_t>(UnitBytes) - 1);
+    const std::string name = "storage guest copy release: rewrite outside the write watch: ";
+    Require(!AgcDriver::GuestMemory::Watched(address, bytes), name + "the memory is watched");
+    auto context = device.graphicsContext();
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    const auto texture = StorageTexture::Create(context, detiler, Surface(address), 0);
+    texture->MarkWholeWritten();
+    Require(texture->Dirty(), name + "the first write is not pending");
+    texture->MarkWholeWritten();
+    Require(texture->GuestCopyCapacity() == bytes, name + "the second write kept " + std::to_string(texture->GuestCopyCapacity()) + " of " + std::to_string(bytes) + " bytes to compare its store with");
+    StorageTexture::FlushPending(address, bytes, nullptr, "test");
+    device.WaitIdle();
+    Require(!texture->Dirty(), name + "the flush left the image pending");
+    std::printf("%spassed\n", name.c_str());
+}
+
 }
 
 int main() {
@@ -160,6 +180,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        RewriteUnwatched(*device);
         if (!Case(*device, true) || !Case(*device, false)) return VulkanTestSkipped;
         std::printf("storage guest copy release tests passed\n");
         return 0;
