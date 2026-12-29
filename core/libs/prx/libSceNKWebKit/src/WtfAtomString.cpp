@@ -156,9 +156,9 @@ public:
     AtomTable& operator=(const AtomTable&) = delete;
 
     ~AtomTable() {
-        const std::vector<StringImpl*> released = takeReleasedAtoms();
-        unmarkAtoms();
-        for (StringImpl* impl : released) FreeStringImpl(impl);
+        for (auto released = takeReleasedAtoms(); !released.empty(); released = takeReleasedAtoms()) {
+            for (StringImpl* impl : released) FreeStringImpl(impl);
+        }
         unmarkAtoms();
     }
 
@@ -234,6 +234,11 @@ String FindOrInsert(const StringView& view, TCreate create) {
     return InsertNewAtom(create());
 }
 
+unsigned LengthOf(std::size_t length) {
+    if (length > std::numeric_limits<unsigned>::max()) throw std::length_error("WTF string exceeds maximum length");
+    return static_cast<unsigned>(length);
+}
+
 String CopyOf(const StringView& view) {
     if (!view.is8Bit) return MakeString({static_cast<const char16_t*>(view.data), view.length});
     void* characters = nullptr;
@@ -275,7 +280,7 @@ String MakeString(std::u16string_view characters) {
     if (characters.empty()) return String(EmptyStringImpl());
     const bool is8Bit = std::all_of(characters.begin(), characters.end(), [](char16_t unit) { return unit <= 0xff; });
     void* data = nullptr;
-    String result(CreateUninitialized(static_cast<unsigned>(characters.size()), is8Bit, data));
+    String result(CreateUninitialized(LengthOf(characters.size()), is8Bit, data));
     if (is8Bit) std::copy(characters.begin(), characters.end(), static_cast<unsigned char*>(data));
     else std::copy(characters.begin(), characters.end(), static_cast<char16_t*>(data));
     return result;
@@ -283,11 +288,11 @@ String MakeString(std::u16string_view characters) {
 
 String AtomFrom(std::u16string_view characters) {
     const char16_t* data = characters.data() ? characters.data() : u"";
-    return FindOrInsert({data, static_cast<unsigned>(characters.size()), false}, [&] { return MakeString(characters); });
+    return FindOrInsert({data, LengthOf(characters.size()), false}, [&] { return MakeString(characters); });
 }
 
 String AtomFrom(std::string_view latin1) {
-    const StringView view{latin1.data() ? latin1.data() : "", static_cast<unsigned>(latin1.size()), true};
+    const StringView view{latin1.data() ? latin1.data() : "", LengthOf(latin1.size()), true};
     return FindOrInsert(view, [&] { return CopyOf(view); });
 }
 
