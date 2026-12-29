@@ -314,6 +314,20 @@ class InvalidTraces(CaptureFixture):
                 self.assertEqual(self.capture_fixture(metadata_only=True)["state"], "ready")
                 self.assertEqual(self.capture_fixture()["state"], expected)
 
+    def test_contradictory_thread_names_are_rejected_before_loss_evidence(self):
+        self.write_summary()
+        def name(value):
+            return {"name": "thread_name", "ph": "M", "ts": 0.0, "pid": 42, "tid": 1, "args": {"name": value}}
+        for extra, expected in ((name("presenter"), "complete"), (name("gpu"), "invalid")):
+            with self.subTest(name=extra["args"]["name"]):
+                events = copy.deepcopy(self.trace["traceEvents"])
+                events.append(dict(extra))
+                self.write_trace({"traceEvents": events})
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], expected, result.get("reason"))
+                if expected == "invalid":
+                    self.assertIn("named both 'presenter' and 'gpu'", result["reason"])
+
     def test_native_frame_times_match_summary(self):
         events = self.trace["traceEvents"]
         del events[-2:]

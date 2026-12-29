@@ -204,6 +204,7 @@ def validate_trace(raw, summary, process):
     process_names, presents = [], []
     window_end = None
     loss_markers = set()
+    declared_names = {}
     for event in events:
         if type(event.get("pid")) is not int or event["pid"] != process:
             raise ValueError("native trace process identity differs from its filename")
@@ -215,6 +216,13 @@ def validate_trace(raw, summary, process):
             raise ValueError("native trace event args must be an object")
         if event.get("ph") not in ("M", "X", "i", "C"):
             raise ValueError("native trace contains an unsupported event phase")
+        if event.get("ph") == "M" and event.get("name") == "thread_name":
+            declared = event.get("args", {}).get("name")
+            if not isinstance(declared, str):
+                raise ValueError("native trace thread_name must name the thread with a string")
+            previous = declared_names.setdefault(event["tid"], declared)
+            if previous != declared:
+                raise ValueError(f"native trace thread {event['tid']} is named both {previous!r} and {declared!r}")
         if event.get("name") == "process_name" and event.get("ph") == "M":
             process_names.append(event.get("args", {}).get("name"))
         if event.get("name") == "present" and event.get("ph") == "i":
