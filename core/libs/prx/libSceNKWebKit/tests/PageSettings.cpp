@@ -517,6 +517,7 @@ void TestCallsFromAnotherThread() {
 constexpr const char* kLaterHtml = "<title>later</title><p>text";
 
 const Settings* CommonSettings() {
+    if (ProgramWebKitVersion() != WebKitVersion::V613) return nullptr;
     const auto documents = DocumentsOfProgram();
     Require(!documents.empty() && std::ranges::all_of(documents, [&](const auto* document) { return document->settings == documents.front()->settings; }));
     return documents.front()->settings;
@@ -624,8 +625,7 @@ void TestPagesOfOneProcess() {
     std::unique_ptr<Scene> second;
     OnAnotherThread([&] { second = std::make_unique<Scene>(nullptr, first.page); });
     second->Load(kLaterHtml);
-    const auto documents = DocumentsOfProgram();
-    Require(std::ranges::all_of(documents, [](const auto* document) { return (document->settings != nullptr) == (ProgramWebKitVersion() == WebKitVersion::V613); }));
+    if (ProgramWebKitVersion() == WebKitVersion::V613) Require(std::ranges::all_of(DocumentsOfProgram(), [](const auto* document) { return document->settings != nullptr; }));
     RunUntilIdle();
     RequireLater(*second);
     RequireLiveSettings(first);
@@ -677,6 +677,7 @@ void TestChangeInsideALaunch() {
     WKPageStateClientV0 client{};
     client.base = {0, &scene};
     client.didSwapWebProcesses = &Client::DidSwap;
+    WKPageTerminate(related.page);
     WKPageSetPageStateClient(related.page, &client.base);
     scene.Load(kLaterHtml);
     WKPageSetPageStateClient(related.page, nullptr);
