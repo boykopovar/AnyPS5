@@ -199,6 +199,7 @@ public:
         Require(AgcDriver::Graphics::RepeatDepthSurfaceView(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), target, true, false) != VK_NULL_HANDLE, "the " + name + " is not the depth target of the last draw");
     }
 
+    std::uint64_t UseStencil(std::uint64_t address) { return std::exchange(surface.stencil, address); }
     std::uint64_t Address() const { return surface.depth; }
     const std::uint16_t* Memory() const { return memory; }
 
@@ -362,6 +363,30 @@ void TestFailedLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     plane.ExpectStored(when);
 }
 
+void TestFailedLoadTakenOver(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
+    Plane plane(device, shaders, format, 0, false, name);
+    plane.Write(Pattern(7), 0, Units);
+    auto depths = plane.Expected();
+    failingAddress = plane.Address();
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, &FailInPlane);
+    bool failed = false;
+    try {
+        plane.DrawQuarter(AcrossUnits);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    Require(failed, "the injected failure never reached the first load of the " + name);
+    const auto stencil = plane.UseStencil(reinterpret_cast<std::uintptr_t>(AllocateWatched(Units * Unit)));
+    plane.DrawQuarter(AcrossUnits);
+    Fill(depths, AcrossUnits, Quarter);
+    plane.Expect(depths);
+    plane.ExpectDepth("after a surface with another stencil plane took it over from a first draw that could not read it");
+    plane.UseStencil(stencil);
+    plane.ExpectDepth("after the surface whose first draw could not read it took it back");
+    plane.ExpectStored("after the surface whose first draw could not read it took it back");
+}
+
 void TestStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
     Plane plane(device, shaders, format, 0, false, name + " under a storage image");
     plane.DrawQuarter({{0, 0}, Extent});
@@ -420,6 +445,7 @@ void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& na
     TestLinearStorage(device, shaders, format, name);
     TestFailedLoad(device, shaders, format, false, name);
     TestFailedLoad(device, shaders, format, true, name);
+    if (format == VK_FORMAT_D16_UNORM_S8_UINT) TestFailedLoadTakenOver(device, shaders, format, name);
 }
 
 }
