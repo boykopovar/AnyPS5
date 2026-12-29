@@ -381,6 +381,8 @@ void ParseFloat(const std::string& text, std::uint32_t& state, T& out) {
     T parsed{};
     if constexpr (std::is_same_v<T, float>) {
         parsed = std::strtof(text.c_str(), &end);
+    } else if constexpr (std::is_same_v<T, long double>) {
+        parsed = std::strtold(text.c_str(), &end);
     } else {
         parsed = std::strtod(text.c_str(), &end);
     }
@@ -548,6 +550,10 @@ void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf_nid_postfix
 }
 
 void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERd_nid_postfix(void* self, double* value) {
+    return ExtractFloating(self, value);
+}
+
+void* APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe_nid_postfix(void* self, long double* value) {
     return ExtractFloating(self, value);
 }
 

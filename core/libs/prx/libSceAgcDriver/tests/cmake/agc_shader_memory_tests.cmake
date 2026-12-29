@@ -15,6 +15,10 @@ target_link_libraries(agc_shader_memory_tests PRIVATE shader_recompiler_agc_driv
 set_target_properties(agc_shader_memory_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_shader_memory_tests)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/ShaderMemory.cpp APPEND PROPERTY COMPILE_OPTIONS $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_include_directories(agc_driver_image_table_cache_bounds_tests PRIVATE $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
 
 if(BUILD_TESTING)
@@ -48,6 +52,7 @@ if(BUILD_TESTING)
         ENVIRONMENT "APS5_TRACE_TABLE_REPEATS=0;APS5_TRACE_SUMMARY_EVERY=1"
         FAIL_REGULAR_EXPRESSION "\\[table-repeats\\]")
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
+    add_test(NAME agc_shader_bindless_lazy COMMAND agc_shader_memory_tests --bindless-lazy)
     add_test(NAME agc_shader_bindless_tables_resolved COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_bindless_tables_verified COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_table_binding_growth COMMAND agc_shader_memory_tests --table-binding-growth)
@@ -62,6 +67,7 @@ if(BUILD_TESTING)
     add_test(NAME agc_shader_shared_table_resolution_inputs_verified COMMAND agc_shader_memory_tests --shared-table-resolution-inputs)
     set_tests_properties(agc_shader_shared_table_resolution_inputs_verified PROPERTIES ENVIRONMENT "APS5_VERIFY_TABLE_RESOLUTION_REUSE=1")
     set_tests_properties(agc_shader_bindless PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    set_tests_properties(agc_shader_bindless_lazy PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_LAZY=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:;APS5_NO_BINDLESS_UNREAD_TABLES=unset:;APS5_NO_TABLE_SNAPSHOT_REUSE=unset:;APS5_IMAGE_TABLE_STRICT=unset:;APS5_IMAGE_TABLE_KEY_SCAN=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_resolved PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RESOLVE_UNBOUND_IMAGE_TABLES=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_verified PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_TABLE_RESOLUTION_REUSE=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     add_test(NAME agc_shader_selected_records_image_limit COMMAND agc_shader_memory_tests --selected-records-image-limit)

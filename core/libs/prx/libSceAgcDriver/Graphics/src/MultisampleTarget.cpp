@@ -497,8 +497,7 @@ public:
         view = storable.view;
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         allocationBytes += storable.bytes;
-        recorder.Keep(shared_from_this(), static_cast<std::size_t>(storable.bytes));
-        chargedBytes = static_cast<std::size_t>(allocationBytes) + guestColorBaseline.size();
+        Keep();
     }
 
     std::shared_ptr<Texture> FmaskSampled(const GuestTextureResource& resource, VkComponentMapping components) {
@@ -850,10 +849,11 @@ public:
         return {shared_from_this(), texture.get()};
     }
 
-    FirstSampleCopy& PackedResolve() {
-        Require(sampleable, "the device cannot sample the multisampled 11_11_10 float color target a CB resolve averages");
-        if (packedResolve == nullptr) packedResolve = std::make_unique<FirstSampleCopy>(context, target.format, target.extent, true);
-        return *packedResolve;
+    FirstSampleCopy& PackedResolve(PackedAverage average) {
+        Require(sampleable, "the device cannot sample the multisampled packed color target a CB resolve averages");
+        auto& resolve = packedResolves[static_cast<std::size_t>(average)];
+        if (resolve == nullptr) resolve = std::make_unique<FirstSampleCopy>(context, target.format, target.extent, average);
+        return *resolve;
     }
 
     const Allocation& ResolveCopy(VkFormat format) {
@@ -1061,7 +1061,7 @@ private:
     std::map<std::array<std::uint32_t, 5>, std::shared_ptr<Texture>> textures;
     std::vector<std::shared_ptr<Texture>> retiredTextures;
     std::unique_ptr<FirstSampleCopy> firstSampleCopy;
-    std::unique_ptr<FirstSampleCopy> packedResolve;
+    std::array<std::unique_ptr<FirstSampleCopy>, 4> packedResolves;
     std::map<std::array<std::uint32_t, 4>, std::shared_ptr<Texture>> firstSampleTextures;
     struct ReinterpretCopy {
         Allocation allocation;
@@ -1334,7 +1334,7 @@ private:
         retiredTextures.clear();
         firstSampleTextures.clear();
         firstSampleCopy.reset();
-        packedResolve.reset();
+        for (auto& resolve : packedResolves) resolve.reset();
         for (auto& [format, copy] : reinterpretCopies) {
             copy.textures.clear();
             destroy(copy.allocation);
@@ -2676,7 +2676,11 @@ bool resolveFollowsView(const Context& context, VkFormat viewFormat, VkFormat im
 
 void ResolveMultisampleTarget(const Context& context, const ColorTarget& source, StorageTexture& destination, VkFormat format, std::uint32_t mip, std::uint32_t depthSlice) {
     storeEarlierStorageResults(source);
-    const bool packed = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10;
+    const auto average = source.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? PackedAverage::Float11_11_10
+        : source.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? PackedAverage::Unorm4_4_4_4
+        : source.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated ? PackedAverage::Unorm4_4_4_4Truncated
+        : PackedAverage::None;
+    const bool packed = average != PackedAverage::None;
     const auto imageFormat = destination.ImageFormat();
     const bool stage = !packed && (depthSlice != 0 || (imageFormat != format && colorTwinFormat(context, imageFormat) != format && !resolveFollowsView(context, source.format, imageFormat, source.samples, source.elementBytes)));
     {
@@ -2684,7 +2688,7 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
         TargetsLock lock;
         auto& target = acquire(context, source);
         target.Keep();
-        auto* averaging = packed ? &target.PackedResolve() : nullptr;
+        auto* averaging = packed ? &target.PackedResolve(average) : nullptr;
         const auto* staged = stage ? &target.ResolveCopy(source.format) : nullptr;
         const auto destinationView = staged != nullptr ? staged->view : destination.AttachmentView(format, mip, depthSlice);
         const std::array<VkImageView, 2> views{target.View(source.format), destinationView};
@@ -3097,6 +3101,21 @@ void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_
     });
     guardedGeneration().fetch_add(1, std::memory_order_release);
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
+}
+
+void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || owner->CanPublishColor()) continue;
+        if (address >= target.address + guardedColorBytes(target) || target.address >= address + bytes || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a fill of 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes) {

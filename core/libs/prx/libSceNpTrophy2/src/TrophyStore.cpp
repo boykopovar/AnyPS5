@@ -1,6 +1,7 @@
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/RenameReplacing.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 
 #include <algorithm>
@@ -83,7 +84,7 @@ void writeRecord(const std::filesystem::path& directory, const std::filesystem::
         }
         if (!file) throw std::runtime_error("cannot write the " + what + " " + temporary.string());
     }
-    std::filesystem::rename(temporary, path);
+    File::RenameReplacing(temporary, path);
     staged.pending = false;
     RecordWrittenPath_nid_no_patch(path);
 }
