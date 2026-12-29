@@ -10782,7 +10782,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     }
     guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
     guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
-    guestMemory.NotePassShadows(recorder, reachable);
+    guestMemory.NotePassShadows(recorder);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in

@@ -630,7 +630,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
+    void NotePassShadows(const Recorder& recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> StagedJoinKeys() const;
     void LandResidentUses() const;
     struct PassStagingCounts {
