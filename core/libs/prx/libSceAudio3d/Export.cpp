@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstddef>
@@ -150,6 +151,7 @@ struct Audio3dPort {
     std::uint32_t num_beds = 0;
     std::uint32_t next_object_id = 0;
     std::uint64_t next_pcm_seq = 0;
+    std::uint64_t flushing_pcm_seq = 0;
     float late_reverb_level = 0.0f;
     float downmix_spread_radius = 1.0f;
     std::map<std::uint32_t, Audio3dObject> objects;
@@ -165,9 +167,11 @@ struct Audio3dPort {
 
 std::mutex g_mutex;
 std::mutex g_submission_mutex;
+std::condition_variable g_flush_complete;
 bool g_initialized = false;
 std::atomic<bool> g_ps4_process{false};
 Audio3dPort g_port;
+std::uint64_t g_port_generation = 0;
 std::map<int, std::uint64_t> g_closed_port_audio_outs;
 std::mutex g_report_mutex;
 Audio3dReportSlot g_report_slots[AUDIO3D_REPORT_TYPES][AUDIO3D_REPORT_SLOTS];
@@ -205,6 +209,7 @@ bool StorePort(std::uint32_t queue_depth, std::uint32_t granularity, std::uint32
         return false;
     }
     g_port = Audio3dPort{};
+    ++g_port_generation;
     g_port.open = true;
     g_port.queue_depth = queue_depth;
     g_port.parameter_granularity = granularity;
@@ -446,10 +451,19 @@ int APS5_VABI sceAudio3dTerminate() {
 
 int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
     const int result = [&] {
-        std::lock_guard lock(g_mutex);
-        if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
-        if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
-        if (QueueLevel() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
+        std::unique_lock lock(g_mutex);
+        for (;;) {
+            if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
+            if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
+            if (QueueLevel() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
+            if (g_port.flushing_pcm_seq == 0 || std::none_of(g_port.objects.begin(), g_port.objects.end(), [](const auto& entry) {
+                    const auto& queue = entry.second.pcm_queue;
+                    return !queue.empty() && queue.front().seq <= g_port.flushing_pcm_seq;
+                })) break;
+            const auto generation = g_port_generation;
+            g_flush_complete.wait(lock);
+            if (generation != g_port_generation) return AUDIO3D_ERROR_INVALID_PORT;
+        }
         auto& sources = g_port.source_scratch;
         sources.clear();
         if (!g_port.beds.empty()) {
@@ -831,7 +845,6 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
         int handle = 0;
         std::uint64_t generation = 0;
         std::uint32_t frameSamples = 0;
-        std::uint64_t flushPcmSeq = 0;
         {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
@@ -861,7 +874,7 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
                 mixed.splice(mixed.end(), g_port.mixed);
                 g_port.flushing_mixed = mixed.size();
             }
-            flushPcmSeq = g_port.next_pcm_seq;
+            g_port.flushing_pcm_seq = g_port.next_pcm_seq;
         }
         const auto finish = [&](bool completed, bool staleMixedOutput) {
             std::lock_guard lock(g_mutex);
@@ -875,11 +888,13 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
             if (completed) {
                 for (auto& [objId, obj] : g_port.objects) {
                     (void)objId;
-                    while (!obj.pcm_queue.empty() && obj.pcm_queue.front().seq <= flushPcmSeq) {
+                    while (!obj.pcm_queue.empty() && obj.pcm_queue.front().seq <= g_port.flushing_pcm_seq) {
                         obj.pcm_queue.pop_front();
                     }
                 }
             }
+            g_port.flushing_pcm_seq = 0;
+            g_flush_complete.notify_all();
         };
         int submitted = 0;
         bool staleMixedOutput = false;
