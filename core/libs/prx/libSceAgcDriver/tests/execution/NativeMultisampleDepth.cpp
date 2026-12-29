@@ -1738,6 +1738,16 @@ void CheckReorderedFeedback(const Context& context, State state, const AgcDriver
     TargetRefuses([&] { AgcDriver::Graphics::Draw(ungridded, state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches on a device that puts the guest's samples in order is not implemented");
 }
 
+void CheckRecipeFeedback(AgcDriver::VulkanDevice& device, const State& state, const AgcDriver::Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::Draw(device.graphicsContext(), state, draw, shaders, {}, &recipe);
+    }
+    device.WaitIdle();
+    Require(recipe == nullptr, "a draw that samples the multisampled depth target it attaches built a recipe");
+}
+
 void CheckDrawFeedback() {
     const auto device = OpenVulkanTestDevice();
     Require(device != nullptr, "native depth draw feedback requires Vulkan");
@@ -1794,7 +1804,7 @@ void CheckDrawFeedback() {
     image.imageShape = ShaderRecompiler::DescriptorImageShape::Image2DMultisample;
     image.imageSamplers = {0u};
     reader.bindings.push_back(std::move(image));
-    TargetMemory output(65536u);
+    TargetMemory output(65536u, true);
     ShaderRecompiler::DescriptorBinding stored{};
     stored.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
     stored.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
@@ -1823,6 +1833,7 @@ void CheckDrawFeedback() {
     refuseWritten();
     requireSampled(drawn, "the first draw");
     state.depthWrite = false;
+    if (device->GraphicsPipelineLibraries()) CheckRecipeFeedback(*device, state, draw, shaders);
     LoadRenderOverride(*device, "force_depth_write=1\n");
     refuseWritten();
     LoadRenderOverride(*device, "force_depth_write=0\n");

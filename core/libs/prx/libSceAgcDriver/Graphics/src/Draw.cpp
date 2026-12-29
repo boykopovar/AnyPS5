@@ -6695,14 +6695,13 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     resources->RequireStorageDccKeysWritable();
     const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
     if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
-    bool samplesDepth = false;
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();
         for (const auto& color : state.colors) {
             if (std::ranges::find(sources, color.surfaceAddress) != sources.end()) return miss(DrawRecipeMiss::Proof);
         }
-        samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     }
+    const bool samplesDepth = samplesAttachedDepth(context, state, *resources, plan.renderOverride);
     CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
