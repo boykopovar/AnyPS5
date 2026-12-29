@@ -37,6 +37,9 @@ namespace {
     std::condition_variable hapticReady;
     PadHapticBuffer haptics;
     std::atomic<bool> hapticStreamOpen{false};
+    std::atomic<std::uint64_t> clockAdvance{0};
+
+    std::uint64_t PadTime() { return sceKernelGetProcessTime() + clockAdvance.load(std::memory_order_relaxed); }
 
     struct QueuedInput {
         PadInputState input;
@@ -182,7 +185,7 @@ void Pad::Initialize() {
     if (failure) std::rethrow_exception(failure);
     Script();
     if (!initialized.load(std::memory_order_relaxed)) {
-        const std::uint64_t now = sceKernelGetProcessTime();
+        const std::uint64_t now = PadTime();
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].timestamp = now;
             slots[i].lastFuseTime = now;
@@ -536,7 +539,7 @@ void Pad::ReadState(int port, PadData& data) {
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
     if (!initialized.load(std::memory_order_relaxed)) throw std::runtime_error("Pad: read before initialization");
-    const std::uint64_t now = sceKernelGetProcessTime();
+    const std::uint64_t now = PadTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
     const bool withdrawn = WithdrawnPort(port, slot);
@@ -591,7 +594,7 @@ int Pad::Read(PadData* data, int num, int port) {
     auto& slot = slots[port];
     slot.pressedSinceRead = 0;
     slot.pressedClickAt.reset();
-    const std::uint64_t now = sceKernelGetProcessTime();
+    const std::uint64_t now = PadTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     const bool hasCommands = port == 0 && !InjectedCommands().Empty();
     if (WithdrawnPort(port, slot)) {
@@ -854,7 +857,7 @@ void Pad::SetConnected(int port, bool connected) {
     if (connected) return;
     slot.state = PadInputState{};
     slot.state.intercepted = intercepted;
-    slot.timestamp = sceKernelGetProcessTime();
+    slot.timestamp = PadTime();
     slot.pressedSinceRead = 0;
     slot.pressedAnalogL2 = 0;
     slot.pressedAnalogR2 = 0;
@@ -891,7 +894,7 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
         slot.state.touchLeft == input.touchLeft && slot.state.touchRight == input.touchRight &&
         slot.state.hasMotion == input.hasMotion && slot.state.accel == input.accel && slot.state.gyro == input.gyro &&
         slot.state.touch == input.touch && slot.state.deviceKind == input.deviceKind && slot.state.intercepted == input.intercepted) return;
-    slot.timestamp = sceKernelGetProcessTime();
+    slot.timestamp = PadTime();
     if (input.intercepted) {
         slot.pressedSinceRead = 0;
         slot.pressedClickAt.reset();
@@ -937,9 +940,9 @@ extern "C" void PadPublishInput_nid_postfix(const PadInputState& input) {
 extern "C" void PadApplyInjectedInput_nid_postfix(PadInputState* state) {
     if (state == nullptr) return;
     std::lock_guard lock(stateMutex);
-    const auto injected = InjectedInput(sceKernelGetProcessTime());
+    const auto injected = InjectedInput(PadTime());
     injectedHeldThroughCapture |= injected.buttons;
-    injectedHeldAt = sceKernelGetProcessTime();
+    injectedHeldAt = PadTime();
     state->buttons |= injected.buttons;
     InjectSticks(state->sticks, injected);
 }
@@ -1068,6 +1071,10 @@ extern "C" bool PadWaitTakeHapticBlock_nid_postfix(std::int8_t* block, std::uint
     });
     if (!hapticStreamOpen.load()) return false;
     return haptics.Take(std::span<std::int8_t, PadHapticBuffer::BlockFrames * 2>(block, PadHapticBuffer::BlockFrames * 2));
+}
+
+extern "C" void PadAdvanceClockForTests_nid_postfix(std::uint64_t micros) {
+    clockAdvance.fetch_add(micros, std::memory_order_relaxed);
 }
 
 extern "C" bool PadScriptActive_nid_postfix() {
