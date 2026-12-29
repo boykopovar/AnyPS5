@@ -99,9 +99,7 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
         }
         bool archiveDirectory = false;
         if (const auto archiveFile = Fios::ArchiveOpenFile(target, &archiveDirectory)) {
-            const std::int64_t count = Fios::ArchiveReadFile(*archiveFile, buffer, static_cast<std::uint64_t>(length), offset);
-            if (count < 0) completion.error = static_cast<std::int32_t>(count);
-            else completion.result = count;
+            Fios::CompleteRead(completion, Fios::ArchiveReadFile(*archiveFile, buffer, static_cast<std::uint64_t>(length), offset), static_cast<std::uint64_t>(length));
             return;
         }
         if (archiveDirectory) {
@@ -113,10 +111,8 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
             completion.error = Fios::FromKernelError(descriptor);
             return;
         }
-        const std::int64_t count = Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true);
+        Fios::CompleteRead(completion, Fios::ReadFully(descriptor, buffer, static_cast<std::uint64_t>(length), offset, true), static_cast<std::uint64_t>(length));
         sceKernelClose(descriptor);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else completion.result = count;
     }, policy);
 }
 
