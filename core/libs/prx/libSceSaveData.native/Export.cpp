@@ -1249,12 +1249,18 @@ static void restoreSave(const std::string& dirName) {
 
 static void remove_save_directory(const std::string& path) {
 #ifdef _WIN32
-    TransactionDirectory removed;
-    try {
-        rename_path(path, removed.path + "/save");
-        return;
-    } catch (const std::filesystem::filesystem_error& error) {
-        if (error.code() != std::errc::cross_device_link) throw;
+    const TransactionDirectory removed;
+    const std::filesystem::path from(path);
+    const std::filesystem::path to(removed.path + "/save");
+    DWORD error = ERROR_SUCCESS;
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), 0)) return;
+        error = GetLastError();
+        if (attempt == 20 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) break;
+        Sleep(5);
+    }
+    if (error != ERROR_NOT_SAME_DEVICE) {
+        throw std::filesystem::filesystem_error("SaveData: cannot move the deleted save", from, to, std::error_code(static_cast<int>(error), std::system_category()));
     }
 #endif
     RemoveTree(path);

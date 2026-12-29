@@ -117,7 +117,8 @@ bool ReadMountedFile(std::array<char, 32>& buffer, std::size_t expectedSize) {
 
 }
 
-int main() {
+int main(int, char** argv) {
+    const auto executable = std::filesystem::absolute(argv[0]);
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-savedata-delete-" + std::to_string(std::random_device{}()));
     const auto work = root / "work";
     const auto kept = work / "_sd" / "kept" / "data.bin";
@@ -166,6 +167,21 @@ int main() {
         Check(Delete("half", sizeof("half")) == 0, "deleting the released save succeeds");
         for (const auto& file : files) Check(!std::filesystem::exists(file), "the delete removes " + file.filename().string());
         Check(!std::filesystem::exists(half), "the delete removes the directory");
+    }
+    if (executable.root_name() == work.root_name()) {
+        std::printf("savedata delete other volume: not run, the test and the temporary directory share one\n");
+    } else {
+        const auto elsewhere = executable.parent_path() / root.filename();
+        const auto local = work / "_sd_near";
+        Write(elsewhere / "moved" / "data.bin");
+        std::filesystem::rename(work / "_sd", local);
+        const std::string link = "mklink /J \"" + (work / "_sd").string() + "\" \"" + elsewhere.string() + "\" >nul";
+        Check(std::system(link.c_str()) == 0, "the save root is on another volume");
+        Check(Delete("moved", sizeof("moved")) == 0, "deleting a save on another volume succeeds");
+        Check(!std::filesystem::exists(elsewhere / "moved"), "the delete removes the save on another volume");
+        Check(RemoveDirectoryW((work / "_sd").c_str()) != 0, "the link to the other volume is removed");
+        std::filesystem::rename(local, work / "_sd");
+        std::filesystem::remove_all(elsewhere);
     }
 #endif
     SceSaveDataDirName dirName{};
