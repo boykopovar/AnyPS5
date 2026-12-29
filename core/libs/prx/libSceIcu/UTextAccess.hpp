@@ -65,6 +65,8 @@ struct UTextFuncs {
     void* spare3;
 };
 
+UText* APS5_VABI utext_openUTF8_nid_postfix(UText* text, const char* source, std::int64_t length,
+                                            std::int32_t* status);
 UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* source, std::int64_t length,
                                                std::int32_t* status);
 UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, std::int32_t* status);

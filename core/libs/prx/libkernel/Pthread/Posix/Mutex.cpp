@@ -71,6 +71,15 @@ void _initializeStatic(PthreadMutex* mutex, const char* funcName) {
         delete created;
 }
 
+int _getProtocol(const PthreadMutexattr* attr, int* protocol, bool faultOnNullOutput) {
+    ErrnoGuard errnoGuard;
+    PthreadMutexattr handle = nullptr;
+    if (const int error = MutexOperations::LoadAttribute(attr, handle)) return PosixThread::ToErrno(error);
+    if (!protocol && faultOnNullOutput) GuestFault_nid_no_patch("pthread_mutexattr_getprotocol");
+    if (!GuestCopyOut_nid_no_patch(protocol, &handle->protocol, sizeof(handle->protocol))) return PosixThread::GUEST_EFAULT;
+    return 0;
+}
+
 }
 
 extern "C" {
@@ -219,6 +228,7 @@ int APS5_VABI pthread_mutexattr_destroy_nid_postfix(PthreadMutexattr* attr) {
 }
 
 int APS5_VABI pthread_mutexattr_init_nid_postfix(PthreadMutexattr* attr) {
+    if (!attr) GuestFault_nid_no_patch(__func__);
     return PosixThread::ToErrno(scePthreadMutexattrInit(attr));
 }
 
@@ -248,11 +258,7 @@ int APS5_VABI pthread_mutexattr_setprotocol_nid_postfix(PthreadMutexattr* attr, 
 }
 
 int APS5_VABI pthread_mutexattr_getprotocol_nid_postfix(const PthreadMutexattr* attr, int* protocol) {
-    ErrnoGuard errnoGuard;
-    PthreadMutexattr handle = nullptr;
-    if (const int error = MutexOperations::LoadAttribute(attr, handle)) return PosixThread::ToErrno(error);
-    if (!GuestCopyOut_nid_no_patch(protocol, &handle->protocol, sizeof(handle->protocol))) return PosixThread::GUEST_EFAULT;
-    return 0;
+    return _getProtocol(attr, protocol, true);
 }
 
 int APS5_VABI pthread_mutexattr_setprioceiling_nid_postfix(PthreadMutexattr* attr, int prioceiling) {
@@ -318,7 +324,7 @@ int APS5_VABI scePthreadMutexattrSetprotocol(PthreadMutexattr* attr, int protoco
 }
 
 int APS5_VABI scePthreadMutexattrGetprotocol(const PthreadMutexattr* attr, int* protocol) {
-    return PosixThread::ToSce(pthread_mutexattr_getprotocol_nid_postfix(attr, protocol));
+    return PosixThread::ToSce(_getProtocol(attr, protocol, false));
 }
 
 int APS5_VABI scePthreadMutexattrSetprioceiling(PthreadMutexattr* attr, int prioceiling) {

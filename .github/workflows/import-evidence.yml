@@ -2,7 +2,7 @@ name: Import audit report
 
 on:
   workflow_run:
-    workflows: [Build]
+    workflows: [Build, Manual build]
     types: [completed]
 
 permissions:

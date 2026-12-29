@@ -681,6 +681,7 @@ void TestEndedCopyNotesStayApart(const Context& context) {
     const auto metadataWords = bytes / sizeof(std::uint32_t);
     std::vector<std::uint32_t> words(2u * copies * metadataWords, 0u);
     const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htile), words.size() * sizeof(std::uint32_t));
     DepthTarget target{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
     auto sampled = DecodeTextureResource(tsharp({0xc1000000, FormatR32Float, extent.width, extent.height, TileDepth64KB}));
     sampled.dccPipeAligned = true;
