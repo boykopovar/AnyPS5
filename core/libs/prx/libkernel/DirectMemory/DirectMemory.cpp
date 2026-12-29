@@ -2812,9 +2812,14 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     {
         std::lock_guard lock(g_directLock);
         const auto next = g_directMappings.upper_bound(address);
-        if (next == g_directMappings.begin()) return false;
-        const auto it = std::prev(next);
-        if (address >= it->second.end) return false;
+        const auto it = next == g_directMappings.begin() ? g_directMappings.end() : std::prev(next);
+        if (it == g_directMappings.end() || address >= it->second.end) {
+            if (mapStart < mapEnd) {
+                *start = it == g_directMappings.end() ? mapStart : std::max(mapStart, it->second.end);
+                *end = next == g_directMappings.end() ? mapEnd : std::min(mapEnd, next->first);
+            }
+            return false;
+        }
         *start = it->first;
         *end = it->second.end;
         phys = it->second.phys + (address - it->first);

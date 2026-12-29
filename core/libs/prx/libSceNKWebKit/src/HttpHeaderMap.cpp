@@ -198,6 +198,10 @@ bool Remove(HeaderVector<TEntry>& vector, TMatch match) {
 
 }
 
+std::optional<ProgramHeaderName> NKWebKit::HttpAbi::FindHeaderName_nid_no_patch(const String& name) {
+    return FindName(name);
+}
+
 void NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, ProgramHeaderName name, const String& value, bool add) {
     if (!name.Name()) throw std::out_of_range("invalid HTTPHeaderName");
     auto& vector = map.common;
