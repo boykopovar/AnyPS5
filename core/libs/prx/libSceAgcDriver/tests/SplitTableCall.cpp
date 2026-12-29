@@ -186,7 +186,6 @@ void CheckMovedCalleesKeepTheModule() {
     const std::array<std::uint32_t, 16> userData{};
     for (std::size_t callee = 0; callee < bootPrograms.callees.size(); ++callee) {
         const auto name = "callee " + std::to_string(callee);
-        for (std::size_t word = 0; word < std::min(bootPrograms.callees[callee]->code.size(), movedPrograms.callees[callee]->code.size()); ++word) if (bootPrograms.callees[callee]->code[word] != movedPrograms.callees[callee]->code[word]) std::fprintf(stderr, "DBG %s word %zu boot %08x moved %08x shared=%d\n", name.c_str(), word, bootPrograms.callees[callee]->code[word], movedPrograms.callees[callee]->code[word], int(bootPrograms.callees[callee]->shared));
         Check(bootPrograms.callees[callee]->code == movedPrograms.callees[callee]->code, name + ": the code of a split part depends on the callee address");
         Check(bootPrograms.callees[callee]->tableLiterals == movedPrograms.callees[callee]->tableLiterals, name + ": the table literals depend on the callee address");
         const auto bootModule = RecompileSplit(*bootPrograms.callees[callee], userData, 0x760000u + callee * 0x1000u);

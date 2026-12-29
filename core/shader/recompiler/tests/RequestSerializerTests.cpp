@@ -1945,6 +1945,13 @@ void VerifyLinkedTableLiteralsField() {
     Require(serializer.Serialize(replay.request) == encoded);
     request.context.linkedTableLiterals = {};
     Require(DecodeBase64(serializer.Serialize(request))[4] != FieldListRequestVersion);
+    {
+        static constexpr const char* writtenByMain = "NVNQQV8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAQA0DAAEAAAAAAAAAAAAAAAAAAAAAEAAAAAEAAAAAAAAAAAAAAwAAAAAAAAABAAAAAgAAAAMAAAABAAAAAAAAAAAAAAAAAAABAAAA";
+        const auto fromMain = serializer.Deserialize(writtenByMain);
+        Require(fromMain.request.context.linkedTableLiterals.empty() && fromMain.linkedTableLiterals.empty());
+        Require(fromMain.request.target.windowSelects);
+        Require(std::ranges::equal(fromMain.request.context.splitState, splitState));
+    }
 }
 
 void VerifyBindlessGcnGuestShaders() {
