@@ -68,6 +68,7 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -78,10 +79,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace NKWebKit {
 
+class BackForwardListItem;
 class FirstError;
 class Page;
 
@@ -102,7 +105,12 @@ struct WebProcess {
     bool hasCommittedLoad = false;
     bool hasCommittedLoadBesidesAbout = false;
     std::optional<std::string> site;
+    Retained<Connection> connection;
 
+    std::size_t synchronousMessages = 0;
+    std::deque<std::function<void()>> waitingMessages;
+
+    void DidAnswerSynchronousMessage();
     std::uint64_t Ask(Answer answer);
     void AnswerQuestion(std::uint64_t question);
     void AnswerOpenQuestions();
@@ -132,13 +140,19 @@ private:
 struct DocumentLoad {
     Retained<Navigation> navigation;
     std::string url;
+    std::optional<std::string> unreachableURL;
     std::string mimeType;
     DocumentSource source;
     DocumentSettings settings;
     std::shared_ptr<LaunchSettings> pageSettings;
     LoadedDocument content;
     bool usesNetwork = false;
+    bool reloadsCurrentItem = false;
+    Retained<BackForwardListItem> targetItem;
+    bool isFirstPageOfProcess = false;
     bool isBlobOfShownDocument = false;
+
+    bool IsAlternate() const { return unreachableURL && !unreachableURL->empty(); }
 };
 
 class PageLoader {
@@ -162,7 +176,14 @@ public:
 
     void InitializeWebPage();
     void LoadData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, std::string baseURL, const char* function);
+    void LoadAlternateHTML(const std::vector<std::uint8_t>& data, const std::optional<std::u16string>& encoding, std::string baseURL, const std::optional<std::string>& unreachableURL, const char* function);
+    void GoToItem(const Retained<BackForwardListItem>& item, const char* function);
     void StopLoading();
+    void SetPageScaleFactor(double scale);
+    void CallAfterNextPresentationUpdate(WKPagePostPresentationUpdateFunction callback, void* context);
+    bool ShouldKeepCurrentBackForwardListItem(const BackForwardListItem& item) const;
+    void LogBackNavigation(std::size_t delta);
+    void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void FocusMainFrame();
     void Close();
     void Terminate();
@@ -181,6 +202,7 @@ public:
     std::vector<Page*> RelatedPages() const;
     std::int32_t ProcessIdentifier() const;
     Object& Context() const;
+    bool HidesScales() const;
 
     void SetPreferences(Retained<Object> preferences);
     void PreferencesDidChange();
@@ -189,9 +211,12 @@ public:
     void SetStateClient(const WKPageStateClientV0& client) { pageLoadState.SetClient(client); }
     void SetNavigationClient(const WKPageNavigationClientV3& client) { navigationClient = client; }
     void SetLoaderClient(const WKPageLoaderClientV6& client) { loaderClient = client; }
+    void SetDiagnosticLoggingClient(const WKPageDiagnosticLoggingClientV1& client) { diagnosticLoggingClient = client; }
+    void SetPolicyClient(const WKPagePolicyClientV2& client) { policyClient = client; }
 
 private:
     using Load = std::shared_ptr<DocumentLoad>;
+    using Message = std::function<void(PageLoader&)>;
 
     struct Link {
         Page* page;
@@ -200,12 +225,16 @@ private:
         std::size_t messageHolds = 0;
         std::deque<std::function<void()>> heldMessages;
         std::size_t pendingDeliveries = 0;
+        std::optional<std::pair<WKPagePostPresentationUpdateFunction, void*>> presentationCallback;
+        std::uint64_t lastPresentationTimer = 0;
 
         void Show(Load load);
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
         void ForgetDocuments();
         void DeliverHeldMessage();
+        void Present();
+        void EndPresentation();
     };
 
     class MessageHold {
@@ -230,11 +259,18 @@ private:
     void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
     void dispatchInOrder(std::function<void()> message);
-    void post(std::function<void(PageLoader&)> message);
-    void postByWayOfNetworkProcess(std::function<void(PageLoader&)> message);
+    void runInOrder(std::function<void()> task);
+    std::function<void()> deliveryOf(Message message) const;
+    void post(Message message);
+    void dispatchToWebPage(std::function<void()> message);
+    void postToWebPage(Message message);
+    void postToWebPageByWayOfNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
     void endQuestions();
     void endQuestionsWithCommit();
+    Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
+    void readBeforeStart(DocumentLoad& load, const std::string& address, const char* function);
+    Message startOf(const Load& load, const std::string& address, const char* function) const;
     void launchProcess(const char* function);
     void leaveProcess();
     void disconnectFrame();
@@ -242,8 +278,10 @@ private:
     static void resetPagesAndDispatchTermination(std::span<const Retained<Page>> pages, const std::function<void()>& dispatch, FirstError& error);
     void dispatchProcessDidTerminate();
     bool swapsProcess(const DocumentLoad& load) const;
+    void requireNoProcessSwap(const DocumentLoad& load) const;
     void setUpPolicyListener(const Load& load, FramePolicyListener& listener);
     void receivedPolicyDecision(const Load& load, const FramePolicyListener& listener);
+    void askPolicyClient(const Load& load, const Retained<FramePolicyListener>& listener) const;
     void callNavigationClient(WKPageNavigationCallback WKPageNavigationClientV0::*callback, const Load& load);
     void callLoaderClient(WKPageFrameLoadCallback WKPageLoaderClientV0::*callback, const Retained<Frame>& frame);
 
@@ -258,19 +296,34 @@ private:
     void didFinishDocumentLoad(const Load& load);
     void didReachLayoutMilestone();
     void didFinishLoad(const Load& load);
+    void endPresentation();
+    void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
+    void reportPageLoadResult(bool cancelled);
+    void requireNoWebPageDiagnostics() const;
+    void didNavigateWithNavigationData(const Load& load);
+    void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoadData(const Load& load);
-    void webPageStopLoading();
+    void webPageGoToItem(const Load& load);
+    void webPageLoadItem(const Load& load);
+    void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
+    void webPageIgnorePolicyLoad(Message next);
+    void webPageStopLoading(Message next);
     void webPageCancelProvisionalLoad();
     void webPageReceivedPolicyDecision(const Load& load, bool use);
     void webPageLoadSubstituteData(const Load& load);
+    void webPageSetPageScaleFactor(double scale);
     void webPageUpdateTitle(const Load& load);
+    void webPageTellWaitingTitle();
 
     Page& page;
     PageLoadState pageLoadState;
     WKPageNavigationClientV3 navigationClient{};
     std::optional<WKPageLoaderClientV6> loaderClient;
+    std::optional<WKPagePolicyClientV2> policyClient;
+    WKPageDiagnosticLoggingClientV1 diagnosticLoggingClient{};
+    std::optional<std::chrono::steady_clock::time_point> pageLoadStart;
     std::shared_ptr<WebProcess> process;
     bool isAttachedToProcess = false;
     bool isWebPageClosed = false;
@@ -282,11 +335,17 @@ private:
     std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
+    bool isHandlingFailedLoad = false;
+    bool isLoadingAlternateHTMLForFailedLoad = false;
 
     std::shared_ptr<LaunchSettings> settings;
     bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;
+    Load loadWithWaitingTitle;
+    Retained<BackForwardListItem> currentItem;
+    bool webPageReloads = false;
+    float webPageScaleFactor = 1.0f;
 };
 
 }  // namespace NKWebKit
