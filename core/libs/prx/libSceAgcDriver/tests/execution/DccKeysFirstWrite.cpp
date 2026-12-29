@@ -1154,20 +1154,18 @@ void RunUniformFillClear(AgcDriver::VulkanDevice& device, std::uint8_t* block, b
     Require(image != nullptr, what + ": the write left no pending storage image");
     const auto& uploaded = AgcDriver::Graphics::ThreadLookupOutcomes().counts;
 #ifdef _WIN32
-    std::uintptr_t residentBegin = 0;
-    std::uintptr_t residentEnd = 0;
-    const bool resident = GuestArena::GuestArenaResidentSpan_nid_postfix(static_cast<std::uintptr_t>(surface), SurfaceBytes, &residentBegin, &residentEnd) && residentBegin <= surface && residentEnd >= surface + SurfaceBytes;
+    const bool mappedOnce = GuestArena::GuestArenaMappedOnce_nid_no_patch(static_cast<std::uintptr_t>(surface), SurfaceBytes);
 #else
-    const bool resident = false;
+    const bool mappedOnce = false;
 #endif
-    Require(resident || !residentFixture, what + ": the resident fixture is not a resident run of guest memory");
+    Require(mappedOnce || !residentFixture, what + ": the resident fixture is not guest memory with a single mapping");
     Require(imported || !residentFixture, what + ": the resident fixture has no host import");
-    const bool clearable = uniform && resident && imported;
+    const bool clearable = uniform && mappedOnce && imported;
     const bool cleared = uploaded[LookupOutcomes::UploadClear] == uploads[LookupOutcomes::UploadClear] + 1;
-    Require(cleared == clearable, clearable ? what + ": the first write read the surface and uploaded it instead of clearing it on the GPU" : what + ": the surface was cleared on the GPU although it is not uniform resident guest memory");
+    Require(cleared == clearable, clearable ? what + ": the first write read the surface and uploaded it instead of clearing it on the GPU" : what + ": the surface was cleared on the GPU although it is not uniform guest memory with a single mapping");
     const auto fromMemory = [](const auto& counts) { return counts[LookupOutcomes::UploadDirect] + counts[LookupOutcomes::UploadCpu]; };
     Require(clearable || fromMemory(uploaded) == fromMemory(uploads) + 1, what + ": the first write did not upload the surface from guest memory");
-    std::printf("%s: %s guest memory, %s\n", what.c_str(), resident ? "resident" : "not resident", cleared ? "cleared on the GPU" : "uploaded");
+    std::printf("%s: %s guest memory, %s\n", what.c_str(), mappedOnce ? "singly mapped" : "not singly mapped", cleared ? "cleared on the GPU" : "uploaded");
     StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test uniform fill");
     device.WaitIdle();
     const AgcDriver::Graphics::ColorTargetLayout layout(Side, Side, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
