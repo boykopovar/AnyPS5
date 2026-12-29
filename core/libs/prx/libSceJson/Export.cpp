@@ -1766,7 +1766,8 @@ APS5_EXPORT("SHtAad20YYM", _ZNK3sce4Json5Value7getTypeEv_nid_no_patch);
 const Value* APS5_VABI _ZNK3sce4Json5Value7getRootEv_nid_no_patch(const Value* self) {
     Value local{};
     if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    return RootOf(local);
+    const Value* root = RootOf(local);
+    return root == &local ? self : root;
 }
 APS5_EXPORT("47s0O9-6E-0", _ZNK3sce4Json5Value7getRootEv_nid_no_patch);
 
