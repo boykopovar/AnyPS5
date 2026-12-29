@@ -10,6 +10,7 @@
 //   Corporation and others.  All Rights Reserved.
 
 #include "prx/libSceIcu/UTextAccess.hpp"
+#include "prx/libSceIcu/UTextUtf8.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/BreakText.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -404,6 +405,135 @@ UText* APS5_VABI StringClone(UText* destination, const UText* source, std::int8_
     return destination;
 }
 
+void CopyUtf8Chunk(UText* text) {
+    const auto chunk = Icu::Utf8Text::Current(text->privP);
+    text->chunkContents = chunk.contents;
+    text->chunkNativeStart = chunk.start;
+    text->chunkNativeLimit = chunk.limit;
+    text->chunkOffset = chunk.offset;
+    text->chunkLength = chunk.length;
+    text->nativeIndexingLimit = chunk.nativeIndexingLimit;
+    text->b = chunk.byteLength;
+    if (text->b >= 0) text->providerProperties &= ~ProviderLengthIsExpensive;
+}
+
+struct Utf8Storage {
+    std::shared_ptr<char> bytes;
+    std::size_t length = 0;
+};
+
+void APS5_VABI Utf8Close(UText* text) {
+    Icu::Utf8Text::Close(text->privP);
+    text->privP = nullptr;
+    delete static_cast<const Utf8Storage*>(text->p);
+    text->p = nullptr;
+    text->context = nullptr;
+}
+
+std::int64_t APS5_VABI Utf8Length(UText* text) {
+    text->b = static_cast<std::int32_t>(Icu::Utf8Text::Length(text->privP));
+    text->providerProperties &= ~ProviderLengthIsExpensive;
+    return text->b;
+}
+
+std::int8_t APS5_VABI Utf8Access(UText* text, std::int64_t index, std::int8_t forward) {
+    const auto result = Icu::Utf8Text::Access(text->privP, index, forward);
+    CopyUtf8Chunk(text);
+    return result;
+}
+
+std::int32_t APS5_VABI Utf8Extract(UText* text, std::int64_t start, std::int64_t limit, char16_t* output,
+                                   std::int32_t capacity, std::int32_t* status) {
+    if (Failed(status)) return 0;
+    const auto length = Icu::Utf8Text::Extract(text->privP, text->chunkOffset, start, limit, output, capacity, *status);
+    CopyUtf8Chunk(text);
+    return length;
+}
+
+std::int64_t APS5_VABI Utf8ByteIndex(const UText* text) {
+    return Icu::Utf8Text::ByteIndex(text->privP, text->chunkOffset);
+}
+
+std::int32_t APS5_VABI Utf8ChunkOffset(const UText* text, std::int64_t index) {
+    return Icu::Utf8Text::ChunkOffset(text->privP, index);
+}
+
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage);
+
+UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
+    if (Failed(status)) return nullptr;
+    const auto index = utext_getNativeIndex_nid_postfix(source);
+    auto length = source->b;
+    const auto* bytes = static_cast<const char*>(source->context);
+    const auto* storage = static_cast<const Utf8Storage*>(source->p);
+    Utf8Storage copy;
+    if (deep) {
+        length = static_cast<std::int32_t>(Utf8Length(const_cast<UText*>(source)));
+        copy.length = static_cast<std::size_t>(length);
+        auto* buffer = static_cast<char*>(uprv_malloc_nid_postfix(copy.length + 1));
+        if (!buffer) {
+            *status = MemoryAllocationError;
+            return nullptr;
+        }
+        try {
+            copy.bytes.reset(buffer, ReleaseText);
+        } catch (const std::bad_alloc&) {
+            *status = MemoryAllocationError;
+            return nullptr;
+        }
+        std::memcpy(buffer, bytes, copy.length);
+        buffer[copy.length] = 0;
+        bytes = buffer;
+        storage = &copy;
+    }
+    auto* result = OpenUtf8(destination, bytes, length, status, storage);
+    if (result && !Failed(status) && index != 0) utext_setNativeIndex_nid_postfix(result, index);
+    return result;
+}
+
+const UTextFuncs Utf8Functions = {
+    sizeof(UTextFuncs), 0, 0, 0, Utf8Clone, Utf8Length, Utf8Access, Utf8Extract,
+    nullptr, nullptr, Utf8ByteIndex, Utf8ChunkOffset, Utf8Close, nullptr, nullptr, nullptr
+};
+
+UText* OpenUtf8(UText* text, const char* source, std::int64_t length, std::int32_t* status, const Utf8Storage* storage) {
+    if (!source && length == 0) source = "";
+    if (!storage && Valid(text) && (text->flags & Open) && text->pFuncs == &Utf8Functions && text->p) {
+        const auto* owner = static_cast<const Utf8Storage*>(text->p);
+        const auto offset = reinterpret_cast<std::uintptr_t>(source) - reinterpret_cast<std::uintptr_t>(owner->bytes.get());
+        if (offset <= owner->length) {
+            if (length > static_cast<std::int64_t>(owner->length + 1 - offset)) {
+                *status = Icu::IllegalArgument;
+                return nullptr;
+            }
+            storage = owner;
+        }
+    }
+    std::unique_ptr<Utf8Storage> keep;
+    if (storage) {
+        keep.reset(new (std::nothrow) Utf8Storage(*storage));
+        if (!keep) {
+            *status = MemoryAllocationError;
+            return nullptr;
+        }
+    }
+    std::unique_ptr<void, decltype(&Icu::Utf8Text::Close)> handle(
+        Icu::Utf8Text::Open(source, length, *status), Icu::Utf8Text::Close);
+    if (!handle || Failed(status)) return nullptr;
+    text = utext_setup_nid_postfix(text, 0, status);
+    if (!text || Failed(status)) return text;
+    text->context = source;
+    text->privP = handle.release();
+    text->pFuncs = &Utf8Functions;
+    if (keep) {
+        text->p = keep.release();
+        text->providerProperties |= ProviderOwnsText;
+    }
+    if (length == -1) text->providerProperties |= ProviderLengthIsExpensive;
+    CopyUtf8Chunk(text);
+    return text;
+}
+
 const UTextFuncs StringFunctions = {
     sizeof(UTextFuncs),
     0,
@@ -510,6 +640,12 @@ UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, s
         }
     }
     return text;
+}
+
+UText* APS5_VABI utext_openUTF8_nid_postfix(UText* text, const char* source, std::int64_t length,
+                                            std::int32_t* status) {
+    if (Failed(status)) return nullptr;
+    return OpenUtf8(text, source, length, status, nullptr);
 }
 
 UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* source, std::int64_t length,

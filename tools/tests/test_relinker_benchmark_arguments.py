@@ -10,6 +10,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import relinker_benchmark
 
 
+class PrimaryArtifactTests(unittest.TestCase):
+    def fake_measure(self, write):
+        def measure(command):
+            output = Path(command[-1])
+            if write is not None:
+                output.write_bytes(write)
+            return 0, b"", b"", 0.1, 0.1, 0, "commit"
+        return measure
+
+    def test_silent_zero_exit_without_output_is_refused_with_the_arm_and_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = work / "input.bin"
+            source.write_bytes(b"x")
+            for write, arguments in ((None, ["--windows"]), (b"", ["--windows"]), (None, [])):
+                with self.subTest(arguments=arguments, empty=write == b""), \
+                        patch.object(relinker_benchmark, "measure_posix", self.fake_measure(write)), \
+                        patch.object(relinker_benchmark, "measure_windows", self.fake_measure(write)):
+                    name = "output.exe" if "--windows" in arguments else "output.elf"
+                    with self.assertRaisesRegex(RuntimeError, rf"no nonempty {name} \(arm: {' '.join(arguments)}\)"):
+                        relinker_benchmark.convert(Path("relinker"), source, work, arguments)
+
+    def test_nonempty_primary_artifact_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = work / "input.bin"
+            source.write_bytes(b"x")
+            with patch.object(relinker_benchmark, "measure_posix", self.fake_measure(b"\x7fELF")), \
+                    patch.object(relinker_benchmark, "measure_windows", self.fake_measure(b"\x7fELF")):
+                measurement = relinker_benchmark.convert(Path("relinker"), source, work, [])
+            self.assertEqual(list(measurement.outputs), ["output.elf"])
+
+
 class ArgumentTests(unittest.TestCase):
     def rejected(self, *arguments):
         errors = io.StringIO()

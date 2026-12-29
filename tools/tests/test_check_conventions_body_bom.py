@@ -23,7 +23,7 @@ class BodyBomTests(unittest.TestCase):
         def git(*args):
             return subprocess.run(
                 ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
-                 "-c", "commit.gpgsign=false", *args],
+                 "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", *args],
                 cwd=cls.template, capture_output=True, text=True, check=True,
             )
 
