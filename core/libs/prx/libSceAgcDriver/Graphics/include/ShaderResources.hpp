@@ -28,14 +28,19 @@
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
-namespace AgcDriver::GuestMemory { struct WriteSubscription; }
+namespace AgcDriver::GuestMemory {
+struct WriteSubscription;
+class ProofBreakTrace;
+}
 
 namespace AgcDriver::Graphics {
+class ProofWorkTrace;
 
 class Recorder;
 
 void FlushCachedTextures(VkDevice device);
 void ClearCachedTextures(VkDevice device);
+void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address);
 struct WriteIndexOutcomes {
     std::uint64_t accepted = 0;
     std::uint64_t partial = 0;
@@ -88,11 +93,15 @@ struct TextureCacheUse {
     std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
+void RechargeCachedStorageImage(const StorageTexture& image);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
-std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context);
+std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool unormView = false);
+std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::span<const std::uint32_t> words);
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second);
 bool AnyPendingCpuWrites(const Context& context);
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes);
@@ -304,6 +313,19 @@ struct PresyncSurface {
 
 class ShaderResources {
 public:
+    struct ExitStamp {
+        std::uint64_t epoch = 0;
+        std::uint64_t proof = 0;
+        std::uint64_t pending = 0;
+        std::uint64_t releases = 0;
+        std::uint64_t unwatch = 0;
+        std::uint64_t importSet = 0;
+        std::uint64_t allocations = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t surfaces = 0;
+        bool operator==(const ExitStamp&) const = default;
+    };
+    enum class StampAge : std::uint8_t { Current, OwnFlushes, OwnWalk, OtherThreads, Pending, OtherInput, Count };
     ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes);
     ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots = {}, bool deviceStaging = false);
     ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots = {});
@@ -374,6 +396,7 @@ public:
     void PrepareDrawUse(const DrawUse* use) const;
     void RecordDrawUse(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
+    void RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
@@ -434,6 +457,7 @@ public:
     // The recorder's hazard tracker inputs (Recorder::NoteAccess): the written elements' guest
     // ranges, the regions read in place, and the storage images with whether each is written.
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& GpuWrites() const { return guestMemory.Writes(); }
+    void PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except = {}) const { guestMemory.PartialDwordStores(out, except); }
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& WriteOnlyRanges() const { return writeOnlyRanges; }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> InPlaceReads() const { return guestMemory.InPlaceReads(); }
     void InPlaceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.InPlaceReads(out); }
@@ -484,6 +508,7 @@ public:
     const std::vector<std::uint64_t>& MultisampleSources() const { return multisampleSources; }
     static bool NeverReusable(std::span<const CompiledShader> shaders);
     static std::uint64_t DepthGuardRefusals();
+    static std::uint64_t TextureReleases();
     const std::vector<std::shared_ptr<Texture>>& SampledTextures() const { return textures; }
     static std::size_t LookupLogCapacity();
     bool ChecksFaults() const { return bda != nullptr; }
@@ -501,6 +526,7 @@ public:
     };
     bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
     static bool EpochProofs();
+    void AgeLastFullWalkForTest(std::chrono::steady_clock::duration age) { lastFullWalk = std::chrono::steady_clock::now() - age; }
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
     bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
@@ -652,6 +678,7 @@ private:
         std::vector<std::pair<std::uint32_t, std::uint32_t>> samplerRejections;
     };
     std::vector<TableStage> tableStages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
@@ -802,6 +829,7 @@ private:
         std::uint32_t count = 0;
         std::optional<ShaderRecompiler::DescriptorImageShape> shape;
         bool depthCompare = false;
+        bool table = false;
         bool known = false;
     };
     std::shared_ptr<GuestMemory::WriteSubscription> writeSubscription;
@@ -904,7 +932,7 @@ private:
     std::vector<bool> textureFirstLayer;
     std::unordered_set<std::size_t> arrayViewTextures;
     std::vector<bool> textureBaseLevel;
-    std::vector<bool> textureSrgb;
+    std::vector<std::uint8_t> textureGamma;
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;
     std::vector<VkImageView> multisampleStorageViews;
     std::vector<std::uint32_t> storageMips;
@@ -947,13 +975,24 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    ExitStamp currentExitStamp() const;
+    ExitStamp proved;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> flushRanges;
+    bool flushUnscoped = true;
+    std::uint64_t planesClean = 0;
+    std::uint64_t mappingsClean = 0;
+    template<typename Visit>
+    void visitKeySpans(Visit&& visit) const;
+    void recordFlushRanges();
+    bool stalePlanesRead();
+    bool imagesRemapped(std::uint64_t generation);
+    std::string rangeOwner(std::uint64_t address, std::uint64_t bytes) const;
+    void reportVerifiedWork(const ProofWorkTrace& work) const;
+    void reportVerifiedStore(std::uint64_t exitSerial, std::uint64_t startSerial, std::uint64_t endSerial, const GuestMemory::ProofBreakTrace& trace) const;
+    bool refreshPerUseCopies();
+    StampAge provedAge = StampAge::Current;
+    bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report, std::uint64_t* flushBreaks = nullptr, const GuestMemory::ProofBreakTrace* trace = nullptr);
     std::uint64_t depthSerialSeen = 0;
-    std::uint64_t provedEpoch = 0;
-    std::uint64_t provedProof = 0;
-    std::uint64_t provedPending = 0;
-    std::uint64_t provedRetired = 0;
-    std::uint64_t provedDepth = 0;
-    bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;
     bool importsReconcilable = false;
@@ -1022,12 +1061,13 @@ public:
     // With `object`, erases the entry only while it still holds that object (a replacement made
     // meanwhile by another worker stays).
     void Remove(const Key& key, const ShaderResources* object = nullptr);
+    void DropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const;
     bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
-    bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
+    bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted, bool keepRecent = false);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a
     // hot template must not age out under the recipes that depend on it); false when no entry.
     bool Touch(const Key& key);
@@ -1076,7 +1116,12 @@ private:
         }
     };
     mutable AgcDriver::Mutex mutex;
-    std::list<std::pair<Key, std::shared_ptr<ShaderResources>>> entries;
+    struct Entry {
+        Key first;
+        std::shared_ptr<ShaderResources> second;
+        std::uint64_t present = 0;
+    };
+    std::list<Entry> entries;
     std::unordered_map<Key, decltype(entries)::iterator, KeyHash> index;
     std::size_t capacity = 0;
     bool fixedCapacity = false;

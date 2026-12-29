@@ -191,7 +191,7 @@ void DrawMesh(AgcDriver::VulkanDevice& device, const MeshDraw& setup) {
         ShaderRecompiler::GraphicsCompileContext{0, {}, setup.mesh, std::nullopt, {setup.draw.indexAddress, setup.draw.indexCount, setup.draw.indexSize, setup.draw.instanceCount}}
     };
     const auto meshResult = ShaderRecompiler::Recompile(geometry);
-    Require(ReadsNumWorkgroups(meshResult.spirv), "the mesh program does not read NumWorkgroups, so RADV can keep a previous vertex pipeline's user SGPR count for its dispatch");
+    Require(ReadsNumWorkgroups(meshResult.spirv.Words()), "the mesh program does not read NumWorkgroups, so RADV can keep a previous vertex pipeline's user SGPR count for its dispatch");
     if (target.meshAsCompute) {
         Require(meshResult.meshRecordLayout != 0u && AgcDriver::Graphics::SpirvStoresThroughAddresses(meshResult.spirv.Words()), "a mesh program run as compute does not store its output through an address");
         Require(!AgcDriver::Graphics::ProgramStoresThroughAddresses(meshResult), "the output a mesh program run as compute stores for its readback was taken for a guest store");

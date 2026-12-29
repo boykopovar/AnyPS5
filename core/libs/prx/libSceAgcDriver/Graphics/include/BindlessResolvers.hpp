@@ -17,6 +17,7 @@ class GuestBindlessMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override;
     std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override;
+    bool CollectForPresent(std::uint64_t address, std::size_t bytes) override;
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
@@ -29,6 +30,8 @@ public:
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override;
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
+    void ScanProducers(std::span<BindlessProducerQuery> queries) override;
+    std::optional<std::uint64_t> ProducerSerial() override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:

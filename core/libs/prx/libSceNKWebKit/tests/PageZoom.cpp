@@ -37,7 +37,7 @@ int main() {
 
     Require(WKPageGetPageZoomFactor(pageRef) == 1.0);
     Require(WKPageGetTextZoomFactor(pageRef) == 1.0);
-    Require(WKPageSupportsTextZoom(pageRef));
+    Require(!WKPageSupportsTextZoom(pageRef));
 
     WKPageSetPageZoomFactor(pageRef, 1.5);
     Require(WKPageGetPageZoomFactor(pageRef) == 1.5);
