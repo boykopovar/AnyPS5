@@ -77,7 +77,7 @@ std::optional<std::u16string> TitleOf(const Dom::Document& document) {
 LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, const std::string& caller) {
     LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
     if (!result.decoded.text) return result;
-    const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(result.decoded.knownEncoding), settings.origin};
+    const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(KnownNameOf(result.decoded.decodedAs)), settings.origin};
     if (!source.isMarkup) {
         result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page}, source.url);
         return result;
