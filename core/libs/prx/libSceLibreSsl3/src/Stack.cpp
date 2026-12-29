@@ -145,6 +145,16 @@ void* APS5_VABI sk_pop_nid_disambig1_nid_postfix(LibreSslStack* stack) {
     return element;
 }
 
+int APS5_VABI sk_num_nid_disambig1_nid_postfix(const LibreSslStack* stack) {
+    if (!stack) return -1;
+    LibreSslStack guestStack{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&guestStack, stack, sizeof(guestStack));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("sk_num: unreadable stack");
+    return guestStack.num;
+}
+
 int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element) {
     if (!stack) throw std::invalid_argument("sk_push: null stack");
     LibreSslStack guestStack{};

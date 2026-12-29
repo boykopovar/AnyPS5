@@ -514,7 +514,7 @@ static void TestStateObjectAndFormData() {
 static void TestSetDocumentState() {
     static int hookCalls = 0;
     ScopedChangedHook guard(+[](HistoryItem*) { ++hookCalls; });
-    HistoryItem item;
+    alignas(4096) static HistoryItem item;
     auto a = Make("a");
     auto b = Make("b");
     auto c = Make("c");

@@ -1,9 +1,12 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
@@ -20,13 +23,16 @@
 #include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -106,6 +112,7 @@ public:
                 Require(block != nullptr, "cannot reserve resident test memory");
                 residentSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
                 Require(residentSection != nullptr, "cannot create resident test memory");
+                GuestArena::GuestArenaForgetSection_nid_postfix(residentSection);
                 GuestArena::GuestArenaMapDirect_nid_postfix(block, bytes, residentSection, 0, PAGE_READWRITE);
             } else if (shared) {
                 Require(block != nullptr, "cannot reserve shared test memory");
@@ -195,6 +202,21 @@ std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const
         0u,
         0u,
         keys != nullptr ? (1u << 20u) | (1u << 21u) | (std::uint32_t{alphaOnMsb} << 22u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u) : 0u,
+        static_cast<std::uint32_t>(meta >> 8u),
+    };
+}
+
+std::array<std::uint32_t, 8> RoundedExtentDescriptor(const std::uint8_t* texels, const std::uint8_t* keys, std::uint32_t format, std::uint32_t height) {
+    const auto address = AddressOf(texels);
+    const auto meta = keys != nullptr ? AddressOf(keys) >> 8u : 0u;
+    return {
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
+        ((Side - 1u) >> 2u) | ((height - 1u) << 14u),
+        0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
+        0u,
+        0u,
+        (1u << 19u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
         static_cast<std::uint32_t>(meta >> 8u),
     };
 }
@@ -346,6 +368,329 @@ void RunStorageClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
         block += BlockBytes;
     }
     Require(failures == 0, "a storage image DCC clear selected the wrong component");
+}
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "DCC key writer trace: cannot open capture file");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        const bool ok = saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0;
+#else
+        saved = dup(fileno(stderr));
+        const bool ok = saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0;
+#endif
+        if (!ok) {
+            if (saved >= 0) {
+#ifdef _WIN32
+                _close(saved);
+#else
+                close(saved);
+#endif
+                saved = -1;
+            }
+            std::fclose(file);
+            file = nullptr;
+            Require(false, "DCC key writer trace: cannot redirect stderr");
+        }
+    }
+
+    ~StderrCapture() {
+        restore();
+        if (file == nullptr) return;
+        std::rewind(file);
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) std::fwrite(buffer.data(), 1, read, stderr);
+        std::fflush(stderr);
+        std::fclose(file);
+    }
+
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Finish() {
+        restore();
+        std::rewind(file);
+        std::string text;
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) text.append(buffer.data(), read);
+        std::fclose(file);
+        file = nullptr;
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        std::fflush(stderr);
+        return text;
+    }
+
+private:
+    void restore() noexcept {
+        if (saved < 0) return;
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        saved = -1;
+    }
+
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 16> StreamCopyCode{
+    0xd7460008u, 0x04010e08u, 0x8f6a8708u, 0xd76d0009u, 0x0401806au, 0xe00c2000u, 0x80000008u, 0xe00c2000u,
+    0x80000409u, 0xbf8c3f71u, 0xe01c2000u, 0x80010008u, 0xbf8c3f70u, 0xe01c2000u, 0x80010409u, 0xbf810000u,
+};
+alignas(256) constexpr auto FillCode = AgcDriver::DriverDetail::PatternFillKernel;
+
+std::vector<std::uint32_t> CopyPacket(std::uint64_t source, std::uint64_t destination, std::uint32_t elements) {
+    constexpr std::uint32_t format = 0x0004bfacu;
+    std::vector<std::uint32_t> words;
+    const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
+        words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
+        words.push_back(first);
+        words.insert(words.end(), values.begin(), values.end());
+    };
+    const std::array<std::uint32_t, 3> shape{64, 1, 1};
+    registers(0x207, shape);
+    const auto address = reinterpret_cast<std::uintptr_t>(StreamCopyCode.data());
+    const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u)};
+    registers(0x20c, program);
+    const std::array<std::uint32_t, 1> resource{(8u << 1u) | (1u << 7u)};
+    registers(0x213, resource);
+    const std::array<std::uint32_t, 8> data{
+        static_cast<std::uint32_t>(source), static_cast<std::uint32_t>((source >> 32u) & 0xffffu) | (16u << 16u), elements, format,
+        static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>((destination >> 32u) & 0xffffu) | (16u << 16u), elements, format,
+    };
+    registers(0x240, data);
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, 0x41u});
+    return words;
+}
+
+std::vector<std::uint32_t> FillPacket(std::uint64_t pattern, std::uint64_t destination, std::uint64_t control, std::uint32_t records) {
+    std::vector<std::uint32_t> words;
+    const auto registers = [&](std::uint32_t first, std::span<const std::uint32_t> values) {
+        words.push_back(0xc0007600u | (static_cast<std::uint32_t>(values.size()) << 16u));
+        words.push_back(first);
+        words.insert(words.end(), values.begin(), values.end());
+    };
+    const std::array<std::uint32_t, 3> shape{64, 1, 1};
+    registers(0x207, shape);
+    const auto address = reinterpret_cast<std::uintptr_t>(FillCode.data());
+    const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u)};
+    registers(0x20c, program);
+    const std::array<std::uint32_t, 1> resource{(12u << 1u) | (1u << 7u)};
+    registers(0x213, resource);
+    const auto descriptor = [&](std::array<std::uint32_t, 12>& data, std::size_t first, std::uint64_t base, std::uint32_t stride, std::uint32_t count, std::uint32_t format) {
+        data[first] = static_cast<std::uint32_t>(base);
+        data[first + 1] = static_cast<std::uint32_t>((base >> 32u) & 0xffffu) | (stride << 16u);
+        data[first + 2] = count;
+        data[first + 3] = format;
+    };
+    std::array<std::uint32_t, 12> data{};
+    descriptor(data, 0, pattern, 4, 4, 0x00014004u);
+    descriptor(data, 4, destination, 4, records, 0x00014004u);
+    descriptor(data, 8, control, 16, 1, 0x0004dfacu);
+    registers(0x240, data);
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, 0x41u});
+    return words;
+}
+
+std::string SubmitTraced(std::vector<std::uint32_t>& words) {
+    StderrCapture capture;
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    AgcDriverWaitIdle_nid_postfix();
+    return capture.Finish();
+}
+
+std::vector<std::string> PossibleWriterLines(std::string_view output) {
+    constexpr std::string_view Marker = "[dcc-keys] possible writer";
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start <= output.size()) {
+        const auto end = output.find('\n', start);
+        auto line = end == std::string_view::npos ? output.substr(start) : output.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.starts_with(Marker)) lines.emplace_back(line);
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return lines;
+}
+
+bool RunDccKeyWriterTrace(AgcDriver::VulkanDevice& device, std::uint8_t* block, std::uint8_t* releasedBlock) {
+    const auto previousPacket = AgcDriver::GuestMemory::CurrentPacket();
+    struct RestorePacket {
+        AgcDriver::GuestMemory::PacketTag packet;
+        ~RestorePacket() { AgcDriver::GuestMemory::SetCurrentPacket(packet.opcode, packet.queue); }
+    } restorePacket{previousPacket};
+
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    auto* copied = block + CopiedKeysOffset;
+    const auto surface = AddressOf(texels);
+    const auto keysAddress = AddressOf(keys);
+    std::memset(texels, 0x55, SurfaceBytes);
+    std::memset(keys, 0x40, KeyBytes);
+    std::memset(copied, 0xaa, KeyBytes);
+    std::memset(keys - KeyBytes, 0xaa, KeyBytes);
+    std::memset(keys + KeyBytes, 0xaa, KeyBytes);
+
+    auto* releasedTexels = releasedBlock;
+    auto* releasedKeys = releasedBlock + KeysOffset;
+    std::memset(releasedTexels, 0x55, SurfaceBytes);
+    std::memset(releasedKeys, 0x40, KeyBytes);
+
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    const auto releasedResource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(releasedTexels, releasedKeys));
+    std::shared_ptr<StorageTexture> image;
+    std::shared_ptr<StorageTexture> releasedImage;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        releasedImage = AgcDriver::Graphics::CachedStorageSurface(context, releasedResource);
+        device.WaitIdle();
+    }
+    Require(image != nullptr && image->UploadedKeys() == DccKeys::Clear0001 && image->Descriptor().dccAddress == keysAddress, "DCC key writer trace: live image was not created under 0001 keys");
+    Require(AgcDriver::Graphics::DccKeyCount(image->Descriptor(), image->GuestBytes()) == KeyBytes, "DCC key writer trace: live image key count mismatch");
+    Require(releasedImage != nullptr && releasedImage->UploadedKeys() == DccKeys::Clear0001, "DCC key writer trace: released image was not created under 0001 keys");
+    releasedImage->Flush("test released");
+
+    const auto dispatchTraced = [&](std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& data, std::uint32_t queue) {
+        AgcDriver::GuestMemory::SetCurrentPacket(0x15u, queue);
+        StderrCapture capture;
+        Dispatch(device, code, data);
+        return capture.Finish();
+    };
+    const auto dispatchClear = [&](std::uint8_t* destination, std::uint32_t bytes, std::uint32_t queue) {
+        std::vector<std::uint32_t> clearData(16, 0u);
+        const auto target = BufferDescriptor(destination, bytes);
+        std::copy(target.begin(), target.end(), clearData.begin());
+        return dispatchTraced(ClearKeysCode, clearData, queue);
+    };
+
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+
+    {
+        std::vector<std::uint32_t> copyData(16, 0u);
+        const auto source = BufferDescriptor(keys, KeyBytes);
+        const auto destination = BufferDescriptor(copied, KeyBytes);
+        std::copy(source.begin(), source.end(), copyData.begin());
+        std::copy(destination.begin(), destination.end(), copyData.begin() + 4);
+        const auto output = dispatchTraced(CopyKeysCode, copyData, 0x6u);
+        RequireKeys(copied, 0x40, "DCC key writer trace: read-only copy did not copy keys");
+        Require(PossibleWriterLines(output).empty(), "DCC key writer trace: read-only key buffer was logged as a possible writer");
+    }
+
+    {
+        const auto output = dispatchClear(keys - KeyBytes, KeyBytes, 0x4u);
+        Require(Count(keys - KeyBytes, KeyBytes, 0x00) == KeyBytes, "DCC key writer trace: adjacent-before clear did not write");
+        RequireKeys(keys, 0x40, "DCC key writer trace: adjacent-before clear altered keys");
+        Require(PossibleWriterLines(output).empty(), "DCC key writer trace: touching range before keys was logged as a hit");
+    }
+
+    {
+        const auto output = dispatchClear(keys + KeyBytes, KeyBytes, 0x5u);
+        Require(Count(keys + KeyBytes, KeyBytes, 0x00) == KeyBytes, "DCC key writer trace: adjacent-after clear did not write");
+        RequireKeys(keys, 0x40, "DCC key writer trace: adjacent-after clear altered keys");
+        Require(PossibleWriterLines(output).empty(), "DCC key writer trace: touching range after keys was logged as a hit");
+    }
+
+    {
+        const auto output = dispatchClear(releasedKeys, KeyBytes, 0x7u);
+        Require(Count(releasedKeys, KeyBytes, 0x00) == KeyBytes, "DCC key writer trace: released-image key clear did not write");
+        Require(PossibleWriterLines(output).empty(), "DCC key writer trace: released storage image was logged as a hit");
+    }
+
+    Require(StorageTexture::FindLive(surface, SurfaceBytes) == image, "DCC key writer trace: live storage image was not retained");
+
+    const auto overlapStart = keys + KeyBytes / 2;
+    const auto overlapBytes = KeyBytes;
+    const auto output = dispatchClear(overlapStart, overlapBytes, 0x3u);
+    Require(Count(keys, KeyBytes / 2, 0x40) == KeyBytes / 2 && Count(overlapStart, overlapBytes, 0x00) == overlapBytes, "DCC key writer trace: overlapping clear did not write expected bytes");
+    const auto lines = PossibleWriterLines(output);
+    Require(lines.size() == 1, "DCC key writer trace: expected exactly one possible-writer line for overlapping dispatch");
+    char expected[512];
+    std::snprintf(expected, sizeof(expected),
+        "[dcc-keys] possible writer compute 0x%llx surface 0x%llx+0x%llx (0001) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x15 queue 0x3)",
+        static_cast<unsigned long long>(AddressOf(ClearKeysCode.data())),
+        static_cast<unsigned long long>(surface),
+        static_cast<unsigned long long>(SurfaceBytes),
+        static_cast<unsigned long long>(keysAddress),
+        static_cast<unsigned long long>(KeyBytes),
+        static_cast<unsigned long long>(AddressOf(overlapStart)),
+        static_cast<unsigned long long>(AddressOf(overlapStart) + overlapBytes),
+        static_cast<unsigned long long>(AddressOf(overlapStart)),
+        static_cast<unsigned long long>(keysAddress + KeyBytes));
+    Require(lines.front() == expected, "DCC key writer trace: unexpected possible-writer line: " + lines.front());
+    gpu.unlock();
+
+    bool skipped = false;
+    if (std::getenv("APS5_NO_COPY_HLE") == nullptr) {
+        const auto copySource = AddressOf(block + CopiedKeysOffset);
+        const auto copyStart = keys + KeyBytes / 2;
+        constexpr std::uint32_t copyBytes = 128u * 16u;
+        auto words = CopyPacket(copySource, AddressOf(copyStart), 128u);
+        const auto copyOutput = SubmitTraced(words);
+        const auto copyLines = PossibleWriterLines(copyOutput);
+        Require(copyLines.size() == 1, "DCC key writer trace: expected one possible-writer line for a copy overlapping keys, got " + std::to_string(copyLines.size()));
+        std::snprintf(expected, sizeof(expected),
+            "[dcc-keys] possible writer copy 0x%llx from 0x%llx surface 0x%llx+0x%llx (0001) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x15 queue 0x0)",
+            static_cast<unsigned long long>(AddressOf(StreamCopyCode.data())),
+            static_cast<unsigned long long>(copySource),
+            static_cast<unsigned long long>(surface),
+            static_cast<unsigned long long>(SurfaceBytes),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(KeyBytes),
+            static_cast<unsigned long long>(AddressOf(copyStart)),
+            static_cast<unsigned long long>(AddressOf(copyStart) + copyBytes),
+            static_cast<unsigned long long>(keysAddress + KeyBytes / 2),
+            static_cast<unsigned long long>(keysAddress + KeyBytes));
+        Require(copyLines.front() == expected, "DCC key writer trace: unexpected copy possible-writer line: " + copyLines.front());
+        auto readWords = CopyPacket(AddressOf(keys), AddressOf(copied), 16u);
+        const auto readOutput = SubmitTraced(readWords);
+        Require(PossibleWriterLines(readOutput).empty(), "DCC key writer trace: a copy whose destination misses the keys was logged");
+    } else {
+        skipped = true;
+        std::puts("DCC key writer trace: skipped copy HLE check (APS5_NO_COPY_HLE is set)");
+    }
+
+    if (std::getenv("APS5_NO_FILL_HLE") == nullptr && std::getenv("APS5_NO_PATTERN_FILL_HLE") == nullptr) {
+        auto* control = block + 0x1f000;
+        auto* pattern = block + 0x1f100;
+        const std::array<std::uint32_t, 2> controlWords{32u, 0u};
+        const std::uint32_t patternWord = 0u;
+        std::memcpy(control, controlWords.data(), sizeof(controlWords));
+        std::memcpy(pattern, &patternWord, sizeof(patternWord));
+        const auto fillStart = keys - 32;
+        auto words = FillPacket(AddressOf(pattern), AddressOf(fillStart), AddressOf(control), 32u);
+        const auto fillOutput = SubmitTraced(words);
+        const auto fillLines = PossibleWriterLines(fillOutput);
+        Require(fillLines.size() == 1, "DCC key writer trace: expected one possible-writer line for a fill partially overlapping keys, got " + std::to_string(fillLines.size()));
+        std::snprintf(expected, sizeof(expected),
+            "[dcc-keys] possible writer fill 0x00000000 surface 0x%llx+0x%llx (0001) keys 0x%llx+0x%llx buffer [0x%llx,0x%llx) hit [0x%llx,0x%llx) (packet 0x15 queue 0x0)",
+            static_cast<unsigned long long>(surface),
+            static_cast<unsigned long long>(SurfaceBytes),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(KeyBytes),
+            static_cast<unsigned long long>(AddressOf(fillStart)),
+            static_cast<unsigned long long>(AddressOf(fillStart) + 128u),
+            static_cast<unsigned long long>(keysAddress),
+            static_cast<unsigned long long>(keysAddress + 96u));
+        Require(fillLines.front() == expected, "DCC key writer trace: unexpected fill possible-writer line: " + fillLines.front());
+    } else {
+        skipped = true;
+        std::puts("DCC key writer trace: skipped fill HLE check (APS5_NO_FILL_HLE or APS5_NO_PATTERN_FILL_HLE is set)");
+    }
+    return skipped;
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -632,6 +977,85 @@ int RunKeyWriteAfterMemo(AgcDriver::VulkanDevice& device, std::uint8_t* block, K
         requireKeys(0, KeyBytes, 0xff, "a storage image's first write left its clear keys in place for a guest write beside them");
         std::puts("a storage image's first write stores uncompressed keys beside a guest write in their page");
     }
+    return 0;
+}
+
+int RunEpochProofGate(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool expected) {
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    std::memset(texels, 0x55, SurfaceBytes);
+    std::memset(keys, 0xff, KeyBytes);
+    Require(AgcDriver::Graphics::ShaderResources::EpochProofs() == expected, expected ? "epoch proofs are off in a configuration with pipelined draws" : "epoch proofs are on in a configuration without pipelined draws or with APS5_NO_EPOCH_PROOFS");
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(texels, keys));
+    const auto context = device.graphicsContext();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    if (!AgcDriver::GuestMemory::Watched(AddressOf(texels), SurfaceBytes)) {
+        std::puts("epoch proof gate: the surface is not write-watched after the upload: skipped");
+        return VulkanTestSkipped;
+    }
+    for (int lookup = 0; lookup < 2; ++lookup) Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: a repeated lookup made another image");
+    const auto exited = AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum();
+    Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: the measured lookup made another image");
+    Require((AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum() - exited == 1u) == expected, expected ? "epoch proof gate: an unchanged surface proved in this collect epoch was not answered by its epoch proof" : "epoch proof gate: a lookup took the epoch exit while epoch proofs are off");
+    std::memset(texels, 0x66, 256);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto exitedBefore = AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum();
+    const auto provedBefore = StorageTexture::RefreshesProved();
+    Require(AgcDriver::Graphics::CachedStorageSurface(context, resource) == image, "epoch proof gate: the lookup after a CPU write made another image");
+    Require(AgcDriver::Graphics::EpochProofCounts().storageReuses.Sum() == exitedBefore && StorageTexture::RefreshesProved() == provedBefore, "epoch proof gate: a CPU write before a new collect epoch was answered by a proof instead of a refresh");
+    std::printf("epoch proofs %s as expected\n", expected ? "on" : "off");
+    return 0;
+}
+
+int RunRoundedExtentClearProof(AgcDriver::VulkanDevice& device, std::uint8_t* block, bool wide) {
+    constexpr std::uint8_t Rewritten = 0xc0;
+    constexpr std::uint8_t NotClear = 0x5a;
+    constexpr std::uint32_t Format16161616Float = 71;
+    constexpr std::uint32_t WideHeight = 64;
+    auto* texels = block;
+    auto* keys = block + KeysOffset;
+    const auto surface = AddressOf(texels);
+    const auto descriptor = RoundedExtentDescriptor(texels, keys, wide ? Format16161616Float : Format8888Unorm, wide ? WideHeight : Side);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+    const auto keyCount = AgcDriver::Graphics::DccKeyCount(resource, SurfaceBytes);
+    const auto context = device.graphicsContext();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Require(keyCount > KeyBytes, "rounded extent clear proof: the pipe-aligned DCC extent is not longer than one key per 256 guest bytes");
+    Require(resource.dccPipeAligned && keyCount <= 4096 && KeysOffset + keyCount <= BlockBytes, "rounded extent clear proof: the pipe-aligned key extent is out of range");
+    Require(AgcDriver::GuestMemory::Watched(AddressOf(keys), KeyBytes), "rounded extent clear proof: the keys are not write-watched");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::memset(texels, 0x55, SurfaceBytes);
+    std::memset(keys, 0x00, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    Require(image->Descriptor().dccAddress == AddressOf(keys) && image->UploadedKeys() == DccKeys::Clear0000 && image->KeyProof().generation != 0, "rounded extent clear proof: the image was not cleared from its proved 0000 keys");
+    std::memset(keys, Rewritten, KeyBytes);
+    std::memset(keys + KeyBytes, NotClear, keyCount - KeyBytes);
+    Require(AgcDriver::GuestMemory::CpuWroteSince(AddressOf(keys), KeyBytes, image->KeyProof().generation), "rounded extent clear proof: the CPU clear rewrite was not watched");
+    auto clearProof = image->KeyProof();
+    Require(AgcDriver::Graphics::ProvedClearKeys(resource, SurfaceBytes, clearProof) == DccKeys::Clear1111, "rounded extent clear proof: the new clear code was not proved");
+    image->MarkDirty();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test rounded extent clear proof");
+    device.WaitIdle();
+    Require(Count(keys, KeyBytes, Rewritten) == KeyBytes, "rounded extent clear proof: the first write stored uncompressed keys over the CPU-written clear");
+    Require(Count(keys + KeyBytes, keyCount - KeyBytes, NotClear) == keyCount - KeyBytes, "rounded extent clear proof: the first write changed the keys past DccKeyBytes");
+    std::memset(keys, 0x00, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(image->Refresh());
+    Require(image->UploadedKeys() == DccKeys::Clear0000 && image->KeyProof().generation != 0, "rounded extent clear proof: the refresh did not re-establish the 0000 clear proof");
+    std::memset(keys, NotClear, keyCount);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(AgcDriver::GuestMemory::CpuWroteSince(AddressOf(keys), KeyBytes, image->KeyProof().generation), "rounded extent clear proof: the CPU non-clear rewrite was not watched");
+    AgcDriver::Graphics::DccKeyProof mixedProof{};
+    const auto mixedProved = AgcDriver::Graphics::ProvedClearKeys(resource, SurfaceBytes, mixedProof);
+    Require(!AgcDriver::Graphics::IsDccClear(mixedProved), "rounded extent clear proof: a non-clear key was proved as a clear");
+    image->MarkDirty();
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test rounded extent non-clear keys");
+    device.WaitIdle();
+    Require(Count(keys, keyCount, 0xff) == keyCount, "rounded extent clear proof: a non-clear key did not store the full rounded key extent uncompressed");
+    std::puts("rounded extent clear proof: a CPU-written clear survives the first write and a non-clear key still stores the full key extent");
     return 0;
 }
 
@@ -1510,6 +1934,26 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 4 && std::string_view(argv[1]) == "--epoch-proof-gate") {
+            const bool memo = std::string_view(argv[3]) == "memo-on";
+            Require(AgcDriver::Graphics::PassAttachmentMemoEnabled() == memo, memo ? "the pass attachment memo is off where APS5_DRAW_PIPELINE and epoch proofs turn it on" : "the pass attachment memo is on where it stays off: it needs APS5_DRAW_PIPELINE as well as epoch proofs");
+            std::printf("epoch proof gate: pass attachment memo %s\n", memo ? "on" : "off");
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("epoch proof gate: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true);
+            return RunEpochProofGate(*device, watched->Data(), std::string_view(argv[2]) == "on");
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--trace-dcc-key-writers") {
+            Require(std::getenv("APS5_TRACE_DCC_KEYS") != nullptr, "DCC key writer trace: run with APS5_TRACE_DCC_KEYS=1");
+            block.emplace(false);
+            std::optional<GuestBlock> releasedBlock;
+            releasedBlock.emplace(false);
+            const bool skipped = RunDccKeyWriterTrace(*device, block->Data(), releasedBlock->Data());
+            AgcDriverShutdown_nid_postfix();
+            return skipped ? VulkanTestSkipped : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--storage-uncompressed-alias") {
             block.emplace(false);
             RunStorageAlias(*device, block->Data());
@@ -1519,6 +1963,15 @@ int main(int argc, char** argv) {
             block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
             RunStorageClear(*device, block->Data());
             return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--rounded-extent-clear-proof" || std::string_view(argv[1]) == "--rounded-extent-clear-proof-8-byte")) {
+            const bool wide = std::string_view(argv[1]) == "--rounded-extent-clear-proof-8-byte";
+            if (!AgcDriver::GuestMemory::WriteWatched()) {
+                std::puts("rounded extent clear proof: no write watching: skipped");
+                return VulkanTestSkipped;
+            }
+            watched.emplace(true);
+            return RunRoundedExtentClearProof(*device, watched->Data(), wide);
         }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });

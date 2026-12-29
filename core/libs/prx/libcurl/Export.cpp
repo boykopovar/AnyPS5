@@ -1684,11 +1684,14 @@ void APS5_VABI curl_mime_free_nid_postfix(curl_mime* mime) {
 
 
 int APS5_VABI curl_mvfprintf_nid_postfix(std::FILE* whereto, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatStream(reinterpret_cast<FileStream*>(whereto), format, args);
 }
 
 int APS5_VABI curl_mfprintf_nid_postfix(std::FILE* whereto, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatStream(reinterpret_cast<FileStream*>(whereto), format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 int APS5_VABI curl_mvsprintf_nid_postfix(char* buffer, const char* format, VaList* args) {
@@ -1714,11 +1717,14 @@ int APS5_VABI curl_msnprintf_nid_postfix(char* buffer, size_t maxlength, const c
 }
 
 int APS5_VABI curl_mvprintf_nid_postfix(const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatStream(&_Stdout_nid_postfix, format, args);
 }
 
 int APS5_VABI curl_mprintf_nid_postfix(const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatStream(&_Stdout_nid_postfix, format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 char* APS5_VABI curl_mvaprintf_nid_postfix(const char* format, VaList* args) {
@@ -1848,7 +1854,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
 }
 
 std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t guestInfo, ...) {
-    const auto info = static_cast<CURLINFO>(guestInfo);
+    const auto info = guestInfo == CURLINFO_FILETIME ? CURLINFO_FILETIME_T : static_cast<CURLINFO>(guestInfo);
     if (!handle) return CURLE_UNKNOWN_OPTION;
     CURL_ARGS_START(guestInfo);
     void* output = CURL_ARG(void*);

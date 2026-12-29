@@ -9,6 +9,9 @@
 
 struct GuestTm;
 
+template <typename TChar>
+struct LibcxxBasicStreambuf;
+
 namespace GuestLocale {
 
 std::string FormatTimeConversion(const GuestTm& time, const char* format, char conversion);
@@ -100,37 +103,8 @@ static_assert(offsetof(LibcxxIosBase, integers) == 0x58);
 static_assert(offsetof(LibcxxIosBase, pointers) == 0x70);
 static_assert(sizeof(LibcxxIosBase) == 0x88);
 
-struct LibcxxStreambuf;
-
-struct LibcxxStreambufVtable {
-    std::uintptr_t beforeSync[6];
-    int (APS5_VABI* sync)(LibcxxStreambuf*);
-    std::uintptr_t beforeXsputn[5];
-    std::int64_t (APS5_VABI* xsputn)(LibcxxStreambuf*, const char*, std::int64_t);
-    int (APS5_VABI* overflow)(LibcxxStreambuf*, int);
-};
-
-static_assert(offsetof(LibcxxStreambufVtable, sync) == 0x30);
-static_assert(offsetof(LibcxxStreambufVtable, xsputn) == 0x60);
-static_assert(offsetof(LibcxxStreambufVtable, overflow) == 0x68);
-
-struct LibcxxStreambuf {
-    const LibcxxStreambufVtable* vtable;
-    LibcxxLocale locale;
-    char* getStart;
-    char* getCurrent;
-    char* getEnd;
-    char* putStart;
-    char* putCurrent;
-    char* putEnd;
-};
-
-static_assert(offsetof(LibcxxStreambuf, putCurrent) == 0x30);
-static_assert(offsetof(LibcxxStreambuf, putEnd) == 0x38);
-static_assert(sizeof(LibcxxStreambuf) == 0x40);
-
 template <typename TValue>
-using LibcxxPutMethod = LibcxxStreambuf* (APS5_VABI*)(const LibcxxFacet*, LibcxxStreambuf*, LibcxxIosBase*, char, TValue);
+using LibcxxPutMethod = LibcxxBasicStreambuf<char>* (APS5_VABI*)(const LibcxxFacet*, LibcxxBasicStreambuf<char>*, LibcxxIosBase*, char, TValue);
 
 struct LibcxxNumPutVtable {
     LibcxxFacetVtable facet;

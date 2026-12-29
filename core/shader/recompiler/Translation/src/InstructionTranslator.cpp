@@ -3,6 +3,7 @@
 #include "Translation/TranslationContext.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -142,6 +143,23 @@ bool isCodeTableLoad(const ControlFlowGraph& cfg, std::uint32_t programCounter) 
     return std::find(cfg.codeTableLoadProgramCounters.begin(), cfg.codeTableLoadProgramCounters.end(), programCounter) != cfg.codeTableLoadProgramCounters.end();
 }
 
+void validateLiftedOffsets(const RdnaProgram& decoded, const ControlFlowGraph& cfg, const TranslateOptions& options) {
+    constexpr std::uint32_t NullScalarOffset = 0x7du;
+    if (options.stage != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
+    if (options.liftedOffsets.size() > LiftedOffsetCapacity) throw LiftedOffsetError("a program lifts more load offsets than " + std::to_string(LiftedOffsetCapacity));
+    for (std::size_t index = 0; index < options.liftedOffsets.size(); ++index) {
+        const auto programCounter = options.liftedOffsets[index];
+        if (index != 0u && programCounter <= options.liftedOffsets[index - 1u]) throw LiftedOffsetError("lifted load offsets are not in ascending order");
+        const auto found = std::ranges::find_if(decoded.instructions, [&](const RdnaInstruction& instruction) { return instruction.programCounter == programCounter; });
+        const bool load = found != decoded.instructions.end() && found->family == RdnaInstructionFamily::SMEM && (found->op == RdnaOpcode::SBufferLoadDword || found->op == RdnaOpcode::SBufferLoadDwordx2);
+        if (!load || ((found->rawWords[1] >> 25u) & 0x7fu) == NullScalarOffset || isCodeTableLoad(cfg, programCounter)) {
+            char reason[128];
+            std::snprintf(reason, sizeof(reason), "a lifted load offset at pc 0x%x is not an s_buffer_load_dword or _dwordx2 with an SGPR offset", programCounter);
+            throw LiftedOffsetError(reason);
+        }
+    }
+}
+
 template<typename TAction>
 void forEachExternalFetchLoad(const RdnaInstruction& call, const ShaderVertexInputInfo* input, TAction action) {
     if (input == nullptr || input->resourcesNum <= 0) {
@@ -176,7 +194,7 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     const bool memoryFamily = instruction.family == RdnaInstructionFamily::MUBUF || instruction.family == RdnaInstructionFamily::MTBUF || instruction.family == RdnaInstructionFamily::FLAT || instruction.family == RdnaInstructionFamily::DS || instruction.family == RdnaInstructionFamily::MIMG;
     includeVector(instruction.destination, memoryFamily ? std::max(instruction.dataDwordCount, 1u) : 1u);
     includeVector(instruction.destination2);
-    includeVector(instruction.source0);
+    includeVector(instruction.source0, instruction.addr64 ? 2u : 1u);
     includeVector(instruction.source1);
     includeVector(instruction.source2);
     includeVector(instruction.source3);
@@ -226,6 +244,18 @@ void includeInstructionVectorRegisters(const RdnaInstruction& instruction, std::
     }
 }
 
+bool readsOtherLanes(const RdnaInstruction& instruction) {
+    switch (instruction.op) {
+        case RdnaOpcode::VReadlaneB32:
+        case RdnaOpcode::VPermlane16B32:
+        case RdnaOpcode::VPermlanex16B32:
+        case RdnaOpcode::DsSwizzleB32:
+        case RdnaOpcode::DsBpermuteB32:
+        case RdnaOpcode::DsPermuteB32: return true;
+        default: return instruction.source0.dpp || instruction.source1.dpp;
+    }
+}
+
 using BlockPredecessors = std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>;
 
 BlockPredecessors blockPredecessors(const ControlFlowGraph& cfg) {
@@ -263,7 +293,7 @@ std::unordered_set<std::uint32_t> vectorWindowRegion(const ControlFlowGraph& cfg
     return region;
 }
 
-void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive) {
+void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateOptions& options, bool vectorWindowActive, bool laneReads) {
     IrBuilder entryIr(program);
     entryIr.SetInsertionPoint(entryBlock);
     entryIr.SetVectorWindowActive(vectorWindowActive);
@@ -309,7 +339,9 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
     const auto* workgroup = shaderWorkgroupInput(options.stage, options.inputInfo);
     if (workgroup != nullptr) {
         totalThreads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
-        if (options.waveSize == 64u && workgroup->hostSubgroupSize == 32u && totalThreads % 64u != 0u) {
+        const bool splitWave = options.waveSize == 64u && workgroup->hostSubgroupSize == 32u;
+        program.Metadata().wholeWaveWorkgroup = options.stage == ShaderStageKind::Compute && options.splitState == nullptr && totalThreads % options.waveSize != 0u && !splitWave && laneReads;
+        if (program.Metadata().wholeWaveWorkgroup || (splitWave && totalThreads % 64u != 0u)) {
             initialExec = &entryIr.ULessThan(builtin(StageInputKind::LocalInvocationIndex), entryIr.Constant(totalThreads));
         }
     }
@@ -504,7 +536,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const auto loaded = [&](PixelInput input) { return vgpr(input) != ShaderPixelInputInfo::NoPixelInputVgpr; };
         const bool iterated = ps->psIteratesSamples;
         program.Metadata().pixelIteratesSamples = iterated;
-        const bool offsets = options.interpolationFunctions && options.fragmentShaderBarycentricEnabled;
+        const bool offsets = options.interpolationFunctions && (options.fragmentShaderBarycentricEnabled || options.hostInterpolationOffsets);
         const bool centers = iterated && offsets;
         if (ps->mergeSamples > 1u && !offsets && ps->SampleLocationsOffCenter() && (loaded(PixelInput::PerspectiveCenter) || loaded(PixelInput::LinearCenter))) {
             throw std::runtime_error("a partial write of a multisampled packed color target runs the pixel shader once per sample, and without interpolation functions and fragment shader barycentrics its centre-located barycentrics would follow the sample");
@@ -639,6 +671,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
 
     std::uint32_t vectorLimit = 1u;
+    bool laneReads = false;
     for (const auto& cfgBlock : cfg.blocks) {
         for (std::uint32_t index = cfgBlock.instructionBegin; index < cfgBlock.instructionEnd; index++) {
             if (index >= decoded.instructions.size()) {
@@ -649,6 +682,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
                 continue;
             }
             includeInstructionVectorRegisters(instruction, vectorLimit);
+            laneReads = laneReads || readsOtherLanes(instruction);
             if (cfg.hasFetchCall && instruction.programCounter == cfg.fetchCallProgramCounter) {
                 forEachExternalFetchLoad(instruction, options.inputInfo.vertex, [&](std::uint32_t, const RdnaInstruction& fetch) {
                     vectorLimit = std::min(NumVectorRegs, std::max(vectorLimit, fetch.destination.reg + fetch.dataDwordCount));
@@ -659,6 +693,11 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
 
     IrProgram program;
     program.SetWaveSize(options.waveSize);
+    if (!options.liftedOffsets.empty()) {
+        validateLiftedOffsets(decoded, cfg, options);
+        program.Metadata().liftedOffsets.assign(options.liftedOffsets.begin(), options.liftedOffsets.end());
+        program.Metadata().liftedOffsetValues.assign(options.liftedOffsets.size(), 0u);
+    }
     std::uint32_t windowBase = NumVectorRegs;
     std::uint32_t indexedReadBase = NumVectorRegs;
     std::uint32_t indexedWriteBase = NumVectorRegs;
@@ -864,7 +903,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     }
     blocks.front()->AddBranch(blocks[blockIndices.at(cfg.blocks.front().id)]);
 
-    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow);
+    emitEntryPrologue(program, *blocks.front(), options, !scopedWindow, laneReads);
     if (program.Metadata().vectorWindowSize != 0u) {
         vectorLimit = program.Metadata().vectorWindowBase + program.Metadata().vectorWindowSize;
     }

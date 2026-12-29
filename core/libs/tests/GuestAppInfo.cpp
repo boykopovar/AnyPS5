@@ -2,6 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "SceTypes.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <cerrno>
@@ -86,7 +87,7 @@ int main(int argc, char** argv) {
     const auto root = EnterTemporaryRoot("guest_app_info_");
     std::filesystem::create_directories(root / "app0" / "sce_sys");
     WriteParamSfo(root / "app0" / "sce_sys" / "param.sfo");
-    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"PPSA97358\"\n}\n";
+    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"PPSA97358\",\n  \"attribute3\": 138806336\n}\n";
     AppInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     const int self = getpid_nid_postfix();
@@ -94,6 +95,9 @@ int main(int argc, char** argv) {
     Require(info.appId == 1);
     Require(std::strcmp(info.titleId, "PPSA97358") == 0);
     Require(info.unknown1 == 0);
+    std::uint32_t attribute3 = 0;
+    std::memcpy(&attribute3, reinterpret_cast<const std::uint8_t*>(&info) + 0x4c, sizeof(attribute3));
+    Require(attribute3 == 0x08460440u);
     Require(static_cast<std::uint8_t>(info.unknown2[0x3a]) == 0x5a);
     std::uint8_t wide[0x100];
     std::memset(wide, 0xff, sizeof(wide));
@@ -104,6 +108,8 @@ int main(int argc, char** argv) {
     const std::uint32_t appId = 1;
     std::memcpy(expected, &appId, sizeof(appId));
     std::memcpy(expected + 0x10, "PPSA97358", 10);
+    const std::uint32_t expectedAttribute3 = 0x08460440u;
+    std::memcpy(expected + 0x4c, &expectedAttribute3, sizeof(expectedAttribute3));
     std::memset(expected + 0x50, 0xff, 4);
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
     std::memset(wide, 0xff, sizeof(wide));
@@ -137,14 +143,18 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(sfo);
 
     Require(sceKernelUuidCreate(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    *__error_nid_postfix() = 77;
     Require(sceKernelUuidCreate(reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*__error_nid_postfix() == 14);
     const auto hostTime = [] {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + 12219292800ull * 10000000ull;
     };
     std::uint32_t first[4]{};
     std::uint32_t second[4]{};
     const std::uint64_t timeBefore = hostTime();
+    *__error_nid_postfix() = 77;
     Require(sceKernelUuidCreate(first) == 0 && sceKernelUuidCreate(second) == 0);
+    Require(*__error_nid_postfix() == 77);
     const std::uint64_t timeAfter = hostTime();
     for (const std::uint32_t* uuid : {first, second}) Require((uuid[1] >> 28) == 1u && (uuid[2] & 0xc0u) == 0x80u);
     Require(std::memcmp(first, second, sizeof(first)) != 0);
