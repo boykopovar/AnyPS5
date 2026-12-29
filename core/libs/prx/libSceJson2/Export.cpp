@@ -2129,9 +2129,15 @@ bool CopyGuestText(const char* text, std::string& out) {
 }
 
 bool CopyGuestBytes(const char* source, std::size_t size, std::string& out) {
-    out.resize(size + 1);
-    if (size && !GuestCopyIn_nid_no_patch(out.data(), source, size)) return false;
-    out[size] = '\0';
+    out.clear();
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - address % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, step)) return false;
+        out.append(chunk, step);
+        offset += step;
+    }
     return true;
 }
 
