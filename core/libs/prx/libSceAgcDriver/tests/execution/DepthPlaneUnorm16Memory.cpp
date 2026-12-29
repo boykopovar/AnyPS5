@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <new>
 #include <span>
 #include <string>
 #include <vector>
@@ -135,8 +137,8 @@ public:
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
 
-    std::uint32_t Draw(const DrawOptions& options) {
-        return DepthFastClearHarness::Draw(device, shaders, surface, options, Extent, Pixels);
+    std::uint32_t Draw(const DrawOptions& options, VkExtent2D extent = Extent) {
+        return DepthFastClearHarness::Draw(device, shaders, surface, options, extent, std::span(Pixels).first(static_cast<std::size_t>(extent.width) * extent.height * 4u));
     }
 
     void DrawQuarter(const VkRect2D& rect) {
@@ -160,6 +162,10 @@ public:
 
     void Expect(const Depths& depths) {
         layout.Tile(std::as_bytes(std::span(depths)), expected);
+    }
+
+    void ExpectFloats(float depth, std::size_t firstUnit, std::size_t units) {
+        for (std::size_t at = firstUnit * Unit; at < (firstUnit + units) * Unit; at += sizeof(depth)) std::memcpy(expected.data() + at, &depth, sizeof(depth));
     }
 
     void ExpectDepth(const std::string& when) {
@@ -302,6 +308,60 @@ void TestClears(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Sh
     plane.ExpectStored("after a fill of the plane with 0x6001");
 }
 
+void TestClearedForOtherExtent(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, bool noted, const std::string& name) {
+    constexpr VkExtent2D upper{Extent.width, 128};
+    Plane plane(device, shaders, format, 0, true, name + (noted ? " with HTILE" : " with HTILE the CPU clears"));
+    plane.DrawQuarter({{0, 0}, Extent});
+    plane.Expect(Depths(Texels, Quarter));
+    plane.ExpectStored("after a draw into all of it");
+    if (noted) AgcDriver::Graphics::NoteDepthMetadataFill(reinterpret_cast<std::uintptr_t>(Htile.data()), HtileBytes, 0u);
+    else {
+        Htile.fill(0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    plane.Expect(Depths(Texels, 0xffffu));
+    plane.ExpectDepth("after an HTILE clear to 1.0");
+    const auto passed = plane.Draw({}, upper);
+    Require(passed == upper.width * upper.height, std::to_string(passed) + " texels of the " + name + " hold the HTILE clear in a target of 128 rows, expected " + std::to_string(upper.width * upper.height));
+    plane.ExpectStored("after an HTILE clear that was only tested");
+}
+
+std::uint64_t failingAddress = 0;
+
+void FailInPlane(std::uint64_t address, std::size_t bytes) {
+    if (address < failingAddress + Units * Unit && failingAddress < address + bytes) throw std::bad_alloc();
+}
+
+void TestFailedLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, bool overFloats, const std::string& name) {
+    const std::string when = overFloats ? "after a first draw that could not store the Z_32_FLOAT plane over its last two 64 KiB" : "after a first draw that could not read it";
+    Plane plane(device, shaders, format, 0, false, name);
+    plane.Write(Pattern(5), 0, Units);
+    if (overFloats) {
+        constexpr VkExtent2D extent{256, 128};
+        const Surface floats{plane.Address() + 2u * Unit, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, 24u};
+        static_cast<void>(DepthFastClearHarness::Draw(device, shaders, floats, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, extent, std::span(Pixels).first(static_cast<std::size_t>(extent.width) * extent.height * 4u)));
+        plane.ExpectFloats(0.25f, 2, 2);
+    }
+    auto depths = plane.Expected();
+    failingAddress = plane.Address();
+    if (overFloats) AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&FailInPlane);
+    else AgcDriver::GuestMemory::SetReadGuards(nullptr, &FailInPlane);
+    bool failed = false;
+    try {
+        plane.DrawQuarter(AcrossUnits);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    Require(failed, "the injected failure never reached the first load of the " + name);
+    plane.DrawQuarter(AcrossUnits);
+    Fill(depths, AcrossUnits, Quarter);
+    plane.Expect(depths);
+    plane.ExpectDepth(when);
+    plane.ExpectStored(when);
+}
+
 void TestStorage(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, VkFormat format, const std::string& name) {
     Plane plane(device, shaders, format, 0, false, name + " under a storage image");
     plane.DrawQuarter({{0, 0}, Extent});
@@ -332,7 +392,11 @@ void Run(AgcDriver::VulkanDevice& device, VkFormat format, const std::string& na
     TestRepeat(device, shaders, format, name);
     TestOverlap(device, shaders, format, name);
     TestClears(device, shaders, format, name);
+    TestClearedForOtherExtent(device, shaders, format, false, name);
+    TestClearedForOtherExtent(device, shaders, format, true, name);
     TestStorage(device, shaders, format, name);
+    TestFailedLoad(device, shaders, format, false, name);
+    TestFailedLoad(device, shaders, format, true, name);
 }
 
 }
