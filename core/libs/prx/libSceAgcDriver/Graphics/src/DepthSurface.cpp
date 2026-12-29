@@ -1927,11 +1927,16 @@ public:
         Require(target.samples == 1, "storage image access to a multisampled depth surface is not implemented");
     }
 
-    std::shared_ptr<StorageTexture> Storage(std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip) {
-        if (!StorageViewMatches(words, resource)) return nullptr;
+    static GuestTextureResource PlainPlaneView(GuestTextureResource view) {
+        if (view.dimension == TextureDimension::k2DArray && view.baseArray == 0 && view.depthOrLastArray == 0) view.dimension = TextureDimension::k2D;
+        return view;
+    }
+
+    std::shared_ptr<StorageTexture> Storage(std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip) {
+        if (!StorageViewMatches(words, requested)) return nullptr;
+        const auto resource = PlainPlaneView(requested);
         const bool stencil = target.stencilAddress != 0 && resource.baseAddress == target.stencilAddress;
-        const bool oneLayer = resource.dimension == TextureDimension::k2DArray && resource.baseArray == 0 && resource.depthOrLastArray == 0;
-        if (resource.dimension != TextureDimension::k2D && !oneLayer) {
+        if (resource.dimension != TextureDimension::k2D) {
             char text[256];
             std::snprintf(text, sizeof(text), "AGC graphics: storage image access to depth/stencil surface 0x%llx is not implemented (storage=%ux%u guest format=%u mip=%u dimension=%d tile=%d)", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, mip, static_cast<int>(resource.dimension), static_cast<int>(resource.tileMode));
             throw std::runtime_error(text);
@@ -1981,7 +1986,7 @@ public:
         auto* overwrite = currentOverwrite;
         if (overwrite == nullptr || !OverwritesWholePlane(*overwrite)) return false;
         const auto& described = mirror.Descriptor();
-        const auto& view = overwrite->view;
+        const auto view = PlainPlaneView(overwrite->view);
         if (described.baseAddress != view.baseAddress || described.format != view.format || described.tileMode != view.tileMode || described.dimension != view.dimension) return false;
         std::uint32_t current = 0;
         try {

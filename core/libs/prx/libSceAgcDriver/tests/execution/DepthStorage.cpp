@@ -254,8 +254,8 @@ void Run(Context context, std::uint8_t* block) {
     auto layeredDepth = PlaneResource(address, Format32Float);
     layeredDepth.dimension = TextureDimension::k2DArray;
     const auto arrayDepth = DepthSurfaceStorage(context, {}, layeredDepth, 0);
-    Require(arrayDepth != nullptr && arrayDepth != depth, "a one-layer 2D array view of the depth plane was not taken for the depth surface as a storage image of its own");
-    ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through the 2D view that the one-layer 2D array view replaced was accepted");
+    Require(arrayDepth == depth, "a one-layer 2D array view of the depth plane does not share the storage image of its 2D view");
+    Require(DepthSurfaceStoreBack(context, *depth), "the storage image shared by both views of the depth plane was not stored back");
     submit(recorder);
     readBack(*arrayDepth);
     Require(CountFloats(block, 0.5f) == Side * Side, "the one-layer 2D array view did not receive the depth plane");
@@ -269,6 +269,11 @@ void Run(Context context, std::uint8_t* block) {
     Require(std::count(block + BlockBytes / 2, block + BlockBytes / 2 + stencilBytes, 7) == static_cast<std::ptrdiff_t>(Side * Side), "the one-layer 2D array view did not receive the stencil plane");
     layeredStencil.depthOrLastArray = 1;
     ExpectFailure([&] { static_cast<void>(DepthSurfaceStorage(context, {}, layeredStencil, 0)); }, "storage image access to depth/stencil surface", "a two-layer 2D array view of the stencil plane was accepted");
+    for (const auto dimension : {TextureDimension::k1D, TextureDimension::kCube, TextureDimension::k3D, TextureDimension::k1DArray}) {
+        auto otherDepth = PlaneResource(address, Format32Float);
+        otherDepth.dimension = dimension;
+        ExpectFailure([&] { static_cast<void>(DepthSurfaceStorage(context, {}, otherDepth, 0)); }, "storage image access to depth/stencil surface", "a view of the depth plane that is neither 2D nor a one-layer 2D array was accepted");
+    }
     layeredDepth.depthOrLastArray = 1;
     const auto layerPitch = static_cast<std::uint64_t>(DescribeSurface(layeredDepth).GuestLayerOffset(1));
     const auto sliceBytes = DepthSliceBytes({Side, Side}, 4u);
@@ -384,9 +389,9 @@ void RunPairings(Context context, std::uint8_t* block) {
     submit(recorder);
     readBack(*reread);
     Require(CountFloats(block, 0.75f) == Side * Side, "a storage image stored back went into an older pairing instead of the pairing that handed it out");
-    auto layered = PlaneResource(address, Format32Float);
-    layered.dimension = TextureDimension::k2DArray;
-    Require(DepthSurfaceStorage(context, {}, layered, 0) != nullptr, "a one-layer 2D array view of the depth plane was not taken");
+    auto tiled = PlaneResource(address, Format32Float);
+    tiled.tileMode = TextureTileMode::kStandard64KB;
+    Require(DepthSurfaceStorage(context, {}, tiled, 0) != nullptr, "a 64 KiB view of the depth plane was not taken");
     ExpectFailure([&] { static_cast<void>(DepthSurfaceStoreBack(context, *depth)); }, "through a view that another view of the plane", "a store back through a replaced view was taken by an older pairing that covers the plane");
 }
 
