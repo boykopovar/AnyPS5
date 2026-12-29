@@ -37,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -4492,6 +4493,18 @@ constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
 constexpr std::uint32_t SampleMips = 4;
+alignas(256) constexpr std::array<std::uint32_t, 54> PixelLaneTableWave64Code{
+    0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0xe0382000u, 0x80000a08u, 0xe0382010u, 0x80000e08u, 0x10040010u, 0x10060211u, 0xbf8c3f70u, 0xbea8047eu, 0x7e30050au, 0x7e32050bu, 0x7e34050cu, 0x7e36050du, 0x7e38050eu, 0x7e3a050fu, 0x7e3c0510u, 0x7e3e0511u, 0xd4c2002cu, 0x00021418u, 0xd4c2002eu, 0x00021619u, 0x87ac2e2cu, 0xd4c2002eu, 0x0002181au, 0x87ac2e2cu, 0xd4c2002eu, 0x00021a1bu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021c1cu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021e1du, 0x87ac2e2cu, 0xd4c2002eu, 0x0002201eu, 0x87ac2e2cu, 0xd4c2002eu, 0x0002221fu, 0x87ac2e2cu, 0xbeaa242cu, 0xf09c0f08u, 0x00660402u, 0x89fe2a7eu, 0xbf89ffdcu, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 54> PixelLaneTableImplicitCode{
+    0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0xe0382000u, 0x80000a08u, 0xe0382010u, 0x80000e08u, 0x10040010u, 0x10060211u, 0xbf8c3f70u, 0xbea8047eu, 0x7e30050au, 0x7e32050bu, 0x7e34050cu, 0x7e36050du, 0x7e38050eu, 0x7e3a050fu, 0x7e3c0510u, 0x7e3e0511u, 0xd4c2002cu, 0x00021418u, 0xd4c2002eu, 0x00021619u, 0x87ac2e2cu, 0xd4c2002eu, 0x0002181au, 0x87ac2e2cu, 0xd4c2002eu, 0x00021a1bu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021c1cu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021e1du, 0x87ac2e2cu, 0xd4c2002eu, 0x0002201eu, 0x87ac2e2cu, 0xd4c2002eu, 0x0002221fu, 0x87ac2e2cu, 0xbeaa242cu, 0xf0800f08u, 0x00660402u, 0x89fe2a7eu, 0xbf89ffdcu, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 53> PixelLaneTableImplicitPixelCode{
+    0xbefe0a7eu, 0x7e100f00u, 0x36101081u, 0x4a101004u, 0xe0382000u, 0x80000a08u, 0xe0382010u, 0x80000e08u, 0x10040010u, 0x10060211u, 0xbf8c3f70u, 0xbea8047eu, 0x7e30050au, 0x7e32050bu, 0x7e34050cu, 0x7e36050du, 0x7e38050eu, 0x7e3a050fu, 0x7e3c0510u, 0x7e3e0511u, 0xd4c2002cu, 0x00021418u, 0xd4c2002eu, 0x00021619u, 0x87ac2e2cu, 0xd4c2002eu, 0x0002181au, 0x87ac2e2cu, 0xd4c2002eu, 0x00021a1bu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021c1cu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021e1du, 0x87ac2e2cu, 0xd4c2002eu, 0x0002201eu, 0x87ac2e2cu, 0xd4c2002eu, 0x0002221fu, 0x87ac2e2cu, 0xbeaa242cu, 0xf0800f08u, 0x00660402u, 0x89fe2a7eu, 0xbf89ffdcu, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u
+};
+
 constexpr std::uint32_t SampleTextures = 3;
 constexpr std::uint32_t Format8888UNorm = 56;
 alignas(4096) std::array<std::array<std::uint8_t, 65536>, SampleTextures> SampleTexels{};
@@ -4506,18 +4519,22 @@ std::uint8_t SampleTextureMark(std::uint32_t texture) {
     return static_cast<std::uint8_t>(40u + 50u * texture);
 }
 
-std::array<std::uint32_t, 8> SampleDescriptor(const void* texels) {
+std::array<std::uint32_t, 8> SampleDescriptorSized(const void* texels, std::uint32_t size, std::uint32_t mips) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((SampleSize - 1u) & 3u) << 30u),
-        ((SampleSize - 1u) >> 2u) | ((SampleSize - 1u) << 14u),
-        0xfacu | ((SampleMips - 1u) << 16u) | (Type2D << 28u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((size - 1u) & 3u) << 30u),
+        ((size - 1u) >> 2u) | ((size - 1u) << 14u),
+        0xfacu | ((mips - 1u) << 16u) | (Type2D << 28u),
         0u,
-        (SampleMips - 1u) << 4u,
+        (mips - 1u) << 4u,
         0u,
         0u,
     };
+}
+
+std::array<std::uint32_t, 8> SampleDescriptor(const void* texels) {
+    return SampleDescriptorSized(texels, SampleSize, SampleMips);
 }
 
 std::array<std::uint32_t, 8> FillMipMarks(std::span<std::uint8_t> bytes, std::uint32_t texture, const std::string& what) {
@@ -4554,7 +4571,7 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool noFragmentQuad = false, std::optional<std::uint64_t> borderTable = std::nullopt, bool prepared = false, std::span<const std::uint32_t> samplerTable = {}) {
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool noFragmentQuad = false, std::optional<std::uint64_t> borderTable = std::nullopt, bool prepared = false, std::optional<std::array<std::uint32_t, 4>> tableBufferOverride = std::nullopt, std::span<const std::uint32_t> samplerTable = {}) {
     auto target = device.Target();
     if (noFragmentQuad) target.bindlessFragmentSubgroups = false;
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
@@ -4578,7 +4595,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(18, 0u);
-    const auto tableBuffer = Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes()));
+    const auto tableBuffer = tableBufferOverride.value_or(Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes())));
     std::copy(tableBuffer.begin(), tableBuffer.end(), pixelUserData.begin());
     pixelUserData[4] = key;
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
@@ -5210,6 +5227,56 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     std::puts("bindless table sampler: filter, LOD bias, paired keys and refusals passed");
 }
 
+void RunPixelLaneTableTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
+    const std::array<std::uint32_t, 4> records{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (32u << 16u), SampleTextures, 0x01016facu};
+    for (std::uint32_t base = 0; base + 1u < SampleTextures; ++base) {
+        const auto what = "image table pixel lane table: wave64 s_and_saveexec_b64 waterfall over per-lane T# loads, texture " + std::to_string(base) + " or " + std::to_string(base + 1u);
+        static_cast<void>(DrawPixelTable(device, PixelLaneTableWave64Code, SampleTable, base, SamplePointSampler, 0.25f, 0.25f, false, std::nullopt, false, records));
+        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
+    }
+    std::puts("image table pixel lane table: wave64 waterfall over per-lane T# loads passed");
+}
+
+void RunPixelLaneTableImplicitTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
+    const std::array<std::uint32_t, 4> records{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (32u << 16u), SampleTextures, 0x01016facu};
+    const std::array<std::pair<std::span<const std::uint32_t>, std::uint32_t>, 2> layouts{{{PixelLaneTableImplicitCode, 2u}, {PixelLaneTableImplicitPixelCode, 0u}}};
+    const auto draw = [&](std::uint32_t halfLevels, std::uint32_t first, std::uint32_t last) {
+        for (const auto& [code, shift] : layouts) {
+            for (std::uint32_t level = first; level < last; ++level) {
+                const auto scale = static_cast<float>(1u << level) / static_cast<float>(SampleSize);
+                const auto what = "image table pixel lane table: implicit LOD over per-lane T# loads of one mode, " + std::to_string(1u << shift) + "-pixel stripes, level " + std::to_string(level) + (halfLevels != 0u ? ", sizes 64 and 32" : "");
+                static_cast<void>(DrawPixelTable(device, code, SampleTable, 0u, SamplePointSampler, scale, scale, false, std::nullopt, false, records));
+                RequirePixels([&](std::uint32_t x, std::uint32_t) {
+                    const auto texture = (x >> shift) & 1u;
+                    return std::array<std::uint32_t, 4>{SampleLevelMark(texture == 1u ? level - halfLevels : level), SampleTextureMark(texture), 7u, 255u};
+                }, what);
+            }
+        }
+    };
+    draw(0u, 0u, 2u);
+    const auto half = SampleDescriptorSized(SampleTexels[1].data(), SampleSize / 2u, SampleMips - 1u);
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(half));
+    std::fill(SampleTexels[1].begin(), SampleTexels[1].end(), std::uint8_t{0xee});
+    for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
+        const auto& mip = geometry.mips[level];
+        for (std::uint64_t offset = 0; offset + 4u <= mip.tiledSize; offset += 4u) {
+            auto* texel = &SampleTexels[1][geometry.GuestLayerOffset(0) + mip.tiledOffset + offset];
+            texel[0] = SampleLevelMark(level);
+            texel[1] = SampleTextureMark(1u);
+            texel[2] = 7u;
+            texel[3] = 255u;
+        }
+    }
+    std::copy(half.begin(), half.end(), SampleTable.begin() + 8u);
+    draw(1u, 1u, 3u);
+    FillSampleTextures();
+    std::puts("image table pixel lane table: implicit LOD over per-lane T# loads of one mode passed");
+}
+
 constexpr ShaderRecompiler::MeshConfiguration MeshTableSubgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 alignas(256) constexpr std::array<std::array<float, 8>, 3> MeshTriangle{{{-1.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}}};
 
@@ -5257,7 +5324,7 @@ void RunLazySamplerTable(AgcDriver::VulkanDevice& device) {
     Require(service != nullptr, "lazy sampler table: the device has no texture service");
     const auto draw = [&](const std::string& what) {
         constexpr auto Scale = 2.0f / static_cast<float>(SampleSize);
-        const auto drawn = DrawPixelTable(device, PixelLinearTablesCode, SampleTable, Key, Buffer(samplers.data(), static_cast<std::uint32_t>(sizeof(samplers))), Scale, Scale, false, std::nullopt, false, samplers);
+        const auto drawn = DrawPixelTable(device, PixelLinearTablesCode, SampleTable, Key, Buffer(samplers.data(), static_cast<std::uint32_t>(sizeof(samplers))), Scale, Scale, false, std::nullopt, false, std::nullopt, samplers);
         RequirePixelHeap(drawn, what, device);
         Require(drawn.pixelTables.size() == 1u, what + ": the pixel shader registered " + std::to_string(drawn.pixelTables.size()) + " tables, expected 1");
         const auto& uses = drawn.pixelTables[0].uses;
@@ -5748,6 +5815,11 @@ int main(int argc, char** argv) {
                 RunConversionModeTests(*device, group);
                 return 0;
             }
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pixel-lanes") == 0) {
+            RunPixelLaneTableTests(*device);
+            RunPixelLaneTableImplicitTests(*device);
+            return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
