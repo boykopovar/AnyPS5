@@ -47,6 +47,7 @@ private:
 };
 
 class StorageTexture;
+class SampleZeroColor;
 struct HostImportCopy;
 
 class StorageImageFormatCache {
@@ -323,14 +324,15 @@ public:
     bool Attachable() const { return attachable; }
     VkImageView AttachmentView(VkFormat format, std::uint32_t mip = 0, std::uint32_t depthSlice = 0, std::uint32_t layers = 1, std::uint32_t layer = 0);
     VkImageView AttachmentProxyView();
+    std::shared_ptr<SampleZeroColor> SampleZeroAttachment(VkFormat format, std::uint32_t mip, std::uint32_t layer, std::uint32_t samples);
     void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void MarkDirty();
+    void MarkDirty(std::optional<std::uint64_t> streamPosition = std::nullopt);
     void RequireDccKeysWritableForFirstWrite() const;
-    void MarkWholeWritten();
-    void MarkUnitsWritten(const std::vector<bool>& units);
+    void MarkWholeWritten(std::optional<std::uint64_t> streamPosition = std::nullopt);
+    void MarkUnitsWritten(const std::vector<bool>& units, std::optional<std::uint64_t> streamPosition = std::nullopt);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
@@ -693,6 +695,9 @@ public:
     static std::uint64_t CompletionLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
+    std::uint64_t SampleZeroBytes() const;
+    std::uint64_t HeldBytes() const { return BudgetBytes() + SampleZeroBytes(); }
+    std::uint64_t HeldBytesOn(std::uint32_t heap) const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     std::size_t HeldBaselineBytes() const {
         std::size_t bytes = 0;
@@ -758,7 +763,7 @@ private:
     void writeBack(std::uint64_t address, std::size_t bytes, bool gpuAccess = false);
     void writeBackLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
-    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer) const;
+    [[nodiscard]] bool keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer, bool flush) const;
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
@@ -918,7 +923,7 @@ private:
     };
     StoreDecision decideStores(const std::vector<bool>& layers, bool composing, const std::function<void()>& beforeCompare, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {}) const;
     static std::optional<CreationHandOver> composedCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, const std::shared_ptr<StorageTexture>& detached);
-    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
+    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true, std::optional<std::uint64_t> streamPosition = std::nullopt);
     bool hasTiledReadbackEdges() const;
     bool unitUnmapped(std::uint32_t unit) const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
@@ -1107,6 +1112,7 @@ private:
     std::int8_t singlePassState = -1;
     bool attachable = false;
     std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, VkImageView> attachmentViews;
+    std::map<std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t>, std::shared_ptr<SampleZeroColor>> sampleZeroColors;
     VkImage proxyImage = VK_NULL_HANDLE;
     ImageAllocation proxyAllocation;
     VkImageView proxyView = VK_NULL_HANDLE;
@@ -1133,6 +1139,7 @@ private:
     std::atomic<bool> repeatedWriteThisFlip{false};
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
+    std::uint64_t writePosition = 0;
     std::uint64_t zeroForgetMarks = 0;
     std::uint64_t zeroForgetBegin = 0;
     std::uint64_t zeroForgetEnd = 0;

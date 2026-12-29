@@ -388,6 +388,7 @@ public:
         std::uint64_t note;
         int value;
         std::int64_t word = -1;
+        bool finished = false;
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
@@ -913,7 +914,7 @@ public:
     // The entries with serial in (afterSerial, throughSerial], oldest first; `missing` counts the
     // serials of that range not in the ring (not finished yet, or overwritten by newer batches).
     // An entry is overwritten once the batch CompletedRingSize serials later finishes.
-    static constexpr std::size_t CompletedRingSize = 512;
+    static constexpr std::size_t CompletedRingSize = 4096;
     std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const;
     // The newest submitted serial and its vkQueueSubmit time (ring mutex only).
     std::uint64_t NewestSubmitted(std::chrono::steady_clock::time_point* submittedAt = nullptr) const;
@@ -1365,7 +1366,7 @@ private:
     std::vector<VkQueryPool> sparePools;
     std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
-    std::array<Completed, CompletedRingSize> completed;
+    std::vector<Completed> completed = std::vector<Completed>(CompletedRingSize);
     std::uint64_t newestSubmitted = 0;
     std::chrono::steady_clock::time_point newestSubmittedAt{};
     using DrawSnapshotKey = std::tuple<std::uint64_t, SnapshotUse, std::size_t>;

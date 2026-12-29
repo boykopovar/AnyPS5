@@ -744,7 +744,7 @@ struct Request::State {
             return WantWrite;
         }
         if (count == WantRead || count == WantWrite) errno = savedErrno;
-        if (!url.secure && (count == ConnectionReset || count == BrokenPipe)) Raise(ConnectionReset, "sceHttp2: connection reset during write");
+        if (count == ConnectionReset || count == BrokenPipe) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count > 0 && static_cast<std::uint64_t>(count) <= size) || count == WantRead || count == WantWrite,
             "sceHttp2: write failed; console error mapping is unknown");
         return static_cast<int>(count);
@@ -1354,7 +1354,7 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
             const bool dropBody = (retrieve || method != state->method) && (method == "GET" || method == "HEAD");
             std::erase_if(state->settings.headers, [&](const auto& header) {
                 const auto& key = header.first;
-                return (differentOrigin && (key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
+                return (differentOrigin && (key == "host" || key == "authorization" || key == "proxy-authorization" || key == "cookie" || key == "origin" || key == "referer")) ||
                     (dropBody && (key.starts_with("content-") || key == "digest" || key == "last-modified"));
             });
             if (dropBody) { payload = nullptr; payloadSize = 0; }

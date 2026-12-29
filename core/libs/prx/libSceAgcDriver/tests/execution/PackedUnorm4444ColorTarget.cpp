@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -32,6 +33,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,6 +52,7 @@ constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u);
 constexpr std::uint32_t BlendClampBit = 0x8000u;
 constexpr std::uint32_t RoundModeBit = 0x40000u;
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
+constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t Float16Export = 4;
 
@@ -61,7 +64,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 128> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 256> Programs{};
 std::size_t programCount = 0;
 
 struct Golden {
@@ -158,25 +161,25 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTargetInfo(const Block& block, std::uint32_t attrib3, std::uint32_t info) {
+AgcDriver::Graphics::ColorTarget DecodeTargetInfo(const Block& block, std::uint32_t attrib3, std::uint32_t info, std::uint32_t sampleShift = 0) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
     cx[0x31c] = info;
-    cx[0x31d] = 0;
+    cx[0x31d] = (sampleShift << 12u) | (sampleShift << 15u);
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, std::uint32_t swap, bool truncate = false) {
-    auto color = DecodeTargetInfo(block, attrib3, Unorm4_4_4_4Info | (swap << 11u) | (truncate ? RoundModeBit : 0u));
-    Require(color.format == VK_FORMAT_R16_UINT && color.elementBytes == 2 && color.packing == (truncate ? ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated : ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) && color.bytes == block.bytes, "the 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, std::uint32_t swap, bool truncate = false, std::uint32_t sampleShift = 0) {
+    auto color = DecodeTargetInfo(block, attrib3, Unorm4_4_4_4Info | (swap << 11u) | (truncate ? RoundModeBit : 0u), sampleShift);
+    Require(color.format == VK_FORMAT_R16_UINT && color.elementBytes == 2 && color.packing == (truncate ? ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated : ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) && color.samples == 1u << sampleShift && (color.bytes << sampleShift) == block.bytes, "the 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, std::uint16_t sampleMask = 0xffffu) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -211,6 +214,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
+    state.samples = color.samples;
+    state.quadSampleMask.fill(sampleMask);
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, exportFormat}};
@@ -330,19 +335,67 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
     }
 }
 
+std::uint32_t Average(const std::vector<std::array<std::uint32_t, 4>>& codes, std::size_t field, bool truncate) {
+    std::uint32_t sum = 0;
+    for (const auto& sample : codes) sum += sample[field];
+    const auto count = static_cast<std::uint32_t>(codes.size());
+    return (sum + (truncate ? 0u : count / 2u)) / count;
+}
+
+void ResolveCase(AgcDriver::VulkanDevice& device, std::uint32_t sampleShift, bool truncate, const std::vector<std::array<std::uint32_t, 4>>& codes, const std::string& what) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    Block source(layout.Bytes() << sampleShift);
+    Block resolved(layout.Bytes());
+    std::memset(source.data, 0, source.bytes);
+    std::memset(resolved.data, 0x5a, resolved.bytes);
+    const auto multisampled = DecodeTarget(source, TiledAttrib3, 2u, truncate, sampleShift);
+    for (std::uint32_t sample = 0; sample < (1u << sampleShift); ++sample) {
+        std::array<float, 4> rgba{};
+        for (std::size_t field = 0; field < 4; ++field) rgba[field] = (static_cast<float>(codes[sample][field]) + 0.25f) / 15.0f;
+        Draw(device, multisampled, Float32Export, Float32Program(rgba), static_cast<std::uint16_t>(1u << sample));
+    }
+    AgcDriver::Graphics::ColorMetadataPass pass{};
+    pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+    pass.source = multisampled;
+    pass.targets = {DecodeTarget(resolved, TiledAttrib3, 2u, truncate)};
+    device.ColorMetadataPass(pass);
+    const auto word = (Average(codes, 0, truncate) << 12u) | (Average(codes, 1, truncate) << 8u) | (Average(codes, 2, truncate) << 4u) | Average(codes, 3, truncate);
+    ExpectSurface(device, resolved, layout, std::vector<std::uint16_t>(resolved.bytes / 2u, 0u), word, what + (truncate ? " with ROUND_MODE 1" : " with ROUND_MODE 0"));
+    AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+}
+
+void ResolveCaseIfSupported(AgcDriver::VulkanDevice& device, std::uint32_t sampleShift, bool truncate, const std::vector<std::array<std::uint32_t, 4>>& codes, const std::string& what) {
+    try {
+        ResolveCase(device, sampleShift, truncate, codes, what);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
+        std::printf("%s skipped, the device lacks color attachments with that sample count\n", what.c_str());
+    }
+}
+
+void ResolveTests(AgcDriver::VulkanDevice& device, bool truncate) {
+    ResolveCaseIfSupported(device, 1u, truncate, {{7u, 0u, 4u, 15u}, {8u, 15u, 4u, 14u}}, "a CB resolve of a two-sample 4_4_4_4 unorm target");
+    ResolveCaseIfSupported(device, 2u, truncate, {{1u, 0u, 15u, 3u}, {2u, 0u, 15u, 5u}, {2u, 1u, 15u, 7u}, {2u, 1u, 14u, 9u}}, "a CB resolve of a four-sample 4_4_4_4 unorm target");
+    ResolveCaseIfSupported(device, 3u, truncate, {{0u, 15u, 1u, 12u}, {1u, 15u, 0u, 12u}, {2u, 15u, 0u, 12u}, {3u, 15u, 0u, 12u}, {4u, 15u, 0u, 12u}, {5u, 15u, 0u, 12u}, {6u, 15u, 0u, 12u}, {7u, 15u, 0u, 13u}},
+        "a CB resolve of an eight-sample 4_4_4_4 unorm target");
+}
+
 struct UnormTarget {
     const char* name;
     std::uint32_t format;
     std::uint32_t elementBytes;
     std::array<std::uint32_t, 4> bits;
+    std::uint32_t swap = 0;
+    bool packed = false;
 };
 
 std::uint64_t UnormElement(const UnormTarget& target, std::array<float, 4> rgba, bool truncate) {
+    constexpr std::array<std::array<std::size_t, 4>, 4> channels{{{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}}};
     std::uint64_t element = 0;
     std::uint32_t offset = 0;
     for (std::size_t component = 0; component < rgba.size(); ++component) {
         const auto maximum = (1u << target.bits[component]) - 1u;
-        const auto scaled = std::clamp(static_cast<double>(rgba[component]), 0.0, 1.0) * maximum;
+        const auto scaled = std::clamp(static_cast<double>(rgba[channels[target.swap][component]]), 0.0, 1.0) * maximum;
         element |= static_cast<std::uint64_t>(truncate ? std::floor(scaled) : std::floor(scaled + 0.5)) << offset;
         offset += target.bits[component];
     }
@@ -361,8 +414,9 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
         {Float16Export, {0.9990234375f, 0.75f, 0.625f, 0.9990234375f}},
     }};
     for (const bool truncate : {false, true}) {
-        const auto color = DecodeTargetInfo(block, LinearAttrib3, BlendClampBit | (target.format << 2u) | (truncate ? RoundModeBit : 0u));
-        for (const auto& [exportFormat, rgba] : std::span(cases).first(truncate ? cases.size() : 1u)) {
+        if (truncate && target.packed) continue;
+        const auto color = DecodeTargetInfo(block, LinearAttrib3, BlendClampBit | (target.format << 2u) | (target.swap << 11u) | (truncate ? RoundModeBit : 0u));
+        for (const auto& [exportFormat, rgba] : std::span(cases).first(truncate || target.packed ? cases.size() : 1u)) {
             std::memset(block.data, 0x5a, block.bytes);
             Draw(device, color, exportFormat, exportFormat == Float16Export ? Float16Program(rgba) : Float32Program(rgba));
             const auto stored = ReadBack(device, block);
@@ -374,7 +428,7 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
                     if (element == expected) continue;
                     char detail[128];
                     std::snprintf(detail, sizeof(detail), " with ROUND_MODE %u: pixel (%u, %u) holds 0x%llx, expected 0x%llx", truncate ? 1u : 0u, x, y, static_cast<unsigned long long>(element), static_cast<unsigned long long>(expected));
-                    throw std::runtime_error("an export of " + Describe(rgba) + " into a " + target.name + " unorm target" + detail);
+                    throw std::runtime_error("an export of " + Describe(rgba) + " into a " + target.name + " unorm target with component swap " + std::to_string(target.swap) + detail);
                 }
             }
         }
@@ -384,7 +438,7 @@ void UnormTargetTests(AgcDriver::VulkanDevice& device, const UnormTarget& target
         const auto opaque = AgcDriver::Graphics::ExportPackings(state)[0];
         state.blends[0].blendEnable = VK_TRUE;
         const auto blended = AgcDriver::Graphics::ExportPackings(state)[0];
-        Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == ShaderRecompiler::ColorExportPacking::None, std::string("a ") + target.name + " unorm target truncates a draw it must round, or rounds one it must truncate");
+        Require(ShaderRecompiler::TruncatesUnorm(opaque) == truncate && blended == (target.packed ? ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 : ShaderRecompiler::ColorExportPacking::None), std::string("a ") + target.name + " unorm target truncates a draw it must round, or rounds one it must truncate");
     }
 }
 
@@ -397,6 +451,8 @@ int main() {
         Block linear(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
         TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, "linear", false);
         TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, "linear ROUND_MODE 1", true);
+        ResolveTests(*device, false);
+        ResolveTests(*device, true);
         constexpr std::array<UnormTarget, 9> unormTargets{{
             {"8", 1, 1, {8, 0, 0, 0}},
             {"16", 2, 2, {16, 0, 0, 0}},
@@ -409,7 +465,8 @@ int main() {
             {"1_5_5_5", 17, 2, {5, 5, 5, 1}},
         }};
         for (const auto& target : unormTargets) UnormTargetTests(*device, target);
-        std::puts("4_4_4_4 and rounding or truncating unorm color target tests passed");
+        for (std::uint32_t swap = 0; swap < 4; ++swap) UnormTargetTests(*device, {"10_10_10_2", 8, 4, {2, 10, 10, 10}, swap, true});
+        std::puts("4_4_4_4 (draws and CB resolves) and rounding or truncating unorm color target tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
