@@ -7305,7 +7305,13 @@ void NoteMemoryValueFill(const MemoryValueFill& fill) {
 
 std::optional<StorageImageClear> MatchStorageImageClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::array<std::uint32_t, 3>& groups) {
     static constexpr std::array<std::uint32_t, 15> kernel{0xd7460004u, 0x0401060cu, 0xf4280204u, 0xfa000000u, 0xd7460005u, 0x0405060du, 0x7e0c020eu, 0xbf8cc07fu, 0x7e000208u, 0x7e020209u, 0x7e04020au, 0x7e06020bu, 0xf0200f28u, 0x00000004u, 0xbf810000u};
-    if (code.size() < kernel.size() || code[0] != kernel[0] || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
+    if (code.size() < kernel.size() || code[0] != kernel[0]) return std::nullopt;
+    const auto colorRegister = (code[2] >> 6u) & 0x7fu;
+    if (colorRegister != 8u && (colorRegister < 16u || colorRegister > 100u || colorRegister % 4u != 0u)) return std::nullopt;
+    auto expected = kernel;
+    expected[2] += (colorRegister - 8u) << 6u;
+    for (std::size_t word = 8u; word < 12u; ++word) expected[word] += colorRegister - 8u;
+    if (!std::equal(expected.begin(), expected.end(), code.begin())) return std::nullopt;
     if (userData.size() != 12u) return std::nullopt;
     if (compute.numThreads != std::array<std::uint32_t, 3>{8u, 8u, 1u}) return std::nullopt;
     if (!compute.groupIdEnable[0] || !compute.groupIdEnable[1] || !compute.groupIdEnable[2]) return std::nullopt;
