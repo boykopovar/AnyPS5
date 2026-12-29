@@ -3085,7 +3085,7 @@ static void CheckEpollUnconnectedStream(int family, bool kernel) {
         registration.ident = static_cast<std::uint64_t>(listener);
         Require(sceNetEpollControl(epoll, 1, listener, &registration) == 0);
         Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
-        Require(shutdown_nid_postfix(listener, 2) == 0);
+        Require(shutdown_nid_postfix(listener, 2) == -1 && *__error_nid_postfix() == 57);
         Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && ready.ident == static_cast<std::uint64_t>(listener));
         Require(close_nid_postfix(listener) == 0);
     }

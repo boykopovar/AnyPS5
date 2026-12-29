@@ -44,7 +44,10 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
         const auto completed = recorder != nullptr ? recorder->CompletedThrough() : 0;
         const bool standaloneInFlight = standaloneBatches.load(std::memory_order_acquire) != 0;
         auto next = ring.pools.size();
-        if (!standalone) {
+        if (standalone) {
+            const auto idle = ring.current + 1;
+            if (idle < ring.pools.size() && ring.serials[idle] == 0 && !ring.standaloneUsers[idle]) next = idle;
+        } else {
             for (std::size_t step = 1; step <= ring.pools.size(); ++step) {
                 const auto index = (ring.current + step) % ring.pools.size();
                 if (ring.serials[index] <= completed && !(ring.standaloneUsers[index] && standaloneInFlight)) {
@@ -71,8 +74,10 @@ VkDescriptorSet TextureDetiler::allocateFrom(DescriptorRing& ring, VkDescriptorS
             }
         }
         if (next < ring.pools.size()) {
-            Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, ring.pools[next], 0), resetWhat);
-            ring.standaloneUsers[next] = false;
+            if (!standalone) {
+                Check(context.Function<PFN_vkResetDescriptorPool>("vkResetDescriptorPool")(context.device, ring.pools[next], 0), resetWhat);
+                ring.standaloneUsers[next] = false;
+            }
         } else {
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             info.maxSets = setsPerPool;

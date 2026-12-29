@@ -153,7 +153,7 @@ enum class GraphicsLayerPaintingPhase : int {
 enum class ScrollPositioningBehavior : std::uint8_t { None, Moves, Stationary };
 
 struct GraphicsLayer {
-    enum class CustomAppearance : std::uint8_t { None, ScrollingOverhang, ScrollingShadow };
+    enum class CustomAppearance : std::uint8_t { None, ScrollingOverhang, ScrollingShadow, LightBackdrop, DarkBackdrop };
 };
 
 struct ScrollAlignment {

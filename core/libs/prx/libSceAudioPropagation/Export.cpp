@@ -780,7 +780,8 @@ bool StoreSourceAttribute(SourceInfo& info, const Attribute& attribute) {
             std::memcpy(&info.reserved20, values.data() + 3, sizeof(info.reserved20));
             break;
         case 1: {
-            const float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            float length = std::sqrt(values[0] * values[0] + values[1] * values[1] + values[2] * values[2]);
+            if (length < 1.1920928955078125e-07f) length = 1.0f;
             info.direction[0] = values[0] / length;
             info.direction[1] = values[1] / length;
             info.direction[2] = values[2] / length;

@@ -52,6 +52,7 @@ struct SpirvTargetOptions {
     std::uint32_t barycentricPositionsLocation = 0xffffffffu;
     std::vector<std::uint32_t> meshExportedLocations;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> meshPerVertexLocations;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     bool waveLdsMemoryBarriers = false;
     bool largePixelFunctionLdsBuffer = false;
     std::uint32_t pixelFunctionStorageDwords = 4096u;
@@ -75,6 +76,7 @@ struct SpirvTargetOptions {
     bool inlineNanRepairs = false;
     bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {
@@ -87,6 +89,7 @@ struct SpirvEmitInfo {
     std::uint32_t scratchPoolSlotDwords = 0;
     bool orderedAppend = false;
     bool anySubgroupSize = false;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     std::string keptPastUnreachable;
 };
 

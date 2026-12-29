@@ -20,7 +20,7 @@
     the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
     Boston, MA 02110-1301, USA.
 
-    Derived from Source/WebCore/platform/LengthFunctions.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+    Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/LengthFunctions.cpp
 */
 /*
  * Copyright (C) 2012 Google Inc. All rights reserved.
@@ -52,7 +52,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/rendering/style/GridPosition.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/rendering/style/GridPosition.h
  */
 /*
  * Copyright (C) 2017 Igalia S.L.
@@ -83,7 +83,7 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/rendering/style/GridPosition.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/rendering/style/GridPosition.cpp
  */
 /*
  * Copyright (C) 2008 Apple Inc. All rights reserved.
@@ -114,13 +114,14 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * Derived from Source/WebCore/platform/graphics/FloatQuad.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+ * Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/FloatQuad.cpp
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
 #include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
+#include "prx/libSceNKWebKit/src/LengthValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 
@@ -172,8 +173,8 @@ float LengthValue(const WebCore::Length& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
 
-[[noreturn]] void ThrowCalculatedLength() {
-    throw std::invalid_argument("calculated WebCore length");
+float CalculatedValue(const WebCore::Length& length, float maximumValue, const char* caller) {
+    return NKWebKit::Lengths::NonNanCalculatedValue(length.m_calculationValueHandle, maximumValue, caller);
 }
 
 float Min4(float a, float b, float c, float d) {
@@ -257,7 +258,7 @@ float APS5_VABI _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(const WebCore::L
     case WebCore::LengthType::Auto:
         return maximumValue;
     case WebCore::LengthType::Calculated:
-        ThrowCalculatedLength();
+        return CalculatedValue(length, maximumValue, __func__);
     default:
         return 0;
     }
@@ -276,8 +277,11 @@ WebCore::LayoutUnit APS5_VABI _ZN7WebCore14valueForLengthERKNS_6LengthENS_10Layo
     case WebCore::LengthType::FillAvailable:
     case WebCore::LengthType::Auto:
         return maximumValue;
-    case WebCore::LengthType::Calculated:
-        ThrowCalculatedLength();
+    case WebCore::LengthType::Calculated: {
+        const bool takesInteger = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610;
+        const float maximum = takesInteger ? static_cast<float>(maximumValue.m_value / FixedPointDenominator) : static_cast<float>(maximumValue.m_value) / FixedPointDenominator;
+        return WebCore::LayoutUnit{ClampToInteger(static_cast<double>(CalculatedValue(length, maximum, __func__)) * FixedPointDenominator)};
+    }
     default:
         return WebCore::LayoutUnit{0};
     }
