@@ -182,6 +182,9 @@ void stateDecodeMessageFreeTests() {
     packed.context[0x1b3] = 2;
     packed.context[0x1b4] = 2;
     noExtra("10_11_11 unorm", packed);
+    auto alphaPacked = packed;
+    alphaPacked.context[0x31c] = (packed.context.at(0x31c) & ~0x7cu) | (8u << 2u);
+    noExtra("10_10_10_2 unorm", alphaPacked);
     for (std::uint32_t i = 0; i < 4; ++i) packed.context[0x105 + i] = 0;
     packed.context[0x1e0] = 0x40050504u;
     noExtra("blended 10_11_11 unorm", packed);
@@ -4754,6 +4757,67 @@ void gcnColorSliceTests() {
     expectFailure([&] { static_cast<void>(DecodeColorBuffer(queue.context, 0)); }, "the color view ends before its first slice");
 }
 
+void gcnInstanceStepRateTests() {
+    using AgcDriver::Graphics::DecodeShaderStages;
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    struct Restore {
+        ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } restore;
+    const auto legacy = [](std::uint32_t components) {
+        auto queue = makeState();
+        queue.context[0x2d5] = 0;
+        queue.shader[0x4a] = components << 24u;
+        return queue;
+    };
+    Require(DecodeShaderStages(legacy(1)).legacyVertex && DecodeShaderStages(legacy(1)).instanceStepRate == 1u, "a PS4 vertex program without VGT_INSTANCE_STEP_RATE_0 does not step once per instance");
+    for (const std::uint32_t rate : {1u, 2u, 3u, 0xffffffffu}) {
+        for (const std::uint32_t components : {1u, 2u, 3u}) {
+            auto queue = legacy(components);
+            queue.context[0x2a8] = rate;
+            const auto stages = DecodeShaderStages(queue);
+            Require(stages.legacyVertex && stages.instanceStepRate == rate, "a PS4 vertex program that reads its instance does not take VGT_INSTANCE_STEP_RATE_0");
+            AgcDriver::Graphics::State state{};
+            state.stages = stages;
+            ShaderRecompiler::ShaderVertexStageInfo vertex{};
+            AgcDriver::Graphics::ApplyInstanceStepRate(state, vertex);
+            Require(vertex.instanceStepRate == rate, "the vertex stage info does not carry VGT_INSTANCE_STEP_RATE_0");
+        }
+    }
+    auto unread = legacy(0);
+    unread.context[0x2a8] = 0;
+    unread.context[0x2a9] = 5;
+    Require(DecodeShaderStages(unread).instanceStepRate == 1u, "a PS4 vertex program that reads no instance takes the instance step rates");
+    auto zero = legacy(1);
+    zero.context[0x2a8] = 0;
+    expectFailure([&] { static_cast<void>(DecodeShaderStages(zero)); }, "GCN vertex instance step rate 0 of VGT_INSTANCE_STEP_RATE_0 is not implemented");
+    auto second = legacy(1);
+    second.context[0x2a9] = 4;
+    Require(DecodeShaderStages(second).instanceStepRate == 1u, "a PS4 vertex program that reads one instance VGPR refuses VGT_INSTANCE_STEP_RATE_1");
+    for (const std::uint32_t components : {2u, 3u}) {
+        auto queue = legacy(components);
+        queue.context[0x2a8] = 2;
+        queue.context[0x2a9] = 4;
+        expectFailure([&] { static_cast<void>(DecodeShaderStages(queue)); }, "GCN vertex instance step rates other than 1 in VGT_INSTANCE_STEP_RATE_1 are not implemented");
+    }
+    AgcDriver::Graphics::State agc{};
+    agc.stages.instanceStepRate = 2;
+    ShaderRecompiler::ShaderVertexStageInfo vertex{};
+    vertex.instanceStepRate = 7;
+    AgcDriver::Graphics::ApplyInstanceStepRate(agc, vertex);
+    Require(vertex.instanceStepRate == 1u, "a vertex program outside the PS4 legacy path takes an instance step rate");
+    ShaderRecompiler::RecompileRequest request{};
+    const std::array<std::uint32_t, 1> code{0xbf810000u};
+    request.shader = {ShaderRecompiler::ShaderStage::Vertex, 0x30000u, code, 0, {}};
+    request.context.waveSize = 64;
+    request.context.vertex = ShaderRecompiler::ShaderVertexStageInfo{};
+    const auto unitHash = ShaderRecompiler::RecompileCacheKey::ContextHash(request);
+    request.context.vertex->instanceStepRate = 3;
+    Require(ShaderRecompiler::RecompileCacheKey::ContextHash(request) != unitHash, "VGT_INSTANCE_STEP_RATE_0 does not key the vertex program's variant");
+    const ShaderRecompiler::RequestSerializer serializer;
+    const auto back = serializer.Deserialize(serializer.Serialize(request));
+    Require(back.request.context.vertex->instanceStepRate == 3u && back.vertex->instanceStepRate == 3u, "VGT_INSTANCE_STEP_RATE_0 did not survive request serialization");
+}
+
 void cmaskTests() {
     using AgcDriver::Graphics::DecodeColorBuffer;
     using AgcDriver::Graphics::CmaskLayout;
@@ -5883,7 +5947,13 @@ void multisampleTests() {
     const auto eliminatePass = DecodeColorMetadataPass(queue);
     Require(eliminatePass.has_value() && eliminatePass->mode == ColorMetadataPass::Mode::EliminateFastClear && eliminatePass->targets.size() == 1 && eliminatePass->targets[0].samples == 4 && eliminatePass->targets[0].cmaskAddress == cmaskAddress && eliminatePass->targets[0].cmaskFastClear && eliminatePass->targets[0].dccAddress != 0, "a fast-clear eliminate of a 4x multisampled target with CMASK and DCC did not decode");
     queue.context[0x202] = 0x00cc0060;
-    expectFailure([&] { DecodeColorMetadataPass(queue); }, "CB DCC decompress over a multisampled color target");
+    const auto decompressPass = DecodeColorMetadataPass(queue);
+    Require(decompressPass.has_value() && decompressPass->mode == ColorMetadataPass::Mode::DccDecompress && decompressPass->targets.size() == 1 && decompressPass->targets[0].samples == 4 && decompressPass->targets[0].dccAddress != 0, "a DCC decompress of a 4x multisampled target did not decode");
+    queue = multisampled();
+    queue.context[0x2f8] = 0;
+    queue.context[0x0] = 0;
+    queue.context[0x202] = 0x00cc0060;
+    expectFailure([&] { DecodeColorMetadataPass(queue); }, "DCC decompress of a multisampled target without a DCC address");
     queue = makeState();
     queue.context[0x0] = 0;
     queue.context[0x202] = 0x00cc0050;
@@ -15636,6 +15706,60 @@ OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
     return result;
 }
 
+void unorm10_10_10_2TargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (8u << 2u);
+    queue.context[0x1b3] = 2;
+    queue.context[0x1b4] = 2;
+    struct Order {
+        std::uint32_t mapping;
+        std::uint32_t red;
+        std::uint32_t alpha;
+    };
+    constexpr std::array<Order, 4> orders{{{0xe4u, 0x00000003u, 0xffc00000u}, {0xc6u, 0x003ff000u, 0xffc00000u}, {0x1bu, 0xffc00000u, 0x00000003u}, {0x93u, 0x00000ffcu, 0x00000003u}}};
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        const auto what = "a 10_10_10_2 unorm target with component swap " + std::to_string(swap);
+        auto ordered = queue;
+        ordered.context[0x31c] |= swap << 11u;
+        Require(AgcDriver::Graphics::DrawRejection(ordered, false).empty(), "the draw precheck refused " + what);
+        const auto state = AgcDriver::Graphics::DecodeState(ordered);
+        Require(state.color.format == VK_FORMAT_R32_UINT && state.color.elementBytes == 4 && state.color.componentMapping == orders[swap].mapping && state.color.packing == ColorExportPacking::Unorm10_10_10_2 && state.color.partialWriteMask == 0u && AgcDriver::Graphics::ExportPackings(state)[0] == ColorExportPacking::Unorm10_10_10_2, what + " did not decode as a packed R32_UINT attachment");
+        for (const auto& [targetMask, wordMask] : {std::pair{1u, orders[swap].red}, std::pair{8u, orders[swap].alpha}, std::pair{7u, ~orders[swap].alpha}}) {
+            ordered.context[0x8e] = targetMask;
+            const auto merges = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(ordered));
+            Require(merges.size() == 1u && merges[0].mask == wordMask && merges[0].packing == ColorExportPacking::Unorm10_10_10_2 && merges[0].blendControl == 0u, "CB_TARGET_MASK " + std::to_string(targetMask) + " of " + what + " does not merge its own bits");
+        }
+    }
+    auto changed = queue;
+    for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = 0;
+    for (std::uint32_t swap = 0; swap < orders.size(); ++swap) {
+        changed.context[0x31c] = queue.context.at(0x31c) | (swap << 11u);
+        changed.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(changed).blends[0].blendEnable, "a blend that writes the source into a 10_10_10_2 unorm target with component swap " + std::to_string(swap) + " kept blending");
+        for (const auto control : {0x40010504u, 0x61010001u}) {
+            changed.context[0x1e0] = control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_10_10_2 unorm color target is unsupported");
+        }
+    }
+    changed = queue;
+    changed.context[0x31c] |= 0x40000u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 0x10000000u;
+    changed.context[0x325] = 0x1234;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 10_10_10_2 unorm color targets");
+    changed = queue;
+    changed.context[0x31c] |= 4u << 8u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 8 number type 4");
+
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    constexpr std::array<std::uint32_t, 3> code{0xf800180fu, 0x07060504u, 0xbf810000u};
+    const auto request = packedExportRequest(queue, state, code);
+    const ShaderRecompiler::RequestSerializer serializer;
+    Require(serializer.Deserialize(serializer.Serialize(request)).request.context.pixel->targetExportPacking == request.context.pixel->targetExportPacking, "the 10_10_10_2 unorm packing was lost in serialization");
+}
+
 void unorm4_4_4_4TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -22146,6 +22270,7 @@ int main(int argc, char** argv) {
         unorm10_11_11TargetTests();
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
+        unorm10_10_10_2TargetTests();
         uintTargetTests();
         sintTargetTests();
         DepthBoundsBiasTests();
@@ -22180,6 +22305,7 @@ int main(int argc, char** argv) {
         metadataPassTests();
         depthCopyPassTests();
         cmaskTests();
+        gcnInstanceStepRateTests();
         gcnColorSliceTests();
         uint16ExportTests();
         uint8x2TargetTests();

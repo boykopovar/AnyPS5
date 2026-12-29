@@ -97,19 +97,22 @@ timespec XtimeDeadline(const Xtime& time, const char* function) {
     return {static_cast<time_t>(seconds), static_cast<long>(nanos)};
 }
 
-std::chrono::system_clock::time_point XtimePoint(const Xtime& time, const char* function) {
-    const auto deadline = XtimeDeadline(time, function);
-    constexpr auto maxDuration = std::chrono::system_clock::duration::max();
-    constexpr auto minDuration = std::chrono::system_clock::duration::min();
-    constexpr auto maxSeconds = std::chrono::duration_cast<std::chrono::seconds>(maxDuration).count();
-    constexpr auto minSeconds = std::chrono::duration_cast<std::chrono::seconds>(minDuration).count();
-    constexpr auto maxNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(maxDuration - std::chrono::seconds(maxSeconds)).count();
-    if (deadline.tv_sec > maxSeconds || (deadline.tv_sec == maxSeconds && deadline.tv_nsec > maxNanos) ||
-        deadline.tv_sec < minSeconds)
-        throw std::overflow_error(std::string(function) + ": xtime seconds overflow");
-    return std::chrono::system_clock::time_point(
-        std::chrono::seconds(deadline.tv_sec) +
-        std::chrono::ceil<std::chrono::system_clock::duration>(std::chrono::nanoseconds(deadline.tv_nsec)));
+std::chrono::system_clock::time_point ConsoleDeadline(const Xtime& time) {
+    constexpr std::int64_t nanosPerMicro = 1000;
+    constexpr std::uint32_t microsPerSecond = 1000000;
+    const auto now = std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now());
+    const auto nowSeconds = std::chrono::floor<std::chrono::seconds>(now);
+    auto carry = time.nsec / nanosPerSecond;
+    auto nanos = time.nsec % nanosPerSecond - std::chrono::nanoseconds(now - nowSeconds).count();
+    while (nanos < 0) {
+        nanos += nanosPerSecond;
+        --carry;
+    }
+    const auto seconds = static_cast<std::int64_t>(static_cast<std::uint64_t>(time.sec) + static_cast<std::uint64_t>(carry) -
+        static_cast<std::uint64_t>(nowSeconds.time_since_epoch().count()));
+    if (seconds < 0) return now;
+    const auto micros = static_cast<std::uint32_t>(seconds) * microsPerSecond + static_cast<std::uint32_t>((nanos + nanosPerMicro - 1) / nanosPerMicro);
+    return now + std::chrono::microseconds(micros);
 }
 
 constexpr int threadSuccess = 0;
@@ -520,7 +523,7 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
     errno = savedErrno;
     if (!readable)
         GuestFault_nid_no_patch(__func__);
-    const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
+    const auto deadline = ConsoleDeadline(wanted);
     if (!__atomic_load_n(handle, __ATOMIC_ACQUIRE)) {
         const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
         if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
@@ -653,7 +656,7 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadlineTime = XtimePoint(LoadXtime(target, "_Cnd_timedwait_nid_postfix"), "_Cnd_timedwait");
+    const auto deadlineTime = ConsoleDeadline(LoadXtime(target, "_Cnd_timedwait_nid_postfix"));
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_timedwait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_timedwait");
     if (!IsOwnedByCaller(mutex))

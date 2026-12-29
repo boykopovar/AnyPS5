@@ -128,7 +128,7 @@ static int GetCharacter(FileStream* stream) {
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
     const int result = std::fgetc(native);
     const int nativeError = errno;
     stream->SyncStatus();
@@ -240,7 +240,7 @@ int APS5_VABI getc_unlocked_nid_postfix(FileStream* stream) {
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReadingUnlocked()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->ReadyToReadUnlocked()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
 #ifdef _WIN32
     const int result = _fgetc_nolock(native);
 #else
@@ -442,7 +442,7 @@ char* APS5_VABI fgets_nid_no_patch(char* buffer, int size, FileStream* stream) {
     auto* native = GetNativeStream(stream);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return nullptr; }
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return nullptr; }
     auto* result = std::fgets(buffer, size, native);
     const int nativeError = errno;
     stream->SyncStatus();

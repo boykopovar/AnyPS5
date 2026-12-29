@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Bindless sampler table entries](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureService.cpp) (`APS5_BINDLESS_IMAGES=1`) - images and table S#s have separate entries, so the service cannot tell if a served table reads an unregistered S#. An entry read by the batch or a served table reads null until missed and resolved again when it gives way because no other is left and the key table or sampler array is full or `vkCreateSampler` fails. When an image changes its variant, shader-missed entries can give way too. An S# whose sampler cannot be created reads null until a later attempt. S# entries outlive the images of their variant until then, or until they are over half of `maxSamplerAllocationCount`, no served table uses the variant and no shader missed them. Samplers primed in the open batch count as used: a serve without a free slot beside them throws. Closes when: the GPU reports which entries a batch read, and S# entries are released with the last image of their variant.
