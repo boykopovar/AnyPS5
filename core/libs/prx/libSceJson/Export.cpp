@@ -1659,48 +1659,37 @@ void APS5_VABI _ZN3sce4Json5ValueC2ERKS1__nid_no_patch(Value* self, const Value*
 }
 APS5_EXPORT("TZyuFeGuw9Y", _ZN3sce4Json5ValueC2ERKS1__nid_no_patch);
 
+void RequireValue(Value* value, const char* function) {
+    if (!value || !GuestReadable_nid_no_patch(value, sizeof(Value)) || !GuestWritable_nid_no_patch(value, sizeof(Value))) GuestFault_nid_no_patch(function);
+}
+
 void APS5_VABI _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(Value* self, ValueType type) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    try {
-        SetType(local, type);
-    } catch (...) {
-        if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
-        throw;
-    }
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetType(*self, type);
 }
 APS5_EXPORT("IKQimvG9Wqs", _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEb_nid_no_patch(Value* self, bool value) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetBoolean(local, value);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetBoolean(*self, value);
 }
 APS5_EXPORT("5yHuiWXo2gg", _ZN3sce4Json5Value3setEb_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEl_nid_no_patch(Value* self, std::int64_t value) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetInteger(local, value);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetInteger(*self, value);
 }
 APS5_EXPORT("QxVVYhP-mvg", _ZN3sce4Json5Value3setEl_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEm_nid_no_patch(Value* self, std::uint64_t value) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetUInteger(local, value);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetUInteger(*self, value);
 }
 APS5_EXPORT("SIe1ZmW7e7s", _ZN3sce4Json5Value3setEm_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setEd_nid_no_patch(Value* self, double value) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetReal(local, value);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetReal(*self, value);
 }
 APS5_EXPORT("BSmWDIkV4w4", _ZN3sce4Json5Value3setEd_nid_no_patch);
 
@@ -1761,10 +1750,8 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1__nid_no_patch(Value* self, Value* oth
 APS5_EXPORT("9PqrCLfKZZI", _ZN3sce4Json5Value4swapERS1__nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv_nid_no_patch(Value* self) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    SetType(local, TypeNull);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    SetType(*self, TypeNull);
 }
 APS5_EXPORT("FIjXN2TkuTs", _ZN3sce4Json5Value5clearEv_nid_no_patch);
 
