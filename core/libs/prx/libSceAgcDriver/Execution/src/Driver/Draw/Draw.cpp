@@ -1425,6 +1425,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress].classified = true;
             }
         }
+    } else if (graphics.stereoViewport != 0u && graphics.stages.path == Graphics::ShaderPath::Vertex && !graphics.rectList && programs.size() == 2 && programResults[0] != nullptr && stages.size() == 2) {
+        if (const auto stereo = ShaderRecompiler::SharedStereoGeometryShader(*programResults[0], graphics.stereoViewport, localDevice->Target(), localDevice->GeometryLimits())) {
+            results.reserve(programs.size() + 2u);
+            results.push_back(*stereo);
+            stages.insert(stages.begin() + 1, Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
+        }
     }
     if (meshPair && programResults[meshIndex]->meshLayerLocation != meshLayerLocation) {
         const auto pushBytes = programResults[meshIndex]->pushConstants.size();

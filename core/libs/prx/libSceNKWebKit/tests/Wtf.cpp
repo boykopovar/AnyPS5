@@ -8,6 +8,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -1269,6 +1270,7 @@ static void TestMakeAllDirectories() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     if (!TestBmallocHeapOperators()) {
         return 1;
     }
