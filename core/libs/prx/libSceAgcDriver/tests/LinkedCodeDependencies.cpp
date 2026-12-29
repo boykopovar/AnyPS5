@@ -292,6 +292,18 @@ void Run(const std::string& mode, std::string_view watch) {
         for (const auto& dependency : dependencies) Require(dependency.expired(), "uncached dependency snapshot survived outside the dispatch-cache budget");
         return;
     }
+    if (mode == "relink-capture") {
+        auto memory = std::make_shared<AgcDriver::ShaderMemory>(request.context.memory);
+        std::shared_ptr<const AgcDriver::DriverDetail::PreparedShaderState::UserDataLink> linking;
+        auto invocation = AgcDriver::DriverDetail::InvocationFor(*shader, 0, request, false, &linking);
+        const auto holds = [&](std::uint64_t value) { return linking != nullptr && std::ranges::any_of(linking->dependencies, [&](const auto& block) { return std::ranges::find(block->words, static_cast<std::uint32_t>(value)) != block->words.end(); }); };
+        Require(holds(first) && !holds(second), "the first link did not read the table entry");
+        Table[0] = second;
+        const auto capture = AgcDriver::DriverDetail::CaptureInvocation(*memory, *shader, 0, request, invocation, &linking);
+        Require(capture != nullptr && linking != nullptr, "the capture after a table change returned nothing");
+        Require(holds(second) && !holds(first), "a table entry changed after the link and the capture kept the old callee");
+        return;
+    }
     auto original = DriverTestAccess::Insert(shader, request);
     Require(original != nullptr, "the initial prepared dispatch was not cached");
     Require(DriverTestAccess::Lookup(*shader, request) == original, "unchanged linking inputs missed the dispatch cache");

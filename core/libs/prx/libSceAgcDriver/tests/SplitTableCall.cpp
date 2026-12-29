@@ -198,7 +198,7 @@ void CheckMovedCalleesKeepTheModule() {
             }
             return words;
         };
-        Check(!flatWords(bootModule).empty(), name + ": the module has no flat words for the compares against the table");
+        Check(flatWords(bootModule).size() >= 12u, name + ": the compares against the table entries are not read from the flat words the CPU supplies");
     }
 }
 

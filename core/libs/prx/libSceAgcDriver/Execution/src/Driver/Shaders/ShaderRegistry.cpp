@@ -2056,6 +2056,26 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     return std::move(*invocation);
 }
 
+namespace {
+
+bool LinkedWordsChanged(const PreparedShaderState::UserDataLink& link) {
+    for (const auto& dependency : link.dependencies) {
+        std::size_t first = 0;
+        for (const auto& [begin, count] : dependency->runs) {
+            const auto bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+            if (first + count <= dependency->words.size() && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), bytes)) {
+                std::vector<std::uint32_t> current(count);
+                GuestMemory::Read(begin, std::as_writable_bytes(std::span(current)));
+                if (!std::equal(current.begin(), current.end(), dependency->words.begin() + static_cast<std::ptrdiff_t>(first))) return true;
+            }
+            first += count;
+        }
+    }
+    return false;
+}
+
+}
+
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking) {
     const auto record = [&](std::vector<std::size_t>& offsets) {
         std::lock_guard lock(snapshot.prepared->mutex);
@@ -2063,9 +2083,20 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
     };
     ShaderRecompiler::NanSpeculationRetryScope retry(request.shader.codeAddress, static_cast<std::uint32_t>(request.shader.stage));
     const auto abandon = [&] { retry.Abandoned(); };
+    std::shared_ptr<const PreparedShaderState::UserDataLink> localLink;
+    if (linking == nullptr) linking = &localLink;
+    unsigned relinks = 0;
     while (true) {
         try {
             auto capture = memory.Capture(invocation);
+            if (*linking != nullptr && LinkedWordsChanged(**linking)) {
+                if (++relinks > 4u) {
+                    abandon();
+                    throw std::runtime_error("AGC driver: a linked table entry changed while its shader was captured");
+                }
+                invocation = InvocationFor(snapshot, codeOffset, request, false, linking);
+                continue;
+            }
             retry.Succeeded();
             return capture;
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
