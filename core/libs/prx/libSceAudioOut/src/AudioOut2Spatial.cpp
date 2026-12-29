@@ -120,6 +120,10 @@ AudioOut2StereoGain AudioOut2DecodeAmbisonicsChannel(std::uint32_t channel) {
     return {static_cast<float>(gain.left / fuma.weight), static_cast<float>(gain.right / fuma.weight)};
 }
 
+bool AudioOut2PansByPosition(const AudioOut2ObjectPlacement& placement) {
+    return placement.position && placement.passthrough != PassthroughLeft && placement.passthrough != PassthroughRight && !AudioOut2IsAmbisonicsChannel(placement.ambisonics);
+}
+
 AudioOut2StereoGain AudioOut2ObjectGain(const AudioOut2ObjectPlacement& placement) {
     if (placement.passthrough == PassthroughLeft) return {1.0f, 0.0f};
     if (placement.passthrough == PassthroughRight) return {0.0f, 1.0f};

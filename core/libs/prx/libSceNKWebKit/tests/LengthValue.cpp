@@ -90,7 +90,7 @@ static void TestBlend() {
     using WebCore::LengthType;
     const Length fixed(10.0f, LengthType::Fixed);
     const Length percent(50.0f, LengthType::Percent);
-    const Length automatic;
+    const Length automatic{};
     Require(BlendLength(fixed, Length(20, LengthType::Fixed), {0.25}).Value() == 12.5f);
     Require(BlendLength(fixed, Length(20, LengthType::Fixed), {0.5, false, CompositeOperation::Add}).Value() == 25);
     Require(BlendLength(fixed, automatic, {0.25}) == fixed && BlendLength(fixed, automatic, {0.5}).IsAuto());

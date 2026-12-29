@@ -1049,7 +1049,7 @@ int File::DuplicateFrom(int fd, int start) {
     DuplicateMessageQueueDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
     if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
-    if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
+    if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate, fd);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1352,7 +1352,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     DuplicateMessageQueueDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
     if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
-    if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
+    if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate, d);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1406,7 +1406,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
     if (sourceIsRandom) File::RememberRandomDevice(to, from);
-    if (sourceIsNull) File::RememberNullDevice(to);
+    if (sourceIsNull) File::RememberNullDevice(to, from);
     File::ShareDescriptor(from, to);
     positioned.unlock();
     DuplicateJitSharedMemory(from, to);
@@ -1428,7 +1428,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
     if (sourceIsRandom) File::RememberRandomDevice(to, from);
-    if (sourceIsNull) File::RememberNullDevice(to);
+    if (sourceIsNull) File::RememberNullDevice(to, from);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1458,8 +1458,8 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
         const int error = type == 0 ? GUEST_EBADF : File::LockAppArchiveEntry(d, type | (operation & 4));
         return error == 0 ? 0 : PosixFailure(error);
     }
-    if (File::IsRandomDevice(d)) {
-        const int error = type == 0 ? GUEST_EBADF : File::LockRandomDevice(d, type | (operation & 4));
+    if (File::IsRandomDevice(d) || File::IsNullDevice(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockDevice(d, type | (operation & 4));
         return error == 0 ? 0 : PosixFailure(error);
     }
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
