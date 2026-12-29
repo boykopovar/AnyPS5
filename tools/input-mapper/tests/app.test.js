@@ -721,6 +721,22 @@ for (const [failure, detail, size, read] of [
     ['read', 'The file could not be read.', 1, () => { throw new Error('The file could not be read.'); }],
     ['encoding', 'The file must be valid UTF-8 text.', 1, () => Uint8Array.of(0xff).buffer]
 ]) {
+    test(`an import ${failure} error follows the selected language`, async t => {
+        const app = await setup(t, `import-language-${failure}`);
+        const input = app.get('file');
+        input.files = [{name: 'broken.ini', size, arrayBuffer: read}];
+        input.dispatchEvent(new Event('change'));
+        await setImmediate();
+
+        const select = app.get('language-control').querySelector('select');
+        changeValue(select, 'fr');
+        const key = {size: 'fileTooLarge', encoding: 'invalidUtf8'}[failure];
+        const message = key ? translate('fr', key) : detail;
+        assert.equal(app.get('status').textContent, translate('fr', 'importFailed', {message}));
+        changeValue(select, 'en');
+        assert.equal(app.get('status').textContent, `Import failed: ${detail}`);
+    });
+
     for (const result of ['success', 'failure']) {
         test(`a late clipboard ${result} preserves an import ${failure} error`, async t => {
             const app = await setup(t, `late-copy-import-${failure}-${result}`);

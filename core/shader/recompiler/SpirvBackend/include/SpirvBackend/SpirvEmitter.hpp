@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -22,6 +23,7 @@ struct SpirvTargetOptions {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
@@ -72,6 +74,7 @@ struct SpirvTargetOptions {
     bool inlineNanRepairs = false;
     bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {
