@@ -3628,7 +3628,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         probeDevice.driverId = static_cast<std::uint32_t>(state->driverId);
         probeDevice.subgroupSize = state->subgroup.subgroupSize;
         probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
-        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
         probeDevice.probeSourceVersion = StartupProbeSourceVersion();
         std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
         probeDevice.deviceName = state->properties.deviceName;
