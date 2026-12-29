@@ -483,15 +483,24 @@ void InsertInOrder(std::deque<NumberedMessage>& messages, NumberedMessage messag
     messages.insert(later, std::move(message));
 }
 
+bool HasEnded(const std::weak_ptr<WebProcess>& process) {
+    const auto existing = process.lock();
+    return !existing || !existing->running;
+}
+
 }  // namespace
+
+bool WebProcess::MustWait(std::uint64_t message) const {
+    return synchronousMessages != 0 || (!waitingMessages.empty() && waitingMessages.front().number < message);
+}
 
 void WebProcess::DidAnswerSynchronousMessage() {
     --synchronousMessages;
     FirstError error;
     while (synchronousMessages == 0 && !waitingMessages.empty()) {
-        const auto deliver = std::move(waitingMessages.front());
+        const auto message = std::move(waitingMessages.front());
         waitingMessages.pop_front();
-        error.Keep(deliver);
+        error.Keep(message.deliver);
     }
     error.Throw();
 }
@@ -585,15 +594,33 @@ void PageLoader::Link::DispatchDeliveries(const std::shared_ptr<Link>& link) {
     }
 }
 
-void PageLoader::Link::RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, std::function<void()> task) {
+void PageLoader::Link::DeliverToWebProcess(const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, const std::function<void()>& message) {
+    const auto receiving = receiver.lock();
+    const auto number = link->deliveredMessage;
+    if (HasEnded(receiver) || !receiving->MustWait(number)) return message();
+    InsertInOrder(receiving->waitingMessages, {number, [link, receiver, message, number] {
+        auto& held = link->heldMessages;
+        if (!HasEnded(receiver) && (link->messageHolds || (!held.empty() && held.front().number < number))) {
+            InsertInOrder(held, {number, [link, receiver, message] { DeliverToWebProcess(link, receiver, message); }});
+            if (!link->messageHolds) DispatchDeliveries(link);
+            return;
+        }
+        link->deliveredMessage = number;
+        message();
+    }});
+}
+
+void PageLoader::Link::RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, std::function<void()> task) {
     const auto number = link->deliveredMessage;
     const auto& waiting = other->heldMessages;
-    if (waiting.empty() || waiting.front().number > number) return task();
+    if (HasEnded(receiver) || waiting.empty() || waiting.front().number > number) return task();
     ++link->messageHolds;
-    InsertInOrder(other->heldMessages, {number, [link, task = std::move(task)] {
+    const auto finish = [link, task = std::move(task)] {
         Release(link);
         task();
-    }});
+        while (!link->messageHolds && !link->heldMessages.empty()) link->DeliverHeldMessage();
+    };
+    InsertInOrder(other->heldMessages, {number, [other, receiver, finish] { DeliverToWebProcess(other, receiver, finish); }});
     if (!other->messageHolds) DispatchDeliveries(other);
 }
 
@@ -934,8 +961,8 @@ bool PageLoader::HasUserStyle() const {
 void PageLoader::AskForDocument(const PageLoader* shown, DocumentAnswer answer, bool endsWithCommit) {
     const auto read = std::make_shared<AskedDocument>();
     if (shown && isInProcessOf(*shown)) {
-        dispatchToWebPage([link = link, shown = shown->link, userContent = shown->page.configuration->userContentController, read] {
-            Link::RunAfterEarlierMessagesOf(shown, link, [shown, userContent, read] {
+        dispatchToWebPage([link = link, shown = shown->link, receiver = currentProcess(), userContent = shown->page.configuration->userContentController, read] {
+            Link::RunAfterEarlierMessagesOf(shown, link, receiver, [shown, userContent, read] {
                 *read = {shown->document, shown->page ? shown->page->loader->provisionalLoad : nullptr, shown->emptyDocument, HasStyleSheets(userContent.Get())};
             });
         });
@@ -1045,11 +1072,7 @@ void PageLoader::post(Message message) {
 }
 
 void PageLoader::dispatchToWebPage(std::function<void()> message) {
-    dispatchInOrder([receiver = currentProcess(), message = std::move(message)] {
-        const auto receiving = receiver.lock();
-        if (receiving && receiving->synchronousMessages != 0) receiving->waitingMessages.push_back(message);
-        else message();
-    });
+    dispatchInOrder([link = link, receiver = currentProcess(), message = std::move(message)] { Link::DeliverToWebProcess(link, receiver, message); });
 }
 
 void PageLoader::postToWebPage(Message message) {

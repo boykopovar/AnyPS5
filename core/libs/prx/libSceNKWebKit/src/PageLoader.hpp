@@ -113,8 +113,9 @@ struct WebProcess {
     Retained<Connection> connection;
 
     std::size_t synchronousMessages = 0;
-    std::deque<std::function<void()>> waitingMessages;
+    std::deque<NumberedMessage> waitingMessages;
 
+    bool MustWait(std::uint64_t message) const;
     void DidAnswerSynchronousMessage();
     void Join(Page& page);
     void Leave(Page& page);
@@ -224,7 +225,8 @@ private:
         static void Dispatch(std::shared_ptr<Link> link, std::function<void()> message);
         static void Release(const std::shared_ptr<Link>& link);
         static void DispatchDeliveries(const std::shared_ptr<Link>& link);
-        static void RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, std::function<void()> task);
+        static void DeliverToWebProcess(const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, const std::function<void()>& message);
+        static void RunAfterEarlierMessagesOf(const std::shared_ptr<Link>& other, const std::shared_ptr<Link>& link, const std::weak_ptr<WebProcess>& receiver, std::function<void()> task);
         void Receive(std::function<void()> message);
         void ForgetDocuments();
         void DeliverHeldMessage();
