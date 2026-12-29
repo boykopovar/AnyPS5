@@ -233,6 +233,7 @@ GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
+GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__15ctypeIwE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__17collateIwE2idE_nid_postfix {};
 

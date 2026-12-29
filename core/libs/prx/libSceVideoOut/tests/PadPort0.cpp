@@ -4,6 +4,7 @@
 #include "SDL_gamecontroller.h"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -76,6 +77,50 @@ std::chrono::milliseconds PumpUntil(PadInput& pad, DisplayWindow& window, std::c
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
 }
 
+void CheckSecondPlayerCapture(DisplayWindow& window, const SDL_VirtualJoystickDesc& desc) {
+    SetPort0State(nullptr);
+    PadInput pad;
+    constexpr std::uint32_t intercepted = 0x80000000u;
+    const auto attach = [&] {
+        const int index = SDL_JoystickAttachVirtualEx(&desc);
+        Require(index >= 0, "the second virtual controller attaches");
+        Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
+        Require(pad.SlotOccupied(1) && Pad::IsConnected(1), "the second controller has its own port");
+        return index;
+    };
+    const auto detach = [&](int index) {
+        const auto id = SDL_JoystickGetDeviceInstanceID(index);
+        Require(SDL_JoystickDetachVirtual(index) == 0, "the second virtual controller detaches");
+        Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
+        Require(!Pad::IsConnected(1) && Pad::IsConnected(0), "only the second player disconnects");
+    };
+    int index = attach();
+    for (bool keepOpen : {false, true}) {
+        ModalDialogSetPresenter_nid_postfix(true);
+        ModalDialogRequest request;
+        request.message = u"Continue?";
+        request.buttons = {u"OK"};
+        Require(ModalDialogOpen_nid_postfix(request), "the dialog opens");
+        if (keepOpen) pad.Update(window);
+        detach(index);
+        Require(Pad::ReadState(1).buttons == intercepted, "the dialog captures the disconnected port");
+        if (!keepOpen) ModalDialogReset_nid_postfix();
+        pad.Update(window);
+        const auto expected = keepOpen ? intercepted : 0u;
+        Require(Pad::ReadState(1).buttons == expected, "the empty port follows dialog capture between updates");
+        index = attach();
+        Require(Pad::ReadState(1).buttons == expected, "the returning player sees the current dialog state at login");
+        PadData samples[4]{};
+        Require(Pad::Read(samples, 4, 1) == 1 && samples[0].connected && samples[0].buttons == expected,
+            "the returning player gets no buffered samples from the disconnected port");
+        if (keepOpen) ModalDialogReset_nid_postfix();
+        pad.Update(window);
+        Require(Pad::ReadState(0).buttons == 0 && Pad::ReadState(1).buttons == 0, "both players return to the game");
+    }
+    detach(index);
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void CheckDefaultKeepsPort0(DisplayWindow& window, int index, SDL_JoystickID id) {
     SetPort0State(nullptr);
     PadInput pad;
@@ -105,10 +150,26 @@ void CheckControllerModeFollowsTheController(DisplayWindow& window, int index, S
     const PadData gone = Pad::ReadState(0);
     Require(!gone.connected && gone.buttons == 0 && gone.left_stick_x == 0 && gone.left_stick_y == 0, "a withdrawn port 0 reads zeroed");
 
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(request), "the dialog opens while player one is logged out");
+    pad.Update(window);
+    ModalDialogReset_nid_postfix();
+    pad.Update(window);
+    ModalDialogSetPresenter_nid_postfix(false);
+
     Send(pad, window, SDL_CONTROLLERDEVICEADDED, index);
     Require(pad.SlotOccupied(0), "the controller is bound to slot 0 again");
     PumpUntil(pad, window, std::chrono::seconds{5}, [] { return Pad::IsConnected(0); });
     Require(User0LoggedIn(), "user 0 logs in with its controller");
+    PadData samples[16]{};
+    const int count = Pad::Read(samples, 16, 0);
+    Require(count > 0 && count <= 16, "the returning controller supplies input");
+    for (int i = 0; i < count; ++i) {
+        Require(samples[i].connected && (samples[i].buttons & 0x80000000u) == 0, "player one never receives input intercepted during logout");
+    }
 
     Send(pad, window, SDL_CONTROLLERDEVICEREMOVED, id);
     Pump(pad, window, std::chrono::milliseconds{100});
@@ -229,6 +290,13 @@ int main() {
         return 77;
     }
 
+    for (const char* key : {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"}) {
+#ifdef _WIN32
+        Require(_putenv_s(key, "") == 0, "clear the serial reservation");
+#else
+        Require(unsetenv(key) == 0, "clear the serial reservation");
+#endif
+    }
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     Pad::Initialize();
     DisplayWindow window;
@@ -244,6 +312,7 @@ int main() {
     Require(device >= 0 && SDL_IsGameController(device), "virtual controller attach failed");
     const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device);
 
+    CheckSecondPlayerCapture(window, desc);
     CheckDefaultKeepsPort0(window, device, id);
     CheckControllerModeFollowsTheController(window, device, id);
     CheckKeyboardStaysOutOfWithdrawnPort0(window, device, id);
