@@ -18,6 +18,7 @@
 namespace {
 
 constexpr std::uint32_t queueDepth = 2;
+constexpr std::uint32_t queueCapacity = queueDepth + 1;
 constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
 constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr std::chrono::seconds returnLimit{10};
@@ -104,16 +105,16 @@ void DestroyUnderPush(AudioOut2ContextHandle handle, std::future<int>& push, con
 void PushWaitsForRoomAfterItsGrain() {
     const auto handle = CreateContext();
     StopClock(handle);
-    Require(sceAudioOut2ContextPush(handle, 0) == 0, "the first push failed");
+    for (std::uint32_t grain = 0; grain + 1 < queueCapacity; ++grain) Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
     auto push = StartBlockingPush(handle);
-    WaitForContext(handle, [](const AudioOut2Context& context) { return context.queued == queueDepth; }, "the blocking push did not queue its grain");
+    WaitForContext(handle, [](const AudioOut2Context& context) { return context.queued == queueCapacity; }, "the blocking push did not queue its grain");
     DestroyUnderPush(handle, push, "room after the grain");
 }
 
 void PushWaitsForRoomBeforeItsGrain() {
     const auto handle = CreateContext();
     StopClock(handle);
-    for (std::uint32_t grain = 0; grain < queueDepth; ++grain) Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
+    for (std::uint32_t grain = 0; grain < queueCapacity; ++grain) Require(sceAudioOut2ContextPush(handle, 0) == 0, "a push into a free slot failed");
     auto push = StartBlockingPush(handle);
     DestroyUnderPush(handle, push, "room before the grain");
 }
