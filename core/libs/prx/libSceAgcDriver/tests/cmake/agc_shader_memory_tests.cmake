@@ -1,13 +1,9 @@
 add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
-        Execution/src/GuestMemory.cpp
-        Execution/src/ProfileOutput.cpp
-        Graphics/src/RuntimeSwitches.cpp
-        Execution/src/PerformanceTraceThread.cpp
+        $<TARGET_OBJECTS:agc_guest_memory_test_objects>
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp
-        Graphics/src/RuntimeSwitches.cpp
         Graphics/src/TextureFormat.cpp
 )
 target_include_directories(agc_shader_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})

@@ -1113,6 +1113,11 @@ if(BUILD_TESTING)
     target_include_directories(agc_guest_memory_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(agc_guest_memory_test_objects PRIVATE shader_recompiler_agc_driver libc)
     set_target_properties(agc_guest_memory_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+    add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+            tests/AllocationFailure.cpp
+    )
+    target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+    set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
 
     file(GLOB agcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
     list(SORT agcTestFragments)
@@ -1554,4 +1559,4 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(agc_driver_scattered_runs_tests PRIVATE tests/AllocationFailure.cpp)
+target_sources(agc_driver_scattered_runs_tests PRIVATE $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)

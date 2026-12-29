@@ -1,5 +1,5 @@
 add_test_executable(agc_recording_pool_allocation_tests EXCLUDE_FROM_ALL tests/RecordingPoolAllocation.cpp)
-target_sources(agc_recording_pool_allocation_tests PRIVATE Graphics/src/RecordingPool.cpp tests/AllocationFailure.cpp)
+target_sources(agc_recording_pool_allocation_tests PRIVATE Graphics/src/RecordingPool.cpp $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)
 target_include_directories(agc_recording_pool_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_recording_pool_allocation_tests PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_recording_pool_allocation_tests PROPERTIES CXX_EXTENSIONS OFF)
