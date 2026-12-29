@@ -919,6 +919,26 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                 self.assertEqual(summary["one_pct_low_samples"], samples)
                 slowest = sorted(intervals)[-samples:]
                 self.assertAlmostEqual(summary["one_pct_low_fps"], 1000.0 / (sum(slowest) / samples))
+    def test_cpu_per_present_reports_process_and_named_threads(self):
+        baseline = dict(copy.deepcopy(SUMMARY), process_cpu_ms_per_present=12.0,
+                        thread_cpu_ms_per_present={"presenter": 3.0, "queue worker 0x0": 4.0})
+        candidate = dict(copy.deepcopy(SUMMARY), process_cpu_ms_per_present=9.0,
+                         thread_cpu_ms_per_present={"presenter": 0.0})
+        report = performance_compare.compare(baseline, candidate)
+        cpu = report["cpu_ms_per_present"]
+        self.assertEqual((cpu["process"]["change"], cpu["process"]["change_pct"]), (-3.0, -25.0))
+        self.assertEqual((cpu["threads"]["presenter"]["change"], cpu["threads"]["presenter"]["change_pct"]), (-3.0, -100.0))
+        self.assertEqual(cpu["threads"]["presenter"]["candidate"], 0.0)
+        self.assertIsNone(cpu["threads"]["queue worker 0x0"]["change"])
+        rendered = performance_compare.markdown(report)
+        self.assertIn("## CPU time per present (ms)", rendered)
+        self.assertIn("| process | 12.000 | 9.000 | -3.000 | -25.000 |", rendered)
+        plain = performance_compare.compare(copy.deepcopy(SUMMARY), copy.deepcopy(SUMMARY))
+        self.assertNotIn("cpu_ms_per_present", plain)
+        self.assertNotIn("CPU time per present", performance_compare.markdown(plain))
+        with self.assertRaisesRegex(ValueError, "thread_cpu_ms_per_present.presenter must be a finite, non-negative number"):
+            performance_compare.validate(dict(baseline, thread_cpu_ms_per_present={"presenter": -1.0}))
+        performance_compare.validate(baseline)
 
     def test_summarize_tails_one_pct_low_and_hitches(self):
         intervals = [16.0] * 196 + [40.0, 55.0, 120.0, 200.0]
