@@ -159,6 +159,18 @@ if(BUILD_TESTING)
         set_tests_properties(nkwebkit_wtfmemorypressure_limits PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
+
+    add_test_executable(nkwebkit_sessionhistory_encoding_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/session/SessionHistoryEncoding.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/SessionHistoryEncoding.cpp)
+    target_include_directories(nkwebkit_sessionhistory_encoding_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_sessionhistory_encoding_tests PRIVATE libc)
+    configure_windows_unwind(nkwebkit_sessionhistory_encoding_tests)
+    add_test(NAME nkwebkit_sessionhistory_encoding COMMAND nkwebkit_sessionhistory_encoding_tests)
+    set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_sessionhistory_encoding PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
