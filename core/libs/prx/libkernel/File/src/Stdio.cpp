@@ -2620,14 +2620,15 @@ int APS5_VABI truncate_nid_postfix(const char* path, std::int64_t length) {
 static int KernelUtimes(const char* path, const KernelTimeval* times) {
     KernelTimeval local[2];
     if (!CopyInTimes(times, local)) return SCE_KERNEL_ERROR_EFAULT;
-    if (InvalidTimes(times)) return SCE_KERNEL_ERROR_EINVAL;
+    const KernelTimeval* copied = times ? local : nullptr;
+    if (InvalidTimes(copied)) return SCE_KERNEL_ERROR_EINVAL;
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     path = copy.c_str();
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
-    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, copied); }) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
 
@@ -2638,56 +2639,60 @@ int APS5_VABI sceKernelUtimes_nid_postfix(const char* path, const KernelTimeval*
 int APS5_VABI utimes_nid_postfix(const char* path, const KernelTimeval* times) {
     KernelTimeval local[2];
     if (!CopyInTimes(times, local)) return PosixFailure(GUEST_EFAULT);
-    if (InvalidTimes(times)) return PosixFailure(GUEST_EINVAL);
+    const KernelTimeval* copied = times ? local : nullptr;
+    if (InvalidTimes(copied)) return PosixFailure(GUEST_EINVAL);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
-    return PosixResult(sceKernelUtimes_nid_postfix(path, times));
+    return PosixResult(sceKernelUtimes_nid_postfix(path, copied));
 }
 
 int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTimeval* times) {
     KernelTimeval local[2];
     if (!CopyInTimes(times, local)) return PosixFailure(GUEST_EFAULT);
-    if (InvalidTimes(times)) return PosixFailure(GUEST_EINVAL);
+    const KernelTimeval* copied = times ? local : nullptr;
+    if (InvalidTimes(copied)) return PosixFailure(GUEST_EINVAL);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
-    if (directory == -100 || *path == '/') return utimes_nid_postfix(path, times);
+    if (directory == -100 || *path == '/') return utimes_nid_postfix(path, copied);
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);
     if (!base) return PosixFailure(error);
     std::filesystem::path native;
     if (const int resolveError = ResolvePathInDirectory_nid_no_patch(std::filesystem::path(reinterpret_cast<const char8_t*>(base)), path, native)) return PosixFailure(resolveError);
-    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, times); }) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
+    if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeUtimes(native, copied); }) != 0) return PosixFailure(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno) & 0xffff);
     return 0;
 }
 
 int APS5_VABI lutimes_nid_postfix(const char* path, const KernelTimeval* times) {
     KernelTimeval local[2];
     if (!CopyInTimes(times, local)) return PosixFailure(GUEST_EFAULT);
-    if (InvalidTimes(times)) return PosixFailure(GUEST_EINVAL);
+    const KernelTimeval* copied = times ? local : nullptr;
+    if (InvalidTimes(copied)) return PosixFailure(GUEST_EINVAL);
     std::string copy;
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    if (NativeUtimes(native, times, false) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    if (NativeUtimes(native, copied, false) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     return 0;
 }
 
 static int KernelFutimes(int d, const KernelTimeval* times) {
     KernelTimeval local[2];
     if (!CopyInTimes(times, local)) return SCE_KERNEL_ERROR_EFAULT;
+    const KernelTimeval* copied = times ? local : nullptr;
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return SceErrorFromErrno(GUEST_EINVAL);
     File::RefuseArchivedFile(d, "futimes");
-    if (times != nullptr) {
+    if (copied != nullptr) {
         for (int i = 0; i < 2; ++i) {
-            if (times[i].tv_usec < 0 || times[i].tv_usec >= 1000000) return SceErrorFromErrno(GUEST_EINVAL);
+            if (copied[i].tv_usec < 0 || copied[i].tv_usec >= 1000000) return SceErrorFromErrno(GUEST_EINVAL);
         }
     }
     if (IsKqueueDescriptor_nid_no_patch(d) || NativeIsPipe(d)) return SceErrorFromErrno(GUEST_EINVAL);
-    if (ChangeWatchedAttributes(d, std::nullopt, [&] { return NativeFutimes(d, times); }) != 0) return SceErrorFromErrno(errno);
+    if (ChangeWatchedAttributes(d, std::nullopt, [&] { return NativeFutimes(d, copied); }) != 0) return SceErrorFromErrno(errno);
     return 0;
 }
 
