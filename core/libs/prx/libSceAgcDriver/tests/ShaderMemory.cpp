@@ -4596,7 +4596,28 @@ struct CountingMemory {
     std::uint64_t wordReads = 0;
     std::uint64_t bulkCalls = 0;
     std::uint64_t bulkWords = 0;
+    std::uint64_t pendingBegin = 0;
+    std::uint64_t pendingEnd = 0;
+    std::uint64_t pendingReads = 0;
+    std::uint32_t syncDepth = 0;
+    std::uint32_t syncScopes = 0;
 };
+
+bool CountingPending(void* context, std::uint64_t address, std::uint64_t bytes) {
+    const auto& memory = *static_cast<const CountingMemory*>(context);
+    return address < memory.pendingEnd && memory.pendingBegin < address + bytes;
+}
+
+std::uint64_t CountingScope(void* context, std::size_t bytes) {
+    auto& memory = *static_cast<CountingMemory*>(context);
+    if (bytes == ShaderRecompiler::SrtDescriptorForceSync) {
+        memory.syncDepth++;
+        memory.syncScopes++;
+    } else if (bytes == ShaderRecompiler::SrtDescriptorEndForceSync) {
+        memory.syncDepth--;
+    }
+    return 0u;
+}
 
 bool CountingAccessible(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& memory = *static_cast<const CountingMemory*>(context);
@@ -4607,6 +4628,7 @@ bool CountingRead(void* context, std::uint64_t address, std::uint32_t* value) {
     auto& memory = *static_cast<CountingMemory*>(context);
     if (!CountingAccessible(context, address, sizeof(*value))) return false;
     if (address >= memory.begin && address < memory.end) memory.wordReads++;
+    if (memory.syncDepth == 0u && CountingPending(context, address, sizeof(*value))) memory.pendingReads++;
     std::memcpy(value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), sizeof(*value));
     return true;
 }
@@ -4616,6 +4638,7 @@ bool CountingReadWords(void* context, std::uint64_t address, std::uint32_t* valu
     if (!CountingAccessible(context, address, count * sizeof(std::uint32_t))) return false;
     memory.bulkCalls++;
     memory.bulkWords += count;
+    if (memory.syncDepth == 0u && CountingPending(context, address, count * sizeof(std::uint32_t))) memory.pendingReads++;
     std::memcpy(values, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), static_cast<std::size_t>(count) * sizeof(std::uint32_t));
     return true;
 }
@@ -7167,6 +7190,57 @@ void verifyGuardedTableOffset() {
         }
     });
     require(failures.empty(), failures.c_str());
+}
+
+void verifyStoredImageTableAwaitsKeys() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Records = 128;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, Records> heap{};
+    for (std::uint32_t record = 0; record < Records; record++) heap[record] = TableT(textures[record % 2u].bytes.data(), TableFormat32UInt, TableType2D, 1u + record);
+    guest.materials = {{{0u, 1u, 0u, 0u}, {0u, 3u, 0u, 0u}, {0u, 1u, 0u, 0u}}};
+    auto storeCode = TableLoadCode(TableMaterialCode);
+    *std::find(storeCode.begin(), storeCode.end(), 0xf0000f08u) = 0xf0200f08u;
+    const auto userData = TableUserData(guest);
+    const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
+    const auto begin = reinterpret_cast<std::uintptr_t>(guest.materials.data());
+    const auto capture = [&](const std::vector<std::uint32_t>& code, std::uint32_t records, bool bulk, CountingMemory& memory) {
+        FillTableSrt(guest, heap.data(), 32u, records);
+        const auto request = TableRequest(code, userData);
+        SrtRuntime runtime;
+        runtime.userData = request.context.userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.readSpecializationMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        runtime.pendingWrite = &CountingPending;
+        runtime.descriptorScope = &CountingScope;
+        if (bulk) runtime.readWords = &CountingReadWords;
+        return CaptureResources(request, runtime)->snapshot.tables.tables.at(0);
+    };
+    const auto pendingKeys = [&] {
+        CountingMemory memory;
+        memory.pendingBegin = begin;
+        memory.pendingEnd = begin + sizeof(guest.materials);
+        return memory;
+    };
+    for (const bool bulk : {false, true}) {
+        auto stored = pendingKeys();
+        const auto narrowed = capture(storeCode, Records, bulk, stored);
+        require(narrowed.keys == Records && narrowed.codes[0] != outside && narrowed.codes[1] != outside && narrowed.codes[3] != outside && narrowed.codes[2] == outside && narrowed.codes[Records - 1u] == outside, "stored image table: pending keys left every record of the table stored");
+        require(stored.syncScopes == 1u && stored.syncDepth == 0u && stored.pendingReads == 0u, "stored image table: pending keys were read without waiting for their writer");
+        auto settled = CountingMemory{};
+        require(capture(storeCode, Records, bulk, settled) == narrowed && settled.syncScopes == 0u, "stored image table: keys without a pending write were waited for or give another table");
+        auto small = pendingKeys();
+        const auto whole = capture(storeCode, 4u, bulk, small);
+        require(whole.keys == 4u && std::ranges::none_of(whole.codes, [&](std::uint32_t code) { return code == outside; }) && small.syncScopes == 0u && small.pendingReads == 0u, "stored image table: a table of four records waited for its keys");
+        auto read = pendingKeys();
+        const auto loaded = capture(TableLoadCode(TableMaterialCode), Records, bulk, read);
+        require(loaded.keys == Records && std::ranges::none_of(loaded.codes, [&](std::uint32_t code) { return code == outside; }) && read.syncScopes == 0u && read.pendingReads == 0u, "read image table: a table that is only read waited for its keys");
+    }
 }
 
 void verifyImageTableKeyScanScale() {
@@ -19707,6 +19781,7 @@ int main(int argc, char** argv) {
             verifyImageTableScratchReuse();
             verifyImageTableBulkKeyScan();
             verifyImageTableKeyScanScale();
+            verifyStoredImageTableAwaitsKeys();
             verifyImageTableSrtKey();
             verifyImageTableMaskedOffset();
             verifyImageTableFirstLaneScale();

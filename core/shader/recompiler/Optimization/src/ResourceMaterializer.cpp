@@ -1008,6 +1008,12 @@ private:
     mutable std::uint32_t indirectDwords = 0;
     mutable std::uint32_t indirectDword = 0;
     mutable std::uint32_t accessibleChecks = 0;
+    static constexpr std::uint32_t StoredRecordsTakenWhole = 64;
+    bool awaitsKeys = false;
+
+    bool StoredColumn(std::uint32_t source) const {
+        return std::ranges::any_of(plan.info.images, [&](const ImageResource& image) { return image.source == source && (image.written || image.atomic); });
+    }
 
     bool Accessible(std::uint64_t address, std::uint64_t bytes) const {
         return runtime.accessible == nullptr || runtime.accessible(runtime.userContext, address, bytes);
@@ -1114,10 +1120,12 @@ private:
                 skip(NarrowSkip::KeyScan);
                 return;
             }
-            if (positions != 0u && runtime.pendingWrite != nullptr && runtime.pendingWrite(runtime.userContext, base + first, size - first)) {
+            const bool pending = positions != 0u && runtime.pendingWrite != nullptr && runtime.pendingWrite(runtime.userContext, base + first, size - first);
+            if (pending && (!awaitsKeys || records.keys <= StoredRecordsTakenWhole)) {
                 skip(NarrowSkip::Pending);
                 return;
             }
+            const SrtForceSyncScope settled(runtime, pending);
             if (runtime.readWords != nullptr && positions != 0u && domain.stride % 4u == 0u && domain.stride <= 64u) {
                 const auto words = static_cast<std::size_t>(((positions - 1u) * domain.stride) / 4u + 1u);
                 for (std::uint64_t page = (base + first) & ~(PageBytes - 1u); page < base + first + words * 4u; page += PageBytes) {
@@ -1374,6 +1382,7 @@ private:
     }
 
     void ReadColumn(const TableColumn& column, std::uint32_t source, ColumnRecords& records) {
+        awaitsKeys = false;
         stamp = {};
         comparedRuns.clear();
         comparedWords.clear();
@@ -1416,6 +1425,7 @@ private:
                 if (column.buffer) records.readRanges.emplace_back(records.base, records.size);
             }
         }
+        awaitsKeys = StoredColumn(source);
         if (!column.buffer) {
             ReadColumn(column, records, ImageTableAbi::MaxKeys, LayoutOnlyColumn(column, source));
             return;
