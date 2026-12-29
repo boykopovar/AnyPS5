@@ -119,7 +119,7 @@ int SetMemory(std::uint8_t*& destination, std::size_t& destinationLength,
     if (!copy) return -1;
     if (!GuestCopyIn_nid_no_patch(copy, source, length)) {
         std::free(copy);
-        return -1;
+        GuestFault_nid_no_patch(__func__);
     }
     destination = copy;
     destinationLength = length;
@@ -193,8 +193,7 @@ int SetKey(TlsConfig* config, const std::uint8_t* key, std::size_t length) {
     }
     if (!GuestCopyIn_nid_no_patch(copy, key, length)) {
         std::free(copy);
-        state.error = "invalid key memory";
-        return -1;
+        GuestFault_nid_no_patch(__func__);
     }
     state.key = copy;
     state.keyLength = length;
@@ -304,10 +303,7 @@ int APS5_VABI tls_config_set_ciphers_nid_postfix(TlsConfig* config, const char* 
     std::string cipherCopy;
     const char* input = nullptr;
     if (ciphers) {
-        if (!CopyGuestString(ciphers, cipherCopy)) {
-            state.error = "invalid ciphers";
-            return -1;
-        }
+        if (!CopyGuestString(ciphers, cipherCopy)) GuestFault_nid_no_patch(__func__);
         input = cipherCopy.c_str();
     }
     const char* resolved = ResolveCiphers(input);
