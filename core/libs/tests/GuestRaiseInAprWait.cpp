@@ -4,6 +4,7 @@
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -223,21 +224,32 @@ static int SubmitToAmmWithResult(void* commands, std::uint32_t bytes) {
     return sceAmprAmmSubmitCommandBuffer2(commands, bytes, 0, &result, &mapperSubmission);
 }
 
-static std::atomic<int (*)(void*, std::uint32_t)> submitted{&SubmitToTheMapper};
+struct MapperSubmit {
+    int (*submit)(void*, std::uint32_t);
+    const char* missing;
+};
+
+static constexpr std::array<MapperSubmit, 4> MapperSubmits{{
+    {&SubmitToTheMapper, "a handler found no id of a submission through sceKernelCallIndirectBuffer3"},
+    {&SubmitToTheMapperWithResult, "a handler found no id of a submission through sceKernelCallIndirectBuffer2"},
+    {&SubmitToAmm, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer3"},
+    {&SubmitToAmmWithResult, "a handler found no id of a submission through sceAmprAmmSubmitCommandBuffer2"},
+}};
+static std::atomic<const MapperSubmit*> submitted{&MapperSubmits.front()};
 
 static void* APS5_VABI MapperSubmitter(void*) {
     auto commands = LongCommands();
-    Check(submitted.load()(commands.data(), static_cast<std::uint32_t>(commands.size() * sizeof(commands.front()))) == 0, "submit a long command buffer to the mapper");
+    Check(submitted.load()->submit(commands.data(), static_cast<std::uint32_t>(commands.size() * sizeof(commands.front()))) == 0, "submit a long command buffer to the mapper");
     Await([] { return deliveries.load() == 1; }, "the thread that submitted to the mapper did not run the handler");
     return nullptr;
 }
 
 static void FindTheMapperSubmission() {
-    Check(std::atomic_ref<std::uint32_t>(mapperSubmission).load() != 0, "a handler ran after a submission to the mapper and before its id was written");
+    Check(std::atomic_ref<std::uint32_t>(mapperSubmission).load() != 0, submitted.load()->missing);
 }
 
-static void RaiseWhileTheMapperSubmits(int (*submit)(void*, std::uint32_t)) {
-    submitted.store(submit);
+static void RaiseWhileTheMapperSubmits(const MapperSubmit& submit) {
+    submitted.store(&submit);
     handled.store(&FindTheMapperSubmission);
     for (int round = 0; round < InlineSubmissions; ++round) {
         std::atomic_ref<std::uint64_t>(inlineLabel).store(0);
@@ -289,6 +301,6 @@ int main() {
     RaiseBeside(Repeater, WaitForTheFinished, "a handler that waits for a command buffer did not return");
     RaiseBeside(RepeatedSubmitter, SubmitSatisfied, "a handler that submits a command buffer did not return");
     RaiseWhileASubmissionCompletes();
-    for (const auto submit : {&SubmitToTheMapper, &SubmitToTheMapperWithResult, &SubmitToAmm, &SubmitToAmmWithResult}) RaiseWhileTheMapperSubmits(submit);
+    for (const auto& submit : MapperSubmits) RaiseWhileTheMapperSubmits(submit);
     return 0;
 }
