@@ -496,7 +496,8 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
     if (!ssl) return nullptr;
     LibreSslSession* session = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&session, &ssl->session, sizeof(session)) || !session) return nullptr;
+    if (!GuestCopyIn_nid_no_patch(&session, &ssl->session, sizeof(session))) GuestFault_nid_no_patch(__func__);
+    if (!session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -635,25 +636,32 @@ void* APS5_VABI d2i_PKCS12_bio_nid_postfix(LibreSsl::Bio* bio, void** output) {
     constexpr int HeaderSize = 8;
     char header[HeaderSize]{};
     int count = 0;
-    LibreSsl::Bio localBio{};
-    LibreSsl::BioMethod localMethod{};
-    const bool hasBio = bio && GuestCopyIn_nid_no_patch(&localBio, bio, sizeof(localBio));
-    const bool hasMethod = hasBio && localBio.method && GuestCopyIn_nid_no_patch(&localMethod, localBio.method, sizeof(localMethod));
-    if (!hasMethod || !localMethod.read) {
+    const char* const function = __func__;
+    const auto readField = [function]<typename TValue>(const TValue* source) {
+        TValue value{};
+        if (!source || !GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) GuestFault_nid_no_patch(function);
+        return value;
+    };
+    const LibreSsl::BioMethod* method = bio ? readField(&bio->method) : nullptr;
+    auto read = method ? readField(&method->read) : nullptr;
+    if (!bio || !method || !read) {
         LibreSslPutError_nid_no_patch(32, 0xfff, 121, __FILE__, __LINE__);
         count = -2;
     } else {
-        const auto callback = localBio.callback;
+        const auto callback = readField(&bio->callback);
         count = callback ? static_cast<int>(callback(bio, 2, header, HeaderSize, 0, 1)) : 1;
         if (count > 0) {
-            if (!localBio.initialized) {
+            if (!readField(&bio->initialized)) {
                 LibreSslPutError_nid_no_patch(32, 0xfff, 120, __FILE__, __LINE__);
                 count = -2;
             } else {
-                count = localMethod.read(bio, header, HeaderSize);
+                method = readField(&bio->method);
+                read = method ? readField(&method->read) : nullptr;
+                if (!read) GuestFault_nid_no_patch(function);
+                count = read(bio, header, HeaderSize);
                 if (count > 0) {
-                    std::uint64_t nextBytesRead = localBio.bytesRead + static_cast<std::uint64_t>(count);
-                    GuestCopyOut_nid_no_patch(&bio->bytesRead, &nextBytesRead, sizeof(nextBytesRead));
+                    const std::uint64_t nextBytesRead = readField(&bio->bytesRead) + static_cast<std::uint64_t>(count);
+                    if (!GuestCopyOut_nid_no_patch(&bio->bytesRead, &nextBytesRead, sizeof(nextBytesRead))) GuestFault_nid_no_patch(function);
                 }
                 if (callback) count = static_cast<int>(callback(bio, 0x82, header, HeaderSize, 0, count));
             }
