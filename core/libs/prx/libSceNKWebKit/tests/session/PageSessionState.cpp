@@ -516,6 +516,7 @@ void TestProgram() {
     TestIndexOfARestoredList();
     TestPageAfterARestoredItem();
     TestAnotherThread();
+    RunUntilIdle();
 }
 
 }  // namespace
