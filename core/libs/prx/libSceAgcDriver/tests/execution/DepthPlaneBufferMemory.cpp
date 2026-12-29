@@ -494,7 +494,12 @@ void ReadBetweenStoreAndDraw(AgcDriver::VulkanDevice& device, const DepthFastCle
         Require(Draw(device, shaders, target, options, extent, pixels) == whole, "a draw around a queued read did not cover the stencil plane of slice " + std::to_string(slice));
     };
     std::ptrdiff_t stored = 0;
-    if (drawnBefore) draw(10u);
+    if (drawnBefore) {
+        draw(10u);
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.stencil, Block));
+        device.WaitIdle();
+        static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(target.stencil, Block));
+    }
     {
         const QueuedRead held(target.stencil, Block);
         static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
