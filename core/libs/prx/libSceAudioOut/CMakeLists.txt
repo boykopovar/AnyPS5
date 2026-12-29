@@ -399,7 +399,7 @@ if(BUILD_TESTING)
         set_tests_properties(audio_out2_port_state PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
-    add_test_executable(audio_out2_queue_limits_tests tests/AudioOut2QueueLimits.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
+    add_test_executable(audio_out2_queue_limits_tests tests/AudioOut2QueueLimits.cpp src/AudioOut.cpp src/AudioOut2Context.cpp src/AudioOut2Low.cpp src/AudioOut2PadMix.cpp src/AudioOut2Port.cpp src/AudioOut2SpeakerArray.cpp src/AudioOut2Spatial.cpp src/AudioOut2User.cpp src/AudioOut2Mastering.cpp src/AudioOut2System.cpp src/AudioOutShutdown.cpp src/HostPause.cpp ../libScePad/src/HostVolumeState.cpp)
     target_compile_definitions(audio_out2_queue_limits_tests PRIVATE SDL_MAIN_HANDLED)
     target_include_directories(audio_out2_queue_limits_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(audio_out2_queue_limits_tests PRIVATE libc libkernel libScePad)
