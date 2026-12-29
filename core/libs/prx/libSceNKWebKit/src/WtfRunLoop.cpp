@@ -325,13 +325,15 @@ void SetCurrentRunLoop(RunLoop* loop) {
 void APS5_VABI DestroyCurrentRunLoop_nid_no_patch(void* data) {
     auto* loop = static_cast<RunLoop*>(data);
     SetCurrentRunLoop(loop);
-    DestroyFunctions(loop->currentIteration);
-    Deque<VoidCallableWrapper*> next;
-    {
-        const LockHolder locker(loop->nextIterationLock);
-        next = std::exchange(loop->nextIteration, {});
+    if (loop != mainRunLoop) {
+        DestroyFunctions(loop->currentIteration);
+        Deque<VoidCallableWrapper*> next;
+        {
+            const LockHolder locker(loop->nextIterationLock);
+            next = std::exchange(loop->nextIteration, {});
+        }
+        DestroyFunctions(next);
     }
-    DestroyFunctions(next);
     ReleaseRunLoop(loop);
     SetCurrentRunLoop(nullptr);
 }
