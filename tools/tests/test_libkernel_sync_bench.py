@@ -36,6 +36,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0],
                          ["bench.exe", "--bench", "--scale=4", "--affinity=0xf", "--filter=mutex"])
 
+    def test_repeated_scenario_or_metric_names_are_rejected_with_the_line(self):
+        cases = (
+            (MARKER + "\nmutex_mixed wall_ns=1\nmutex_mixed wall_ns=2\n", "duplicate benchmark scenario 'mutex_mixed' on line 3"),
+            (MARKER + "\nmutex_mixed wall_ns=1 wall_ns=2\n", "duplicate metric 'wall_ns' in 'mutex_mixed' on line 2"),
+        )
+        for stdout, message in cases:
+            with self.subTest(message=message), \
+                    mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+                with self.assertRaisesRegex(ValueError, message):
+                    bench.run(Path("bench.exe"), "", 1, "")
+
     def test_a_non_zero_exit_is_reported_with_both_streams(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1000 cpu_0=900\n"
         with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout, 3, "boom")):

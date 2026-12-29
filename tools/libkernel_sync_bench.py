@@ -24,11 +24,15 @@ def run(executable, affinity, scale, select):
         words = line.split()
         if len(words) < 2 or "=" not in words[1]:
             continue
+        if words[0] in rows:
+            raise ValueError(f"{executable}: duplicate benchmark scenario {words[0]!r} on line {line_number}")
         metrics = {}
         for word in words[1:]:
             key, separator, raw = word.partition("=")
             if not separator or not key:
                 raise ValueError(f"{executable}: invalid benchmark output on line {line_number}: {line}")
+            if key in metrics:
+                raise ValueError(f"{executable}: duplicate metric {key!r} in {words[0]!r} on line {line_number}")
             try:
                 value = float(raw)
             except ValueError:
