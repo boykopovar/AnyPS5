@@ -1339,6 +1339,36 @@ void TestChangeStream() {
     Check(allocations.blocks.empty(), "allocations leaked");
 }
 
+void TestSeekDuringStreamChange() {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "stream change seek init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "stream change seek source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "stream change seek ready missing");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "stream change seek audio failed");
+    AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, true);
+    Check(sceAvPlayerStart(player) == 0, "stream change seek start failed");
+    AvPlayerFrameInfo sound{};
+    Check(WaitFor([&] {
+        if (AvPlayer::AvPlayerAudioEofHeldForTest_nid_no_patch(player)) return true;
+        if (AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 1 && sceAvPlayerGetAudioData(player, &sound)) CheckEnglishAudio(sound);
+        return false;
+    }), "stream change seek decoder did not reach eof");
+    Check(AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) > 0, "no English audio queued before the change");
+    Check(sceAvPlayerChangeStream(player, EnglishAudioStream, FrenchAudioStream) == 0, "French stream change failed");
+    Check(WaitFor([&] { return AvPlayer::QueuedAvPlayerAudioForTest_nid_no_patch(player) == 0; }), "stream change did not clear the old audio");
+    Check(sceAvPlayerJumpToTime(player, 300) == 0, "seek during stream change failed");
+    Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "seek during stream change did not complete");
+    AvPlayer::HoldAvPlayerAudioEofForTest_nid_no_patch(player, false);
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no audio after seeking during stream change");
+    Check(sound.timestamp >= 300, "audio before the seek target");
+    CheckAudioFrame(sound, 1, "fra");
+    Check(sceAvPlayerClose(player) == 0, "stream change seek close failed");
+    std::lock_guard lock(allocations.mutex);
+    Check(allocations.blocks.empty(), "stream change seek allocations leaked");
+}
+
 void TestExtendedExports() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -2038,6 +2068,14 @@ void TestLoopWarningAtPlayback() {
         Check(events.Count(EventWarning, LoopingBack) >= loops, "loop frame handed out before its warning");
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         Check(events.Count(EventWarning, LoopingBack) == loops, "loop warning did not match the playback boundary");
+        if (index == 2 * FrameCount - 1) {
+            Check(sceAvPlayerPause(player) == 0, "pause at loop boundary failed");
+            const auto paused = sceAvPlayerCurrentTime(player);
+            Check(!WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }, 100), "loop frame delivered while paused");
+            Check(events.Count(EventWarning, LoopingBack) == loops, "loop announced while paused");
+            Check(sceAvPlayerCurrentTime(player) == paused, "clock moved at paused loop boundary");
+            Check(sceAvPlayerResume(player) == 0, "resume at loop boundary failed");
+        }
     }
     events.Clear();
     Check(sceAvPlayerSetLooping(player, 0) == 0, "loop timing disable looping failed");
@@ -2254,6 +2292,38 @@ void TestLoopWarningWaitsForPlayback() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     Check(!events.Seen(EventWarning, LoopingBack), "loop warning arrived while the first playback still had buffered audio and video");
     Check(sceAvPlayerClose(player) == 0, "loop warning close failed");
+}
+
+void TestVideoEndWithQueuedAudio(bool takeAudio) {
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "video eof init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "video eof source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "video eof ready missing");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "video eof video failed");
+    Check(sceAvPlayerEnableStream(player, EnglishAudioStream) == 0, "video eof audio failed");
+    Check(sceAvPlayerStart(player) == 0, "video eof start failed");
+    Check(WaitFor([&] { return events.Seen(EventPlay); }), "video eof play missing");
+    AvPlayerFrameInfoEx frame{};
+    std::uint64_t last = 0;
+    if (takeAudio) {
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) && frame.timestamp >= 200; }), "video did not start");
+        AvPlayerFrameInfo sound{};
+        Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound); }), "late first audio missing");
+        CheckEnglishAudio(sound);
+    }
+    const bool stopped = WaitFor([&] {
+        if (sceAvPlayerGetVideoDataEx(player, &frame)) last = frame.timestamp;
+        return events.Seen(EventStop) || (takeAudio && sceAvPlayerCurrentTime(player) >= 1000 && last >= 950);
+    }, 3000);
+    Check(stopped, "playback did not reach the expected end state");
+    if (takeAudio) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool active = sceAvPlayerIsActive(player);
+    Check(sceAvPlayerClose(player) == 0, "video eof close failed");
+    Check(last >= 950, "video stopped before the final picture");
+    Check(active == takeAudio, "unexpected activity with audio pending at eof");
+    Check(events.Seen(EventStop) != takeAudio, "unexpected stop event with audio pending at eof");
 }
 
 void TestEofStopLatency() {
@@ -3539,6 +3609,8 @@ int main(int argc, char** argv) {
         }
         Check(argc == 1, "unknown AvPlayer test arguments");
         WriteMovie();
+        TestVideoEndWithQueuedAudio(false);
+        TestVideoEndWithQueuedAudio(true);
         TestSourceTypePaths();
         TestEnableLoopAfterPausedEnd();
         TestLoopWarningAtPlayback();
@@ -3548,6 +3620,7 @@ int main(int argc, char** argv) {
         TestPlayback();
         TestVp9OpusPlayback();
         TestChangeStream();
+        TestSeekDuringStreamChange();
         TestExtendedExports();
         TestSampleAspect();
         TestFullRangeVideo();

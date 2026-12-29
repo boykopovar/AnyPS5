@@ -580,6 +580,8 @@ private:
         if (!started || reposition || demuxBusy) return false;
         for (const auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
+            if (decoder == &audio && !audioHasTimestamp && video.stream >= 0 && demuxState == DemuxState::End &&
+                !looping && followsClockLocked() && duration != 0 && clockMillis() >= duration) continue;
             if (!drained(*decoder)) return false;
             for (const auto& frame : decoder->frames) {
                 if (frame.epoch >= minEpoch && !cancelledLoop(frame.epoch)) return false;
@@ -662,7 +664,7 @@ private:
         while (!frames.empty() && frames.front().epoch < stale) recycleFront(video);
         if (frames.empty() || cancelledLoop(frames.front().epoch)) return false;
         const auto& front = frames.front();
-        if (paused && video.current && video.current->epoch >= minEpoch && front.epoch <= clockEpoch) return false;
+        if (paused && video.current && video.current->epoch >= minEpoch) return false;
         if (front.epoch > clockEpoch) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
             if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
@@ -699,7 +701,11 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
+        if (!started || paused || audio.stream < 0 || (reposition && reposition->announce)) return false;
+        if (speed != NormalSpeed) {
+            if (speed > 0 && video.stream < 0 && !looping) dropLateAudio();
+            return false;
+        }
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty() || cancelledLoop(frames.front().epoch)) {
@@ -1010,8 +1016,9 @@ private:
                     std::lock_guard lock(mutex);
                     if (reposition != requested) continue;
                     reposition.reset();
-                    if (result < 0 && deferredLoopError) {
+                    if (result < 0 && (requested->announce || deferredLoopError)) {
                         deferredLoopError = false;
+                        minEpoch = ++demuxEpoch;
                         events.OnError();
                         finish(DemuxState::Error);
                         continue;
@@ -1026,7 +1033,10 @@ private:
                     loopWarning.reset();
                     for (auto* decoder : {&video, &audio}) {
                         if (decoder->stream < 0) continue;
-                        for (auto& item : decoder->packets) av_packet_free(&item.packet);
+                        for (auto& item : decoder->packets) {
+                            if (item.kind == PacketKind::Reopen && decoder->switchTo < 0) decoder->switchTo = item.stream;
+                            av_packet_free(&item.packet);
+                        }
                         decoder->packets.clear();
                         decoder->queuedBytes = 0;
                         while (!decoder->frames.empty()) recycleFront(*decoder);

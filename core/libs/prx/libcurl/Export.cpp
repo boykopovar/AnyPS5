@@ -1854,7 +1854,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
 }
 
 std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t guestInfo, ...) {
-    const auto info = static_cast<CURLINFO>(guestInfo);
+    const auto info = guestInfo == CURLINFO_FILETIME ? CURLINFO_FILETIME_T : static_cast<CURLINFO>(guestInfo);
     if (!handle) return CURLE_UNKNOWN_OPTION;
     CURL_ARGS_START(guestInfo);
     void* output = CURL_ARG(void*);
