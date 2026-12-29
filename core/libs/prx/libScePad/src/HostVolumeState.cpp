@@ -14,6 +14,7 @@ HostVolume state;
 std::atomic<std::uint32_t> publishedGain{HostVolume::UnityGain};
 std::atomic<bool> publishedFocus{true};
 bool muteAudioInOnFocusLoss = false;
+bool audioInMutedByController = false;
 std::atomic<std::uint64_t> publishedAudioInMuteState{0};
 
 HostVolume parseHostVolumeConfig(const char* initialVolume, const char* muteOnFocusLoss) {
@@ -30,7 +31,7 @@ bool parseHostAudioInConfig(const char* muteOnFocusLoss) {
 void publish() {
     publishedGain.store(state.Gain(), std::memory_order_release);
     publishedFocus.store(state.Focused(), std::memory_order_release);
-    const bool muted = muteAudioInOnFocusLoss && !state.Focused();
+    const bool muted = audioInMutedByController || (muteAudioInOnFocusLoss && !state.Focused());
     const std::uint64_t previous = publishedAudioInMuteState.load(std::memory_order_relaxed);
     const std::uint64_t generation = (previous >> 1) + ((previous & 1u) != muted ? 1u : 0u);
     publishedAudioInMuteState.store((generation << 1) | static_cast<std::uint64_t>(muted), std::memory_order_release);
@@ -87,6 +88,12 @@ void HostAudioInConfigure_nid_no_patch(const char* muteOnFocusLoss) {
     const bool enabled = parseHostAudioInConfig(muteOnFocusLoss);
     std::lock_guard lock(stateMutex);
     muteAudioInOnFocusLoss = enabled;
+    publish();
+}
+
+void HostAudioInSetControllerMute_nid_no_patch(bool muted) {
+    std::lock_guard lock(stateMutex);
+    audioInMutedByController = muted;
     publish();
 }
 

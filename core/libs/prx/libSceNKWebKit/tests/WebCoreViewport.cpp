@@ -607,7 +607,7 @@ static void TestSetViewportFeatureWritesTheFormOfTheProgram() {
     }
 }
 
-template<typename TArguments>
+template<typename TArguments, typename TAttributes>
 static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t sdkVersion) {
     using Function = void*(APS5_VABI*)(void* result, TArguments args, int, int, int, float, WebCore::IntSize);
     const auto compute = reinterpret_cast<Function>(reinterpret_cast<void*>(_ZN7WebCore25computeViewportAttributesENS_17ViewportArgumentsEiiifNS_7IntSizeE));
@@ -620,9 +620,9 @@ static void TestComputeViewportAttributesReadsTheFormOfTheProgram(std::uint32_t 
     result.fill(GuardByte);
     Require(compute(result.data(), args, 980, 320, 480, 1.0f, {320, 480}) == result.data());
     decltype(args.viewportFit) viewportFit;
-    std::memcpy(&viewportFit, result.data() + offsetof(WebCore::ViewportAttributes, viewportFit), sizeof(viewportFit));
+    std::memcpy(&viewportFit, result.data() + offsetof(TAttributes, viewportFit), sizeof(viewportFit));
     Require(viewportFit == args.viewportFit);
-    Require(std::all_of(result.begin() + sizeof(WebCore::ViewportAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
+    Require(std::all_of(result.begin() + sizeof(TAttributes), result.end(), [](unsigned char byte) { return byte == GuardByte; }));
 }
 
 int main() {
@@ -648,7 +648,8 @@ int main() {
     TestSetViewportFeatureViewportFit();
     TestSetViewportFeatureUnknownKeyAndWideStrings();
     TestSetViewportFeatureWritesTheFormOfTheProgram();
-    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613>(0x05ffffff);
-    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments>(0x09000000);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613, WebCore::ViewportAttributes610>(0x05ffffff);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments613, WebCore::ViewportAttributes613>(0x08000000);
+    TestComputeViewportAttributesReadsTheFormOfTheProgram<WebCore::ViewportArguments, WebCore::ViewportAttributes>(0x09000000);
     return 0;
 }

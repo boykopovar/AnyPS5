@@ -938,6 +938,156 @@ bool asyncTimelineReturnTests() {
     return true;
 }
 
+struct SubmitToggleGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::thread::id> callers;
+    std::vector<std::thread::id> accessCallers;
+    unsigned active = 0;
+    unsigned maxActive = 0;
+    bool release = false;
+    bool timedOut = false;
+};
+
+SubmitToggleGate submitToggleGate;
+PFN_vkGetDeviceProcAddr submitToggleResolver = nullptr;
+PFN_vkQueueSubmit submitToggleQueueSubmit = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL submitToggleSubmit(VkQueue queue, std::uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
+    {
+        std::unique_lock lock(submitToggleGate.mutex);
+        submitToggleGate.callers.push_back(std::this_thread::get_id());
+        submitToggleGate.maxActive = std::max(submitToggleGate.maxActive, ++submitToggleGate.active);
+        submitToggleGate.changed.notify_all();
+        if (!submitToggleGate.changed.wait_for(lock, std::chrono::seconds(10), [] { return submitToggleGate.release; })) submitToggleGate.timedOut = true;
+    }
+    const auto result = submitToggleQueueSubmit(queue, count, submits, fence);
+    std::lock_guard lock(submitToggleGate.mutex);
+    --submitToggleGate.active;
+    submitToggleGate.changed.notify_all();
+    return result;
+}
+
+void submitToggleAccess(VkQueue) {
+    std::lock_guard lock(submitToggleGate.mutex);
+    submitToggleGate.accessCallers.push_back(std::this_thread::get_id());
+    submitToggleGate.changed.notify_all();
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL submitToggleProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&submitToggleSubmit);
+    return submitToggleResolver(device, name);
+}
+
+void asyncSubmitToggleRun(Device& device, bool timeline) {
+    using AgcDriver::Graphics::QueueSubmitter;
+    {
+        std::lock_guard lock(submitToggleGate.mutex);
+        submitToggleGate.callers.clear();
+        submitToggleGate.accessCallers.clear();
+        submitToggleGate.active = 0;
+        submitToggleGate.maxActive = 0;
+        submitToggleGate.release = false;
+        submitToggleGate.timedOut = false;
+    }
+    auto context = device.GetContext();
+    submitToggleResolver = context.deviceProc;
+    submitToggleQueueSubmit = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit");
+    context.functions = nullptr;
+    context.deviceProc = &submitToggleProc;
+    Recorder recorder(context, timeline);
+    Require(recorder.HasTimeline() == timeline, "the toggle test's recorder does not match its timeline configuration");
+    struct Restore {
+        ~Restore() {
+            AgcDriver::Graphics::SetQueueAccessHookForTest(nullptr);
+            {
+                std::lock_guard lock(submitToggleGate.mutex);
+                submitToggleGate.release = true;
+                submitToggleGate.changed.notify_all();
+            }
+            RuntimeSwitches::Assign(RuntimeSwitch::AsyncSubmit, true);
+        }
+    } restore;
+    alignas(16) std::uint32_t markers[3] = {};
+    const auto submit = [&](std::size_t index) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.NotePendingWrite(reinterpret_cast<std::uintptr_t>(&markers[index]), sizeof(markers[index]));
+        return recorder.SubmitAndEpoch();
+    };
+    const auto first = submit(0);
+    {
+        std::unique_lock lock(submitToggleGate.mutex);
+        Require(submitToggleGate.changed.wait_for(lock, std::chrono::seconds(5), [] { return submitToggleGate.callers.size() == 1; }), "the queued submit did not reach vkQueueSubmit");
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::AsyncSubmit, false);
+    Require(!QueueSubmitter::Enabled(), "the async submit switch did not turn off");
+    AgcDriver::Graphics::SetQueueAccessHookForTest(&submitToggleAccess);
+    std::promise<std::thread::id> inlineStarted;
+    auto inlineThreadId = inlineStarted.get_future();
+    auto inlineSubmit = std::async(std::launch::async, [&] {
+        inlineStarted.set_value(std::this_thread::get_id());
+        return std::pair{submit(1), std::this_thread::get_id()};
+    });
+    const auto inlineId = inlineThreadId.get();
+    bool arrived = false;
+    {
+        std::unique_lock lock(submitToggleGate.mutex);
+        arrived = submitToggleGate.changed.wait_for(lock, std::chrono::seconds(5), [&] { return std::find(submitToggleGate.accessCallers.begin(), submitToggleGate.accessCallers.end(), inlineId) != submitToggleGate.accessCallers.end(); });
+    }
+    const bool overtook = inlineSubmit.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    AgcDriver::Graphics::SetQueueAccessHookForTest(nullptr);
+    {
+        std::lock_guard lock(submitToggleGate.mutex);
+        submitToggleGate.release = true;
+        submitToggleGate.changed.notify_all();
+    }
+    const auto [second, inlineThread] = inlineSubmit.get();
+    RuntimeSwitches::Assign(RuntimeSwitch::AsyncSubmit, true);
+    const auto third = submit(2);
+    QueueSubmitter::Existing(context.queue)->Drain();
+    Require(first != 0 && second > first && third > second, "the batches submitted across the toggle did not take increasing serials");
+    bool retired = false;
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5); !retired && std::chrono::steady_clock::now() < deadline;) {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            retired = recorder.Reap();
+        }
+        if (!retired) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(retired, "the batches submitted across the toggle did not complete and retire");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (const auto& marker : markers) Require(recorder.PendingWriteSettled(reinterpret_cast<std::uintptr_t>(&marker), sizeof(marker)), "a batch submitted across the toggle retained its pending write");
+    }
+    std::lock_guard lock(submitToggleGate.mutex);
+    const auto& callers = submitToggleGate.callers;
+    Require(arrived, "the inline submit did not reach QueueAccess while the queued submit was inside vkQueueSubmit");
+    Require(!overtook, "the inline submit returned while the queued submit was still inside vkQueueSubmit");
+    Require(submitToggleGate.maxActive == 1, "an inline submit entered vkQueueSubmit while the queued submit was still inside it");
+    Require(callers.size() == 3, "the toggled batches did not make exactly three queue submissions");
+    Require(callers[0] != inlineThread && callers[1] == inlineThread, "the batch submitted while the switch was off did not submit inline after the queued batch");
+    Require(callers[2] == callers[0], "the batch submitted after the switch returned did not use the queue submitter");
+    Require(!submitToggleGate.timedOut, "a submit reached the toggle gate's emergency timeout");
+}
+
+bool asyncSubmitToggleTests() {
+    Require(AgcDriver::Graphics::QueueSubmitter::Enabled(), "async submit toggle test requires the queue submitter");
+    std::unique_ptr<Device> created;
+    try {
+        created = std::make_unique<Device>(false, true);
+    } catch (const TestConfigurationError&) {
+        throw;
+    } catch (const std::exception& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
+        return false;
+    }
+    if (created->TimelineSemaphores()) asyncSubmitToggleRun(*created, true);
+    asyncSubmitToggleRun(*created, false);
+    std::cout << "async submit toggle ordering checks passed" << (created->TimelineSemaphores() ? " with and without a timeline" : " with fences") << '\n';
+    return true;
+}
+
 bool drawIndexFlushTests(const Device& device) {
     if (!device.TimelineSemaphores()) {
         std::cout << "skipped, draw index flush requires Vulkan timeline semaphores\n";
@@ -25041,6 +25191,14 @@ int main(int argc, char** argv) {
             if (!collectMappingHistoryTests()) return 77;
             std::cout << "collect mapping history tests passed\n";
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--async-submit-toggle-only") {
+            try {
+                return asyncSubmitToggleTests() ? 0 : 77;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+                return 1;
+            }
         }
         if (argc == 2 && std::string_view(argv[1]) == "--hint-mapping-history-only") {
             if (!hintMappingHistoryTests()) return 77;
