@@ -133,7 +133,8 @@ struct StringVector {
 
 struct CString {
     CStringBuffer* buffer;
-    explicit CString(CStringBuffer* value = nullptr) : buffer(value) {}
+    CString() : buffer(nullptr) {}
+    explicit CString(CStringBuffer* value) : buffer(value) {}
     CString(const CString& other) : buffer(other.buffer) { if (buffer) ++buffer->refCount; }
     CString(CString&& other) noexcept : buffer(std::exchange(other.buffer, nullptr)) {}
     ~CString() { Release(buffer); }

@@ -31,6 +31,7 @@ const AudioOut2FumaChannel& AudioOut2FumaChannelAt(std::uint32_t channel);
 float AudioOut2Sn3d(std::uint32_t acn, const AudioOut2Position& direction);
 AudioOut2Position AudioOut2AmbisonicsAxes(const AudioOut2Position& direction);
 bool AudioOut2IsAmbisonicsChannel(std::uint32_t channel);
+bool AudioOut2PansByPosition(const AudioOut2ObjectPlacement& placement);
 AudioOut2StereoGain AudioOut2PanDirection(const AudioOut2Position& direction);
 AudioOut2StereoGain AudioOut2DecodeAmbisonicsChannel(std::uint32_t channel);
 AudioOut2StereoGain AudioOut2ObjectGain(const AudioOut2ObjectPlacement& placement);
