@@ -41,7 +41,8 @@ struct Ngs2Block {
     std::size_t dataCursor = 0;
     bool started = false;
     std::uint32_t submittedRepeats = 0;
-    std::shared_ptr<const std::vector<std::int16_t>> pcm;
+    std::shared_ptr<std::vector<std::int16_t>> pcm;
+    std::size_t pcmCursor = 0;
 };
 
 struct Ngs2Vag {
@@ -328,6 +329,7 @@ struct Ngs2Voice {
     std::vector<float> samples;
     std::vector<std::vector<float>> customBuffers;
     std::vector<std::vector<float>> peakMeterHistory;
+    std::vector<std::uint32_t> peakMeterFrames;
     std::uint32_t peakMeterMode = 0;
     std::uint32_t peakMeterCount = 0;
     std::uint32_t peakMeterCursor = 0;
@@ -511,8 +513,9 @@ void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack);
 std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice);
 void Ngs2RestartAtrac9(Ngs2Voice& voice);
 std::size_t Ngs2VagBlockBytes(std::uint32_t channels, const Ngs2WaveformBlock& block);
-void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, const Ngs2WaveformBlock& block);
+void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, std::size_t size);
 void Ngs2DecodeVag(Ngs2Voice& voice, Ngs2Block& block);
+void Ngs2AppendVag(Ngs2Voice& voice, Ngs2Block& block, const std::uint8_t* data, std::size_t size);
 bool Ngs2FinishBlock(Ngs2Voice& voice);
 void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder);
 int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option, std::uint32_t maxInputs);

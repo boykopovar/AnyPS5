@@ -225,6 +225,7 @@
 
 #include "prx/libSceNKWebKit/include/HtmlFormElementExports.hpp"
 
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
@@ -251,6 +252,11 @@ using WtfAbi::EqualLettersIgnoringASCIICase;
 using WtfAbi::String;
 using WtfAbi::StringImpl;
 using WtfAbi::ViewOf;
+
+struct AutofillStates {
+    AtomString on{WtfAbi::AtomFrom("on")};
+    AtomString off{WtfAbi::AtomFrom("off")};
+};
 
 String ActionOf(const Element& element, NodeName attributeName) {
     const Document& document = Dom::DocumentOf(element);
@@ -325,9 +331,9 @@ String APS5_VABI _ZNK7WebCore15HTMLFormElement6methodEv(const Element* self) {
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore15HTMLFormElement12autocompleteEv(const Element* self) {
-    static const AtomString on{WtfAbi::AtomFrom("on")};
-    static const AtomString off{WtfAbi::AtomFrom("off")};
-    return WtfAbi::EqualsLettersIgnoringAsciiCase(Dom::AttributeValue(Checked(self, __func__), NodeName::autocompleteAttr), "off") ? &off : &on;
+    const bool isOff = WtfAbi::EqualsLettersIgnoringAsciiCase(Dom::AttributeValue(Checked(self, __func__), NodeName::autocompleteAttr), "off");
+    const auto& states = HostThreadLocal<AutofillStates, AutofillStates>();
+    return isOff ? &states.off : &states.on;
 }
 
 String APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formActionEv(const Element* self) {
