@@ -59,13 +59,14 @@ public:
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
     }
 
-    ~GuestBlock() {
+    void Release() {
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
         VirtualFree(block, 0, MEM_RELEASE);
 #else
         std::free(block);
 #endif
+        block = nullptr;
     }
 
     GuestBlock(const GuestBlock&) = delete;
@@ -194,6 +195,7 @@ int main() {
             passed = false;
         }
         AgcDriverShutdown_nid_postfix();
+        block.Release();
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
