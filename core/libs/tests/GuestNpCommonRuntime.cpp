@@ -1313,6 +1313,22 @@ void APS5_VABI RecordUnexpected(void*) {
 }
 
 void TestCallouts() {
+    auto* badContext = reinterpret_cast<NpCalloutContext*>(static_cast<std::uintptr_t>(0x1000));
+    NpCallout badCallout {};
+    int badFaults = 0;
+    auto expectFault = [&](auto&& fn) {
+        try {
+            fn();
+        } catch (const GuestFaultError&) {
+            ++badFaults;
+        }
+    };
+    expectFault([&] { sceNpCalloutInitCtx(badContext, "np-callout", 0x4000, 0, 0); });
+    expectFault([&] { sceNpCalloutTermCtx(badContext); });
+    expectFault([&] { sceNpCalloutStartOnCtx64(badContext, &badCallout, 0, RecordFirst, nullptr); });
+    expectFault([&] { sceNpCalloutStopOnCtx(badContext, &badCallout, nullptr); });
+    Require(badFaults == 4, "callout functions fault on an unreadable context");
+
     NpCalloutContext context {};
     NpCallout callout {};
     Require(sceNpCalloutStartOnCtx(&context, &callout, 0, RecordFirst, nullptr) == NpNotInitialized, "a context must be initialised first");

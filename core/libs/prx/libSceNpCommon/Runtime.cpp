@@ -1620,13 +1620,13 @@ static void* APS5_VABI CalloutThread(void* arg) {
 int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, std::size_t stackSize, int priority,
     KernelCpumask affinity) {
     int initialized = 0;
-    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
     if (initialized > 0) return NP_ERROR_ALREADY_INITIALIZED;
     const int stopping = 0;
     NpCallout* pending = nullptr;
     if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, stopping)), stopping) ||
         !CopyCalloutOut(CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending)), pending))
-        return NP_ERROR_INVALID_ARGUMENT;
+        GuestFault_nid_no_patch(__func__);
     auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
     auto* cond = CalloutField<PthreadCond>(context, offsetof(NpCalloutContext, cond));
     auto* thread = CalloutField<Pthread>(context, offsetof(NpCalloutContext, thread));
@@ -1637,9 +1637,8 @@ int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, s
         result = sceNpCreateThread(thread, CalloutThread, context, priority, stackSize, affinity, name);
         if (result >= 0) {
             initialized = 1;
-            if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), initialized)) {
-                return NP_ERROR_INVALID_ARGUMENT;
-            }
+            if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), initialized))
+                GuestFault_nid_no_patch(__func__);
             return 0;
         }
         sceNpCondDestroy(cond);
@@ -1650,7 +1649,8 @@ int APS5_VABI sceNpCalloutInitCtx(NpCalloutContext* context, const char* name, s
 
 void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
     NpCalloutContext snapshot{};
-    if (!CopyCalloutIn(snapshot, context) || snapshot.initialized == 0) return;
+    if (!CopyCalloutIn(snapshot, context)) GuestFault_nid_no_patch(__func__);
+    if (snapshot.initialized == 0) return;
     auto* mutex = CalloutField<PthreadMutex>(context, offsetof(NpCalloutContext, mutex));
     auto* cond = CalloutField<PthreadCond>(context, offsetof(NpCalloutContext, cond));
     const int zero = 0;
@@ -1660,25 +1660,30 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
         sceNpCondDestroy(cond);
         sceNpMutexDestroy(mutex);
         scePthreadDetach(snapshot.thread);
-        CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero);
+        if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero))
+            GuestFault_nid_no_patch(__func__);
         calloutContextEnded = true;
         return;
     }
     sceNpMutexLock(mutex);
     const int one = 1;
-    CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, stopping)), one);
+    if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, stopping)), one)) {
+        sceNpMutexUnlock(mutex);
+        GuestFault_nid_no_patch(__func__);
+    }
     sceNpCondSignal(cond);
     sceNpMutexUnlock(mutex);
     sceNpJoinThread(snapshot.thread, nullptr);
     sceNpCondDestroy(cond);
     sceNpMutexDestroy(mutex);
-    CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero);
+    if (!CopyCalloutOut(CalloutField<int>(context, offsetof(NpCalloutContext, initialized)), zero))
+        GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* callout, std::uint64_t usec,
     void (APS5_VABI *handler)(void* arg), void* arg) {
     int initialized = 0;
-    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
     if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     const std::uint64_t now = ClockUsec();
     const std::uint64_t deadline = usec > UINT64_MAX - now ? UINT64_MAX : now + usec;
@@ -1688,7 +1693,7 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
     NpCallout* entry = nullptr;
     if (!CopyCalloutIn(entry, CalloutField<NpCallout*>(context, offsetof(NpCalloutContext, pending)))) {
         sceNpMutexUnlock(mutex);
-        return NP_ERROR_INVALID_ARGUMENT;
+        GuestFault_nid_no_patch(__func__);
     }
     while (entry != nullptr) {
         if (entry == callout) {
@@ -1698,7 +1703,7 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
         NpCallout entryData{};
         if (!CopyCalloutIn(entryData, entry)) {
             sceNpMutexUnlock(mutex);
-            return NP_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         entry = entryData.next;
     }
@@ -1711,13 +1716,13 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
     for (;;) {
         if (!CopyCalloutIn(current, link)) {
             sceNpMutexUnlock(mutex);
-            return NP_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         if (current == nullptr) break;
         NpCallout currentData{};
         if (!CopyCalloutIn(currentData, current)) {
             sceNpMutexUnlock(mutex);
-            return NP_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         if (newCallout.deadline <= currentData.deadline) break;
         link = CalloutField<NpCallout*>(current, offsetof(NpCallout, next));
@@ -1725,7 +1730,7 @@ int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* cal
     newCallout.next = current;
     if (!CopyCalloutOut(callout, newCallout) || !CopyCalloutOut(link, callout)) {
         sceNpMutexUnlock(mutex);
-        return NP_ERROR_INVALID_ARGUMENT;
+        GuestFault_nid_no_patch(__func__);
     }
     sceNpCondSignal(cond);
     sceNpMutexUnlock(mutex);
@@ -1739,7 +1744,7 @@ int APS5_VABI sceNpCalloutStartOnCtx(NpCalloutContext* context, NpCallout* callo
 
 int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callout, int* wasPending) {
     int initialized = 0;
-    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!CopyCalloutIn(initialized, CalloutField<int>(context, offsetof(NpCalloutContext, initialized)))) GuestFault_nid_no_patch(__func__);
     if (initialized == 0) return NP_ERROR_NOT_INITIALIZED;
     if (wasPending != nullptr) {
         const int savedErrno = errno;
@@ -1755,18 +1760,18 @@ int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callou
         NpCallout* current = nullptr;
         if (!CopyCalloutIn(current, link)) {
             sceNpMutexUnlock(mutex);
-            return NP_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         if (current == nullptr) break;
         NpCallout currentData{};
         if (!CopyCalloutIn(currentData, current)) {
             sceNpMutexUnlock(mutex);
-            return NP_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         if (current == callout) {
             if (!CopyCalloutOut(link, currentData.next)) {
                 sceNpMutexUnlock(mutex);
-                return NP_ERROR_INVALID_ARGUMENT;
+                GuestFault_nid_no_patch(__func__);
             }
             removed = 1;
             break;
