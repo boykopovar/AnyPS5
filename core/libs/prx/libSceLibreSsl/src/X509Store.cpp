@@ -410,10 +410,13 @@ LibreSslX509Store* APS5_VABI X509_STORE_new_nid_postfix(void) {
 
 void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
     if (!store) return;
-    std::atomic_ref<std::int32_t> references(store->references);
+    auto* const referencesPtr = &store->references;
+    const GuestArena::HostWrite write(referencesPtr, sizeof(*referencesPtr));
+    if (!write.Open() || !GuestWritable_nid_no_patch(referencesPtr, sizeof(*referencesPtr))) GuestFault_nid_no_patch(__func__);
+    std::atomic_ref<std::int32_t> references(*referencesPtr);
     if (references.fetch_sub(1) - 1 > 0) return;
-    // A rejected free hands the store back whole, so the title still owns one reference.
-    auto* objects = static_cast<Stack*>(store->objects);
+    const LibreSslX509Store localStore = CopyGuestRecord(store, __func__);
+    auto* objects = static_cast<Stack*>(localStore.objects);
     bool populated = false;
     try {
         populated = HoldsElements(objects, __func__);
@@ -425,7 +428,7 @@ void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
         references.fetch_add(1);
         NotImplemented_nid_no_patch("X509_STORE_free: stored certificates and CRLs");
     }
-    auto* lookupMethods = static_cast<Stack*>(store->lookupMethods);
+    auto* lookupMethods = static_cast<Stack*>(localStore.lookupMethods);
     if (lookupMethods && lookupMethods->num > 0) {
         char** const lookups = Elements(lookupMethods, __func__);
         for (int index = 0; index < lookupMethods->num; ++index)
@@ -433,8 +436,8 @@ void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
     }
     FreeStack(lookupMethods);
     FreeStack(objects);
-    FreeStack(static_cast<Stack*>(store->exData));
-    FreeVerifyParam(store->param, __func__);
+    FreeStack(static_cast<Stack*>(localStore.exData));
+    FreeVerifyParam(localStore.param, __func__);
     free_nid_postfix(store);
 }
 
