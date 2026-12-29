@@ -1469,7 +1469,7 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
 #ifdef _WIN32
     const bool watched = receiver >= 0 && ReceiveWouldBlock(socket);
 #elif defined(__APPLE__)
-    const bool watched = receiver >= 0 && socket.type == 2 && !PeerConnected(socket);
+    const bool watched = receiver >= 0 && socket.type == 2 && !PeerConnected(socket) && !ReadableNow(socket);
 #else
     static_cast<void>(receiver);
     constexpr bool watched = false;
