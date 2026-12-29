@@ -938,9 +938,6 @@ const void* const FutureErrorCategoryVtable[] {
     reinterpret_cast<const void*>(FutureMessage_nid_no_patch)
 };
 const CategoryObject FutureErrorCategory {FutureErrorCategoryVtable + 2};
-const ExceptionVtable FutureErrorTable {
-    0, &_ZTINSt3__112future_errorE_nid_postfix, GuestDestroyMessage_nid_no_patch, GuestDeleteMessage_nid_no_patch, GuestMessageWhat_nid_no_patch,
-};
 const TypeRecord SharedCountType {ClassTypeVtable + 2, "NSt3__114__shared_countE", nullptr};
 }
 
@@ -1020,9 +1017,12 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__115future_categoryEv_nid_
 constinit const LibcException::TypeRecord _ZTINSt3__112future_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112future_errorE", &_ZTISt11logic_error_nid_postfix,
 };
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112future_errorE_nid_postfix {
+    0, &_ZTINSt3__112future_errorE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+};
 void APS5_VABI _ZNSt3__112future_errorC1ENS_10error_codeE_nid_postfix(LibcException::LibcxxFutureErrorObject* self, LibcException::LibcxxErrorCode code) {
     if (!code.category) throw std::invalid_argument("std::__1::future_error: null error category");
-    LibcException::Construct(&self->base, LibcException::Libcxx::FutureErrorTable, LibcException::Libcxx::CodeMessage(code).c_str());
+    LibcException::Construct(&self->base, _ZTVNSt3__112future_errorE_nid_postfix, LibcException::Libcxx::CodeMessage(code).c_str());
     self->code = code;
 }
 void APS5_VABI _ZNSt3__112future_errorD1Ev_nid_postfix(LibcException::LibcxxFutureErrorObject* self) noexcept {

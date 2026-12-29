@@ -193,8 +193,12 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
 
-        if (budgetBlocks != 0 && (!discrete || deviceLocal / 16u < budgetBlocks * BlockBytes)) {
-            std::puts("skipped, the GPU has no separate VRAM or too little of it: the resident budget not tested");
+        if (budgetBlocks != 0 && !discrete) {
+            std::puts("skipped, the device has no separate VRAM: the resident budget not tested");
+            return VulkanTestSkipped;
+        }
+        if (budgetBlocks != 0 && deviceLocal / 16u < budgetBlocks * BlockBytes) {
+            std::puts("skipped, the GPU has too little VRAM: the resident budget not tested");
             return VulkanTestSkipped;
         }
 

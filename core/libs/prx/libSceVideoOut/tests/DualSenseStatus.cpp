@@ -37,6 +37,33 @@ void ParseBluetooth() {
     Require(status.leftStatus == 0 && status.rightStatus == 3, "the Bluetooth status nibbles are split");
 }
 
+void ReleasedTriggers() {
+    for (const std::size_t state : {std::size_t{1}, std::size_t{2}}) {
+        std::array<std::uint8_t, 78> report{};
+        report[0] = state == 1 ? 0x01 : 0x31;
+        const auto parse = [&](std::uint8_t effects, std::uint8_t l2, std::uint8_t r2) {
+            report[state + 4] = l2;
+            report[state + 5] = r2;
+            report[state + 41] = 0x10;
+            report[state + 42] = 0x10;
+            report[state + 47] = effects;
+            DualSenseStatus::TriggerStatus status;
+            Require(DualSenseStatus::Parse(report.data(), report.size(), status), "a trigger report is parsed");
+            return status;
+        };
+        for (const std::uint8_t effects : {0x11, 0x44}) {
+            auto status = parse(effects, 0, 1);
+            Require(status.leftStatus == 0 && status.rightStatus == 1, "a released L2 does not push against its resistance");
+            status = parse(effects, 1, 0);
+            Require(status.leftStatus == 1 && status.rightStatus == 0, "a released R2 does not push against its resistance");
+        }
+        for (const std::uint8_t effects : {0x22, 0x33}) {
+            const auto status = parse(effects, 0, 0);
+            Require(status.leftStatus == 1 && status.rightStatus == 1, "weapon and vibration statuses do not depend on the trigger value");
+        }
+    }
+}
+
 void RejectOtherReports() {
     std::array<std::uint8_t, 78> report{};
     std::array<std::uint8_t, 1> empty{};
@@ -56,6 +83,7 @@ void RejectOtherReports() {
 int main() {
     ParseUsb();
     ParseBluetooth();
+    ReleasedTriggers();
     RejectOtherReports();
     std::puts("dualsense status tests passed");
     return 0;
