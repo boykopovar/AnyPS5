@@ -44,6 +44,7 @@
  *
  */
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/Length.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/Length.cpp
 /*
  * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
  *           (C) 1999 Antti Koivisto (koivisto@kde.org)
@@ -100,6 +101,8 @@
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreTransformExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -125,6 +128,16 @@ T ReadGuestValue(const T* pointer, const char* function) {
     if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return value;
+}
+
+WebCore::Length ReadLength(const WebCore::Length* length, const char* function) {
+    return WebCore::FromProgramLength(ReadGuestValue(length, function));
+}
+
+WebCore::TranslateTransformOperation ReadOperation(const WebCore::TranslateTransformOperation* operation, const char* function) {
+    auto local = ReadGuestValue(operation, function);
+    for (auto* length : {&local.m_x, &local.m_y, &local.m_z}) *length = WebCore::FromProgramLength(*length);
+    return local;
 }
 
 void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* function) {
@@ -185,8 +198,13 @@ float LengthValue(const WebCore::Length& length) {
     return length.m_isFloat ? length.m_floatValue : static_cast<float>(length.m_intValue);
 }
 
+float FloatValue(const WebCore::Length& length, float maximumValue) {
+    return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(WebCore::ToProgramLength(length), maximumValue);
+}
+
 bool IsZero(const WebCore::Length& length) {
-    if (length.isCalculated() || length.isAuto()) return false;
+    if (length.isCalculated()) return false;
+    if (length.isAuto() && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return false;
     return length.m_isFloat ? !length.m_floatValue : !length.m_intValue;
 }
 
@@ -230,7 +248,8 @@ WebCore::TransformOperationRef Create(const WebCore::Length& tx, const WebCore::
     void* mem = _ZN3WTF10fastMallocEm(sizeof(WebCore::TranslateTransformOperation));
     FastMallocGuard alloc{mem};
     auto* object = static_cast<WebCore::TranslateTransformOperation*>(mem);
-    _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(object, tx, ty, tz, type);
+    _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(object,
+        WebCore::ToProgramLength(tx), WebCore::ToProgramLength(ty), WebCore::ToProgramLength(tz), type);
     alloc.ptr = nullptr;
     return WebCore::TransformOperationRef{object};
 }
@@ -271,6 +290,22 @@ std::optional<WebCore::TransformOperation::Type> SharedPrimitiveType(
     return SharedPrimitiveTypeOfTypes(PrimitiveTypeOf(self), PrimitiveTypeOf(*otherTranslate));
 }
 
+WebCore::Length BlendValues(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    const float fromValue = IsZero(from) ? 0.0f : LengthValue(from);
+    const float toValue = IsZero(to) ? 0.0f : LengthValue(to);
+    return WebCore::Length{static_cast<float>(fromValue + (toValue - fromValue) * progress), IsZero(to) ? from.type() : to.type()};
+}
+
+WebCore::Length BlendLength610(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    if (from.isAuto() || to.isAuto()) return progress < 0.5 ? from : to;
+    if (from.type() == WebCore::LengthType::Undefined || to.type() == WebCore::LengthType::Undefined) return to;
+    if (from.isCalculated() || to.isCalculated()) NotImplemented_nid_no_patch(__func__);
+    if (IsZero(from) || IsZero(to) || from.type() == to.type()) return BlendValues(from, to, progress);
+    if (progress <= 0) return from;
+    if (progress >= 1) return to;
+    NotImplemented_nid_no_patch(__func__);
+}
+
 WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& to, double progress);
 
 WebCore::Length BlendMixedTypes(const WebCore::Length& from, const WebCore::Length& to, double progress) {
@@ -290,6 +325,7 @@ WebCore::Length BlendMixedTypes(const WebCore::Length& from, const WebCore::Leng
 }
 
 WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& to, double progress) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return BlendLength610(from, to, progress);
     if ((from.isAuto() || to.isAuto())
         || from.type() == WebCore::LengthType::Undefined || to.type() == WebCore::LengthType::Undefined) {
         return progress < 0.5 ? from : to;
@@ -299,19 +335,7 @@ WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& 
     }
     if (progress == 0.0) return from;
     if (progress == 1.0) return to;
-
-    WebCore::LengthType resultType = to.type();
-    if (IsZero(to)) resultType = from.type();
-
-    if (resultType == WebCore::LengthType::Percent) {
-        float fromPercent = IsZero(from) ? 0.0f : LengthValue(from);
-        float toPercent = IsZero(to) ? 0.0f : LengthValue(to);
-        return WebCore::Length{static_cast<float>(fromPercent + (toPercent - fromPercent) * progress), WebCore::LengthType::Percent};
-    }
-
-    float fromValue = IsZero(from) ? 0.0f : LengthValue(from);
-    float toValue = IsZero(to) ? 0.0f : LengthValue(to);
-    return WebCore::Length{static_cast<float>(fromValue + (toValue - fromValue) * progress), resultType};
+    return BlendValues(from, to, progress);
 }
 
 TextStream& Text(TextStream& stream, const char* text) {
@@ -432,14 +456,14 @@ struct TranslateVtableStorage {
 
 WebCore::TransformOperationRef APS5_VABI SelfOrCopyWithResolvedCalculatedValues(WebCore::TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
     Checked(self, "selfOrCopyWithResolvedCalculatedValues");
-    const auto local = ReadGuestValue(self, __func__);
-    const auto box = ReadGuestValue(&borderBoxSize, __func__);
+    const auto local = ReadOperation(self, __func__);
+    const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
     if (!local.m_x.isCalculated() && !local.m_y.isCalculated() && !local.m_z.isCalculated()) {
         IncrementGuestRefCount(self, __func__);
         return WebCore::TransformOperationRef{self};
     }
-    WebCore::Length x{_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_x, box.m_width), WebCore::LengthType::Fixed};
-    WebCore::Length y{_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_y, box.m_height), WebCore::LengthType::Fixed};
+    WebCore::Length x{FloatValue(local.m_x, box.m_width), WebCore::LengthType::Fixed};
+    WebCore::Length y{FloatValue(local.m_y, box.m_height), WebCore::LengthType::Fixed};
     return Create(x, y, local.m_z, local.m_type);
 }
 
@@ -479,24 +503,24 @@ void WebCore::TransformOperation::deref() const {
 extern "C" {
 
 WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE(const WebCore::Length& tx, const WebCore::Length& ty, WebCore::TransformOperation::Type type) {
-    const WebCore::Length localX = ReadGuestValue(&tx, __func__);
-    const WebCore::Length localY = ReadGuestValue(&ty, __func__);
+    const WebCore::Length localX = ReadLength(&tx, __func__);
+    const WebCore::Length localY = ReadLength(&ty, __func__);
     WebCore::Length zero{0, WebCore::LengthType::Fixed};
     return Create(localX, localY, zero, type);
 }
 
 WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(const WebCore::Length& tx, const WebCore::Length& ty, const WebCore::Length& tz, WebCore::TransformOperation::Type type) {
-    const WebCore::Length localX = ReadGuestValue(&tx, __func__);
-    const WebCore::Length localY = ReadGuestValue(&ty, __func__);
-    const WebCore::Length localZ = ReadGuestValue(&tz, __func__);
+    const WebCore::Length localX = ReadLength(&tx, __func__);
+    const WebCore::Length localY = ReadLength(&ty, __func__);
+    const WebCore::Length localZ = ReadLength(&tz, __func__);
     return Create(localX, localY, localZ, type);
 }
 
 void APS5_VABI _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE(WebCore::TranslateTransformOperation* self, const WebCore::Length& tx, const WebCore::Length& ty, const WebCore::Length& tz, WebCore::TransformOperation::Type type) {
     Checked(self, "TranslateTransformOperation");
-    const WebCore::Length localX = ReadGuestValue(&tx, __func__);
-    const WebCore::Length localY = ReadGuestValue(&ty, __func__);
-    const WebCore::Length localZ = ReadGuestValue(&tz, __func__);
+    const WebCore::Length localX = ReadLength(&tx, __func__);
+    const WebCore::Length localY = ReadLength(&ty, __func__);
+    const WebCore::Length localZ = ReadLength(&tz, __func__);
     if (!IsTranslateType(type)) throw std::invalid_argument("WebCore::TranslateTransformOperation: non-translate operation type");
     if (AnyCalculated(localX, localY, localZ)) NotImplemented_nid_no_patch(__func__);
     const auto previous = ReadGuestValue(self, __func__);
@@ -505,9 +529,9 @@ void APS5_VABI _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_
     constructed.m_vptr = &TranslateVtableInstance.dispatch;
     constructed.m_refCount = 1;
     constructed.m_type = type;
-    constructed.m_x = localX;
-    constructed.m_y = localY;
-    constructed.m_z = localZ;
+    constructed.m_x = WebCore::ToProgramLength(localX);
+    constructed.m_y = WebCore::ToProgramLength(localY);
+    constructed.m_z = WebCore::ToProgramLength(localZ);
     if (!TryPublishGuestValue(self, constructed, previous))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
@@ -518,7 +542,7 @@ void APS5_VABI _ZN7WebCore27TranslateTransformOperationC2ERKNS_6LengthES3_S3_NS_
 
 void APS5_VABI _ZN7WebCore27TranslateTransformOperationD2Ev(WebCore::TranslateTransformOperation* self) {
     Checked(self, "~TranslateTransformOperation");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     if (AnyCalculated(local.m_x, local.m_y, local.m_z)) NotImplemented_nid_no_patch(__func__);
 }
 
@@ -533,63 +557,63 @@ void APS5_VABI _ZN7WebCore27TranslateTransformOperationD0Ev(WebCore::TranslateTr
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation10isIdentityEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "isIdentity");
-    const auto local = ReadGuestValue(self, __func__);
-    return !_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_x, 1.0f)
-        && !_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_y, 1.0f)
-        && !_ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_z, 1.0f);
+    const auto local = ReadOperation(self, __func__);
+    return !FloatValue(local.m_x, 1.0f)
+        && !FloatValue(local.m_y, 1.0f)
+        && !FloatValue(local.m_z, 1.0f);
 }
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation19isRepresentableIn2DEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "isRepresentableIn2D");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     return IsZero(local.m_z);
 }
 
 float APS5_VABI _ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE(const WebCore::TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
     CheckedConst(self, "x");
-    const auto local = ReadGuestValue(self, __func__);
-    const auto box = ReadGuestValue(&borderBoxSize, __func__);
-    return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_x, box.m_width);
+    const auto local = ReadOperation(self, __func__);
+    const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
+    return FloatValue(local.m_x, box.m_width);
 }
 
 WebCore::Length APS5_VABI _ZNK7WebCore27TranslateTransformOperation1xEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "x");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     if (local.m_x.isCalculated()) NotImplemented_nid_no_patch(__func__);
-    return local.m_x;
+    return WebCore::ToProgramLength(local.m_x);
 }
 
 float APS5_VABI _ZNK7WebCore27TranslateTransformOperation1yERKNS_9FloatSizeE(const WebCore::TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
     CheckedConst(self, "y");
-    const auto local = ReadGuestValue(self, __func__);
-    const auto box = ReadGuestValue(&borderBoxSize, __func__);
-    return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_y, box.m_height);
+    const auto local = ReadOperation(self, __func__);
+    const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
+    return FloatValue(local.m_y, box.m_height);
 }
 
 WebCore::Length APS5_VABI _ZNK7WebCore27TranslateTransformOperation1yEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "y");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     if (local.m_y.isCalculated()) NotImplemented_nid_no_patch(__func__);
-    return local.m_y;
+    return WebCore::ToProgramLength(local.m_y);
 }
 
 float APS5_VABI _ZNK7WebCore27TranslateTransformOperation1zERKNS_9FloatSizeE(const WebCore::TranslateTransformOperation* self, const WebCore::FloatSize& borderBoxSize) {
     CheckedConst(self, "z");
     (void)borderBoxSize;
-    const auto local = ReadGuestValue(self, __func__);
-    return _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_z, 1.0f);
+    const auto local = ReadOperation(self, __func__);
+    return FloatValue(local.m_z, 1.0f);
 }
 
 WebCore::Length APS5_VABI _ZNK7WebCore27TranslateTransformOperation1zEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "z");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     if (local.m_z.isCalculated()) NotImplemented_nid_no_patch(__func__);
-    return local.m_z;
+    return WebCore::ToProgramLength(local.m_z);
 }
 
 void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE(const WebCore::TranslateTransformOperation* self, TextStream& stream) {
     CheckedConst(self, "dump");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     RequireWritableGuestBytes(&stream, sizeof(TextStream), __func__);
     RequireWritableGuestBytes(&stream, NKWebKit::WtfAbi::StreamSize(stream), __func__);
     DumpType(stream, local.m_type);
@@ -604,15 +628,15 @@ void APS5_VABI _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStream
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE(const WebCore::TranslateTransformOperation* self, WebCore::TransformationMatrix& transform, const WebCore::FloatSize& borderBoxSize) {
     CheckedConst(self, "apply");
-    const auto local = ReadGuestValue(self, __func__);
-    const auto box = ReadGuestValue(&borderBoxSize, __func__);
+    const auto local = ReadOperation(self, __func__);
+    const auto box = WebCore::LoadProgramFloats(&borderBoxSize, __func__);
     WebCore::TransformationMatrix localTransform = ReadGuestValue(&transform, __func__);
     const WebCore::TransformationMatrix previousTransform = localTransform;
     RequireWritableGuestValue(&transform, __func__);
     _ZN7WebCore20TransformationMatrix11translate3dEddd(&localTransform,
-        _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_x, box.m_width),
-        _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_y, box.m_height),
-        _ZN7WebCore19floatValueForLengthERKNS_6LengthEf(local.m_z, 1.0f));
+        FloatValue(local.m_x, box.m_width),
+        FloatValue(local.m_y, box.m_height),
+        FloatValue(local.m_z, 1.0f));
     if (!TryPublishGuestValue(&transform, localTransform, previousTransform))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return local.m_x.isPercent() || local.m_y.isPercent();
@@ -620,17 +644,17 @@ bool APS5_VABI _ZNK7WebCore27TranslateTransformOperation5applyERNS_20Transformat
 
 WebCore::TransformOperationRef APS5_VABI _ZNK7WebCore27TranslateTransformOperation5cloneEv(const WebCore::TranslateTransformOperation* self) {
     CheckedConst(self, "clone");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     if (AnyCalculated(local.m_x, local.m_y, local.m_z)) NotImplemented_nid_no_patch(__func__);
     return Create(local.m_x, local.m_y, local.m_z, local.m_type);
 }
 
 bool APS5_VABI _ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOperationE(const WebCore::TranslateTransformOperation* self, const WebCore::TransformOperation& other) {
     CheckedConst(self, "operator==");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     const auto otherBase = ReadGuestValue(&other, __func__);
     if (local.m_type != otherBase.m_type) return false;
-    const auto otherTranslate = ReadGuestValue(static_cast<const WebCore::TranslateTransformOperation*>(&other), __func__);
+    const auto otherTranslate = ReadOperation(static_cast<const WebCore::TranslateTransformOperation*>(&other), __func__);
     return LengthEqual(local.m_x, otherTranslate.m_x)
         && LengthEqual(local.m_y, otherTranslate.m_y)
         && LengthEqual(local.m_z, otherTranslate.m_z);
@@ -638,7 +662,7 @@ bool APS5_VABI _ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOpera
 
 WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb(WebCore::TranslateTransformOperation* self, const WebCore::TransformOperation* from, double progress, bool blendToIdentity) {
     Checked(self, "blend");
-    const auto local = ReadGuestValue(self, __func__);
+    const auto local = ReadOperation(self, __func__);
     WebCore::Length zeroLength{0, WebCore::LengthType::Fixed};
     if (blendToIdentity) {
         return Create(BlendLength(local.m_x, zeroLength, progress), BlendLength(local.m_y, zeroLength, progress), BlendLength(local.m_z, zeroLength, progress), local.m_type);
@@ -648,7 +672,7 @@ WebCore::TransformOperationRef APS5_VABI _ZN7WebCore27TranslateTransformOperatio
     if (from) {
         fromBase = ReadGuestValue(from, __func__);
         if (IsTranslateType(fromBase->m_type)) {
-            fromTranslate = ReadGuestValue(static_cast<const WebCore::TranslateTransformOperation*>(from), __func__);
+            fromTranslate = ReadOperation(static_cast<const WebCore::TranslateTransformOperation*>(from), __func__);
         }
     }
     auto outputType = SharedPrimitiveType(local, fromBase ? &*fromBase : nullptr, fromTranslate ? &*fromTranslate : nullptr);

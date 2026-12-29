@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -149,6 +150,7 @@ void TestAppendsToExistingText() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x05000000);
     TestFloatRoundedRect();
     TestFloatBoxExtent();
     TestAppendsToExistingText();
