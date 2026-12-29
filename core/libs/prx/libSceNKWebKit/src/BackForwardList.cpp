@@ -146,8 +146,9 @@ void BackForwardList::GoToItem(const Retained<BackForwardListItem>& item) {
         removed.push_back(std::move(*left));
         entries.erase(left);
     }
-    if (const auto movedIndex = indexOfItem()) targetIndex = movedIndex;
-    if (*targetIndex >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: the item left the list while the list moved to it");
+    const auto movedIndex = indexOfItem();
+    if (movedIndex) targetIndex = movedIndex;
+    if ((!shouldKeep && !movedIndex) || *targetIndex >= entries.size()) GuestFault_nid_no_patch("NKWebKit back-forward list: the item left the list while the list moved to it");
     currentIndex = targetIndex;
     page->loader->DidChangeBackForwardList(nullptr, std::move(removed));
 }

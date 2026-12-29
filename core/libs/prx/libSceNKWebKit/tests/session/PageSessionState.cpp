@@ -464,6 +464,18 @@ void TestRestoreInsideTheQuestionAboutAnItem() {
         RunUntilIdle();
     }
 
+    for (const bool keeps : {true, false}) {
+        const Scene going;
+        going.Restore(SavedThree());
+        const RestoringClient goingClient(going, SavedThree(), keeps);
+        Require(Faults([&] { WKPageGoBack(going.page); }) == !keeps);
+        Require(goingClient.questions == 1);
+        if (keeps) RequireText(going.ListText(), "0 2 can 0 1\nback none\ncurrent 'A' https://example.test/a https://example.test/a\n"
+                                                 "forward '\xe3\x81\x82' https://example.test/b https://example.test/b");
+        WKPageSetPageLoaderClient(going.page, nullptr);
+        RunUntilIdle();
+    }
+
     const Scene scene;
     scene.Restore(SavedThree());
     const RestoringClient client(scene, SavedThree(), true);
