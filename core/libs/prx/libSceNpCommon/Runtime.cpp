@@ -614,8 +614,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
         result = StreamNotify(ctx, cursor, got);
         if (result < 0) return result;
         if (got == 0) {
-            *read = total;
-            return 0;
+            return GuestCopyOut_nid_no_patch(read, &total, sizeof(total)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
         }
         total += got;
         cursor += got;
@@ -627,8 +626,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
     result = StreamNotify(ctx, &probe, got);
     if (result < 0) return result;
     if (got != 0) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
-    *read = size;
-    return 0;
+    return GuestCopyOut_nid_no_patch(read, &size, sizeof(size)) ? 0 : NP_ERROR_INVALID_ARGUMENT;
 }
 
 int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* skipped) {
@@ -638,7 +636,12 @@ int SkipAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t* 
         int result = StreamRead(self, handle, buffer, sizeof(buffer), &got);
         if (result >= 0 && got > sizeof(buffer)) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
         if (result >= 0) result = StreamNotify(ctx, buffer, got);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(got);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(got);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         if (result < 0) return result;
         if (got == 0) return 0;
     }
@@ -657,7 +660,7 @@ int ReadData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, st
         total += got;
     } while (got != 0 && total != size);
     if (result >= 0) result = total == size ? 0 : NP_ERROR_STREAM_SHORT;
-    if (read != nullptr) *read = total;
+    if (read != nullptr && !GuestCopyOut_nid_no_patch(read, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
@@ -667,7 +670,12 @@ int SkipData(NpStreamReader* self, void* handle, NpStreamCtx* ctx, std::int64_t 
     while (size >= 1) {
         std::size_t done = 0;
         result = ReadData(self, handle, ctx, buffer, std::min(static_cast<std::size_t>(size), sizeof(buffer)), &done);
-        if (skipped != nullptr) *skipped += static_cast<std::int64_t>(done);
+        if (skipped != nullptr) {
+            std::int64_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, skipped, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+            current += static_cast<std::int64_t>(done);
+            if (!GuestCopyOut_nid_no_patch(skipped, &current, sizeof(current))) return NP_ERROR_INVALID_ARGUMENT;
+        }
         size -= static_cast<std::int64_t>(done);
         if (result < 0) return result;
     }
@@ -703,7 +711,7 @@ int WriteData(NpStreamWriter* self, void* handle, NpStreamCtx* ctx, const void* 
         total += got;
     }
     if (result >= 0) result = 0;
-    if (written != nullptr) *written = total;
+    if (written != nullptr && !GuestCopyOut_nid_no_patch(written, &total, sizeof(total))) return NP_ERROR_INVALID_ARGUMENT;
     return result;
 }
 
@@ -715,8 +723,8 @@ void* const NpEventFlagVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9EventFlagD0Ev),
 };
 
-void RequireEventFlagInit(const NpEventFlagObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+void RequireEventFlagInit(const NpEventFlagObject* self, const char* function) {
+    if (self->state == 0) GuestFault_nid_no_patch(function);
 }
 
 NpAllocator GuestAllocator(const void* allocator, const char* function) {
@@ -2220,7 +2228,7 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERK16SceNpTitleSecret(NpTitleSecretObj
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1EPKvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
     const void* const* const vtable = &NpTitleSecretVtable[2];
     StoreObjectBytes(&self->vtable, &vtable, sizeof(vtable), __func__);
-    if (size != NP_TITLE_SECRET_SIZE) throw std::invalid_argument("sce::np::NpTitleSecret: the size is not 128");
+    if (size != NP_TITLE_SECRET_SIZE) GuestFault_nid_no_patch("sce::np::NpTitleSecret::NpTitleSecret");
     const auto secret = LoadSecret(data, __func__);
     StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
 }
@@ -2589,28 +2597,28 @@ void APS5_VABI _ZN3sce2np9EventFlag7DestroyEv(NpEventFlagObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag3SetEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Set: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Set");
     return NpResult(sceKernelSetEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4PollEmjPm(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Poll: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Poll");
     return NpResult(sceNpPollEventFlag(self->flag, pattern, mode, result));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag4WaitEmjPmj(NpEventFlagObject* self, std::uint64_t pattern, std::uint32_t mode, std::uint64_t* result, std::uint32_t usec) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Wait: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Wait");
     KernelUseconds timeout = usec;
     return sceNpWaitEventFlag(self->flag, pattern, mode, result, usec != 0 ? &timeout : nullptr);
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag5ClearEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Clear: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Clear");
     return NpResult(sceKernelClearEventFlag(self->flag, pattern));
 }
 
 int APS5_VABI _ZN3sce2np9EventFlag6CancelEm(NpEventFlagObject* self, std::uint64_t pattern) {
-    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel: the event flag is not initialized");
+    RequireEventFlagInit(self, "sce::np::EventFlag::Cancel");
     int waiting = 0;
     return sceNpCancelEventFlag(self->flag, pattern, &waiting);
 }
