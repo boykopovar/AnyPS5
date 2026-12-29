@@ -343,6 +343,7 @@ std::uint32_t ColorWriteMask(const Registers& context);
 VkFormat ColorTargetDccClearFormat(const ColorTarget& color);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
 std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice);
+std::uint64_t ColorSliceBytes(const ColorTarget& color);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
 
 struct ColorMetadataPass {
