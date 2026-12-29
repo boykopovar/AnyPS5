@@ -48,11 +48,11 @@ void AskForData(const void* frameRef, void* context, WKResultErrorFunction callb
     auto* loader = LoaderOf(*NKWebKit::Cast<NKWebKit::Frame>(frameRef, function));
     if (!callback) return;
     if (!loader) return callback(nullptr, ErrorWithoutAnswer().Get(), context);
-    loader->AskForCommittedDocument([context, callback, choose](bool isFromWebPage, const NKWebKit::DocumentLoad* document) {
-        const auto data = isFromWebPage ? NKWebKit::Make<NKWebKit::Data>(document ? choose(*document) : std::vector<std::uint8_t>()) : nullptr;
+    loader->AskForDocument(loader, [context, callback, choose](bool isFromWebPage, const NKWebKit::PageLoader::AskedDocument& document) {
+        const auto data = isFromWebPage ? NKWebKit::Make<NKWebKit::Data>(document.load ? choose(*document.load) : std::vector<std::uint8_t>()) : nullptr;
         const auto error = isFromWebPage ? nullptr : ErrorWithoutAnswer();
         callback(data.Get(), error.Get(), context);
-    });
+    }, false);
 }
 
 void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction callback, const char* function) {
@@ -61,18 +61,17 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
     page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback, false); }, function);
 }
 
-std::u16string SourceOf(const NKWebKit::DocumentLoad* document, const char* function) {
-    if (!document) return {};
-    const auto& decoded = document->content.decoded;
-    NKWebKit::RequireEncoding(decoded, document->settings, function);
+std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
+    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle] = document;
+    if (!load && !provisionalLoad) return {};
+    const auto& decoded = load ? load->content.decoded : emptyDocument;
+    NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
+    if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);
     return decoded.hasByteOrderMark ? u"\ufeff" + *decoded.text : *decoded.text;
 }
 
-using UserContent = NKWebKit::Retained<NKWebKit::Object>;
-
-std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, const UserContent& userContent, const char* function) {
+std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
-    const bool hasUserStyle = userContent && !static_cast<const NKWebKit::UserContentController&>(*userContent).userStyleSheets.empty();
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
     NKWebKit::RequireEncoding(document->content.decoded, document->settings, function);
     return NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*NKWebKit::Dom::DocumentElementOf(*document->content.document), false).impl);
@@ -93,13 +92,12 @@ void APS5_VABI WKPageGetContentsAsMHTMLData(const void* pageRef, void*, WKResult
 void APS5_VABI WKPageGetContentsAsString(const void* pageRef, void* context, WKResultErrorFunction callback) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     if (!callback) return;
-    const UserContent userContent = page->configuration ? page->configuration->userContentController : nullptr;
     auto* loader = page->loader.get();
-    if (loader && _ZN3WTF13isMainRunLoopEv() && loader->HasReadableWebPage()) ContentsOf(loader->ShownDocument(), userContent, __func__);
+    if (loader && _ZN3WTF13isMainRunLoopEv() && loader->HasReadableWebPage()) ContentsOf(loader->ShownDocument(), loader->HasUserStyle(), __func__);
     if (!loader) return AskForProfile(*page, context, callback, false);
-    loader->AskForDocument(loader, [context, callback, userContent](bool isFromWebPage, const NKWebKit::DocumentLoad* document) {
-        AnswerString(context, callback, ContentsOf(document, userContent, "WKPageGetContentsAsString"), isFromWebPage);
-    });
+    loader->AskForDocument(loader, [context, callback](bool isFromWebPage, const NKWebKit::PageLoader::AskedDocument& document) {
+        AnswerString(context, callback, ContentsOf(document.load.get(), document.hasUserStyle, "WKPageGetContentsAsString"), isFromWebPage);
+    }, true);
 }
 
 void APS5_VABI WKPageGetSamplingProfilerOutput(const void* pageRef, void* context, WKResultErrorFunction callback) {
@@ -121,9 +119,9 @@ void APS5_VABI WKPageGetSourceForFrame(const void* pageRef, const void* frameRef
     const auto* shown = LoaderOf(*NKWebKit::Cast<NKWebKit::Frame>(frameRef, __func__));
     if (!callback) return;
     if (!page->loader) return AskForProfile(*page, context, callback, false);
-    page->loader->AskForDocument(shown, [context, callback](bool isFromWebPage, const NKWebKit::DocumentLoad* document) {
+    page->loader->AskForDocument(shown, [context, callback](bool isFromWebPage, const NKWebKit::PageLoader::AskedDocument& document) {
         AnswerString(context, callback, SourceOf(document, "WKPageGetSourceForFrame"), isFromWebPage);
-    });
+    }, true);
 }
 
 void APS5_VABI WKPageRenderTreeExternalRepresentation(const void* pageRef, void* context, WKResultErrorFunction callback) {
