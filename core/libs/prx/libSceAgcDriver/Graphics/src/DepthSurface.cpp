@@ -5720,7 +5720,8 @@ bool stencilWrittenSinceBaseline(DepthSurface& surface, std::uint64_t begin, std
 bool stencilLeftToGuest(const DepthSurface& surface, const StorageTexture& mirror, std::uint64_t begin, std::size_t bytes) {
     const auto& stored = mirror.StoredUnits();
     if (std::find(stored.begin(), stored.end(), false) == stored.end()) return false;
-    return GuestMemory::CollectWritesUncached(begin, bytes) == 0u || !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, surface.stencilGeneration);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    return GuestMemory::CollectWrittenBlocks(begin, bytes, surface.stencilGeneration, written) == 0u || !written.empty() || !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, surface.stencilGeneration);
 }
 
 void storeStaleStencil(DepthSurface& surface) {
