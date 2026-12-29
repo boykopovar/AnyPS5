@@ -6,6 +6,7 @@
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +83,7 @@ struct ParserEnvironment {
     bool hasBrowsingContext{true};
     bool isScriptingEnabled{false};
     std::string caller;
+    std::function<void(const Document& document)> willRemoveBody{};
 };
 
 struct UnsupportedState {

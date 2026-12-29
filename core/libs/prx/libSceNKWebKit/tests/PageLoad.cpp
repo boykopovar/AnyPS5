@@ -702,6 +702,12 @@ void TestDocumentsThatStop() {
         {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
         {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
+        {"<p><meta http-equiv=refresh content='0;url=x'><frameset></frameset>", "the http-equiv refresh"},
+        {"<div><style>@import 'x';</style></div><frameset></frameset>", "the style text @import"},
+        {"<p><link rel=stylesheet href=x><frameset></frameset>", "the element link"},
+        {"<b><p><audio src=x></audio></b> <frameset></frameset>", "the element audio"},
+        {"<p><svg><image href=x /></svg><frameset></frameset>", "the element image"},
+        {"<p><title>a</title></p> <frameset></frameset>", "a title that a frameset removes"},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
@@ -709,6 +715,10 @@ void TestDocumentsThatStop() {
         scene.Turn();
         RequireEvents(scene, "");
     }
+    Scene scene("a frameset that replaces a body");
+    scene.Load("<title>x</title><div><p><b> </b><title>y</title><meta name=a content=b><link rel=icon href=x><style>p { color: red }</style><video></video></div><frameset></frameset>");
+    scene.Turn();
+    Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
 }
 
 void TestDocumentsThatNeedNothing() {
