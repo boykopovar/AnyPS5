@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -10,9 +11,9 @@
 
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+using ResourceRequestPrograms::ForEachRequestLayout;
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -42,18 +43,19 @@ static std::string Text(const String& value) {
     return std::string(static_cast<const char*>(value.impl->data), value.impl->length);
 }
 
-static HTTPHeaderMap& Headers(ResourceRequestBase& request) {
+static HTTPHeaderMap& Headers(auto& request) {
     return *reinterpret_cast<HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
-static ResourceRequestBase MakeRequest() {
-    ResourceRequestBase request = ResourceRequestBase();
+template<typename Request>
+static Request MakeRequest() {
+    Request request{};
     request.resourceRequestUpdated = true;
     request.platformRequestUpdated = true;
     return request;
 }
 
-static void Clear(ResourceRequestBase& request) {
+static void Clear(auto& request) {
     auto& map = Headers(request);
     while (map.common.size) _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&map, map.common.buffer[0].key);
     while (map.uncommon.size) {
@@ -65,8 +67,9 @@ static void Clear(ResourceRequestBase& request) {
     map = HTTPHeaderMap{};
 }
 
+template<typename Request>
 static void TestNamedSetAndGet() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto html = Make("text/html");
     auto json = Make("application/json");
     String htmlText(&html);
@@ -111,8 +114,9 @@ static void TestNamedSetAndGet() {
     Clear(request);
 }
 
+template<typename Request>
 static void TestAliases() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto referrer = Make("https://example.test/page");
     auto agent = Make("Agent/1.0");
     auto origin = Make("https://example.test");
@@ -145,8 +149,9 @@ static void TestAliases() {
     Require(referrer.refCount == 4 && agent.refCount == 4 && origin.refCount == 4);
 }
 
+template<typename Request>
 static void TestAdd() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto first = Make("gzip");
     auto second = Make("br");
     String firstText(&first);
@@ -180,8 +185,9 @@ static void TestAdd() {
     Require(first.refCount == 4 && second.refCount == 4);
 }
 
+template<typename Request>
 static void TestStringNames() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto knownName = Make("content-TYPE");
     auto customName = Make("X-Custom");
     auto customNameOtherCase = Make("x-custom");
@@ -226,8 +232,9 @@ static void TestStringNames() {
     Require(one.refCount == 4 && two.refCount == 4);
 }
 
+template<typename Request>
 static void TestLongReferrer() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     std::vector<char> characters(4097, 'a');
     StringImpl limit{4, 4096, characters.data(), 4};
     StringImpl tooLong{4, 4097, characters.data(), 4};
@@ -277,8 +284,9 @@ static void TestLongReferrer() {
     Clear(request);
 }
 
+template<typename Request>
 static void TestRefusals() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto valueImpl = Make("v");
     auto nameImpl = Make("X-Name");
     String value(&valueImpl);
@@ -327,11 +335,13 @@ static void TestRefusals() {
 }
 
 int main() {
-    TestNamedSetAndGet();
-    TestAliases();
-    TestAdd();
-    TestStringNames();
-    TestLongReferrer();
-    TestRefusals();
+    ForEachRequestLayout([]<typename Request>() {
+        TestNamedSetAndGet<Request>();
+        TestAliases<Request>();
+        TestAdd<Request>();
+        TestStringNames<Request>();
+        TestLongReferrer<Request>();
+        TestRefusals<Request>();
+    });
     return 0;
 }

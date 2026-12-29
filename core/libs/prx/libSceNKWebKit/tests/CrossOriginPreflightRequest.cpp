@@ -2,7 +2,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -94,7 +94,7 @@ struct Request {
         base.sameSiteDisposition = 2;
         base.priority = 2;
         base.requester = 4;
-        base.inspectorInitiatorNodeIdentifier = {true, 7};
+        ResourceRequestPrograms::SetNodeIdentifier(base, 7);
         base.allowCookies = true;
         base.resourceRequestUpdated = true;
         base.platformRequestUpdated = true;
@@ -108,6 +108,7 @@ struct Request {
         ReleaseHeaders(Map(base).common);
         ReleaseHeaders(Map(base).uncommon);
         NKWebKit::WtfAbi::Release(base.url.impl);
+        NKWebKit::WtfAbi::Release(base.firstPartyForCookies.impl);
     }
 
     Request& Set(const String& name, std::string_view value) {
@@ -137,6 +138,7 @@ struct Preflight {
         ReleaseHeaders(Map(base).common);
         ReleaseHeaders(Map(base).uncommon);
         NKWebKit::WtfAbi::Release(base.url.impl);
+        NKWebKit::WtfAbi::Release(base.firstPartyForCookies.impl);
     }
 
     std::string Headers() {
@@ -168,10 +170,13 @@ struct Preflight {
 static constexpr std::string_view kBasic = "Origin: https://example.com\nAccess-Control-Request-Method: PUT\n";
 
 static void TestFields() {
+    const bool sinceWebKit613 = !ResourceRequestPrograms::IsWebKit610();
     Request request;
     request.base.resourceRequestUpdated = false;
+    request.base.firstPartyForCookies = Parse("https://first.example/");
     const unsigned urlReferences = request.base.url.impl->refCount;
     const unsigned methodReferences = request.base.httpMethod.impl->refCount;
+    const unsigned firstPartyReferences = request.base.firstPartyForCookies.impl->refCount;
     {
         Preflight preflight(request);
         const auto& base = preflight.base;
@@ -179,7 +184,13 @@ static void TestFields() {
         Require(base.url.impl == request.base.url.impl && request.base.url.impl->refCount == urlReferences + 2);
         Require(std::memcmp(&base.url, &request.base.url, sizeof(URL)) == 0);
         Require(base.timeoutInterval == 0);
-        Require(base.firstPartyForCookies.impl == nullptr && base.firstPartyForCookies.bits == 0);
+        if (sinceWebKit613) {
+            Require(std::memcmp(&base.firstPartyForCookies, &request.base.firstPartyForCookies, sizeof(URL)) == 0);
+            Require(request.base.firstPartyForCookies.impl->refCount == firstPartyReferences + 2);
+        } else {
+            Require(base.firstPartyForCookies.impl == nullptr && base.firstPartyForCookies.bits == 0);
+        }
+        Require(!base.isAppInitiated);
         Require(Contents(base.httpMethod.impl) == "OPTIONS" && base.httpMethod.impl->refCount == 2 && (base.httpMethod.impl->hashAndFlags & 4));
         Require(base.initiatorIdentifier.impl == nullptr);
         Require(base.cachePartition.impl == NKWebKit::WtfAbi::EmptyStringImpl());
@@ -189,13 +200,16 @@ static void TestFields() {
         Require(base.responseContentDispositionEncodingFallbackArray.buffer == nullptr && base.responseContentDispositionEncodingFallbackArray.size == 0);
         Require(base.httpBody == nullptr);
         Require(base.cachePolicy == 0 && base.sameSiteDisposition == 0 && base.priority == 2 && base.requester == 0);
-        Require(!base.inspectorInitiatorNodeIdentifier.engaged);
+        Require(!ResourceRequestPrograms::NodeIdentifier(base));
         Require(!base.allowCookies && base.resourceRequestUpdated && !base.platformRequestUpdated);
         Require(base.resourceRequestBodyUpdated && !base.platformRequestBodyUpdated && !base.hiddenFromInspector && !base.isTopSite);
     }
     Require(request.base.url.impl->refCount == urlReferences);
     Require(request.base.httpMethod.impl->refCount == methodReferences);
     Require(Contents(request.base.httpMethod.impl) == "PUT" && request.base.timeoutInterval == 30 && request.base.allowCookies);
+
+    request.base.isAppInitiated = true;
+    Require(Preflight(request).base.isAppInitiated == sinceWebKit613);
 
     for (unsigned priority : {0u, 1u, 3u, 4u, 200u}) {
         Request other;
@@ -381,6 +395,7 @@ int main() {
         TestRequestHeaders();
         TestArguments();
     }
+    ProgramSdkVersion::Set(0x03000000u);
     std::puts("libSceNKWebKit CORS preflight request tests passed");
     return 0;
 }

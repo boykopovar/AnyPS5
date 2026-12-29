@@ -1,13 +1,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
+using ResourceRequestPrograms::ForEachRequestLayout;
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -25,8 +26,9 @@ static URL MakeURL(StringImpl* impl, unsigned bits) {
     return URL{impl, bits, 7, 7, 7, 8, 8, 9, 9};
 }
 
+template<typename Request>
 static void TestURL() {
-    ResourceRequestBase request = ResourceRequestBase();
+    Request request = Request();
     request.resourceRequestUpdated = true;
     Require(_ZNK7WebCore19ResourceRequestBase6isNullEv(&request));
     Require(_ZNK7WebCore19ResourceRequestBase7isEmptyEv(&request));
@@ -60,8 +62,9 @@ static void TestURL() {
     Require(_ZNK7WebCore19ResourceRequestBase7isEmptyEv(&request));
 }
 
+template<typename Request>
 static void TestFirstParty() {
-    ResourceRequestBase request = ResourceRequestBase();
+    Request request = Request();
     request.resourceRequestUpdated = true;
     auto first = Make("http://a/");
     auto same = Make("http://a/");
@@ -85,8 +88,9 @@ static void TestFirstParty() {
     Require(request.url.impl == nullptr);
 }
 
+template<typename Request>
 static void TestMethod() {
-    ResourceRequestBase request = ResourceRequestBase();
+    Request request = Request();
     request.resourceRequestUpdated = true;
     auto get = Make("GET");
     auto post = Make("POST");
@@ -111,8 +115,9 @@ static void TestMethod() {
     request.httpMethod.impl = nullptr;
 }
 
+template<typename Request>
 static void TestScalars() {
-    ResourceRequestBase request = ResourceRequestBase();
+    Request request = Request();
     request.resourceRequestUpdated = true;
     request.timeoutInterval = 12.5;
     Require(_ZNK7WebCore19ResourceRequestBase15timeoutIntervalEv(&request) == 12.5);
@@ -169,10 +174,12 @@ static void TestDefaultTimeout() {
 }
 
 int main() {
-    TestURL();
-    TestFirstParty();
-    TestMethod();
-    TestScalars();
+    ForEachRequestLayout([]<typename Request>() {
+        TestURL<Request>();
+        TestFirstParty<Request>();
+        TestMethod<Request>();
+        TestScalars<Request>();
+    });
     TestDefaultTimeout();
     return 0;
 }

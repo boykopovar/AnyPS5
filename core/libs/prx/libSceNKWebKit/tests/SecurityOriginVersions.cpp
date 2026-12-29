@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginData;
@@ -436,9 +437,10 @@ void TestAllowlist(const Form& form) {
     Require(!displaysLocal());
 }
 
+template<typename Request>
 void TestReferrers(const Form& form) {
     const bool is610 = form.webKit == 610;
-    ResourceRequestBase request = ResourceRequestBase();
+    Request request = Request();
     request.resourceRequestUpdated = true;
     const auto referrer = [&] { return Narrow(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)); };
     const auto set = [&](const std::string& text) {
@@ -480,7 +482,9 @@ int main() {
         TestStorage(*form);
         TestSchemesAndHosts(*form);
         TestAllowlist(*form);
-        TestReferrers(*form);
+        if (form->webKit == 616) TestReferrers<ResourceRequestBase>(*form);
+        else TestReferrers<LegacyResourceRequestBase>(*form);
     }
+    ProgramSdkVersion::Set(0);
     return 0;
 }

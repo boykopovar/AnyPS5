@@ -290,6 +290,11 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     preflightRequest.httpMethod = Concatenate({Literal("OPTIONS")});
     preflightRequest.cachePartition = String(NKWebKit::WtfAbi::EmptyStringImpl());
     preflightRequest.priority = request->priority;
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) {
+        preflightRequest.firstPartyForCookies = request->firstPartyForCookies;
+        if (preflightRequest.firstPartyForCookies.impl) preflightRequest.firstPartyForCookies.impl->refCount += 2;
+        preflightRequest.isAppInitiated = request->isAppInitiated;
+    }
     preflightRequest.resourceRequestUpdated = true;
     preflightRequest.resourceRequestBodyUpdated = true;
     auto& headers = reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap&>(preflightRequest.httpHeaderFields);

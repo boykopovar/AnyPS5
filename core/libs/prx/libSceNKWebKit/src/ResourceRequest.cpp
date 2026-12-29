@@ -38,9 +38,13 @@
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
+#include "prx/libSceNKWebKit/src/NetworkValueAbi.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
@@ -51,6 +55,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace NKWebKit::WebCoreAbi {
@@ -151,21 +156,13 @@ private:
 
 static_assert(sizeof(NKWebKit::WtfAbi::StringImpl) == 24);
 
-GuestWriteRef<ResourceRequestBase> CheckedWrite(ResourceRequestBase* self, const char* function) {
-    return GuestWriteRef<ResourceRequestBase>(self, function, "null WebCore::ResourceRequestBase");
+template<typename Request>
+GuestWriteRef<Request> CheckedWrite(Request* self, const char* function) {
+    return GuestWriteRef<Request>(self, function, "null WebCore::ResourceRequestBase");
 }
 
-const ResourceRequestBase& CheckedRead(const ResourceRequestBase* self, const char* function) {
-    if (!self) throw std::invalid_argument("null WebCore::ResourceRequestBase");
-    RequireReadableGuestBytes(self, sizeof(*self), function);
-    return *self;
-}
-
-GuestWriteRef<LegacyResourceRequestBase> CheckedWrite(LegacyResourceRequestBase* self, const char* function) {
-    return GuestWriteRef<LegacyResourceRequestBase>(self, function, "null WebCore::ResourceRequestBase");
-}
-
-const LegacyResourceRequestBase& CheckedRead(const LegacyResourceRequestBase* self, const char* function) {
+template<typename Request>
+const Request& CheckedRead(const Request* self, const char* function) {
     if (!self) throw std::invalid_argument("null WebCore::ResourceRequestBase");
     RequireReadableGuestBytes(self, sizeof(*self), function);
     return *self;
@@ -187,16 +184,40 @@ const String& CheckedRead(const String* string, const char* function) {
     return *string;
 }
 
-void UpdateResourceRequest(const ResourceRequestBase& request) {
+void UpdateResourceRequest(const auto& request) {
     if (!request.resourceRequestUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
 }
 
-void UpdateResourceRequest(const LegacyResourceRequestBase& request) {
-    if (!request.resourceRequestUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceRequest is not implemented");
-}
-
-void UpdateResourceRequestBody(const ResourceRequestBase& request) {
+void UpdateResourceRequestBody(const auto& request) {
     if (!request.resourceRequestBodyUpdated) throw std::logic_error("WebCore::ResourceRequest::doUpdateResourceHTTPBody is not implemented");
+}
+
+template<typename Self, typename Operation>
+decltype(auto) WithRequest(Self* self, const char* function, Operation operation) {
+    return NKWebKit::WithProgramLayout<LegacyResourceRequestBase, LegacyResourceRequestBase, ResourceRequestBase>([&]<typename Request>(std::type_identity<Request>) -> decltype(auto) {
+        if constexpr (std::is_const_v<Self>) {
+            return operation(CheckedRead(static_cast<const Request*>(self), function));
+        } else {
+            const auto access = CheckedWrite(static_cast<Request*>(self), function);
+            return operation(access.Ref());
+        }
+    });
+}
+
+template<typename Operation>
+decltype(auto) WithUpdatedRequest(const void* self, const char* function, Operation operation) {
+    return WithRequest(self, function, [&](const auto& request) -> decltype(auto) {
+        UpdateResourceRequest(request);
+        return operation(request);
+    });
+}
+
+template<typename Operation>
+void ChangeRequest(void* self, const char* function, Operation operation) {
+    WithRequest(self, function, [&](auto& request) {
+        UpdateResourceRequest(request);
+        operation(request);
+    });
 }
 
 void Assign(String& target, const String& source, const char* function = "WebCore::ResourceRequestBase") {
@@ -241,11 +262,11 @@ using HTTPHeaderName = NKWebKit::HttpAbi::ProgramHeaderName;
 static_assert(sizeof(NKWebKit::WebCoreAbi::HTTPHeaderMap) == sizeof(NKWebKit::HttpAbi::HTTPHeaderMap));
 static_assert(alignof(NKWebKit::WebCoreAbi::HTTPHeaderMap) == alignof(NKWebKit::HttpAbi::HTTPHeaderMap));
 
-NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(ResourceRequestBase& request) {
+NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(auto& request) {
     return *reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
-const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const ResourceRequestBase& request) {
+const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const auto& request) {
     return *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
@@ -370,7 +391,7 @@ void AssignIsolatedHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& target, const NKW
     copy.uncommon = {};
 }
 
-void SetFallbackArray(ResourceRequestBase& request, const String* first, const String* second, const String* third, const char* function) {
+void SetFallbackArray(auto& request, const String* first, const String* second, const String* third, const char* function) {
     if (!first || !second || !third) throw std::invalid_argument("null WTF::String");
     const auto& firstValue = CheckedRead(first, function);
     const auto& secondValue = CheckedRead(second, function);
@@ -486,7 +507,7 @@ void UpdateHeader(NKWebKit::HttpAbi::HTTPHeaderMap& map, const String& name, con
     else _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&map, name, value);
 }
 
-bool RemoveHeaders(NKWebKit::HttpAbi::HTTPHeaderMap& map, std::initializer_list<HTTPHeaderName> names, const char* function) {
+bool RemoveHeaders(NKWebKit::HttpAbi::HTTPHeaderMap& map, std::initializer_list<NKWebKit::HttpAbi::HTTPHeaderName> names, const char* function) {
     StringScopes scopes(function);
     for (const auto name : names) {
         const auto index = FindHeader(map, name, function);
@@ -499,19 +520,27 @@ bool RemoveHeaders(NKWebKit::HttpAbi::HTTPHeaderMap& map, std::initializer_list<
     return removed;
 }
 
-String HeaderField(const ResourceRequestBase* self, HTTPHeaderName name, const char* function) {
-    const auto& request = CheckedRead(self, function);
-    UpdateResourceRequest(request);
-    return GetHeader(HeaderFields(request), name, function);
+String HeaderField(const void* self, HTTPHeaderName name, const char* function) {
+    return WithUpdatedRequest(self, function, [&](const auto& request) { return GetHeader(HeaderFields(request), name, function); });
 }
 
-void SetHeaderField(ResourceRequestBase* self, HTTPHeaderName name, const String* value, bool add, const char* function) {
-    auto reqAccess = CheckedWrite(self, function);
-    auto& request = reqAccess.Ref();
-    const auto& text = CheckedRead(value, function);
-    UpdateResourceRequest(request);
-    UpdateHeader(HeaderFields(request), name, text, add, function);
-    request.platformRequestUpdated = false;
+void SetHeaderField(void* self, HTTPHeaderName name, const String* value, bool add, const char* function) {
+    WithRequest(self, function, [&](auto& request) {
+        const auto& text = CheckedRead(value, function);
+        UpdateResourceRequest(request);
+        UpdateHeader(HeaderFields(request), name, text, add, function);
+        request.platformRequestUpdated = false;
+    });
+}
+
+void SetHeaderField(void* self, const String* name, const String* value, bool add, const char* function) {
+    WithRequest(self, function, [&](auto& request) {
+        const auto& key = CheckedRead(name, function);
+        const auto& text = CheckedRead(value, function);
+        UpdateResourceRequest(request);
+        UpdateHeader(HeaderFields(request), key, text, add, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
 bool EqualHeaderMaps(const NKWebKit::HttpAbi::HTTPHeaderMap& left, const NKWebKit::HttpAbi::HTTPHeaderMap& right, const char* function) {
@@ -575,7 +604,7 @@ void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, StringScopes& scopes
     }
 }
 
-void SetHTTPBody(ResourceRequestBase& request, NKWebKit::WebCoreAbi::FormData* adopted, const char* function) {
+void SetHTTPBody(auto& request, NKWebKit::WebCoreAbi::FormData* adopted, const char* function) {
     UpdateResourceRequest(request);
     auto* previous = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
     StringScopes releaseAccess(function);
@@ -648,7 +677,52 @@ bool FormDataElementsEqual(const NKWebKit::WebCoreAbi::FormData& left, const NKW
     return true;
 }
 
-void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, const char* function) {
+template<typename Request>
+bool EqualRequests(const Request& first, const Request& second, const char* function) {
+    UpdateResourceRequest(first);
+    UpdateResourceRequest(second);
+    ValidateGuestStringImpl(first.url.impl, function);
+    ValidateGuestStringImpl(second.url.impl, function);
+    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.url.impl, second.url.impl)) return false;
+    if (first.cachePolicy != second.cachePolicy) return false;
+    if (first.timeoutInterval != second.timeoutInterval) return false;
+    ValidateGuestStringImpl(first.firstPartyForCookies.impl, function);
+    ValidateGuestStringImpl(second.firstPartyForCookies.impl, function);
+    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.firstPartyForCookies.impl, second.firstPartyForCookies.impl)) return false;
+    if ((first.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite) != (second.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite)) return false;
+    if (first.isTopSite != second.isTopSite) return false;
+    ValidateGuestStringImpl(first.httpMethod.impl, function);
+    ValidateGuestStringImpl(second.httpMethod.impl, function);
+    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.httpMethod.impl, second.httpMethod.impl)) return false;
+    if (first.allowCookies != second.allowCookies) return false;
+    if (first.priority != second.priority) return false;
+    if (first.requester != second.requester) return false;
+    UpdateResourceRequestBody(first);
+    UpdateResourceRequestBody(second);
+    if (first.httpBody != second.httpBody) {
+        if (!first.httpBody || !second.httpBody) return false;
+        const auto* leftBody = CheckedFormData(first.httpBody, function);
+        const auto* rightBody = CheckedFormData(second.httpBody, function);
+        if (!FormDataElementsEqual(*leftBody, *rightBody, function)) return false;
+    }
+    return EqualHeaderMaps(HeaderFields(first), HeaderFields(second), function);
+}
+
+bool HasNodeIdentifier(const std::optional<int>& identifier) {
+    return identifier.has_value();
+}
+
+bool HasNodeIdentifier(const NKWebKit::WebCoreAbi::LegacyOptionalInt32& identifier) {
+    const unsigned engagedByte = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 ? 0 : 4;
+    return identifier.bytes[engagedByte];
+}
+
+bool HasAppInitiatedFlag() {
+    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610;
+}
+
+template<typename Request>
+void SetIsolatedCopy(Request& to, const Request& from, const char* function) {
     UpdateResourceRequest(from);
     ValidateGuestStringImpl(from.url.impl, function);
     ValidateGuestStringImpl(from.firstPartyForCookies.impl, function);
@@ -695,7 +769,7 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
     }
     to.requester = from.requester;
     AssignIsolatedString(to.initiatorIdentifier, initiator);
-    if (from.inspectorInitiatorNodeIdentifier) to.inspectorInitiatorNodeIdentifier = from.inspectorInitiatorNodeIdentifier;
+    if (HasNodeIdentifier(from.inspectorInitiatorNodeIdentifier)) to.inspectorInitiatorNodeIdentifier = from.inspectorInitiatorNodeIdentifier;
     if (from.sameSiteDisposition != static_cast<std::uint8_t>(NKWebKit::WebCoreAbi::Unspecified) && to.sameSiteDisposition != from.sameSiteDisposition) {
         to.sameSiteDisposition = from.sameSiteDisposition;
         to.platformRequestUpdated = false;
@@ -734,17 +808,19 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
         to.allowCookies = from.allowCookies;
         to.platformRequestUpdated = false;
     }
-    if (to.isAppInitiated != from.isAppInitiated) {
+    if (HasAppInitiatedFlag() && to.isAppInitiated != from.isAppInitiated) {
         to.isAppInitiated = from.isAppInitiated;
         to.platformRequestUpdated = false;
     }
-    if (to.privacyProxyFailClosedForUnreachableNonMainHosts != from.privacyProxyFailClosedForUnreachableNonMainHosts) {
-        to.privacyProxyFailClosedForUnreachableNonMainHosts = from.privacyProxyFailClosedForUnreachableNonMainHosts;
-        to.platformRequestUpdated = false;
-    }
-    if (to.useAdvancedPrivacyProtections != from.useAdvancedPrivacyProtections) {
-        to.useAdvancedPrivacyProtections = from.useAdvancedPrivacyProtections;
-        to.platformRequestUpdated = false;
+    if constexpr (requires { to.privacyProxyFailClosedForUnreachableNonMainHosts; }) {
+        if (to.privacyProxyFailClosedForUnreachableNonMainHosts != from.privacyProxyFailClosedForUnreachableNonMainHosts) {
+            to.privacyProxyFailClosedForUnreachableNonMainHosts = from.privacyProxyFailClosedForUnreachableNonMainHosts;
+            to.platformRequestUpdated = false;
+        }
+        if (to.useAdvancedPrivacyProtections != from.useAdvancedPrivacyProtections) {
+            to.useAdvancedPrivacyProtections = from.useAdvancedPrivacyProtections;
+            to.platformRequestUpdated = false;
+        }
     }
 }
 
@@ -752,212 +828,180 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
 
 extern "C" {
 
-const URL& APS5_VABI _ZNK7WebCore19ResourceRequestBase3urlEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.url;
+const URL& APS5_VABI _ZNK7WebCore19ResourceRequestBase3urlEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) -> const URL& { return request.url; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase6setURLERKN3WTF3URLE(ResourceRequestBase* self, const URL* url) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& value = CheckedRead(url, __func__);
-    UpdateResourceRequest(request);
-    Assign(request.url, value, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase6setURLERKN3WTF3URLE(void* self, const URL* url) {
+    WithRequest(self, __func__, [&, function = __func__](auto& request) {
+        const auto& value = CheckedRead(url, function);
+        UpdateResourceRequest(request);
+        Assign(request.url, value, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase6isNullEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return !request.url.impl;
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase6isNullEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) { return !request.url.impl; });
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase7isEmptyEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    ValidateGuestStringImpl(request.url.impl, __func__);
-    return !request.url.impl || !request.url.impl->length;
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase7isEmptyEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [function = __func__](const auto& request) {
+        ValidateGuestStringImpl(request.url.impl, function);
+        return !request.url.impl || !request.url.impl->length;
+    });
 }
 
-const URL& APS5_VABI _ZNK7WebCore19ResourceRequestBase20firstPartyForCookiesEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.firstPartyForCookies;
+const URL& APS5_VABI _ZNK7WebCore19ResourceRequestBase20firstPartyForCookiesEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) -> const URL& { return request.firstPartyForCookies; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase23setFirstPartyForCookiesERKN3WTF3URLE(ResourceRequestBase* self, const URL* url) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& value = CheckedRead(url, __func__);
-    UpdateResourceRequest(request);
-    ValidateGuestStringImpl(request.firstPartyForCookies.impl, __func__);
-    if (Equal(request.firstPartyForCookies, value)) return;
-    Assign(request.firstPartyForCookies, value, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase23setFirstPartyForCookiesERKN3WTF3URLE(void* self, const URL* url) {
+    WithRequest(self, __func__, [&, function = __func__](auto& request) {
+        const auto& value = CheckedRead(url, function);
+        UpdateResourceRequest(request);
+        ValidateGuestStringImpl(request.firstPartyForCookies.impl, function);
+        if (Equal(request.firstPartyForCookies, value)) return;
+        Assign(request.firstPartyForCookies, value, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-const String& APS5_VABI _ZNK7WebCore19ResourceRequestBase10httpMethodEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.httpMethod;
+const String& APS5_VABI _ZNK7WebCore19ResourceRequestBase10httpMethodEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) -> const String& { return request.httpMethod; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase13setHTTPMethodERKN3WTF6StringE(ResourceRequestBase* self, const String* method) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& value = CheckedRead(method, __func__);
-    UpdateResourceRequest(request);
-    ValidateGuestStringImpl(request.httpMethod.impl, __func__);
-    if (Equal(request.httpMethod, value)) return;
-    Assign(request.httpMethod, value, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase13setHTTPMethodERKN3WTF6StringE(void* self, const String* method) {
+    WithRequest(self, __func__, [&, function = __func__](auto& request) {
+        const auto& value = CheckedRead(method, function);
+        UpdateResourceRequest(request);
+        ValidateGuestStringImpl(request.httpMethod.impl, function);
+        if (Equal(request.httpMethod, value)) return;
+        Assign(request.httpMethod, value, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(const ResourceRequestBase* self, HTTPHeaderName name) {
+String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(const void* self, HTTPHeaderName name) {
     return HeaderField(self, name, __func__);
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(const ResourceRequestBase* self, HTTPHeaderName name) {
-    const auto& headers = HeaderFields(CheckedRead(self, __func__));
-    return FindHeader(headers, name, __func__) != headers.common.size;
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(const void* self, HTTPHeaderName name) {
+    return WithRequest(self, __func__, [&, function = __func__](const auto& request) {
+        const auto& headers = HeaderFields(request);
+        return FindHeader(headers, name, function) != headers.common.size;
+    });
 }
 
-String APS5_VABI _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(const ResourceRequestBase* self) {
+String APS5_VABI _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(const void* self) {
     return HeaderField(self, HTTPHeaderName::Referer, __func__);
 }
 
-String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(const ResourceRequestBase* self) {
+String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(const void* self) {
     return HeaderField(self, HTTPHeaderName::ContentType, __func__);
 }
 
-String APS5_VABI _ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(const ResourceRequestBase* self) {
+String APS5_VABI _ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(const void* self) {
     return HeaderField(self, HTTPHeaderName::UserAgent, __func__);
 }
 
-String APS5_VABI _ZNK7WebCore19ResourceRequestBase10httpOriginEv(const ResourceRequestBase* self) {
+String APS5_VABI _ZNK7WebCore19ResourceRequestBase10httpOriginEv(const void* self) {
     return HeaderField(self, HTTPHeaderName::Origin, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceRequestBase* self, HTTPHeaderName name, const String* value) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(void* self, HTTPHeaderName name, const String* value) {
     SetHeaderField(self, name, value, false, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(ResourceRequestBase* self, const String* name, const String* value) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& key = CheckedRead(name, __func__);
-    const auto& text = CheckedRead(value, __func__);
-    UpdateResourceRequest(request);
-    UpdateHeader(HeaderFields(request), key, text, false, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(void* self, const String* name, const String* value) {
+    SetHeaderField(self, name, value, false, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceRequestBase* self, HTTPHeaderName name, const String* value) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(void* self, HTTPHeaderName name, const String* value) {
     SetHeaderField(self, name, value, true, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(ResourceRequestBase* self, const String* name, const String* value) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& key = CheckedRead(name, __func__);
-    const auto& text = CheckedRead(value, __func__);
-    UpdateResourceRequest(request);
-    UpdateHeader(HeaderFields(request), key, text, true, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(void* self, const String* name, const String* value) {
+    SetHeaderField(self, name, value, true, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(ResourceRequestBase* self, HTTPHeaderName name, const String* value) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    const auto& text = CheckedRead(value, __func__);
-    UpdateResourceRequest(request);
-    auto& headers = HeaderFields(request);
-    if (FindHeader(headers, name, __func__) != headers.common.size) return;
-    UpdateHeader(headers, name, text, false, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(void* self, HTTPHeaderName name, const String* value) {
+    WithRequest(self, __func__, [&, function = __func__](auto& request) {
+        const auto& text = CheckedRead(value, function);
+        UpdateResourceRequest(request);
+        auto& headers = HeaderFields(request);
+        if (FindHeader(headers, name, function) != headers.common.size) return;
+        UpdateHeader(headers, name, text, false, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(ResourceRequestBase* self, const String* referrer) {
-    CheckedRead(self, __func__);
+void APS5_VABI _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(void* self, const String* referrer) {
+    WithRequest(static_cast<const void*>(self), __func__, [](const auto&) {});
     const auto& text = CheckedRead(referrer, __func__);
     if (!text.impl || text.impl->length <= kMaxReferrerLength) return SetHeaderField(self, HTTPHeaderName::Referer, referrer, false, __func__);
     if (const auto origin = OriginOfLongReferrer(text)) SetHeaderField(self, HTTPHeaderName::Referer, &*origin, false, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(ResourceRequestBase* self, const String* userAgent) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(void* self, const String* userAgent) {
     SetHeaderField(self, HTTPHeaderName::UserAgent, userAgent, false, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(ResourceRequestBase* self, const String* contentType) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(void* self, const String* contentType) {
     SetHeaderField(self, HTTPHeaderName::ContentType, contentType, false, __func__);
 }
 
-double APS5_VABI _ZNK7WebCore19ResourceRequestBase15timeoutIntervalEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.timeoutInterval;
+double APS5_VABI _ZNK7WebCore19ResourceRequestBase15timeoutIntervalEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) { return request.timeoutInterval; });
 }
 
-std::uint8_t APS5_VABI _ZNK7WebCore19ResourceRequestBase11cachePolicyEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.cachePolicy;
+std::uint8_t APS5_VABI _ZNK7WebCore19ResourceRequestBase11cachePolicyEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) { return request.cachePolicy; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase14setCachePolicyENS_26ResourceRequestCachePolicyE(ResourceRequestBase* self, std::uint8_t cachePolicy) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    if (request.cachePolicy == cachePolicy) return;
-    request.cachePolicy = cachePolicy;
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase14setCachePolicyENS_26ResourceRequestCachePolicyE(void* self, std::uint8_t cachePolicy) {
+    ChangeRequest(self, __func__, [&](auto& request) {
+        if (request.cachePolicy == cachePolicy) return;
+        request.cachePolicy = cachePolicy;
+        request.platformRequestUpdated = false;
+    });
 }
 
-std::uint8_t APS5_VABI _ZNK7WebCore19ResourceRequestBase8priorityEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.priority;
+std::uint8_t APS5_VABI _ZNK7WebCore19ResourceRequestBase8priorityEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) { return request.priority; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase11setPriorityENS_20ResourceLoadPriorityE(ResourceRequestBase* self, std::uint8_t priority) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    if (request.priority == priority) return;
-    request.priority = priority;
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase11setPriorityENS_20ResourceLoadPriorityE(void* self, std::uint8_t priority) {
+    ChangeRequest(self, __func__, [&](auto& request) {
+        if (request.priority == priority) return;
+        request.priority = priority;
+        request.platformRequestUpdated = false;
+    });
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase10isSameSiteEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite;
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase10isSameSiteEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) { return request.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase13setIsSameSiteEb(ResourceRequestBase* self, bool isSameSite) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    auto disposition = isSameSite ? NKWebKit::WebCoreAbi::SameSite : NKWebKit::WebCoreAbi::CrossSite;
-    if (request.sameSiteDisposition == disposition) return;
-    request.sameSiteDisposition = disposition;
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase13setIsSameSiteEb(void* self, bool isSameSite) {
+    ChangeRequest(self, __func__, [&](auto& request) {
+        auto disposition = isSameSite ? NKWebKit::WebCoreAbi::SameSite : NKWebKit::WebCoreAbi::CrossSite;
+        if (request.sameSiteDisposition == disposition) return;
+        request.sameSiteDisposition = disposition;
+        request.platformRequestUpdated = false;
+    });
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9isTopSiteEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return request.isTopSite;
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9isTopSiteEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) -> bool { return request.isTopSite; });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase12setIsTopSiteEb(ResourceRequestBase* self, bool isTopSite) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    if (request.isTopSite == isTopSite) return;
-    request.isTopSite = isTopSite;
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase12setIsTopSiteEb(void* self, bool isTopSite) {
+    ChangeRequest(self, __func__, [&](auto& request) {
+        if (request.isTopSite == isTopSite) return;
+        request.isTopSite = isTopSite;
+        request.platformRequestUpdated = false;
+    });
 }
 
 double APS5_VABI _ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv() {
@@ -968,36 +1012,32 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase25setDefaultTimeoutIntervalEd(dou
     defaultTimeoutInterval = timeoutInterval;
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::ContentType}, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase20clearHTTPContentTypeEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        RemoveHeaders(HeaderFields(request), {HTTPHeaderName::ContentType}, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    if (!RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Authorization}, __func__)) return;
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase22clearHTTPAuthorizationEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        if (!RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Authorization}, function)) return;
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Origin}, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase15clearHTTPOriginEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Origin}, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    RemoveHeaders(HeaderFields(request),
-        {HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince}, __func__);
+void APS5_VABI _ZN7WebCore19ResourceRequestBase17makeUnconditionalEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        RemoveHeaders(HeaderFields(request),
+            {HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince}, function);
+    });
 }
 
 void APS5_VABI WKURLRequestSetDefaultTimeoutInterval(double timeoutInterval) {
@@ -1032,12 +1072,11 @@ String APS5_VABI _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldERKN3WTF6Stri
     return GetHeader(reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap&>(request.httpHeaderFields), key, __func__);
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase12clearPurposeEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Purpose}, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase12clearPurposeEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Purpose}, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
 String APS5_VABI _ZN7WebCore19ResourceRequestBase13partitionNameERKN3WTF6StringE(const String* domain) {
@@ -1051,148 +1090,125 @@ String APS5_VABI _ZN7WebCore19ResourceRequestBase13partitionNameERKN3WTF6StringE
     return highLevel;
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Referer}, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase17clearHTTPReferrerEv(void* self) {
+    ChangeRequest(self, __func__, [function = __func__](auto& request) {
+        RemoveHeaders(HeaderFields(request), {HTTPHeaderName::Referer}, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    UpdateResourceRequest(request);
-    if (!(request.url.passwordEnd > request.url.userStart)) return;
-    _ZN3WTF3URL17removeCredentialsEv(&request.url);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase17removeCredentialsEv(void* self) {
+    ChangeRequest(self, __func__, [](auto& request) {
+        if (!(request.url.passwordEnd > request.url.userStart)) return;
+        _ZN3WTF3URL17removeCredentialsEv(&request.url);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(ResourceRequestBase* self, const ResourceRequestBase* other) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    const auto& source = CheckedRead(other, __func__);
-    SetIsolatedCopy(reqAccess.Ref(), source, __func__);
+void APS5_VABI _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(void* self, const void* other) {
+    WithRequest(self, __func__, [&, function = __func__]<typename Request>(Request& request) {
+        SetIsolatedCopy(request, CheckedRead(static_cast<const Request*>(other), function), function);
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase17setCachePartitionERKN3WTF6StringE(ResourceRequestBase*, const String*) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase17setCachePartitionERKN3WTF6StringE(void*, const String*) {
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(ResourceRequestBase* self, NKWebKit::WebCoreAbi::HTTPHeaderMap* headerFields) {
+void APS5_VABI _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(void* self, NKWebKit::WebCoreAbi::HTTPHeaderMap* headerFields) {
     if (!self) throw std::invalid_argument("null WebCore::ResourceRequestBase");
     if (!headerFields) throw std::invalid_argument("null WebCore::HTTPHeaderMap");
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    GuestWriteRef<NKWebKit::HttpAbi::HTTPHeaderMap> sourceAccess(
-        reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(headerFields), __func__, "null WebCore::HTTPHeaderMap");
-    auto& source = sourceAccess.Ref();
-    ValidateVector(source.common, __func__);
-    ValidateVector(source.uncommon, __func__);
-    UpdateResourceRequest(request);
-    ReleaseHeaderMap(HeaderFields(request), __func__);
-    auto& map = HeaderFields(request);
-    map.common = std::move(source.common);
-    map.uncommon = std::move(source.uncommon);
-    source.common = {};
-    source.uncommon = {};
-    request.platformRequestUpdated = false;
+    WithRequest(self, __func__, [&, function = __func__](auto& request) {
+        GuestWriteRef<NKWebKit::HttpAbi::HTTPHeaderMap> sourceAccess(
+            reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(headerFields), function, "null WebCore::HTTPHeaderMap");
+        auto& source = sourceAccess.Ref();
+        ValidateVector(source.common, function);
+        ValidateVector(source.uncommon, function);
+        UpdateResourceRequest(request);
+        ReleaseHeaderMap(HeaderFields(request), function);
+        auto& map = HeaderFields(request);
+        map.common = std::move(source.common);
+        map.uncommon = std::move(source.uncommon);
+        source.common = {};
+        source.uncommon = {};
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(ResourceRequestBase* self) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    auto& request = reqAccess.Ref();
-    auto& headers = HeaderFields(request);
-    if (FindHeader(headers, HTTPHeaderName::Referer, __func__) == headers.common.size) return;
-    UpdateResourceRequest(request);
-    const String referrer = GetHeader(headers, HTTPHeaderName::Referer, __func__);
-    const String origin = NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(referrer);
-    UpdateHeader(headers, HTTPHeaderName::Referer, origin, false, __func__);
-    request.platformRequestUpdated = false;
+void APS5_VABI _ZN7WebCore19ResourceRequestBase37setExistingHTTPReferrerToOriginStringEv(void* self) {
+    WithRequest(self, __func__, [function = __func__](auto& request) {
+        auto& headers = HeaderFields(request);
+        if (FindHeader(headers, HTTPHeaderName::Referer, function) == headers.common.size) return;
+        UpdateResourceRequest(request);
+        const String referrer = GetHeader(headers, HTTPHeaderName::Referer, function);
+        const String origin = NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(referrer);
+        UpdateHeader(headers, HTTPHeaderName::Referer, origin, false, function);
+        request.platformRequestUpdated = false;
+    });
 }
 
-void APS5_VABI _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(ResourceRequestBase* self, const String* first, const String* second, const String* third) {
-    auto reqAccess = CheckedWrite(self, __func__);
-    SetFallbackArray(reqAccess.Ref(), first, second, third, __func__);
+void APS5_VABI _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(void* self, const String* first, const String* second, const String* third) {
+    WithRequest(self, __func__, [&, function = __func__](auto& request) { SetFallbackArray(request, first, second, third, function); });
 }
 
-bool APS5_VABI _ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(const ResourceRequestBase* left, const ResourceRequestBase* right) {
-    const auto& first = CheckedRead(left, __func__);
-    const auto& second = CheckedRead(right, __func__);
-    UpdateResourceRequest(first);
-    UpdateResourceRequest(second);
-    ValidateGuestStringImpl(first.url.impl, __func__);
-    ValidateGuestStringImpl(second.url.impl, __func__);
-    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.url.impl, second.url.impl)) return false;
-    if (first.cachePolicy != second.cachePolicy) return false;
-    if (first.timeoutInterval != second.timeoutInterval) return false;
-    ValidateGuestStringImpl(first.firstPartyForCookies.impl, __func__);
-    ValidateGuestStringImpl(second.firstPartyForCookies.impl, __func__);
-    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.firstPartyForCookies.impl, second.firstPartyForCookies.impl)) return false;
-    if ((first.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite) != (second.sameSiteDisposition == NKWebKit::WebCoreAbi::SameSite)) return false;
-    if (first.isTopSite != second.isTopSite) return false;
-    ValidateGuestStringImpl(first.httpMethod.impl, __func__);
-    ValidateGuestStringImpl(second.httpMethod.impl, __func__);
-    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(first.httpMethod.impl, second.httpMethod.impl)) return false;
-    if (first.allowCookies != second.allowCookies) return false;
-    if (first.priority != second.priority) return false;
-    if (first.requester != second.requester) return false;
-    UpdateResourceRequestBody(first);
-    UpdateResourceRequestBody(second);
-    if (first.httpBody != second.httpBody) {
-        if (!first.httpBody || !second.httpBody) return false;
-        const auto* leftBody = CheckedFormData(first.httpBody, __func__);
-        const auto* rightBody = CheckedFormData(second.httpBody, __func__);
-        if (!FormDataElementsEqual(*leftBody, *rightBody, __func__)) return false;
-    }
-    return EqualHeaderMaps(HeaderFields(first), HeaderFields(second), __func__);
+bool APS5_VABI _ZN7WebCore19ResourceRequestBase5equalERKNS_15ResourceRequestES3_(const void* left, const void* right) {
+    return WithRequest(left, __func__, [&, function = __func__]<typename Request>(const Request& first) {
+        return EqualRequests(first, CheckedRead(static_cast<const Request*>(right), function), function);
+    });
 }
 
-ResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase12isolatedCopyEv(const ResourceRequestBase* self) {
-    const auto& source = CheckedRead(self, __func__);
-    ResourceRequestBase request{};
-    request.timeoutInterval = defaultTimeoutInterval;
-    request.priority = 1;
-    request.allowCookies = true;
-    request.isAppInitiated = true;
-    request.httpMethod = DefaultHTTPMethod();
-    request.cachePartition.impl = NKWebKit::WtfAbi::EmptyStringImpl();
-    request.resourceRequestUpdated = true;
-    request.resourceRequestBodyUpdated = true;
-    SetIsolatedCopy(request, source, __func__);
-    return request;
-}
-
-const NKWebKit::WebCoreAbi::HTTPHeaderMap& APS5_VABI _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    return reinterpret_cast<const NKWebKit::WebCoreAbi::HTTPHeaderMap&>(HeaderFields(request));
-}
-
-NKWebKit::WebCoreAbi::FormDataRefPtr APS5_VABI _ZNK7WebCore19ResourceRequestBase8httpBodyEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    UpdateResourceRequestBody(request);
-    NKWebKit::WebCoreAbi::FormDataRefPtr result;
-    result.ptr = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
-    if (result.ptr) {
-        GuestWriteScope bodyAccess(result.ptr, sizeof(NKWebKit::WebCoreAbi::FormData), __func__, "null WebCore::FormData");
-        result.ptr->ref();
-    }
+void* APS5_VABI _ZNK7WebCore19ResourceRequestBase12isolatedCopyEv(void* result, const void* self) {
+    WithRequest(self, __func__, [&, function = __func__]<typename Request>(const Request& source) {
+        GuestWriteScope resultAccess(result, sizeof(Request), function, "null WebCore::ResourceRequest result");
+        Request request{};
+        request.timeoutInterval = defaultTimeoutInterval;
+        request.priority = 1;
+        request.allowCookies = true;
+        request.isAppInitiated = HasAppInitiatedFlag();
+        request.httpMethod = DefaultHTTPMethod();
+        request.cachePartition.impl = NKWebKit::WtfAbi::EmptyStringImpl();
+        request.resourceRequestUpdated = true;
+        request.resourceRequestBodyUpdated = true;
+        SetIsolatedCopy(request, source, function);
+        new (result) Request(std::move(request));
+    });
     return result;
 }
 
-bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9hasUploadEv(const ResourceRequestBase* self) {
-    const auto& request = CheckedRead(self, __func__);
-    UpdateResourceRequest(request);
-    UpdateResourceRequestBody(request);
-    const auto* body = CheckedFormData(request.httpBody, __func__);
-    if (!body) return false;
-    ValidateVector(body->elements, __func__);
-    for (unsigned i = 0; i < body->elements.size; ++i) {
-        const auto kind = static_cast<std::uint8_t>(body->elements.buffer[i].index & 0xFF);
-        if (kind == kFileElement || kind == kBlobElement) return true;
-        if (kind != kBytesElement && kind != kValuelessElement) throw std::invalid_argument("invalid WebCore::FormDataElement index");
+const NKWebKit::WebCoreAbi::HTTPHeaderMap& APS5_VABI _ZNK7WebCore19ResourceRequestBase16httpHeaderFieldsEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [](const auto& request) -> const NKWebKit::WebCoreAbi::HTTPHeaderMap& { return request.httpHeaderFields; });
+}
+
+void* APS5_VABI _ZNK7WebCore19ResourceRequestBase8httpBodyEv(void* first, const void* second) {
+    const auto bodyOf = [function = __func__](const void* self) {
+        return WithUpdatedRequest(self, function, [](const auto& request) {
+            UpdateResourceRequestBody(request);
+            return static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
+        });
+    };
+    if (NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) return bodyOf(first);
+    auto* const body = bodyOf(second);
+    GuestWriteRef<NKWebKit::WebCoreAbi::FormDataRefPtr> resultAccess(static_cast<NKWebKit::WebCoreAbi::FormDataRefPtr*>(first), __func__, "null WTF::RefPtr");
+    if (body) {
+        GuestWriteScope bodyAccess(body, sizeof(*body), __func__, "null WebCore::FormData");
+        body->ref();
     }
-    return false;
+    resultAccess.Ref().ptr = body;
+    return first;
+}
+
+bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9hasUploadEv(const void* self) {
+    return WithUpdatedRequest(self, __func__, [function = __func__](const auto& request) {
+        UpdateResourceRequestBody(request);
+        const auto* body = CheckedFormData(request.httpBody, function);
+        if (!body) return false;
+        ValidateVector(body->elements, function);
+        for (unsigned i = 0; i < body->elements.size; ++i) {
+            const auto kind = static_cast<std::uint8_t>(body->elements.buffer[i].index & 0xFF);
+            if (kind == kFileElement || kind == kBlobElement) return true;
+            if (kind != kBytesElement && kind != kValuelessElement) throw std::invalid_argument("invalid WebCore::FormDataElement index");
+        }
+        return false;
+    });
 }
 
 }
@@ -1200,18 +1216,19 @@ bool APS5_VABI _ZNK7WebCore19ResourceRequestBase9hasUploadEv(const ResourceReque
 namespace {
 
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
 
 constexpr int kMovedPermanently = 301;
 constexpr int kFound = 302;
 constexpr int kSeeOther = 303;
 
-NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(LegacyResourceRequestBase& request) {
-    return *reinterpret_cast<NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
-}
-
-const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const LegacyResourceRequestBase& request) {
-    return *reinterpret_cast<const NKWebKit::HttpAbi::HTTPHeaderMap*>(&request.httpHeaderFields);
+std::int16_t CopyStatusCode(const ResourceResponseBase* response, const char* function) {
+    using namespace NKWebKit::NetworkAbi;
+    return WithNetworkLayout<LegacyResourceResponse, ResourceResponseSdk400, ResourceResponse, ResourceResponse616>([&]<typename Response>(std::type_identity<Response>) {
+        RequireReadableGuestBytes(response, sizeof(Response), function);
+        std::int16_t statusCode{};
+        CopyInGuest(&statusCode, &reinterpret_cast<const Response*>(response)->tail.httpStatusCode, sizeof(statusCode), function);
+        return statusCode;
+    });
 }
 
 template<class TVector>
@@ -1289,6 +1306,7 @@ LegacyResourceRequestBase CopyRequest(
     copy.platformRequestBodyUpdated = source.platformRequestBodyUpdated;
     copy.hiddenFromInspector = source.hiddenFromInspector;
     copy.isTopSite = source.isTopSite;
+    copy.isAppInitiated = source.isAppInitiated;
     return copy;
 }
 
@@ -1335,14 +1353,10 @@ extern "C" LegacyResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase
     const LegacyResourceRequestBase* self, const ResourceResponseBase* redirectResponse, bool shouldClearReferrerOnHTTPSToHTTPRedirect) {
     const auto& source = CheckedRead(self, __func__);
     if (!redirectResponse) throw std::invalid_argument("null WebCore::ResourceResponseBase");
-    RequireReadableGuestBytes(redirectResponse, sizeof(ResourceResponseStatusLayout), __func__);
+    const auto statusCode = CopyStatusCode(redirectResponse, __func__);
     std::optional<GuestWriteScope> sourceWrite;
     if (!source.resourceRequestUpdated)
         sourceWrite.emplace(const_cast<LegacyResourceRequestBase*>(self), sizeof(*self), __func__, "null WebCore::ResourceRequestBase");
-    decltype(ResourceResponseStatusLayout::httpStatusCode) statusCode{};
-    CopyInGuest(&statusCode,
-        reinterpret_cast<const unsigned char*>(redirectResponse) + offsetof(ResourceResponseStatusLayout, httpStatusCode),
-        sizeof(statusCode), __func__);
     const String location = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(redirectResponse, HTTPHeaderName::Location);
     const URL& responseURL = _ZNK7WebCore20ResourceResponseBase3urlEv(redirectResponse);
     URL target{};
