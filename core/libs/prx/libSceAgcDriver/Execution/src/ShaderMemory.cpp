@@ -930,18 +930,27 @@ void ShaderMemory::ProvideLinkWords(const ShaderRecompiler::SrtGuestWords& words
     std::size_t at = 0;
     for (const auto& [address, count] : words.runs) {
         const auto bytes = static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
-        if (count != 0 && address % sizeof(std::uint32_t) == 0 && at + count <= words.words.size() && address <= std::numeric_limits<std::uint64_t>::max() - bytes && !overlapsInitial(address, address + bytes) && place(address, words.words.data() + at, count, true, true)) {
-            for (auto cursor = address; cursor < address + bytes;) {
-                const auto base = cursor & ~static_cast<std::uint64_t>(PageBytes - 1);
-                const auto index = static_cast<std::size_t>((cursor % PageBytes) / sizeof(std::uint32_t));
-                const auto run = static_cast<std::size_t>(std::min<std::uint64_t>((address + bytes - cursor) / sizeof(std::uint32_t), PageWords - index));
+        if (count != 0 && address % sizeof(std::uint32_t) == 0 && at + count <= words.words.size() && address <= std::numeric_limits<std::uint64_t>::max() - bytes && !overlapsInitial(address, address + bytes)) {
+            for (auto base = address & ~static_cast<std::uint64_t>(PageBytes - 1); base < address + bytes; base += PageBytes) static_cast<void>(page(base));
+            for (std::size_t word = 0; word < count;) {
+                const auto wordAddress = address + static_cast<std::uint64_t>(word) * sizeof(std::uint32_t);
+                const auto base = wordAddress & ~static_cast<std::uint64_t>(PageBytes - 1);
+                const auto index = static_cast<std::size_t>((wordAddress % PageBytes) / sizeof(std::uint32_t));
                 auto& marked = page(base);
-                marked.kept.SetRun(index, run);
-                for (std::size_t word = 0; word < run; ++word) {
-                    marked.read.Clear(index + word);
-                    marked.recent.Clear(index + word);
+                if (marked.read.Test(index)) {
+                    ++word;
+                    continue;
                 }
-                cursor += static_cast<std::uint64_t>(run) * sizeof(std::uint32_t);
+                std::size_t run = 1;
+                while (word + run < count && index + run < PageWords && !marked.read.Test(index + run)) ++run;
+                if (place(wordAddress, words.words.data() + at + word, run, true, true)) {
+                    marked.kept.SetRun(index, run);
+                    for (std::size_t offset = 0; offset < run; ++offset) {
+                        marked.read.Clear(index + offset);
+                        marked.recent.Clear(index + offset);
+                    }
+                }
+                word += run;
             }
         }
         at += count;
