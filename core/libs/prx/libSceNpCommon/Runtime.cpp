@@ -2581,10 +2581,11 @@ int APS5_VABI _ZN3sce2np9EventFlag6CreateEPKcj(NpEventFlagObject* self, const ch
     NpEventFlagObject local{};
     if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpCreateEventFlag(&local.flag, name, attr, 0);
+    const int result = sceNpCreateEventFlag(
+        reinterpret_cast<KernelEventFlag*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, flag)), name, attr, 0);
     if (result >= 0) {
-        local.state = NP_EVENT_FLAG_CREATED;
-        StoreObjectBytes(self, &local, sizeof(local), __func__);
+        const std::int32_t state = NP_EVENT_FLAG_CREATED;
+        StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
     }
     return result;
 }
@@ -2593,10 +2594,11 @@ int APS5_VABI _ZN3sce2np9EventFlag4OpenEPKc(NpEventFlagObject* self, const char*
     NpEventFlagObject local{};
     if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (local.state != 0) return NP_ERROR_OBJECT_ALREADY_INITIALIZED;
-    const int result = sceNpOpenEventFlag(&local.flag, name);
+    const int result = sceNpOpenEventFlag(
+        reinterpret_cast<KernelEventFlag*>(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, flag)), name);
     if (result >= 0) {
-        local.state = NP_EVENT_FLAG_OPENED;
-        StoreObjectBytes(self, &local, sizeof(local), __func__);
+        const std::int32_t state = NP_EVENT_FLAG_OPENED;
+        StoreObjectBytes(reinterpret_cast<std::uint8_t*>(self) + offsetof(NpEventFlagObject, state), &state, sizeof(state), __func__);
     }
     return result;
 }
