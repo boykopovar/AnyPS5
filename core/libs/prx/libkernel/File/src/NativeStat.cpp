@@ -293,12 +293,11 @@ LinkModes& ChangedLinks() {
 bool IdentifyLink(const std::filesystem::path& path, const NativeStat& st, LinkIdentity& identity) {
 #ifdef _WIN32
     static_cast<void>(path);
-    if (!st.hasIdentity || !st.hasTimes) {
+    if (!st.hasIdentity) {
         errno = EIO;
         return false;
     }
-    identity = {st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow,
-        st.times.CreationTime.QuadPart, 0};
+    identity = {st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow, 0, 0};
 #else
     identity = {st.st_dev, st.st_ino, st.st_mtim.tv_sec, st.st_mtim.tv_nsec};
 #ifdef STATX_BTIME
@@ -391,6 +390,10 @@ bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
 bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
+    if ((st.st_mode & FileTypeMask) != SymbolicLinkType) {
+        errno = ENOENT;
+        return false;
+    }
 #ifndef _WIN32
     if (const auto user = ::geteuid(); user != 0 && user != st.st_uid) {
         errno = EPERM;
@@ -406,6 +409,33 @@ bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode) {
     links.used.store(true, std::memory_order_release);
     return true;
 }
+
+#ifndef _WIN32
+int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<int()>& change) {
+    auto& links = ChangedLinks();
+    if (!links.used.load(std::memory_order_acquire)) return change();
+    NativeStat before{};
+    LinkIdentity previous{};
+    const bool identified = DoLstat(nativePath, &before) == 0 && (before.st_mode & FileTypeMask) == SymbolicLinkType &&
+        IdentifyLink(nativePath, before, previous);
+    const int result = change();
+    if (result != 0 || !identified) return result;
+    const int savedErrno = errno;
+    NativeStat after{};
+    LinkIdentity current{};
+    if (DoLstat(nativePath, &after) == 0 && after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
+        IdentifyLink(nativePath, after, current) && current != previous) {
+        const std::lock_guard lock(links.mutex);
+        links.modes.erase(current);
+        if (auto entry = links.modes.extract(previous)) {
+            entry.key() = current;
+            links.modes.insert(std::move(entry));
+        }
+    }
+    errno = savedErrno;
+    return result;
+}
+#endif
 #endif
 
 bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity) {

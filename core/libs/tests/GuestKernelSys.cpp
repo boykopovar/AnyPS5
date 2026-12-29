@@ -3398,8 +3398,11 @@ int main() {
         Require(stat_nid_postfix(ownLink.c_str(), &followed) == 0 && followed.st_mode == target.st_mode);
         std::filesystem::rename(ownLink, movedLink);
         Require(linkMode(movedLink) == 0120400);
+        const KernelTimeval past[2]{{1000000000, 0}, {1000000000, 0}};
+        Require(lutimes_nid_postfix(movedLink.c_str(), past) == 0 && linkMode(movedLink) == 0120400);
         Require(RemoveSymlink(movedLink));
         Require(symlink_nid_postfix("file.txt", ownLink.c_str()) == 0 && linkMode(ownLink) == initial);
+        Require(lutimes_nid_postfix(ownLink.c_str(), past) == 0 && linkMode(ownLink) == initial);
         Require(RemoveSymlink(ownLink));
     }
     const auto chmodTarget = (root / "chmod-target.txt").string();

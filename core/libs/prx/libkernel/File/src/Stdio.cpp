@@ -1128,7 +1128,8 @@ int ChmodNative_nid_no_patch(const std::filesystem::path& native, int mode) {
 
 int ChmodNativeLink_nid_no_patch(const std::filesystem::path& native, int mode) {
     FileStat status{};
-    if (!File::FillLinkStat(native, &status) || (status.st_mode & 0170000) != 0120000) return ChmodNative_nid_no_patch(native, mode);
+    if (!File::FillLinkStat(native, &status)) return -1;
+    if ((status.st_mode & 0170000) != 0120000) return ChmodNative_nid_no_patch(native, mode);
 #ifdef __APPLE__
     return ::fchmodat(AT_FDCWD, native.c_str(), static_cast<mode_t>(mode), AT_SYMLINK_NOFOLLOW);
 #else
@@ -2695,7 +2696,13 @@ int APS5_VABI lutimes_nid_postfix(const char* path, const KernelTimeval* times) 
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    if (NativeUtimes(native, times, false) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
+    const auto change = [&] { return NativeUtimes(native, times, false); };
+#if defined(_WIN32) || defined(__APPLE__)
+    const int result = change();
+#else
+    const int result = File::KeepLinkMode(native, change);
+#endif
+    if (result != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     return 0;
 }
 

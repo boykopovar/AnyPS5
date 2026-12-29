@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include "SceTypes.hpp"
 
 namespace File {
@@ -23,6 +24,9 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb);
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb);
 #ifndef __APPLE__
 bool SetLinkMode(const std::filesystem::path& nativePath, std::uint16_t mode);
+#ifndef _WIN32
+int KeepLinkMode(const std::filesystem::path& nativePath, const std::function<int()>& change);
+#endif
 #endif
 bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity);
 
