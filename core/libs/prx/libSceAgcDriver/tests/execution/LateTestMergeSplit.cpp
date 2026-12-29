@@ -116,7 +116,7 @@ alignas(256) constexpr auto Middle = Screen(0.5f);
 alignas(256) constexpr auto ProbeLess = Screen(0.75f);
 alignas(256) constexpr auto ProbeGreater = Screen(0.25f);
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 7> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 8> Programs{};
 
 struct RegisteredShader {
     Shader shader;
@@ -124,7 +124,7 @@ struct RegisteredShader {
 };
 RegisteredShader VertexShader{};
 RegisteredShader CountingVertexShader{};
-std::array<RegisteredShader, 7> PixelShaders{};
+std::array<RegisteredShader, 8> PixelShaders{};
 
 void Register(RegisteredShader& registered, const void* code, std::uint32_t bytes, std::uint8_t type) {
     registered.shader.file_header = 0x34333231u;
@@ -592,7 +592,8 @@ int DrawPendingSplit(const ColorTargetLayout& layout, std::size_t program, const
 void RunPendingMerge(const ColorTargetLayout& layout) {
     const std::string what = "a late-test merge split beside an additively blended RGBA8 target whose passes compile in the background (APS5_ASYNC_DRAW_COMPILE)";
     for (int frame = 0; frame < 2; ++frame) {
-        Require(DrawPendingSplit(layout, 5, {0.5f, 0.25f, 0.125f, 0.5f}, what + ", into targets that were never drawn before,") == 0, what + " was skipped although its targets were never drawn before");
+        const std::string targets = frame == 0 ? "were never drawn before" : "were drawn in only one earlier frame";
+        Require(DrawPendingSplit(layout, frame == 0 ? 5 : 7, {frame == 0 ? 0.5f : 0.375f, 0.25f, 0.125f, 0.5f}, what + ", into targets that " + targets + ",") == 0, what + " was skipped although its targets " + targets);
         Flip();
     }
     Require(DrawPendingSplit(layout, 6, {0.25f, 0.5f, 0.125f, 0.5f}, what) != 0, what + " drew on its first attempt, so no pass waited on a background compile");
