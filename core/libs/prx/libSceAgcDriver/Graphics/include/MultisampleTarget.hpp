@@ -69,11 +69,14 @@ private:
         bool Overlaps(std::uint64_t first, std::uint64_t last) const { return begin < last && first < end; }
     };
 
+    static void Add(std::vector<Partial>& fills, const Partial& fill);
+    static std::uint64_t NewestOver(std::span<const Partial> fills, std::uint64_t begin, std::uint64_t end);
+
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::optional<std::uint32_t> filled;
     std::vector<Partial> partial;
-    Partial betweenWhole;
+    std::vector<Partial> betweenWhole;
     std::string refusal;
     std::uint64_t noted = 0;
     std::uint64_t whole = 0;

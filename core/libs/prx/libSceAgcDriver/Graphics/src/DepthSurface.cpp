@@ -1244,7 +1244,7 @@ public:
         return true;
     }
 
-    void CheckCurrent() {
+    void CheckCurrent(bool binding = false) {
         if (target.samples == 1u) return;
         ProveOverwrite();
         const auto clearLease = clearGeneration == 0u && stencilClearGeneration == 0u ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
@@ -1282,7 +1282,7 @@ public:
             const auto aliases = MultisampleColorTargetsOver(range.address, range.bytes);
             if (aliases.empty() || (index == 2u && sampling.unprovenStencil && stencilClearGeneration == 0u)) continue;
             const bool uniform = uniformPlaneTarget(target);
-            if (index == 0u && clearGeneration != 0u && ownedAliases(aliases, target.samples)) {
+            if (index == 0u && clearGeneration != 0u && ownedAliases(aliases, target.samples) && (binding || sameAliases(clearAliases, aliases, false))) {
                 underClear = aliases;
                 continue;
             }
@@ -1372,6 +1372,7 @@ public:
             }
             clearGeneration = 0u;
             clearAspects = 0u;
+            clearAliases.clear();
             clearPlaneGeneration = {};
             pendingClear = 0u;
         }
@@ -1434,9 +1435,9 @@ public:
         Require(!sampling.unprovenStencil, stencilAliasRefusal);
     }
 
-    void ApplyFastClear() {
+    void ApplyFastClear(bool binding = false) {
         if (samplingActive) {
-            CheckCurrent();
+            CheckCurrent(binding);
             Require(pendingClear == 0u, "native multisample depth fast-clear transition is not implemented");
         }
         const auto aspects = pendingClear & (VK_IMAGE_ASPECT_DEPTH_BIT | (target.stencilAddress != 0 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
@@ -2669,6 +2670,7 @@ public:
     std::uint64_t clearFillNote = 0u;
     std::uint64_t clearFillFloor = 0u;
     std::array<std::uint64_t, 3> clearPlaneGeneration{};
+    std::vector<MultisampleColorAlias> clearAliases;
     bool clearStored = false;
     std::uint64_t stencilClearGeneration = 0u;
     std::optional<std::uint8_t> stencilClearValue;
@@ -6274,7 +6276,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target), false, created && (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, created && retiled);
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage(created && (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u);
-    surface->ApplyFastClear();
+    surface->ApplyFastClear(true);
     if (stencilTested && surface->samplingActive) surface->RequireStencilProven();
     for (auto* previous : drawnDepths) {
         if (std::find(drawing.begin(), drawing.end(), previous) == drawing.end()) previous->written = ++depthWrites;
@@ -7636,6 +7638,7 @@ void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes) {
         const auto& plane = surface->sampling.initial[0];
         surface->clearPlaneGeneration = {};
         surface->clearPlaneGeneration[0] = surface->collectMappedWrites(plane);
+        surface->clearAliases = MultisampleColorTargetsOver(plane.address, plane.bytes);
         surface->clearGeneration = GuestMemory::CollectWritesUncached(metadata.address, metadata.bytes);
         surface->clearPending = false;
         if (surface->clearGeneration == 0u) surface->sampling.Refuse("native multisample depth clear requires tracked HTILE generations");
@@ -8080,6 +8083,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
                 }
                 surface->clearPlaneGeneration = {};
                 surface->clearPlaneGeneration[0] = surface->collectMappedWrites(surface->sampling.initial[0]);
+                surface->clearAliases = MultisampleColorTargetsOver(surface->sampling.initial[0].address, surface->sampling.initial[0].bytes);
                 if (target.htileStencil && surface->sampling.initial.size() > 2u) surface->clearPlaneGeneration[2] = surface->collectMappedWrites(surface->sampling.initial[2]);
                 if (refill != 0u) surface->clearFillNote = refill;
                 else {

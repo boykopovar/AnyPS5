@@ -2105,17 +2105,15 @@ void MultisampledColorFill::NoteFill(std::uint64_t fillAddress, std::size_t fill
     if (fillAddress > address || fillAddress + fillBytes < address + bytes) {
         std::snprintf(text, sizeof(text), "a fill of 0x%llx+0x%zx partly covers the color memory 0x%llx+0x%llx of a multisampled target, leaving its samples mixed", static_cast<unsigned long long>(fillAddress), fillBytes, static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes));
         refusal = text;
-        const Partial covered{fillAddress, fillAddress + fillBytes, noted};
-        std::erase_if(partial, [&](const Partial& earlier) { return covered.begin <= earlier.begin && earlier.end <= covered.end; });
-        partial.push_back(covered);
+        Add(partial, {fillAddress, fillAddress + fillBytes, noted});
         return;
     }
     refusal.clear();
     if (filled != pattern) {
         unlikeWhole = whole;
-        betweenWhole = {};
+        betweenWhole.clear();
     }
-    for (const auto& fill : partial) betweenWhole = betweenWhole.note == 0u ? fill : Partial{std::min(betweenWhole.begin, fill.begin), std::max(betweenWhole.end, fill.end), std::max(betweenWhole.note, fill.note)};
+    for (const auto& fill : partial) Add(betweenWhole, fill);
     partial.clear();
     whole = noted;
     filled = pattern;
@@ -2129,20 +2127,25 @@ std::optional<std::uint32_t> MultisampledColorFill::TakeFill(std::span<const std
     return std::exchange(filled, std::nullopt);
 }
 
-std::uint64_t MultisampledColorFill::NotedOver(std::uint64_t begin, std::uint64_t end) const {
-    auto newest = whole;
-    for (const auto& fill : partial) {
+void MultisampledColorFill::Add(std::vector<Partial>& fills, const Partial& fill) {
+    std::erase_if(fills, [&](const Partial& earlier) { return fill.begin <= earlier.begin && earlier.end <= fill.end; });
+    fills.push_back(fill);
+}
+
+std::uint64_t MultisampledColorFill::NewestOver(std::span<const Partial> fills, std::uint64_t begin, std::uint64_t end) {
+    std::uint64_t newest = 0u;
+    for (const auto& fill : fills) {
         if (fill.Overlaps(begin, end)) newest = std::max(newest, fill.note);
     }
     return newest;
 }
 
+std::uint64_t MultisampledColorFill::NotedOver(std::uint64_t begin, std::uint64_t end) const {
+    return std::max(whole, NewestOver(partial, begin, end));
+}
+
 std::uint64_t MultisampledColorFill::UnlikeOver(std::uint64_t begin, std::uint64_t end) const {
-    auto newest = betweenWhole.Overlaps(begin, end) ? std::max(unlikeWhole, betweenWhole.note) : unlikeWhole;
-    for (const auto& fill : partial) {
-        if (fill.Overlaps(begin, end)) newest = std::max(newest, fill.note);
-    }
-    return newest;
+    return std::max({unlikeWhole, NewestOver(betweenWhole, begin, end), NewestOver(partial, begin, end)});
 }
 
 bool MultisampledColorFill::StoredOver(std::uint64_t begin, std::uint64_t end) const {
