@@ -39,11 +39,11 @@ void CheckColor(const PadOutputState& out, bool expectedValid, std::uint8_t r, s
 void TestPreInitializationBounds() {
     const PadLightBarParam param{255, 128, 64};
     for (int handle : {-100, -1, 0, 1, 2, 16, 32, 100, 9999}) {
-        Require(scePadSetLightBar(handle, &param) == PAD_ERROR_INVALID_HANDLE, "pre-init set light bar must return INVALID_HANDLE");
-        Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_HANDLE, "pre-init set light bar null must return INVALID_HANDLE");
-        Require(scePadResetLightBar(handle) == PAD_ERROR_INVALID_HANDLE, "pre-init reset light bar must return INVALID_HANDLE");
-        Require(scePadSetLightBarForTracker(handle, &param) == PAD_ERROR_INVALID_HANDLE, "pre-init tracker set light bar must return INVALID_HANDLE");
-        Require(scePadSetLightBarForTracker(handle, nullptr) == PAD_ERROR_INVALID_HANDLE, "pre-init tracker set light bar null must return INVALID_HANDLE");
+        Require(scePadSetLightBar(handle, &param) == PAD_ERROR_NOT_INITIALIZED, "pre-init set light bar must return NOT_INITIALIZED");
+        Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED, "pre-init set light bar null must return NOT_INITIALIZED");
+        Require(scePadResetLightBar(handle) == PAD_ERROR_NOT_INITIALIZED, "pre-init reset light bar must return NOT_INITIALIZED");
+        Require(scePadSetLightBarForTracker(handle, &param) == PAD_ERROR_NOT_INITIALIZED, "pre-init tracker set light bar must return NOT_INITIALIZED");
+        Require(scePadSetLightBarForTracker(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED, "pre-init tracker set light bar null must return NOT_INITIALIZED");
     }
 
     Require(scePadResetLightBarAll() == PAD_OK, "pre-init reset light bar all must return PAD_OK");
@@ -62,10 +62,10 @@ void TestPostInitializationUnopenedHandleBounds() {
     const PadLightBarParam param{100, 150, 200};
     for (int handle : {-500, -1, 0, 1, 2, 3, 4, 16, 32, 47, 500}) {
         Require(scePadSetLightBar(handle, &param) == PAD_ERROR_INVALID_HANDLE, "unopened handle set light bar must return INVALID_HANDLE");
-        Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_HANDLE, "unopened handle set light bar null must return INVALID_HANDLE");
+        Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG, "unopened handle set light bar null must return INVALID_ARG");
         Require(scePadResetLightBar(handle) == PAD_ERROR_INVALID_HANDLE, "unopened handle reset light bar must return INVALID_HANDLE");
         Require(scePadSetLightBarForTracker(handle, &param) == PAD_ERROR_INVALID_HANDLE, "unopened handle tracker set light bar must return INVALID_HANDLE");
-        Require(scePadSetLightBarForTracker(handle, nullptr) == PAD_ERROR_INVALID_HANDLE, "unopened handle tracker set light bar null must return INVALID_HANDLE");
+        Require(scePadSetLightBarForTracker(handle, nullptr) == PAD_ERROR_INVALID_ARG, "unopened handle tracker set light bar null must return INVALID_ARG");
     }
 
     Require(scePadResetLightBarAll() == PAD_OK, "reset light bar all with no open handles must return PAD_OK");
@@ -230,9 +230,9 @@ void TestSpecialAndRemotePortBehavior() {
     Require(remoteHandle == PAD_REMOTE_HANDLE, "open remote port failed");
 
     Require(scePadSetLightBar(remoteHandle, &dummyColor) == PAD_ERROR_INVALID_HANDLE, "remote handle set light bar must return INVALID_HANDLE");
-    Require(scePadSetLightBar(remoteHandle, nullptr) == PAD_ERROR_INVALID_HANDLE, "remote handle null set light bar must return INVALID_HANDLE");
+    Require(scePadSetLightBar(remoteHandle, nullptr) == PAD_ERROR_INVALID_ARG, "remote handle null set light bar must return INVALID_ARG");
     Require(scePadSetLightBarForTracker(remoteHandle, &dummyColor) == PAD_ERROR_INVALID_HANDLE, "remote handle tracker set light bar must return INVALID_HANDLE");
-    Require(scePadSetLightBarForTracker(remoteHandle, nullptr) == PAD_ERROR_INVALID_HANDLE, "remote handle tracker null set light bar must return INVALID_HANDLE");
+    Require(scePadSetLightBarForTracker(remoteHandle, nullptr) == PAD_ERROR_INVALID_ARG, "remote handle tracker null set light bar must return INVALID_ARG");
     Require(scePadResetLightBar(remoteHandle) == PAD_ERROR_INVALID_HANDLE, "remote handle reset light bar must return INVALID_HANDLE");
 
     Require(scePadClose_nid_postfix(remoteHandle) == PAD_OK, "close remote handle failed");
