@@ -100,8 +100,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         if (options.ToIntel) dataTables = tables;
         auto loweredData = tables;
-        if (options.ToIntel)
-            for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
+        for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
         if (sceImage)
             for (const auto& function : functions)
@@ -171,6 +170,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::vector<Relinker::GuestArtifact> guestArtifacts;
     if (!input.Modules.empty() || !input.UnavailableModules.empty()) {
         guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
+        for (auto& entry : result.RegistryEntries) {
+            if (!entry.Library.empty()) continue;
+            const auto module = result.DynamicSection.ImportModules.find(entry.TargetOffset);
+            if (module != result.DynamicSection.ImportModules.end()) entry.Library = module->second;
+        }
     } else {
         for (const auto& name : options.ExecutableModules) inputProgress.Message("Warning: --executable-module " + name + " matches no needed module");
     }
@@ -180,6 +184,11 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     std::optional<std::uint64_t> linuxBase;
     if (!windows && !macos)
         linuxBase = options.LinuxFixedBase || options.LazyBinding ? options.LinuxFixedBase : std::optional<std::uint64_t>(Elfpatcher::Linux::DefaultFixedBase);
+    if (options.LinuxPageZeroAlias && linuxBase && *linuxBase != 0 &&
+        std::none_of(result.OriginalHeaders.begin(), result.OriginalHeaders.end(), [](const Domain::ProgramHeader& header) {
+            return header.Type == Elfpatcher::PT_LOAD && header.MappedAddress == 0 && header.MemorySize != 0;
+        }))
+        inputProgress.Message("Warning: skipping --linux-page-zero-alias because there is no nonempty PT_LOAD at address 0\n");
     if (!windows && !macos && options.LazyBinding)
         inputProgress.Message("Warning: with --lazy-binding the Linux executable stays position independent and is not placed at 0x400000; a title whose own sceLibcMspaceCreate checks the 40-bit address window stops at start-up\n");
     std::shared_ptr<Elfpatcher::IElfPatcher> patcher;

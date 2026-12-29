@@ -30,12 +30,15 @@
 #include "prx/libSceIcu/CodePoints.hpp"
 #include "prx/libSceIcu/Normalization.hpp"
 #include "prx/libSceIcu/Properties.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "WtfStringAbi.hpp"
@@ -46,6 +49,7 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::StringViewWithUnderlyingString;
+using NKWebKit::WtfAbi::StringViewWithUnderlyingString616;
 
 constexpr unsigned MaxLength = std::numeric_limits<std::int32_t>::max();
 constexpr unsigned char SmallLetterSharpS = 0xDF;
@@ -391,8 +395,15 @@ String APS5_VABI _ZNK3WTF6String8foldCaseEv(const String* self) {
     return impl ? FoldCase(Self(impl)) : String();
 }
 
-StringViewWithUnderlyingString APS5_VABI _ZN3WTF13normalizedNFCENS_10StringViewE(StringView string) {
-    return NormalizedNFC(string);
+void* APS5_VABI _ZN3WTF13normalizedNFCENS_10StringViewE(void* result, StringView string) {
+    if (!result) throw std::invalid_argument("null result of WTF::normalizedNFC");
+    auto normalized = NormalizedNFC(string);
+    NKWebKit::WithProgramLayout<StringViewWithUnderlyingString, StringViewWithUnderlyingString, StringViewWithUnderlyingString616>([&]<typename Layout>(std::type_identity<Layout>) {
+        auto* const stored = std::construct_at(static_cast<Layout*>(result));
+        stored->view = normalized.view;
+        stored->underlyingString = std::move(normalized.underlyingString);
+    });
+    return result;
 }
 
 String APS5_VABI _ZN3WTF13normalizedNFCERKNS_6StringE(const String* string) {

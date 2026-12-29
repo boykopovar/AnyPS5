@@ -87,7 +87,6 @@
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
-#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -232,11 +231,71 @@ void Reset(SHA1& sha1) {
     std::memset(sha1.buffer, 0, sizeof(sha1.buffer));
 }
 
-void EnsureEncoderCapacity(PersistenceEncoder& encoder, std::size_t additional) {
+template <class T>
+T ReadGuest(const T* source, const std::string& message) {
+    T value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+    return value;
+}
+
+template <class T>
+void WriteGuest(T* destination, const T& value, const std::string& message) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
+void ReadGuestBytes(void* destination, const void* source, std::size_t bytes, const std::string& message) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
+void WriteGuestBytes(void* destination, const void* source, std::size_t bytes, const std::string& message) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
+struct EncoderGrowthGuard {
+    const PersistenceAllocator* allocator = nullptr;
+    std::uint8_t* oldBuffer = nullptr;
+    std::uint8_t* newBuffer = nullptr;
+    EncoderGrowthGuard() = default;
+    EncoderGrowthGuard(const EncoderGrowthGuard&) = delete;
+    EncoderGrowthGuard& operator=(const EncoderGrowthGuard&) = delete;
+    EncoderGrowthGuard(EncoderGrowthGuard&& other) noexcept
+        : allocator(other.allocator), oldBuffer(other.oldBuffer), newBuffer(other.newBuffer) {
+        other.allocator = nullptr;
+        other.oldBuffer = nullptr;
+        other.newBuffer = nullptr;
+    }
+    ~EncoderGrowthGuard() {
+        if (allocator && newBuffer) allocator->deallocate(newBuffer);
+    }
+    void Commit() {
+        newBuffer = nullptr;
+        if (allocator && oldBuffer) {
+            auto* release = oldBuffer;
+            oldBuffer = nullptr;
+            allocator->deallocate(release);
+        }
+    }
+};
+
+EncoderGrowthGuard EnsureEncoderCapacity(PersistenceEncoder& encoder, const std::uint8_t* guestInlineBuffer, std::size_t additional) {
     if (encoder.size > std::numeric_limits<unsigned>::max() - additional)
         throw std::length_error("WTF::Persistence::Coder<SHA1::Digest>::encode: buffer size overflow");
     const std::size_t required = static_cast<std::size_t>(encoder.size) + additional;
-    if (required <= encoder.capacity) return;
+    if (required <= encoder.capacity) return {};
     const auto* allocator = registeredPersistenceAllocator.load(std::memory_order_acquire);
     if (!allocator || !allocator->allocate || !allocator->deallocate)
         throw std::runtime_error("WTF::Persistence::Coder<SHA1::Digest>::encode: buffer growth requires libSceNKWebKit fastMalloc");
@@ -245,10 +304,14 @@ void EnsureEncoderCapacity(PersistenceEncoder& encoder, std::size_t additional) 
     const std::size_t nextCapacity = std::min(maxUnsigned, std::max(doubled, required));
     auto* nextBuffer = static_cast<std::uint8_t*>(allocator->allocate(nextCapacity));
     if (!nextBuffer) throw std::bad_alloc();
-    if (encoder.size) std::memcpy(nextBuffer, encoder.buffer, encoder.size);
-    if (encoder.buffer != encoder.inlineBuffer) allocator->deallocate(encoder.buffer);
+    EncoderGrowthGuard guard;
+    guard.allocator = allocator;
+    guard.oldBuffer = encoder.buffer != guestInlineBuffer ? encoder.buffer : nullptr;
+    guard.newBuffer = nextBuffer;
+    ReadGuestBytes(nextBuffer, encoder.buffer, encoder.size, "WTF::Persistence::Coder<SHA1::Digest>::encode: unreadable encoder buffer");
     encoder.buffer = nextBuffer;
     encoder.capacity = static_cast<unsigned>(nextCapacity);
+    return guard;
 }
 
 constexpr unsigned BoolSalt = 3;
@@ -257,27 +320,29 @@ constexpr unsigned DataSalt = 101;
 constexpr std::uint32_t NullStringLength = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint32_t MaxDecodedLength = std::numeric_limits<std::int32_t>::max();
 
-void CheckDecoder(const void* result, const Jsc::WtfAbi::PersistenceDecoder* decoder, const std::string& name) {
+Jsc::WtfAbi::PersistenceDecoder ReadAndCheckDecoder(const void* result, const Jsc::WtfAbi::PersistenceDecoder* decoder, const std::string& name) {
     if (!result || !decoder) throw std::invalid_argument(name + " requires return storage and a decoder");
-    if (decoder->sha1.cursor >= BlockSize) throw std::invalid_argument(name + ": buffer cursor out of range");
-    if (decoder->bufferPosition > decoder->bufferEnd) throw std::invalid_argument(name + ": position past the buffer end");
+    const auto local = ReadGuest(decoder, name + ": unreadable decoder");
+    if (local.sha1.cursor >= BlockSize) throw std::invalid_argument(name + ": buffer cursor out of range");
+    if (local.bufferPosition > local.bufferEnd) throw std::invalid_argument(name + ": position past the buffer end");
+    return local;
 }
 
 std::size_t Remaining(const Jsc::WtfAbi::PersistenceDecoder& decoder) {
     return static_cast<std::size_t>(decoder.bufferEnd - decoder.bufferPosition);
 }
 
-bool DecodeNumber(Jsc::WtfAbi::PersistenceDecoder& decoder, unsigned salt, void* value, std::size_t size) {
+bool DecodeNumber(Jsc::WtfAbi::PersistenceDecoder& decoder, unsigned salt, void* value, std::size_t size, const std::string& name) {
     if (Remaining(decoder) < size) return false;
-    std::memcpy(value, decoder.bufferPosition, size);
+    ReadGuestBytes(value, decoder.bufferPosition, size, name + ": unreadable decoder buffer");
     decoder.bufferPosition += size;
     AddBytes(decoder.sha1, reinterpret_cast<const std::uint8_t*>(&salt), sizeof(salt));
     AddBytes(decoder.sha1, static_cast<const std::uint8_t*>(value), size);
     return true;
 }
 
-void DecodeData(Jsc::WtfAbi::PersistenceDecoder& decoder, std::uint8_t* data, std::size_t size) {
-    std::memcpy(data, decoder.bufferPosition, size);
+void DecodeData(Jsc::WtfAbi::PersistenceDecoder& decoder, std::uint8_t* data, std::size_t size, const std::string& name) {
+    ReadGuestBytes(data, decoder.bufferPosition, size, name + ": unreadable decoder buffer");
     decoder.bufferPosition += size;
     AddBytes(decoder.sha1, reinterpret_cast<const std::uint8_t*>(&DataSalt), sizeof(DataSalt));
     AddBytes(decoder.sha1, data, size);
@@ -298,18 +363,23 @@ extern "C" {
 
 void APS5_VABI _ZN3WTF4SHA111computeHashERSt5arrayIhLm20EE(SHA1* self, Jsc::WtfAbi::SHA1Digest* digest) {
     if (!self || !digest) throw std::invalid_argument("WTF::SHA1::computeHash requires an object and a digest");
-    if (self->cursor >= BlockSize) throw std::invalid_argument("WTF::SHA1::computeHash: buffer cursor out of range");
-    Finalize(*self);
+    SHA1 local = ReadGuest(self, "WTF::SHA1::computeHash: unreadable object");
+    if (local.cursor >= BlockSize) throw std::invalid_argument("WTF::SHA1::computeHash: buffer cursor out of range");
+    WriteGuest(self, local, "WTF::SHA1::computeHash: unwritable object");
+    Finalize(local);
 
+    Jsc::WtfAbi::SHA1Digest computed{};
     for (std::size_t i = 0; i < 5; ++i) {
-        std::uint32_t hashValue = self->hash[i];
+        std::uint32_t hashValue = local.hash[i];
         for (int j = 0; j < 4; ++j) {
-            (*digest)[4 * i + (3 - j)] = hashValue & 0xFF;
+            computed[4 * i + (3 - j)] = hashValue & 0xFF;
             hashValue >>= 8;
         }
     }
 
-    Reset(*self);
+    WriteGuest(digest, computed, "WTF::SHA1::computeHash: unwritable digest");
+    Reset(local);
+    WriteGuest(self, local, "WTF::SHA1::computeHash: unwritable object");
 }
 
 Jsc::WtfAbi::OwnedCString APS5_VABI _ZN3WTF4SHA19hexDigestERKSt5arrayIhLm20EE(const Jsc::WtfAbi::SHA1Digest* digest) {
@@ -337,76 +407,105 @@ Jsc::WtfAbi::OwnedCString APS5_VABI _ZN3WTF4SHA19hexDigestERKSt5arrayIhLm20EE(co
 }
 
 Jsc::WtfAbi::OptionalSHA1Digest APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6decodeERNS0_7DecoderE(Jsc::WtfAbi::PersistenceDecoder* decoder) {
-    if (!decoder) throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::decode requires a decoder");
-    if (decoder->sha1.cursor >= BlockSize) throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::decode: buffer cursor out of range");
-    if (decoder->bufferPosition > decoder->bufferEnd) throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::decode: position past the buffer end");
+    const std::string name = "WTF::Persistence::Coder<SHA1::Digest>::decode";
+    if (!decoder) throw std::invalid_argument(name + " requires a decoder");
+    auto local = ReadGuest(decoder, name + ": unreadable decoder");
+    if (local.sha1.cursor >= BlockSize) throw std::invalid_argument(name + ": buffer cursor out of range");
+    if (local.bufferPosition > local.bufferEnd) throw std::invalid_argument(name + ": position past the buffer end");
     Jsc::WtfAbi::OptionalSHA1Digest result{};
-    if (static_cast<std::size_t>(decoder->bufferEnd - decoder->bufferPosition) < result.value.size()) return result;
-    std::memcpy(result.value.data(), decoder->bufferPosition, result.value.size());
-    decoder->bufferPosition += result.value.size();
+    if (static_cast<std::size_t>(local.bufferEnd - local.bufferPosition) < result.value.size()) return result;
+    ReadGuestBytes(result.value.data(), local.bufferPosition, result.value.size(), name + ": unreadable decoder buffer");
+    local.bufferPosition += result.value.size();
     const unsigned typeSalt = 101;
-    AddBytes(decoder->sha1, reinterpret_cast<const std::uint8_t*>(&typeSalt), sizeof(typeSalt));
-    AddBytes(decoder->sha1, result.value.data(), result.value.size());
+    AddBytes(local.sha1, reinterpret_cast<const std::uint8_t*>(&typeSalt), sizeof(typeSalt));
+    AddBytes(local.sha1, result.value.data(), result.value.size());
+    WriteGuest(decoder, local, name + ": unwritable decoder");
     result.hasValue = true;
     return result;
 }
 
 void APS5_VABI _ZN3WTF11Persistence5CoderISt5arrayIhLm20EEE6encodeERNS0_7EncoderERKS3_(
     PersistenceEncoder* encoder, const Jsc::WtfAbi::SHA1Digest* digest) {
+    const std::string name = "WTF::Persistence::Coder<SHA1::Digest>::encode";
     if (!encoder || !digest)
-        throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::encode requires an encoder and a digest");
-    if (encoder->sha1.cursor >= BlockSize)
-        throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::encode: buffer cursor out of range");
-    if (!encoder->buffer || encoder->size > encoder->capacity)
-        throw std::invalid_argument("WTF::Persistence::Coder<SHA1::Digest>::encode: invalid encoder buffer state");
-    const Jsc::WtfAbi::SHA1Digest value = *digest;
-    EnsureEncoderCapacity(*encoder, value.size());
+        throw std::invalid_argument(name + " requires an encoder and a digest");
+    auto local = ReadGuest(encoder, name + ": unreadable encoder");
+    if (local.sha1.cursor >= BlockSize)
+        throw std::invalid_argument(name + ": buffer cursor out of range");
+    const auto* guestInlineBuffer = reinterpret_cast<const std::uint8_t*>(encoder) + offsetof(PersistenceEncoder, inlineBuffer);
+    if (!local.buffer || local.size > local.capacity)
+        throw std::invalid_argument(name + ": invalid encoder buffer state");
+    const auto value = ReadGuest(digest, name + ": unreadable digest");
+    WriteGuest(encoder, local, name + ": unwritable encoder");
+    auto growth = EnsureEncoderCapacity(local, guestInlineBuffer, value.size());
+    if (local.buffer == guestInlineBuffer && local.capacity > sizeof(local.inlineBuffer))
+        throw std::invalid_argument(name + ": invalid encoder buffer state");
     const unsigned typeSalt = 101;
-    AddBytes(encoder->sha1, reinterpret_cast<const std::uint8_t*>(&typeSalt), sizeof(typeSalt));
-    AddBytes(encoder->sha1, value.data(), value.size());
-    std::memcpy(encoder->buffer + encoder->size, value.data(), value.size());
-    encoder->size += static_cast<unsigned>(value.size());
+    AddBytes(local.sha1, reinterpret_cast<const std::uint8_t*>(&typeSalt), sizeof(typeSalt));
+    AddBytes(local.sha1, value.data(), value.size());
+    if (local.buffer == guestInlineBuffer) {
+        std::memcpy(local.inlineBuffer + local.size, value.data(), value.size());
+    } else {
+        WriteGuestBytes(local.buffer + local.size, value.data(), value.size(), name + ": unwritable encoder buffer");
+    }
+    local.size += static_cast<unsigned>(value.size());
+    WriteGuest(encoder, local, name + ": unwritable encoder");
+    growth.Commit();
 }
 
 Jsc::WtfAbi::OptionalCString* APS5_VABI _ZN3WTF11Persistence5CoderINS_7CStringEE6decodeERNS0_7DecoderE(
     Jsc::WtfAbi::OptionalCString* result, Jsc::WtfAbi::PersistenceDecoder* decoder) {
     const std::string name = "WTF::Persistence::Coder<CString>::decode";
-    CheckDecoder(result, decoder, name);
-    *result = {};
+    auto localDecoder = ReadAndCheckDecoder(result, decoder, name);
+    Jsc::WtfAbi::OptionalCString localResult{};
+    WriteGuest(result, localResult, name + ": unwritable result");
     std::uint32_t length = 0;
-    if (!DecodeNumber(*decoder, UInt32Salt, &length, sizeof(length))) return result;
+    if (!DecodeNumber(localDecoder, UInt32Salt, &length, sizeof(length), name)) return result;
+    WriteGuest(decoder, localDecoder, name + ": unwritable decoder");
     if (length == NullStringLength) {
-        result->hasValue = true;
+        localResult.hasValue = true;
+        WriteGuest(result, localResult, name + ": unwritable result");
         return result;
     }
-    if (Remaining(*decoder) < length) return result;
+    if (Remaining(localDecoder) < length) return result;
     if (length > MaxDecodedLength) throw std::length_error(name + ": length above INT32_MAX");
     using Jsc::WtfAbi::CStringBuffer;
     auto* buffer = new (FastMalloc(sizeof(CStringBuffer) + length + 1, name)) CStringBuffer{1u, length};
     auto* characters = reinterpret_cast<std::uint8_t*>(buffer + 1);
-    DecodeData(*decoder, characters, length);
+    try {
+        DecodeData(localDecoder, characters, length, name);
+    } catch (...) {
+        registeredPersistenceAllocator.load(std::memory_order_acquire)->deallocate(buffer);
+        throw;
+    }
     characters[length] = 0;
-    result->value.buffer = buffer;
-    result->hasValue = true;
+    WriteGuest(decoder, localDecoder, name + ": unwritable decoder");
+    localResult.value.buffer = buffer;
+    localResult.hasValue = true;
+    WriteGuest(result, localResult, name + ": unwritable result");
     return result;
 }
 
 Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_6StringEE6decodeERNS0_7DecoderE(
     Jsc::WtfAbi::OptionalString* result, Jsc::WtfAbi::PersistenceDecoder* decoder) {
     const std::string name = "WTF::Persistence::Coder<String>::decode";
-    CheckDecoder(result, decoder, name);
-    *result = {};
+    auto localDecoder = ReadAndCheckDecoder(result, decoder, name);
+    Jsc::WtfAbi::OptionalString localResult{};
+    WriteGuest(result, localResult, name + ": unwritable result");
     std::uint32_t length = 0;
-    if (!DecodeNumber(*decoder, UInt32Salt, &length, sizeof(length))) return result;
+    if (!DecodeNumber(localDecoder, UInt32Salt, &length, sizeof(length), name)) return result;
+    WriteGuest(decoder, localDecoder, name + ": unwritable decoder");
     if (length == NullStringLength) {
-        result->hasValue = true;
+        localResult.hasValue = true;
+        WriteGuest(result, localResult, name + ": unwritable result");
         return result;
     }
     std::uint8_t is8Bit = 0;
-    if (!DecodeNumber(*decoder, BoolSalt, &is8Bit, sizeof(is8Bit))) return result;
+    if (!DecodeNumber(localDecoder, BoolSalt, &is8Bit, sizeof(is8Bit), name)) return result;
+    WriteGuest(decoder, localDecoder, name + ": unwritable decoder");
     if (is8Bit > 1) throw std::invalid_argument(name + ": the 8-bit flag byte is neither 0 nor 1");
     const std::size_t byteLength = static_cast<std::size_t>(length) * (is8Bit ? 1 : 2);
-    if (Remaining(*decoder) < byteLength) return result;
+    if (Remaining(localDecoder) < byteLength) return result;
     if (!length) NotImplemented_nid_no_patch(__func__);
     if (length > MaxDecodedLength) throw std::length_error(name + ": length above INT32_MAX");
     using Jsc::WtfAbi::StringImpl;
@@ -415,9 +514,16 @@ Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_6StringEE6d
     void* storage = FastMalloc(allocationSize, name);
     auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
     auto* string = new (storage) StringImpl{2u, length, characters, is8Bit ? Jsc::WtfAbi::StringImplFlag8Bit : 0u};
-    DecodeData(*decoder, characters, byteLength);
-    result->value = string;
-    result->hasValue = true;
+    try {
+        DecodeData(localDecoder, characters, byteLength, name);
+    } catch (...) {
+        registeredPersistenceAllocator.load(std::memory_order_acquire)->deallocate(storage);
+        throw;
+    }
+    WriteGuest(decoder, localDecoder, name + ": unwritable decoder");
+    localResult.value = string;
+    localResult.hasValue = true;
+    WriteGuest(result, localResult, name + ": unwritable result");
     return result;
 }
 
