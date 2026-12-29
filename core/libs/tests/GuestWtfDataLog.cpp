@@ -554,6 +554,7 @@ void RunInstallNull() {
 int main(int argc, char** argv) {
     RegisterTrackingHeap();
     ProgramSdk::Install();
+    ProgramSdk::Use(ProgramSdk::Sdk900);
     const auto root = std::filesystem::temp_directory_path();
     const auto prefix = "anyps5-wtf-data-log-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto directory = CreateTemporaryDirectory(root, prefix);
