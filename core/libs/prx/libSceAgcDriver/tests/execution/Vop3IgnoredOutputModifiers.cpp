@@ -149,7 +149,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
-            std::printf("skipped VOP3 ignored output modifier tests, the device lacks the Float64 capability\n");
+            std::puts("skipped, the device has no shaderFloat64");
             return VulkanTestSkipped;
         }
         Run(*device);
