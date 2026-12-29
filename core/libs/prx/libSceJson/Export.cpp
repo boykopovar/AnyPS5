@@ -1533,19 +1533,19 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_n
 }
 APS5_EXPORT("Cxwy7wHq4J0", _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE_nid_no_patch);
 
+void RequireValue(Value* value, const char* function) {
+    if (!value || !GuestReadable_nid_no_patch(value, sizeof(Value)) || !GuestWritable_nid_no_patch(value, sizeof(Value))) GuestFault_nid_no_patch(function);
+}
+
 void APS5_VABI _ZN3sce4Json5ValueD1Ev_nid_no_patch(Value* self) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    DestroyValue(local);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    DestroyValue(*self);
 }
 APS5_EXPORT("WTtYf+cNnXI", _ZN3sce4Json5ValueD1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5ValueD2Ev_nid_no_patch(Value* self) {
-    Value local{};
-    if (!self || !GuestCopyIn_nid_no_patch(&local, self, sizeof(local))) GuestFault_nid_no_patch(__func__);
-    DestroyValue(local);
-    if (!GuestCopyOut_nid_no_patch(self, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    RequireValue(self, __func__);
+    DestroyValue(*self);
 }
 APS5_EXPORT("0eUrW9JAxM0", _ZN3sce4Json5ValueD2Ev_nid_no_patch);
 
