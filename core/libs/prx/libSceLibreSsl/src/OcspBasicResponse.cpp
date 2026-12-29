@@ -174,11 +174,13 @@ int APS5_VABI OCSP_resp_count_nid_postfix(const void* basicResponse) {
 void* APS5_VABI OCSP_resp_get0_nid_postfix(const void* basicResponse, std::int32_t index) {
     if (!basicResponse) return nullptr;
     const Stack* responses = Responses(basicResponse, __func__);
-    if (!responses) return nullptr;
-    const Stack stack = LoadFaulting(responses, __func__);
-    if (index < 0 || index >= stack.num) return nullptr;
-    if (!stack.data) throw std::invalid_argument("OCSP_resp_get0: null response array");
-    return LoadFaulting(stack.data + index, __func__);
+    if (!responses || index < 0) return nullptr;
+    const auto* const bytes = reinterpret_cast<const std::byte*>(responses);
+    const std::int32_t num = LoadFaulting(reinterpret_cast<const std::int32_t*>(bytes + offsetof(Stack, num)), __func__);
+    if (index >= num) return nullptr;
+    void** const data = LoadFaulting(reinterpret_cast<void** const*>(bytes + offsetof(Stack, data)), __func__);
+    if (!data) throw std::invalid_argument("OCSP_resp_get0: null response array");
+    return LoadFaulting(data + index, __func__);
 }
 
 }
