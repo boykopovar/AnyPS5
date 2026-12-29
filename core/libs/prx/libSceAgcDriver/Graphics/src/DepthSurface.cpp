@@ -2357,7 +2357,12 @@ public:
         }
     }
 
-    std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation, std::vector<std::byte>* observed = nullptr) {
+    struct ObservedUnits {
+        std::vector<std::byte> plane;
+        std::unique_ptr<std::byte[]> packed;
+    };
+
+    std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation, ObservedUnits* observed = nullptr) {
         Syncing guard{syncing};
         const auto bytes = static_cast<std::size_t>(MirrorBytes());
         Require(bytes <= std::numeric_limits<std::uint64_t>::max() - resource.baseAddress, "depth memory range overflow");
@@ -2418,10 +2423,14 @@ public:
         if (collected == 0u) {
             GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
             Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
-            observeComparedUnits(resource.baseAddress, bytes, changed, observed);
+            observeComparedUnits(resource.baseAddress, bytes, changed, observed != nullptr ? &observed->plane : nullptr);
         } else if (observed != nullptr && anyUnit(changed)) {
-            observed->resize(bytes);
-            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, *observed);
+            if (RuntimeSwitches::Set(RuntimeSwitch::NoDepthUnitRead)) {
+                observed->plane.resize(bytes);
+                GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed->plane);
+            } else {
+                observed->packed = readUnits(resource.baseAddress, changed);
+            }
         }
         return changed;
     }
@@ -2451,13 +2460,14 @@ public:
         StorePendingImages(resource);
         Syncing guard{syncing};
         std::uint64_t generation = 0;
-        std::vector<std::byte> observed;
+        ObservedUnits observed;
         auto changed = WrittenUnits(resource, generation, &observed);
         if (reload || (unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
             changed.assign(unitGeneration.size(), true);
-            observed.resize(static_cast<std::size_t>(planeBytes));
-            GuestMemory::FlushGpuWrites(resource.baseAddress, observed.size());
-            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed);
+            observed.packed.reset();
+            observed.plane.resize(static_cast<std::size_t>(planeBytes));
+            GuestMemory::FlushGpuWrites(resource.baseAddress, observed.plane.size());
+            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed.plane);
         }
         // The registry generation moves on every mapping mutation, so an unchanged value means every recorded backing is still current. Read it before the lookups: a mutation racing them leaves the stored value old and the next sync refreshes again.
         if (const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix(); registryGeneration != backingGeneration) {
@@ -2466,7 +2476,7 @@ public:
         }
         const bool clearing = (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         if (depthCleared || (clearing && !storing) || !anyUnit(changed)) {
-            if (!observed.empty()) commitGuestSnapshot(changed, observed);
+            commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
             unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             return;
@@ -2850,12 +2860,31 @@ private:
         return GuestMemory::EqualsCommittedUnsynced(address, std::span<const std::byte>(guestSnapshot->bytes).subspan(static_cast<std::size_t>(address - target.address), bytes));
     }
 
-    void commitGuestSnapshot(const std::vector<bool>& units, std::span<const std::byte> bytes) {
+    std::size_t unitLength(std::size_t unit) const {
+        return static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, planeBytes - unit * unitBytes));
+    }
+
+    std::unique_ptr<std::byte[]> readUnits(std::uint64_t address, const std::vector<bool>& units) const {
+        const auto count = static_cast<std::size_t>(std::count(units.begin(), units.end(), true));
+        auto packed = std::make_unique_for_overwrite<std::byte[]>(count * static_cast<std::size_t>(unitBytes));
+        auto* next = packed.get();
         for (std::size_t unit = 0; unit < units.size(); ++unit) {
             if (!units[unit]) continue;
-            const auto offset = unit * unitBytes;
-            const auto length = std::min<std::uint64_t>(unitBytes, bytes.size() - offset);
-            std::memcpy(guestSnapshot->bytes.data() + offset, bytes.data() + offset, static_cast<std::size_t>(length));
+            const auto length = unitLength(unit);
+            GuestMemory::ReadCommittedCheckedUnsynced(address + unit * unitBytes, {next, length});
+            next += length;
+        }
+        return packed;
+    }
+
+    void commitGuestSnapshot(const std::vector<bool>& units, const ObservedUnits& observed) {
+        const auto* packed = observed.packed.get();
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            if (!units[unit]) continue;
+            const auto offset = static_cast<std::size_t>(unit * unitBytes);
+            const auto length = unitLength(unit);
+            std::memcpy(guestSnapshot->bytes.data() + offset, packed != nullptr ? packed : observed.plane.data() + offset, length);
+            if (packed != nullptr) packed += length;
         }
     }
 
@@ -7896,15 +7925,16 @@ void KeepDrawnDepthPlanesStale(bool depthWritten, bool stencilWritten) {
     }
 }
 
-void RequireNoNativeDepthFeedback_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled) {
-    if (target.samples == 1u || sampled.empty()) return;
+bool SamplesNativeDepthTarget_nid_no_patch(const Context& context, const DepthTarget& target, std::span<const std::shared_ptr<Texture>> sampled) {
+    if (target.samples == 1u || sampled.empty()) return false;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
         if (!surface->active->load(std::memory_order_acquire)) continue;
         if (surface->context.device != context.device || !holdsTarget(surface->target, target)) continue;
-        Require(std::none_of(sampled.begin(), sampled.end(), [&](const auto& texture) { return texture != nullptr && surface->Holds(texture.get()); }), "sampling a native multisampled depth target the draw attaches is not implemented");
+        if (std::any_of(sampled.begin(), sampled.end(), [&](const auto& texture) { return texture != nullptr && surface->Holds(texture.get()); })) return true;
     }
+    return false;
 }
 
 VkImageAspectFlags HtileFillClears(std::uint32_t pattern, bool stencilInHtile) {

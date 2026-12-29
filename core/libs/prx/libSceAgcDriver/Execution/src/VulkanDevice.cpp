@@ -35,6 +35,8 @@
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ImageViewMinLodProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/LaneOperationProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/StartupProbeCache.hpp"
+#include "CacheKey.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FragmentBarycentricProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -135,6 +137,7 @@ extern char** environ;
 #include <array>
 #include <optional>
 #include <algorithm>
+#include <sstream>
 #include <bit>
 #include <cstring>
 #include <deque>
@@ -1083,6 +1086,7 @@ struct VulkanDevice::State {
     bool depthBiasClamp = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool occlusionQueryPrecise = false;
     VkDeviceSize hostImportAlignment = 0;
     Graphics::MemoryPolicy memoryPolicy{};
@@ -2420,9 +2424,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->spirvExtensions.push_back("SPV_KHR_fma");
     }
     deviceExtensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    deviceExtensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
-    state->capabilities.push_back(4448);
-    state->spirvExtensions.push_back("SPV_KHR_8bit_storage");
+    if (byteFeatures.storageBuffer8BitAccess == VK_TRUE) {
+        deviceExtensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+        state->capabilities.push_back(4448);
+        state->spirvExtensions.push_back("SPV_KHR_8bit_storage");
+    }
     state->capabilities.push_back(11);
     state->capabilities.push_back(5347);
     state->spirvExtensions.push_back("SPV_KHR_physical_storage_buffer");
@@ -2852,6 +2858,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     enabled.logicOp = available.logicOp;
     state->logicOp = enabled.logicOp == VK_TRUE;
     state->dualSrcBlend = enabled.dualSrcBlend == VK_TRUE;
+    state->independentBlend = enabled.independentBlend == VK_TRUE;
     enabled.occlusionQueryPrecise = available.occlusionQueryPrecise;
     state->occlusionQueryPrecise = enabled.occlusionQueryPrecise == VK_TRUE;
     enabled.shaderStorageImageMultisample = available.shaderStorageImageMultisample;
@@ -3210,7 +3217,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         std::fprintf(stderr, "[gpu] APS5_NV_DIAGNOSTICS: the device does not support VK_NV_device_diagnostics_config\n");
     }
     const bool diagnosticCheckpoints = diagnostics.config && diagnostics.checkpoints;
-    bdaFeatures.pNext = &byteFeatures;
+    bdaFeatures.pNext = byteFeatures.storageBuffer8BitAccess == VK_TRUE ? &byteFeatures : byteFeatures.pNext;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     if (hasExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &robustness2};
@@ -3614,27 +3621,135 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             std::fprintf(stderr, "[present] ANYPS5_UPSCALE=fsr: FSR 1 EASU and RCAS when the window is larger than the display buffer, the normal scaler otherwise; RCAS sharpness %.2f\n", static_cast<double>(upscale.sharpness));
         }
     }
+    const auto probeCacheDirectory = StartupProbeCacheDirectory();
+    const auto probeSwitchKey = probeCacheDirectory.empty() ? std::vector<std::byte>{} : ShaderRecompiler::ShaderDiskCache::SwitchKey([](const char* name) -> const char* { return std::getenv(name); });
+    static_assert(VK_UUID_SIZE == 16u);
+    StartupProbeDeviceKey probeDevice;
+    if (!probeCacheDirectory.empty()) {
+        probeDevice.vendorId = state->properties.vendorID;
+        probeDevice.deviceId = state->properties.deviceID;
+        probeDevice.driverVersion = state->properties.driverVersion;
+        probeDevice.driverId = static_cast<std::uint32_t>(state->driverId);
+        probeDevice.subgroupSize = state->subgroup.subgroupSize;
+        probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
+        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.probeSourceVersion = StartupProbeSourceVersion();
+        std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
+        probeDevice.deviceName = state->properties.deviceName;
+        probeDevice.driverInfo = state->driverInfo;
+        probeDevice.switchKey = probeSwitchKey;
+    }
+    const auto targetKeyWords = [&](const ShaderRecompiler::SpirvTarget& target) {
+        std::vector<std::uint64_t> words;
+        if (probeCacheDirectory.empty()) return words;
+        ShaderRecompiler::RecompileRequest request{
+            {ShaderRecompiler::ShaderStage::Compute, 0u, {}, 0u, {}},
+            {target.subgroupSize, 0u, {}, std::nullopt, std::nullopt, std::nullopt, {}},
+            target,
+            {}
+        };
+        request.gcnGuestShaders = false;
+        ShaderRecompiler::RecompileCacheKey::Build(request, words);
+        return words;
+    };
+    const auto formatPair = [](std::uint32_t a, std::uint32_t b) {
+        return std::to_string(a) + " " + std::to_string(b);
+    };
+    const auto parseU32s = [](std::string_view text, std::span<std::uint32_t> values) {
+        std::istringstream stream{std::string(text)};
+        for (auto& value : values) {
+            if (!(stream >> value)) return false;
+        }
+        char trailing = '\0';
+        return !(stream >> trailing);
+    };
     if (state->float32FlushToZeroCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat32FlushToZero(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        auto extra = targetKeyWords(target);
+        if (!probeCacheDirectory.empty()) extra.push_back(state->float32FlushComputeOnly ? 1u : 0u);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-flush", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f32-flush", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat32FlushToZero(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return FloatFlushProbeResult{values[0], values[1]};
+            });
         state->float32FlushToZero = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %.0f ms)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f32 denormal flush: %s (%u of %u probe results differ from the emulated flush, %s)\n", state->float32FlushToZero ? "hardware" : "emulated", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->float32DenormPreserve) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat32DenormPreserve(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-preserve", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f32-preserve", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat32DenormPreserve(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const FloatFlushProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<FloatFlushProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return FloatFlushProbeResult{values[0], values[1]};
+            });
         state->float32DenormPreserve = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f32 denormal preserve: %s (%u of %u probe results on normal values differ from the default mode by more than the Vulkan precision bounds, %.0f ms)\n", state->float32DenormPreserve ? "requested" : "not requested", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f32 denormal preserve: %s (%u of %u probe results on normal values differ from the default mode by more than the Vulkan precision bounds, %s)\n", state->float32DenormPreserve ? "requested" : "not requested", probe.mismatches, probe.compared, timing.c_str());
     }
     if (std::getenv("APS5_NO_NATIVE_F16_NANS") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat16Conversions(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-conv", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-conv", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16Conversions(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [](const Float16ConversionProbeResult& result) -> std::optional<std::string> {
+                const auto encode = [](const Float16ConversionProbeDirection& direction) {
+                    const auto first = direction.first.value_or(Float16ConversionMismatch{});
+                    return std::to_string(direction.probed ? 1u : 0u) + " " + std::to_string(direction.mismatches) + " " + std::to_string(direction.compared) + " " + std::to_string(direction.first.has_value() ? 1u : 0u) + " " + std::to_string(first.input) + " " + std::to_string(first.emulated) + " " + std::to_string(first.native);
+                };
+                return encode(result.widen) + " " + encode(result.narrow);
+            },
+            [&](std::string_view text) -> std::optional<Float16ConversionProbeResult> {
+                std::array<std::uint32_t, 14> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                if (values[0] > 1u || values[3] > 1u || values[7] > 1u || values[10] > 1u) return std::nullopt;
+                Float16ConversionProbeResult result;
+                const auto decode = [&](std::size_t offset) {
+                    Float16ConversionProbeDirection direction;
+                    direction.probed = values[offset] != 0u;
+                    direction.mismatches = values[offset + 1u];
+                    direction.compared = values[offset + 2u];
+                    if (values[offset + 3u] != 0u) direction.first = Float16ConversionMismatch{values[offset + 4u], values[offset + 5u], values[offset + 6u]};
+                    return direction;
+                };
+                result.widen = decode(0u);
+                result.narrow = decode(7u);
+                return result;
+            });
         state->float16WidenNans = probe.widen.probed && probe.widen.mismatches == 0u;
         state->float16NarrowNans = probe.narrow.probed && probe.narrow.mismatches == 0u;
         const auto describe = [](const Float16ConversionProbeDirection& direction, bool native) {
@@ -3647,48 +3762,119 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             }
             return text + ")";
         };
-        std::fprintf(stderr, "[float-controls] f16 to f32 NaN results: %s; f32 to f16 NaN results: %s (%.0f ms)\n", describe(probe.widen, state->float16WidenNans).c_str(), describe(probe.narrow, state->float16NarrowNans).c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 to f32 NaN results: %s; f32 to f16 NaN results: %s (%s)\n", describe(probe.widen, state->float16WidenNans).c_str(), describe(probe.narrow, state->float16NarrowNans).c_str(), timing.c_str());
     }
     if (state->float16FusedFmaCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat16FusedFma(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-fma", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-fma", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16FusedFma(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const Float16FmaProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<Float16FmaProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return Float16FmaProbeResult{values[0], values[1]};
+            });
         state->float16FusedFma = probe.compared != 0u && probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f16 fma: %s (%u of %u probe results differ from the fused result, %.0f ms)\n", state->float16FusedFma ? "native" : "emulated", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 fma: %s (%u of %u probe results differ from the fused result, %s)\n", state->float16FusedFma ? "native" : "emulated", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->float16HostNanCandidate) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        const auto probe = ProbeFloat16HostNans(*this, Target());
-        state->probingFloatControls = false;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f16-nan", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f16-nan", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeFloat16HostNans(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [&](const Float16NanProbeResult& result) -> std::optional<std::string> { return formatPair(result.mismatches, result.compared); },
+            [&](std::string_view text) -> std::optional<Float16NanProbeResult> {
+                std::array<std::uint32_t, 2> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return Float16NanProbeResult{values[0], values[1]};
+            });
         state->float16HostNans = probe.mismatches == 0u;
-        std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %.0f ms)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %s)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, timing.c_str());
     }
     if (state->fragmentBarycentricBuiltins) {
         const auto probeStart = std::chrono::steady_clock::now();
-        const auto plain = ProbeFragmentBarycentricBuiltins(graphicsContext(), false);
+        const auto runBarycentric = [&](std::string_view name, bool readFragCoord, bool& cached) {
+            const std::array<std::uint64_t, 3> extra{readFragCoord ? 1u : 0u, state->fragmentShaderBarycentric ? 1u : 0u, state->fragmentBarycentricBuiltins ? 1u : 0u};
+            const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, name, extra);
+            return CachedStartupProbe(
+                probeCacheDirectory, name, key, cached,
+                [&] { return ProbeFragmentBarycentricBuiltins(graphicsContext(), readFragCoord); },
+                [](const FragmentBarycentricProbeResult& result) -> std::optional<std::string> {
+                    return std::to_string(result.perspective.mismatches) + " " + std::to_string(result.perspective.compared) + " " + std::to_string(result.linear.mismatches) + " " + std::to_string(result.linear.compared);
+                },
+                [&](std::string_view text) -> std::optional<FragmentBarycentricProbeResult> {
+                    std::array<std::uint32_t, 4> values{};
+                    if (!parseU32s(text, values)) return std::nullopt;
+                    return FragmentBarycentricProbeResult{{values[0], values[1]}, {values[2], values[3]}};
+                });
+        };
+        bool plainCached = false;
+        const auto plain = runBarycentric("barycentric-plain", false, plainCached);
+        bool cached = plainCached;
         std::string verdict = "native";
         if (!plain.Correct()) {
-            const auto guarded = ProbeFragmentBarycentricBuiltins(graphicsContext(), true);
+            bool guardedCached = false;
+            const auto guarded = runBarycentric("barycentric-guarded", true, guardedCached);
+            cached = cached && guardedCached;
             state->barycentricBuiltinsReadFragCoord = guarded.Correct();
             state->barycentricBuiltinsWrong = !guarded.Correct();
             verdict = (state->barycentricBuiltinsWrong ? "emulated, " : "native beside gl_FragCoord, ") + std::to_string(guarded.perspective.mismatches + guarded.linear.mismatches) + " of " + std::to_string(guarded.perspective.compared + guarded.linear.compared) + " probe results differ beside it";
         }
-        std::fprintf(stderr, "[barycentrics] fragment barycentric built-ins: %s (alone, %u of %u perspective and %u of %u linear probe results differ, %.0f ms)\n", verdict.c_str(), plain.perspective.mismatches, plain.perspective.compared, plain.linear.mismatches, plain.linear.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[barycentrics] fragment barycentric built-ins: %s (alone, %u of %u perspective and %u of %u linear probe results differ, %s)\n", verdict.c_str(), plain.perspective.mismatches, plain.perspective.compared, plain.linear.mismatches, plain.linear.compared, timing.c_str());
     }
     if (state->imageViewMinLod && state->shaderResourceMinLod && std::getenv("APS5_NO_IMAGE_VIEW_MIN_LOD_PROBE") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
-        ImageViewMinLodProbeResult probe;
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "image-min-lod", extra);
+        bool cached = false;
         std::string failure;
-        try {
-            probe = ProbeImageViewMinLod(*this, Target());
-        } catch (const std::exception& error) {
-            failure = error.what();
-        }
-        state->probingFloatControls = false;
-        Graphics::ClearCachedTextures(state->device);
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "image-min-lod", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                ImageViewMinLodProbeResult result;
+                try {
+                    result = ProbeImageViewMinLod(*this, target);
+                } catch (const std::exception& error) {
+                    failure = error.what();
+                }
+                state->probingFloatControls = false;
+                Graphics::ClearCachedTextures(state->device);
+                return result;
+            },
+            [&](const ImageViewMinLodProbeResult& result) -> std::optional<std::string> {
+                if (!failure.empty()) return std::nullopt;
+                return std::to_string(result.mismatches) + " " + std::to_string(result.compared) + " " + std::to_string(result.controlMismatches) + " " + std::to_string(result.controlCompared);
+            },
+            [&](std::string_view text) -> std::optional<ImageViewMinLodProbeResult> {
+                std::array<std::uint32_t, 4> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return ImageViewMinLodProbeResult{values[0], values[1], values[2], values[3]};
+            });
         const bool conclusive = failure.empty() && probe.controlCompared != 0u && probe.controlMismatches == 0u;
         const bool shaderLane = conclusive && probe.mismatches != 0u;
         if (shaderLane) {
@@ -3698,19 +3884,40 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->textureCache = std::make_unique<Graphics::TextureCache>(buildContext());
             state->context = buildContext();
         }
-        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count();
-        if (!conclusive) std::fprintf(stderr, "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: %s (%.0f ms)\n", failure.empty() ? "its control without a clamp differs from the Vulkan levels" : failure.c_str(), elapsed);
-        else std::fprintf(stderr, "[image-lod] T# MIN_LOD in the %s (%u of %u image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, %.0f ms)\n", shaderLane ? "shader" : "image view", probe.mismatches, probe.compared, elapsed);
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        if (!conclusive) std::fprintf(stderr, "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: %s (%s)\n", failure.empty() ? "its control without a clamp differs from the Vulkan levels" : failure.c_str(), timing.c_str());
+        else std::fprintf(stderr, "[image-lod] T# MIN_LOD in the %s (%u of %u image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, %s)\n", shaderLane ? "shader" : "image view", probe.mismatches, probe.compared, timing.c_str());
     }
     if (std::getenv("APS5_NO_LANE_OPERATION_PROBE") == nullptr) {
         if (state->subgroup.subgroupSize < 32u) {
             std::fprintf(stderr, "[lane-operations] not checked: subgroups of %u lanes do not hold half a wave64\n", state->subgroup.subgroupSize);
         } else {
             const auto probeStart = std::chrono::steady_clock::now();
-            state->probingFloatControls = true;
-            const auto probe = ProbeLaneOperations(*this, ComputeTarget(32u), ComputeTarget(64u));
-            state->probingFloatControls = false;
-            std::fprintf(stderr, "[lane-operations] %s (%.0f ms)\n", DescribeLaneOperations(probe).c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+            const auto wave32 = ComputeTarget(32u);
+            const auto wave64 = ComputeTarget(64u);
+            auto extra = targetKeyWords(wave32);
+            const auto extra64 = targetKeyWords(wave64);
+            extra.insert(extra.end(), extra64.begin(), extra64.end());
+            const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "lane-ops", extra);
+            bool cached = false;
+            const auto description = CachedStartupProbe(
+                probeCacheDirectory, "lane-ops", key, cached,
+                [&] {
+                    state->probingFloatControls = true;
+                    const auto probe = ProbeLaneOperations(*this, wave32, wave64);
+                    state->probingFloatControls = false;
+                    return std::pair<std::string, bool>{DescribeLaneOperations(probe), !probe.incomplete};
+                },
+                [](const std::pair<std::string, bool>& result) -> std::optional<std::string> {
+                    if (!result.second || result.first.empty()) return std::nullopt;
+                    return result.first;
+                },
+                [](std::string_view text) -> std::optional<std::pair<std::string, bool>> {
+                    if (text.empty()) return std::nullopt;
+                    return std::pair<std::string, bool>{std::string(text), true};
+                });
+            const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+            std::fprintf(stderr, "[lane-operations] %s (%s)\n", description.first.c_str(), timing.c_str());
         }
     }
     if (state->bindlessTable) {
@@ -6493,6 +6700,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.multiDrawIndirect = state->multiDrawIndirect;
     context.dualSrcBlend = state->dualSrcBlend;
     context.logicOp = state->logicOp;
+    context.independentBlend = state->independentBlend;
     context.depthBounds = state->depthBounds;
     context.depthBiasClamp = state->depthBiasClamp;
     context.samplerFilterMinmax = state->samplerFilterMinmax;

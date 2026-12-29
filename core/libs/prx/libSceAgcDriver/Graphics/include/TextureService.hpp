@@ -116,6 +116,7 @@ class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
+    static constexpr std::size_t MaxRefusalReasons = 256u;
 
     static constexpr std::uint64_t LowFreeFloor = 2ull << 30u;
     static constexpr std::uint64_t HighFreeFloor = 3584ull << 20u;
@@ -159,6 +160,7 @@ public:
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
+        std::uint64_t surfaceRebuilds = 0;
         std::uint64_t refreshed = 0;
         std::uint64_t dccRefreshed = 0;
         std::uint64_t retired = 0;
@@ -277,6 +279,7 @@ private:
         std::uint64_t createdFrame = 0;
         bool retryProducer = false;
         bool producerPending = false;
+        bool HasSurface() const { return (resolution.owner != nullptr || retryProducer) && resolution.bytes != 0u; }
     };
     struct HeldRefusal {
         BindlessPrepared prepared;
@@ -380,10 +383,9 @@ private:
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::map<DeviceImageKeys::Key, HeldRefusal> heldRefusals;
-    std::set<std::string> reportedReasons;
+    std::map<std::string, std::uint32_t> refusalReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
-    std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;

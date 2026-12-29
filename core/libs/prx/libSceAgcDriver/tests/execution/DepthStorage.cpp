@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -206,7 +207,10 @@ void Run(Context context, std::uint8_t* block) {
     const auto stencilAddress = address + BlockBytes / 2;
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -350,7 +354,10 @@ void RunUnclaimed(Context context, std::uint8_t* block) {
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the retired depth surface was not bound again");
     Require(plane(context, address, Format32Float) != nullptr, "a retired depth surface bound again was not found");
     recorder.Submit();
-    Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    {
+        const AgcDriver::Graphics::QueueAccess access(context.queue);
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    }
     ClearDepthSurfaces(context.device);
     Require(plane(context, address, Format32Float) == nullptr, "a depth surface cleared with its device was still found");
 }
@@ -359,7 +366,10 @@ void RunPairings(Context context, std::uint8_t* block) {
     const auto address = reinterpret_cast<std::uint64_t>(block);
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -396,7 +406,10 @@ std::vector<std::uint32_t> RoundTrip(Context context, std::uint8_t* block, VkFor
     const auto address = reinterpret_cast<std::uint64_t>(block);
     const auto submit = [&](Recorder& recorder) {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     Recorder recorder(context);
     recorder.Activate();
@@ -468,7 +481,10 @@ bool RunLayeredUpload(Context context, std::uint8_t* block) {
     recorder.Activate();
     const auto submit = [&] {
         recorder.Submit();
-        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        {
+            const AgcDriver::Graphics::QueueAccess access(context.queue);
+            Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+        }
     };
     for (std::uint64_t layer = 0; layer < 2; ++layer) {
         const DepthTarget target{address + BlockBytes * layer, 0, {side, side}, VK_FORMAT_D32_SFLOAT, 1.0f};
