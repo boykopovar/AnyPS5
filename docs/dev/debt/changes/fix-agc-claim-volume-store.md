@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Multisampled color targets under single-sample storage stores]
+
+- [Multisampled color targets under single-sample storage stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp) are claimed like a bind over their memory when a draw or dispatch stores to a single-sample storage image whose stored level overlaps any of their guarded ranges, whether or not the store covers the target and whether or not the shader also loads that image. The claimed target is retired at the image's guard, as after a bind, and the stored level's whole tile blocks count as written: for a volume in a thick tile mode those inside the level's width, height and depth, while a PS4 volume's thick tiles never count. A target the title still sampled after such a store would lose its samples, and where the store leaves the target's memory unwritten guest memory keeps what it held before the target instead of its samples. An element the binding has no written flag for counts as stored, as it does for the store-back; an element it records as only read, and a one-fragment target's FMASK, still refuse.

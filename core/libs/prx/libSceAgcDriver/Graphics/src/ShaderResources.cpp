@@ -2306,9 +2306,35 @@ static std::optional<StorageTexture::OverwriteClaim> OverwriteClaimFor(std::span
     return StorageTexture::OverwriteClaim{resource.baseAddress, resource.width, resource.height, std::move(written.bytes)};
 }
 
+static std::vector<std::pair<std::uint64_t, std::uint64_t>> WrittenVolumeBytes(const GuestTextureResource& viewed, std::uint32_t mip) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    if (viewed.gcnPitch != 0) return written;
+    const auto geometry = DescribeSurface(viewed);
+    if (!geometry.thick || mip >= geometry.mips.size() || geometry.mips[mip].tail) return written;
+    const auto& level = geometry.mips[mip];
+    const auto bytesPerElement = BytesPerElement(viewed.format);
+    const auto block = ThickBlockExtent(viewed.tileMode, bytesPerElement);
+    const auto blockBytes = static_cast<std::uint64_t>(block[0]) * block[1] * block[2] * bytesPerElement;
+    const auto wholeColumns = level.width / block[0];
+    const auto wholeRows = level.height / block[1];
+    const auto wholeSlabs = std::max(geometry.imageDepth >> mip, 1u) / block[2];
+    for (std::uint32_t slab = 0; slab < wholeSlabs && wholeColumns != 0; ++slab) {
+        const auto slabBegin = viewed.baseAddress + geometry.GuestOffset(slab * block[2], level);
+        for (std::uint32_t row = 0; row < wholeRows; ++row) {
+            const auto begin = slabBegin + static_cast<std::uint64_t>(row) * level.blocksPerRow * blockBytes;
+            const auto end = begin + wholeColumns * blockBytes;
+            if (!written.empty() && written.back().second == begin) written.back().second = end;
+            else written.emplace_back(begin, end);
+        }
+    }
+    return written;
+}
+
 static void claimStoredMultisampleMemory(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, std::uint32_t mip) {
     if (!MultisampleColorTargetOverlaps(resource.baseAddress, guestBytes)) return;
-    for (const auto& [begin, end] : WrittenStorageBytes(ArrayLayerWindow(resource, context.limits.maxImageArrayLayers), mip).bytes) ClaimMultisampleTargetStore(begin, end - begin);
+    const auto viewed = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
+    for (const auto& [begin, end] : WrittenStorageBytes(viewed, mip).bytes) ClaimMultisampleTargetStore(begin, end - begin);
+    for (const auto& [begin, end] : WrittenVolumeBytes(viewed, mip)) ClaimMultisampleTargetStore(begin, end - begin);
 }
 
 static GuestTextureResource storageViewWindow(const Context& context, const GuestTextureResource& requested) {
